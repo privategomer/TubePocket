@@ -1,0 +1,33 @@
+TubePocket Noncommercial Source License 1.0
+
+Copyright (c) 2026 privategomer and the respective contributors.
+
+This license covers the TubePocket software, tests and documentation. The
+artwork is excluded and subject to the separate notice below.
+
+You may use, copy and modify the covered material for noncommercial purposes.
+You may share the original or modified source for noncommercial purposes only
+if you include this complete license, preserve attribution and copyright
+notices, identify changes you made and distribute the source under these same
+terms without additional restrictions. These terms also apply to your changes
+when you share them as part of the covered work.
+
+Commercial use is prohibited. This includes sales, use in or for a business,
+paid access, commercial hosting, and bundling the software with a commercial
+product or service. These restrictions apply to original and modified versions.
+No rights are granted to distribute the software in closed-source form.
+Other uses require prior written permission from the relevant rights holders.
+
+Artwork notice
+The images and icons in art/ remain the property of their respective rights
+holders. You may install and display the supplied artwork within TubePocket
+for permitted noncommercial use. No license to reuse, modify or redistribute
+the artwork is granted. Exclude the artwork from redistributed source unless
+you obtain separate permission. This notice does not limit the rights granted
+separately by GitHub's terms for viewing and forking a public repository there.
+
+This license does not restrict rights you have under applicable law independently
+of this license. All other rights are reserved. To the fullest extent permitted
+by law, the software and artwork are provided as is, without warranty of any
+kind. The rights holders are not liable for any claims or damages arising
+from their use.

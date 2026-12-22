@@ -1,0 +1,33 @@
+# Local pairing and user data
+private/
+*.user.js
+key
+.env
+.env.*
+*.json
+*.log
+*.mp4
+*.m4v
+*.webm
+*.part
+*.zip
+.tube-stage-*/
+
+# Ship just the three icon and poster pairs
+/art/*
+!/art/professional/
+!/art/oohlala/
+!/art/lololol/
+/art/*/*
+!/art/*/poster-560.png
+!/art/*/icons/
+/art/*/icons/*
+!/art/*/icons/icon-48.png
+
+# Local tools and temporary profiles
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+tmp*/
+.DS_Store

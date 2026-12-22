@@ -1,0 +1,1072 @@
+import http.client
+import base64
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch, Mock
+import pocket as app
+
+
+def row(key='a',height=720):
+    return dict(info=dict(title='Same: title',id=key,views=0,secret='private'),
+                best=dict(height=height,ext='mp4',url='https://media.sb-cd.com/v.mp4?secret=abc'))
+
+
+def batch(*keys, **overrides):
+    return dict(dict(op='submit',approved=True,rows=[row(k) for k in keys],minimum=720,
+                     parallel=2,metadata=True,kib=0),**overrides)
+
+
+def clip(path, height=720):
+    subprocess.run(['/usr/bin/ffmpeg','-v','error','-f','lavfi','-i',
+                    f'color=blue:s=1280x{height}:r=4','-t','1','-c:v','mpeg4',path],check=True)
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.lib = self.base/'library'
+
+    def test_limits(self):
+        for field,value in [('minimum',0),('parallel',7),('kib',-1),('kib',None),('kib',True)]:
+            with self.assertRaisesRegex(app.Problem,field):
+                app.settings(batch(**{field:value}))
+        self.assertEqual(app.settings(batch())['kib'],0)
+
+    def test_approval(self):
+        q=app.Queue(self.lib,Mock())
+        with self.assertRaises(app.Problem):
+            q.action(batch('x',approved=False))
+        with self.assertRaises(app.Problem):
+            q.action(batch(rows=[row(),row('x',480)]))
+        q.fetch.assert_not_called()
+
+    def test_host_scope(self):
+        for host in ['localhost','spankbang.com.other','sb-cd.com@127.0.0.1','evil-sb-cd.com','sb-cd.com:90']:
+            with self.assertRaises(app.Problem):
+                app.media_url('https://'+host+'/video.mp4')
+        self.assertEqual(app.media_url(row()['best']['url']).hostname,'media.sb-cd.com')
+
+    def test_titles(self):
+        self.assertEqual(app.safe_title(' ../Same: title? '),'_Same_ title_')
+        self.assertEqual(app.safe_title('a'*80+' [1080p]'),'a'*80+' [1080p]')
+        long_name = app.safe_title('🌱'*80+' [720p]',220)
+        self.assertLessEqual(len(long_name.encode()),220)
+        self.assertTrue(long_name.endswith(' [720p]'))
+        self.assertIn('…',long_name)
+        self.assertEqual(app.safe_title('CON'),'_CON')
+
+    def test_pacing(self):
+        fake = [0.]
+        limiter = app.Pacer(lambda:fake[0])
+        limiter.set_rate(100)
+        total = 0
+        for i in range(20):
+            chunk, delay = limiter.reserve(65536)
+            total+=chunk
+        self.assertEqual(total,102400)
+        self.assertAlmostEqual(delay,1.)
+        limiter.set_rate(0)
+        self.assertEqual(limiter.reserve(50000),(50000,0))
+
+    def test_response(self):
+        job=app.validate(row(),app.settings(batch()))
+        with patch.object(http.client,'HTTPSConnection') as ctor:
+            client=ctor.return_value
+            r=client.getresponse.return_value
+            r.status=200
+            r.headers.get_content_type.return_value='video/mp4'
+            r.getheader.side_effect={'Content-Length':'8'}.get
+            r.read.side_effect=[b'1234',b'']
+            with self.assertRaisesRegex(app.Problem,'ended early'):
+                app.transfer(job,self.base/'partial',app.Pacer())
+            self.assertEqual(job['received'],4)
+            self.assertEqual(client.request.call_args.args[1],'/v.mp4?secret=abc')
+            job=app.validate(row(),app.settings(batch()))
+            r.status=403
+            with self.assertRaisesRegex(app.Problem,'403'):
+                app.transfer(job,self.base/'no',app.Pacer())
+            self.assertFalse((self.base/'no').exists())
+
+    def test_concurrent_replay(self):
+        path=self.base/'source.mp4'
+        clip(path)
+        start=threading.Barrier(3,timeout=8)
+        release=threading.Event()
+        calls=[]
+        def local(job,dest,pacer):
+            calls.append(job['id'])
+            start.wait()
+            release.wait(8)
+            shutil.copyfile(path,dest)
+        q=app.Queue(self.lib,local)
+        q.action(batch('a','b','c','a'))
+        start.wait()
+        self.assertEqual(len(q.active),2)
+        self.assertEqual(len(q.waiting),1)
+        self.assertFalse(self.lib.exists())
+        self.assertIn('Queued 0',q.action(batch('a'))['note'])
+        q.action(dict(op='cancel',id='c'))
+        done=threading.Event()
+        finish=q.finish
+        def complete(job,state):
+            finish(job,state)
+            if len(q.history)==2 and len(q.failed)==1:
+                done.set()
+        q.finish=complete
+        release.set()
+        self.assertTrue(done.wait(10))
+        self.assertIn('Queued 0',q.action(batch('a','b'))['note'])
+        self.assertCountEqual(calls,['a','b'])
+        self.assertCountEqual([j['state'] for j in q.history],['Saved','Saved'])
+        self.assertEqual(q.failed['c']['state'],'Cancelled')
+        for name in ('Same_ title','Same_ title (2)'):
+            self.assertEqual((self.lib/(name+'.mp4')).read_bytes(),path.read_bytes())
+            side=(self.lib/(name+'.json')).read_text()
+            self.assertNotIn('secret',side)
+            self.assertEqual(json.loads(side)['views'],0)
+            self.assertEqual(json.loads(side)['measured']['height'],720)
+
+    def test_actual_resolution(self):
+        path=self.base/'source.mp4'
+        clip(path,480)
+        q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(path,d))
+        finished=threading.Event()
+        finish=q.finish
+        def done(job,state):
+            finish(job,state)
+            finished.set()
+        q.finish=done
+        q.action(batch('a'))
+        self.assertTrue(finished.wait(8))
+        self.assertIn('480p',q.failed['a']['state'])
+        self.assertFalse(self.lib.exists())
+        self.assertFalse(list(self.base.glob('.tube-stage-*')))
+
+    def test_bad_media(self):
+        path=self.base/'bad.mp4'
+        path.write_bytes(b'not a video')
+        with self.assertRaises(app.Problem):
+            app.verify(path,720)
+
+    def test_pairing(self):
+        with patch.object(app,'PRIVATE', self.base/'private'):
+            one=app.prepare()
+            self.assertEqual(one,app.prepare())
+            script=(app.PRIVATE/'TubePocket.user.js').read_text()
+            self.assertIn(one,script)
+            self.assertEqual(next(line.split()[-1] for line in script.splitlines() if '@version' in line),
+                             (app.ROOT/'VERSION').read_text().strip())
+            self.assertNotIn('__VERSION__',script)
+            self.assertEqual(app.PRIVATE.stat().st_mode & 0o077,0)
+
+    def test_server(self):
+        with app.ThreadingHTTPServer(('127.0.0.1',0),app.LocalHandler) as srv:
+            srv.key='dummy'
+            srv.queue=app.Queue(self.lib)
+            with patch.object(app,'ADDRESS',srv.server_address),patch.object(app,'HOST','%s:%d'%srv.server_address):
+                thread=threading.Thread(target=srv.serve_forever,daemon=True)
+                thread.start()
+                try:
+                    with self.assertRaisesRegex(app.Problem,'pairing'):
+                        app.client('different','status')
+                    self.assertEqual(app.client('dummy','status')['jobs'],[])
+                finally:
+                    srv.shutdown()
+                    thread.join()
+
+
+    def test_drain_exit(self):
+        q=app.Queue(self.lib,Mock(),self.base/'limits.json',browser=lambda:True)
+        q.action(dict(op='pause',paused=True))
+        a=q.action(batch('a'))['jobs'][0]
+        q.action(dict(op='clearQueue',tickets=[a['ticket']]))
+        q.tick(0)
+        q.action(dict(op='status'))
+        q.tick(59)
+        self.assertFalse(q.stopping)
+        b=q.action(batch('b'))['jobs'][0]
+        q.tick(60)
+        self.assertFalse(q.stopping)
+        q.action(dict(op='clearQueue',tickets=[b['ticket']]))
+        q.tick(61)
+        q.action(dict(op='badge'))
+        q.tick(121)
+        self.assertTrue(q.stopping)
+        with self.assertRaises(app.Problem):
+            q.action(batch('c'))
+        self.assertFalse((self.base/'pending.json').exists())
+        q.fetch.assert_not_called()
+
+    def test_paused_exit_and_review(self):
+        prefs=self.base/'limits.json'
+        detect=Mock(return_value=True)
+        q=app.Queue(self.lib,Mock(),prefs,browser=detect)
+        q.action(dict(op='pause',paused=True))
+        q.action(batch('a','b'))
+        q.tick(0)
+        q.tick(100)
+        self.assertFalse(q.stopping)
+        detect.return_value=False
+        q.tick(101)
+        with patch.object(app,'save_json',side_effect=OSError):
+            q.tick(161)
+        self.assertFalse(q.stopping)
+        self.assertTrue(q.action(dict(op='status'))['pendingError'])
+        q.tick(162)
+        self.assertTrue(q.stopping)
+        path=self.base/'pending.json'
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        self.assertEqual(json.loads(path.read_text()),{'a':720,'b':720})
+        again=app.Queue(self.lib,Mock(),prefs,browser=lambda:True)
+        status=again.action(dict(op='status'))
+        self.assertFalse(status['jobs'])
+        self.assertEqual(status['pending'],[dict(id='a',height=720),dict(id='b',height=720)])
+        again.action(dict(op='pause',paused=True))
+        reply=again.action(batch('a'))
+        self.assertEqual(reply['pending'],[dict(id='b',height=720)])
+        self.assertEqual(json.loads(path.read_text()),{'b':720})
+        clear=dict(op='clearPending',pending=status['pending'])
+        self.assertEqual(again.action(clear)['pending'],reply['pending'])
+        again.action(dict(clear,pending=reply['pending']))
+        self.assertEqual(json.loads(path.read_text()),{})
+        self.assertEqual([j['id'] for j in again.waiting],['a'])
+        again.fetch.assert_not_called()
+        q.fetch.assert_not_called()
+
+    def test_held_exit(self):
+        for policy in ('keep','pause','finish'):
+            with self.subTest(policy=policy),patch.object(threading.Thread,'start'):
+                prefs=self.base/(policy+'.json')
+                detect=Mock(return_value=True)
+                q=app.Queue(self.lib,Mock(),prefs,browser=detect)
+                q.action(batch('a','b',parallel=1,closePolicy=policy))
+                job=q.active['a']
+                detect.return_value=False
+                q.tick(0)
+                q.tick(61)
+                if policy=='keep':
+                    self.assertFalse(q.stopping)
+                    q.action(dict(op='hold',id='a',ticket=job['ticket'],paused=True))
+                elif policy=='finish':
+                    self.assertFalse(q.stopping)
+                    q.active.pop('a')
+                    q.finish(job,'Network timeout')
+                q.tick(62)
+                q.tick(122)
+                self.assertTrue(q.stopping)
+                self.assertEqual(json.loads((self.base/'pending.json').read_text()),{'a':720,'b':720})
+                if policy!='finish':
+                    self.assertTrue(job['cancel'].is_set())
+                q.fetch.assert_not_called()
+
+    def test_pending_validation(self):
+        path=self.base/'pending.json'
+        for value in ([], {'../a':720},{'a':True},{'a':0},{'a':9000},{'a':'720'}):
+            path.write_text(json.dumps(value))
+            with self.assertRaisesRegex(app.Problem,'pending'):
+                app.Queue(self.lib,prefs=self.base/'limits.json')
+
+    def test_stop_denied(self):
+        done=threading.Event()
+        def deny(job, path, pacer):
+            raise app.Denied('HTTP 403')
+        q=app.Queue(self.lib,deny)
+        finish=q.finish
+        def completed(job,state):
+            finish(job,state)
+            if len(q.failed)==2:
+                done.set()
+        q.finish=completed
+        q.action(batch('a','b',parallel=1))
+        self.assertTrue(done.wait(8))
+        self.assertEqual([q.failed[x]['state'] for x in 'ab'],['HTTP 403','Cancelled after denial or throttling'])
+
+    def test_saved_limits(self):
+        prefs=self.base/'limits.json'
+        q=app.Queue(self.lib,prefs=prefs)
+        q.action(batch(op='settings',kib=1000,parallel=1,metadata=False))
+        again=app.Queue(self.lib,prefs=prefs)
+        self.assertEqual(again.pacer.rate,1024000)
+        self.assertEqual(again.config['parallel'],1)
+        self.assertFalse(again.config['metadata'])
+
+    def test_shared_preferences(self):
+        prefs=self.base/'limits.json'
+        prefs.write_text(json.dumps(dict(kib=1727,parallel=2,minimum=720,metadata=True)))
+        q=app.Queue(self.lib,prefs=prefs)
+        self.assertEqual(q.config['pattern'],'{title}')
+        old=q.config.copy()
+        q.action(dict(op='settings',pattern='{author} - {title}',metadata=False))
+        q.action(dict(op='settings',parallel=3))
+        with self.assertRaisesRegex(app.Problem,'changed'):
+            q.action(batch('x',version=2,**old))
+        again=app.Queue(self.lib,prefs=prefs)
+        self.assertEqual(again.config,q.config)
+        self.assertEqual(again.config['pattern'],'{author} - {title}')
+        self.assertEqual(again.config['parallel'],3)
+        self.assertEqual(again.config['kib'],1727)
+        self.assertFalse(again.config['metadata'])
+
+    def test_names(self):
+        j=row()
+        j['info'].update(author='A/B',published='2020-03-03T12:00Z')
+        cfg=app.settings(batch(pattern='{author} {quality} {date} {views} {genre}'))
+        self.assertEqual(app.stem_for(app.validate(j,cfg),dict(height=1080)),
+                         'A_B 1080p 2020-03-03 0 Unknown')
+        for bad in ['{path}', '{title} {oops}', '{title', '', '{id.__class__}']:
+            with self.assertRaises(app.Problem):
+                app.settings(batch(pattern=bad))
+
+    def test_meter(self):
+        now=[0]
+        m=app.Meter(lambda:now[0])
+        self.assertEqual(m.read(0),(None,None))
+        m.begin()
+        now[0]=5
+        self.assertEqual(m.read(0),(0,5))
+        m=app.Meter(lambda:now[0])
+        now[0]=0
+        m.begin()
+        now[0]=1
+        m.record(4096)
+        self.assertEqual(m.read(4096),(4096,0))
+        now[0]=6
+        self.assertEqual(m.read(4096),(0,5))
+        now[0]=8
+        m.record(8192)
+        m.end(8192)
+        self.assertEqual(m.read(8192),(1024,None))
+
+    def test_manual_retry_clear_and_privacy(self):
+        attempts=[]
+        source=self.base/'source.mp4'
+        clip(source)
+        def fetch(job,dest,pacer):
+            attempts.append(job['id'])
+            if len(attempts)==1:
+                raise app.Problem('Transfer ended early')
+            shutil.copyfile(source,dest)
+        q=app.Queue(self.lib,fetch)
+        done=threading.Event()
+        finish=q.finish
+        def signal(j,s):
+            finish(j,s)
+            done.set()
+        q.finish=signal
+        q.action(batch('a',diagnostics=True,pattern='{id} {quality}'))
+        self.assertTrue(done.wait(5))
+        first=q.action(dict(op='status'))
+        self.assertEqual(first['completed'],[])
+        self.assertTrue(first['jobs'][0]['retry'])
+        self.assertNotIn('secret',json.dumps(first))
+        self.assertNotIn('Same',str(first['events']))
+        self.assertTrue(first['events'])
+        old=first['jobs'][0]['ticket']
+        done.clear()
+        for _ in range(2):
+            q.action(dict(op='retry',id='a',ticket=old))
+        q.action(dict(op='clearQueue',tickets=[old]))
+        self.assertTrue(done.wait(5))
+        self.assertEqual(attempts,['a','a'])
+        status=q.action(dict(op='status'))
+        self.assertEqual(status['jobs'],[])
+        self.assertEqual(len(status['completed']),1)
+        self.assertEqual(status['completed'][0]['filename'],'a 720p.mp4')
+        ticket=status['completed'][0]['ticket']
+        q.action(dict(op='clearCompleted',tickets=[ticket]))
+        self.assertFalse(q.history)
+        self.assertTrue((self.lib/'a 720p.mp4').is_file())
+        self.assertIn('Queued 0',q.action(batch('a'))['note'])
+        self.assertFalse(q.action(dict(op='settings',diagnostics=False))['events'])
+
+    def test_clear_only_displayed(self):
+        done=threading.Event()
+        def blocked(job,dest,pacer):
+            if job['cancel'].wait(5):
+                raise app.Problem('Cancelled')
+        q=app.Queue(self.lib,blocked)
+        finish=q.finish
+        def signal(j,s):
+            finish(j,s)
+            done.set()
+        q.finish=signal
+        state=q.action(batch('a','b',parallel=1))
+        self.assertEqual([j['state'] for j in state['jobs']],['Preparing','Queued'])
+        untouched=q.action(dict(op='clearQueue',tickets=['expired']))
+        self.assertEqual([j['id'] for j in untouched['jobs']],['a','b'])
+        cleared=q.action(dict(op='clearQueue',tickets=[j['ticket'] for j in state['jobs']]))
+        self.assertEqual(cleared['jobs'],[])
+        self.assertTrue(done.wait(7))
+        self.assertFalse(q.action(dict(op='status'))['jobs'])
+        self.assertFalse(self.lib.exists())
+
+    def test_interrupted_file_resume(self):
+        path=self.base/'source.mp4'
+        clip(path)
+        data=path.read_bytes()
+        split=len(data)//2
+        done=threading.Event()
+        q=app.Queue(self.lib)
+        finish=q.finish
+        def signal(j,state):
+            finish(j,state)
+            done.set()
+        q.finish=signal
+        with patch.object(http.client,'HTTPSConnection') as ctor:
+            client=ctor.return_value
+            r=client.getresponse.return_value
+            r.status=200
+            r.headers.get_content_type.return_value='video/mp4'
+            headers={'Content-Length':str(len(data)), 'ETag':'"v1"'}
+            r.getheader.side_effect=headers.get
+            r.read.side_effect=[data[:split],TimeoutError()]
+            q.action(batch('a'))
+            self.assertTrue(done.wait(8))
+            first=q.action(dict(op='status'))['jobs'][0]
+            self.assertTrue(first['resumable'])
+            self.assertNotIn('etag',first)
+            self.assertEqual(first['received'],split)
+            self.assertFalse(self.lib.exists())
+            done.clear()
+            r.status=206
+            headers.update({'Content-Length':str(len(data)-split),
+                            'Content-Range':f'bytes {split}-{len(data)-1}/{len(data)}'})
+            r.read.side_effect=[data[split:]]
+            q.action(dict(op='retry',id='a',ticket=first['ticket']))
+            self.assertTrue(done.wait(8))
+            sent=client.request.call_args.kwargs['headers']
+            self.assertEqual(sent['Range'],f'bytes={split}-')
+            self.assertEqual(sent['If-Range'],'"v1"')
+            self.assertEqual(client.request.call_count,2)
+            self.assertEqual((self.lib/'Same_ title.mp4').read_bytes(),data)
+            self.assertEqual(q.history[0]['received'],len(data))
+            self.assertFalse(list(self.base.glob('.tube-stage-*')))
+
+    def test_resume_validation(self):
+        with patch.object(http.client,'HTTPSConnection') as ctor:
+            r=ctor.return_value.getresponse.return_value
+            r.headers.get_content_type.return_value='video/mp4'
+            for tag,span,length in [('"new"','bytes 4-7/8','4'),('"old"','bytes 3-6/8','4'),
+                                   ('"old"','bytes 4-7/9','4'),('"old"','bytes 4-7/8','3'),
+                                   (None,'bytes 4-7/8','4')]:
+                with self.subTest(tag=tag,span=span,length=length):
+                    job=app.validate(row(),app.settings(batch()))
+                    job.update(received=4,total=8,etag='"old"')
+                    part=self.base/'stage'
+                    part.write_bytes(b'abcd')
+                    r.status=206
+                    r.getheader.side_effect={'Content-Length':length,'ETag':tag,'Content-Range':span}.get
+                    r.read.side_effect=[b'1234']
+                    with self.assertRaisesRegex(app.Problem,'Range mismatch'):
+                        app.transfer(job,part,app.Pacer())
+                    self.assertNotIn('etag',job)
+                    self.assertEqual(part.read_bytes(),b'abcd')
+            job.update(received=4,total=8,etag='"old"')
+            r.status=200
+            r.getheader.side_effect={'Content-Length':'8','ETag':'"new"'}.get
+            r.read.side_effect=[b'ABCDEFGH']
+            app.transfer(job,part,app.Pacer())
+            self.assertEqual(part.read_bytes(),b'ABCDEFGH')
+            self.assertEqual(job['received'],8)
+            self.assertIn('Restarting',job['state'])
+
+    def test_weak_tag_and_clear(self):
+        with patch.object(http.client,'HTTPSConnection') as ctor:
+            r=ctor.return_value.getresponse.return_value
+            r.status=200
+            r.headers.get_content_type.return_value='video/mp4'
+            for tag,expected in [(None,False),('W/"x"',False),('"x"',True)]:
+                with self.subTest(tag=tag):
+                    r.getheader.side_effect={'Content-Length':'8','ETag':tag}.get
+                    r.read.side_effect=[b'1234',b'']
+                    q=app.Queue(self.lib)
+                    with patch.object(q,'pump'):
+                        q.action(batch('a'))
+                        j=q.waiting.popleft()
+                        q.active['a']=j
+                        q.run(j)
+                        self.assertEqual(q.summary(j)['resumable'],expected)
+                        self.assertEqual(bool(list(self.base.glob('.tube-stage-*'))),expected)
+                        q.action(dict(op='clearQueue',tickets=[j['ticket']]))
+                        self.assertFalse(list(self.base.glob('.tube-stage-*')))
+
+    def test_resume_meter(self):
+        now=[0]
+        meter=app.Meter(lambda:now[0])
+        meter.begin(4096)
+        now[0]=1
+        meter.record(5120)
+        self.assertEqual(meter.read(5120),(1024,0))
+        meter.end(5120)
+        self.assertEqual(meter.read(5120),(1024,None))
+
+    def complete(self, queue, command):
+        with patch.object(queue, 'pump'):
+            state = queue.action(command)
+            self.assertIn('Queued 1',state['note'])
+            j=queue.waiting.popleft()
+            queue.active[j['id']]=j
+            queue.run(j)
+        self.assertNotIn(j['id'],queue.failed)
+        return queue.history[0]
+
+    def test_history(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        now=[100000.]
+        fetch=Mock(side_effect=lambda j,d,p:shutil.copyfile(source,d))
+        def start():
+            return app.Queue(self.lib,fetch,self.base/'limits.json',clock=lambda:now[0])
+        q=start()
+        self.complete(q,batch('a',metadata=False))
+        q=start()
+        self.assertIn('Queued 0',q.action(batch('a'))['note'])
+        self.assertEqual(fetch.call_count,1)
+        now[0]+=86401
+        self.complete(q,batch('b'))
+        now[0]+=3601
+        repeat=dict(row('a'),repeat=100000.)
+        self.complete(q,batch(rows=[repeat,repeat]))
+        self.assertIn('Queued 0',q.action(batch(rows=[repeat]))['note'])
+        self.assertEqual(fetch.call_count,3)
+        now[0]+=10
+        self.complete(q,batch('c'))
+        self.assertEqual(len(list(self.lib.glob('*.mp4'))),4)
+        path=self.base/'history.json'
+        self.assertEqual(path.stat().st_mode & 0o077,0)
+        stored=json.loads(path.read_text())
+        self.assertEqual(stored['a'],dict(url='https://spankbang.com/a/video/',saved=[100000.,190002.]))
+        self.assertNotIn('secret',path.read_text())
+        self.assertNotIn('Same',path.read_text())
+        self.assertEqual({k:v['saved'] for k,v in stored.items()},{'a':[100000.,190002.], 'b':[186401.], 'c':[190012.]})
+        with self.assertRaisesRegex(app.Problem,'range'):
+            q.action(dict(op='clearHistory',period='everything'))
+        q.action(dict(op='clearHistory',period='hour'))
+        self.assertEqual([j['id'] for j in q.history],['b'])
+        self.assertEqual(start().records,{'a':[100000.],'b':[186401.]})
+        q.action(dict(op='clearHistory',period='day'))
+        self.assertEqual(start().records,{'a':[100000.]})
+        q.action(dict(op='clearHistory',period='all'))
+        self.assertFalse(start().records)
+        self.assertEqual(len(list(self.lib.glob('*.mp4'))),4)
+        self.assertEqual(len(list(self.lib.glob('*.json'))),3)
+
+    def test_seed_once_and_boundaries(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+        self.complete(q,batch('a'))
+        (self.lib/'missing.json').write_text((self.lib/'Same_ title.json').read_text())
+        (self.lib/'unrelated.json').write_text('[]')
+        def start():
+            return app.Queue(self.lib,prefs=self.base/'limits.json',clock=lambda:90000.)
+        q=start()
+        self.assertEqual(list(q.records),['a'])
+        self.assertEqual(len(q.records['a']),1)
+        q.records={'a':[0,3600,86400]}
+        q.clear_history('hour')
+        self.assertEqual(start().records,{'a':[0,3600]})
+        q.clear_history('day')
+        self.assertEqual(start().records,{'a':[0]})
+        q.clear_history('all')
+        self.assertEqual(start().records,{})
+
+    def test_acknowledgement(self):
+        path=self.base/'limits.json'
+        q=app.Queue(self.lib,Mock(),prefs=path)
+        for field in ['rights','wide','embedTags']:
+            self.assertFalse(q.config[field])
+            with self.assertRaisesRegex(app.Problem,field):
+                q.action({'op':'settings',field:1})
+        with self.assertRaisesRegex(app.Problem,'permission'):
+            q.action(batch('a',version=3,rights=True))
+        q.action(dict(op='settings',rights=True,wide=True,embedTags=True))
+        again=app.Queue(self.lib,prefs=path)
+        self.assertTrue(all(again.config[k] for k in ['rights','wide','embedTags']))
+        q.action(dict(op='settings',rights=False))
+        with self.assertRaisesRegex(app.Problem,'permission'):
+            q.action(batch('a',version=3,rights=True))
+        q.fetch.assert_not_called()
+
+    def test_embed_keywords_preserves_streams(self):
+        for ext in ('mp4','m4v','webm'):
+            with self.subTest(ext=ext):
+                source=self.base/('sample.'+ext)
+                video,audio,fmt=('libvpx-vp9','libvorbis','webm') if ext=='webm' else ('mpeg4','aac','mp4')
+                subprocess.run(['/usr/bin/ffmpeg','-v','error','-f','lavfi','-i','color=blue:s=1280x720:r=4',
+                                '-f','lavfi','-i','sine=frequency=400','-t','1','-threads','1',
+                                '-c:v',video,'-c:a',audio,'-f',fmt,source],check=True)
+                def packets(path):
+                    raw=subprocess.check_output(['/usr/bin/ffprobe','-v','error','-show_packets',
+                        '-show_data_hash','sha256','-show_entries','packet=stream_index,data_hash',
+                        '-of','json',path])
+                    packets=json.loads(raw)['packets']
+                    return [[p['data_hash'] for p in packets if p['stream_index']==i] for i in (0,1)]
+                q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+                item=row()
+                item['best']['ext']=ext
+                item['info']['tags']=['test','café','A & B']
+                done=self.complete(q,batch(rows=[item],embedTags=True,metadata=False))
+                self.assertIn('tags embedded',done['state'])
+                saved=self.lib/done['filename']
+                app.verify(saved,720,'test, café, A & B')
+                with self.assertRaisesRegex(app.Problem,'keywords'):
+                    app.verify(saved,720,'other')
+                original=packets(source)
+                self.assertTrue(all(original))
+                self.assertEqual(packets(saved),original)
+                self.assertFalse(list(self.lib.glob('*.json')))
+
+    def test_embed_fallback(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+        item=row()
+        item['info']['tags']=['test']
+        with patch.object(app,'embed_tags',side_effect=OSError) as embed:
+            self.complete(q,batch(rows=[item]))
+            self.complete(q,batch('b',embedTags=True))
+            embed.assert_not_called()
+            item['info']['id']='c'
+            done=self.complete(q,batch(rows=[item],embedTags=True))
+            embed.assert_called_once()
+            self.assertIn('original kept',done['state'])
+            self.assertEqual((self.lib/done['filename']).read_bytes(),source.read_bytes())
+            self.assertEqual(len(q.records),3)
+        item['info']['tags']=['bad\x00tag']
+        with self.assertRaisesRegex(app.Problem,'tags'):
+            q.action(batch(rows=[item]))
+
+    def test_priority_and_badge(self):
+        q=app.Queue(self.lib,Mock())
+        q.action(dict(op='pause',paused=True))
+        state=q.action(batch('a','b','c',parallel=1,diagnostics=True))
+        first=q.waiting.popleft()
+        q.active['a']=first
+        badge=dict(op='badge')
+        self.assertEqual(q.action(badge),dict(active=1,waiting=2,paused=True,saved=0,percent=None))
+        first.update(received=50,total=100)
+        self.assertEqual(q.action(badge)['percent'],16)
+        promote=dict(op='next',id='c',ticket=state['jobs'][2]['ticket'])
+        for key in ('id','ticket'):
+            stale=q.action(dict(promote,**{key:'wrong'}))
+            self.assertEqual([j['id'] for j in stale['jobs']],list('abc'))
+        for _ in range(2):
+            moved=q.action(promote)
+            self.assertEqual([j['id'] for j in moved['jobs']],list('acb'))
+        self.assertEqual(sum('Moved to front' in e for e in moved['events']),1)
+        self.assertEqual(q.active,{'a':first})
+        q.fetch.assert_not_called()
+        self.assertTrue(q.paused)
+        first.update(filename='sample.mp4',savedAt=1)
+        q.finish(q.active.pop('a'),'Saved')
+        self.assertEqual(q.action(badge),dict(active=0,waiting=2,paused=True,saved=1,percent=33))
+        q.action(dict(op='clearQueue',tickets=[j['ticket'] for j in q.waiting]))
+        q.action(batch('b','c'))
+        self.assertEqual(q.action(badge)['saved'],0)
+        q.action(promote)
+        self.assertEqual([j['id'] for j in q.waiting],['b','c'])
+        self.assertEqual(q.action(badge)['percent'],0)
+
+    def test_now_bypasses_slots_once(self):
+        q=app.Queue(self.lib,Mock())
+        with patch.object(threading.Thread,'start') as starts:
+            reply=q.action(batch('a','b','c','d'))
+            tickets=[j['ticket'] for j in reply['jobs']]
+            self.assertEqual(reply['added'],tickets)
+            self.assertEqual(list(q.active),['a','b'])
+            self.assertEqual(len(q.waiting),2)
+            request=dict(op='now',id='d',ticket=tickets[-1])
+            q.action(dict(request,ticket=tickets[1]))
+            self.assertEqual(starts.call_count,2)
+            for _ in range(2):
+                q.action(request)
+            self.assertEqual(list(q.active),['a','b','d'])
+            self.assertEqual(q.waiting[0]['id'],'c')
+            self.assertEqual(starts.call_count,3)
+            self.assertEqual(q.config['parallel'],2)
+            skipped=q.action(batch('b','c'))
+            self.assertEqual(skipped['added'],[])
+            self.assertTrue(all(j['recent'] for j in skipped['jobs']))
+            fresh=q.action(batch('b','e'))
+            self.assertEqual([j['id'] for j in fresh['jobs'] if j['recent']],['e'])
+            self.assertEqual(fresh['added'],[q.waiting[-1]['ticket']])
+            q.active.pop('a')
+            q.pump()
+            self.assertEqual(list(q.active),['b','d','c'])
+            self.assertEqual(starts.call_count,4)
+
+    def test_pause_with_browser(self):
+        prefs=self.base/'limits.json'
+        detect=Mock(return_value=True)
+        q=app.Queue(self.lib,Mock(),prefs,browser=detect)
+        self.assertEqual(q.config['closePolicy'],'keep')
+        for invalid in ('stop',False,None):
+            with self.assertRaisesRegex(app.Problem,'closePolicy'):
+                q.action(dict(op='settings',closePolicy=invalid))
+        with patch.object(threading.Thread,'start') as starts:
+            q.action(batch('a','b','c',parallel=1))
+            q.poll_browser()
+            detect.assert_not_called()
+            q.action(dict(op='settings',closePolicy='pause'))
+            self.assertEqual(app.Queue(self.lib,prefs=prefs).config['closePolicy'],'pause')
+            detect.return_value=False
+            q.poll_browser()
+            self.assertFalse(q.active['a']['ready'].is_set())
+            self.assertEqual(q.action(dict(op='status'))['browserHold'],'pause')
+            q.action(dict(op='pause',paused=True))
+            detect.return_value=None
+            q.poll_browser()
+            self.assertFalse(q.active['a']['ready'].is_set())
+            detect.return_value=True
+            q.poll_browser()
+            self.assertIsNone(q.browser_hold)
+            self.assertFalse(q.active['a']['ready'].is_set())
+            q.active.pop('a')
+            q.poll_browser()
+            self.assertTrue(q.paused)
+            self.assertEqual(starts.call_count,1)
+            q.action(dict(op='pause',paused=False))
+            self.assertEqual(starts.call_count,2)
+            q.action(dict(op='settings',closePolicy='finish'))
+            detect.return_value=False
+            q.poll_browser()
+            self.assertTrue(q.active['b']['ready'].is_set())
+            q.active.pop('b')
+            q.pump()
+            self.assertEqual(starts.call_count,2)
+            detect.return_value=True
+            q.poll_browser()
+            self.assertEqual(list(q.active),['c'])
+            self.assertEqual(starts.call_count,3)
+
+    def test_firefox_process_names(self):
+        proc=self.base/'proc'
+        proc.mkdir()
+        for name,want in [('other',False),('firefox',True),('firefox-bin',True),('firefox-esr',True)]:
+            entry=proc/'35'
+            entry.mkdir(exist_ok=True)
+            (entry/'comm').write_text(name+'\n')
+            (entry/'stat').write_text('35 ('+name+') Z')
+            self.assertFalse(app.firefox_running(proc))
+            (entry/'stat').write_text('35 ('+name+') S')
+            self.assertIs(app.firefox_running(proc),want)
+        self.assertIsNone(app.firefox_running(self.base/'missing'))
+
+    def test_pause_and_resume(self):
+        one, release, two = threading.Event(), threading.Event(), threading.Event()
+        started=threading.Event()
+        blocked=threading.Event()
+        source=self.base/'sample.mp4'
+        clip(source)
+        calls=[]
+        def local(job,d,p):
+            calls.append(job['id'])
+            started.set()
+            release.wait(8)
+            if not job['ready'].is_set():
+                blocked.set()
+            app.wait_for_transfer(job)
+            shutil.copyfile(source,d)
+        q=app.Queue(self.lib,local)
+        finish=q.finish
+        def signal(job,state):
+            finish(job,state)
+            (one if job['id']=='a' else two).set()
+        q.finish=signal
+        with self.assertRaisesRegex(app.Problem,'paused'):
+            q.action(dict(op='pause',paused=1))
+        submitted=q.action(batch('a','b',parallel=1))
+        hold=dict(op='hold',id='a',ticket=submitted['jobs'][0]['ticket'],paused=True)
+        try:
+            self.assertTrue(started.wait(8))
+            for _ in range(2):
+                self.assertTrue(q.action(dict(op='pause',paused=True))['paused'])
+            release.set()
+            self.assertTrue(blocked.wait(5))
+            self.assertFalse(one.is_set())
+            state=q.action(dict(op='status'))
+            self.assertEqual([j['state'] for j in state['jobs']],['Paused','Queued'])
+            self.assertEqual(calls,['a'])
+            q.action(hold)
+            self.assertFalse(q.action(dict(op='pause',paused=False))['paused'])
+            q.action(dict(hold,paused=False,ticket='stale'))
+            self.assertFalse(q.active['a']['ready'].is_set())
+        finally:
+            release.set()
+            q.action(dict(op='pause',paused=False))
+            q.action(dict(hold,paused=False))
+        self.assertTrue(one.wait(8))
+        self.assertTrue(two.wait(8))
+        self.assertEqual(calls,['a','b'])
+        self.assertEqual([j['state'] for j in q.history],['Saved','Saved'])
+
+    def test_hold_before_read(self):
+        for cancel in (True,False):
+            job=app.validate(row(),app.settings(batch()))
+            ready=job['ready']=threading.Event()
+            ready.set()
+            path=self.base/str(cancel)
+            with patch.object(http.client,'HTTPSConnection') as ctor:
+                reply=ctor.return_value.getresponse.return_value
+                reply.status=200
+                reply.headers.get_content_type.return_value='video/mp4'
+                reply.getheader.side_effect={'Content-Length':'8'}.get
+                def read(size):
+                    self.assertTrue(ready.is_set())
+                    if not job['received']:
+                        ready.clear()
+                        return b'1234'
+                    return b'5678'
+                def wake(_):
+                    self.assertEqual(job['received'],4)
+                    if cancel:
+                        job['cancel'].set()
+                    else:
+                        ready.set()
+                reply.read.side_effect=read
+                with patch.object(ready,'wait',side_effect=wake) as waiting:
+                    if cancel:
+                        with self.assertRaisesRegex(app.Problem,'Cancelled'):
+                            app.transfer(job,path,app.Pacer())
+                    else:
+                        app.transfer(job,path,app.Pacer())
+                    waiting.assert_called_once()
+                self.assertEqual(path.read_bytes(),b'1234' if cancel else b'12345678')
+
+    def test_solo_preserves_independent_holds(self):
+        q=app.Queue(self.lib,Mock(side_effect=app.Problem('fixture timeout')))
+        with patch.object(threading.Thread,'start'):
+            a,b,c,d=q.action(batch('a','b','c','d'))['jobs']
+            q.action(dict(op='hold',id='a',ticket=a['ticket'],paused=True))
+            request=dict(op='solo',id='d',ticket=d['ticket'])
+            q.action(request)
+            q.action(request)
+            self.assertEqual(list(q.active),['a','b','d'])
+            self.assertEqual([j['ready'].is_set() for j in q.active.values()],[False,False,True])
+            q.action(dict(op='resumeOthers',ticket='wrong'))
+            self.assertEqual(q.solo,d['ticket'])
+            q.run(q.active['d'])
+            self.assertIsNone(q.solo)
+            self.assertFalse(q.active['a']['ready'].is_set())
+            self.assertTrue(q.active['b']['ready'].is_set())
+            self.assertEqual(q.waiting[0]['id'],'c')
+
+    def test_folder_choices(self):
+        profile=self.base/'.mozilla/firefox/personal'
+        profile.mkdir(parents=True)
+        (profile.parent/'profiles.ini').write_text('[Profile0]\nPath=personal\nDefault=1\n')
+        config=self.base/'.config'
+        config.mkdir()
+        (config/'user-dirs.dirs').write_text('XDG_DOWNLOAD_DIR="$HOME/Local Files"\n')
+        prefs=profile/'prefs.js'
+        prefs.write_text('user_pref("browser.download.folderList", 1);')
+        self.assertEqual(app.firefox_folder(self.base)[0],self.base/'Local Files')
+        prefs.write_text('user_pref("browser.download.folderList", 0);')
+        self.assertEqual(app.firefox_folder(self.base)[0],self.base/'Desktop')
+        prefs.write_text('user_pref("browser.download.folderList", 2);\n'
+                         'user_pref("browser.download.dir", '+json.dumps(str(self.lib))+');')
+        self.assertEqual(app.firefox_folder(self.base)[0],self.lib)
+        with patch.object(app,'firefox_folder',return_value=(self.lib,'Firefox custom folder')):
+            q=app.Queue()
+            self.assertEqual(q.action(dict(op='status'))['destination']['path'],str(self.lib))
+        other=profile.parent/'other'
+        other.mkdir()
+        (other/'prefs.js').write_text('')
+        (profile.parent/'profiles.ini').write_text('[Profile0]\nPath=personal\n[Profile1]\nPath=other\n')
+        self.assertIn('fallback',app.firefox_folder(self.base)[1])
+        (profile/'lock').symlink_to('local')
+        self.assertEqual(app.firefox_folder(self.base)[0],self.lib)
+
+    def test_directory_and_move(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        custom=self.base/'Other folder'
+        custom.mkdir()
+        calls=Mock(side_effect=lambda j,d,p:shutil.copyfile(source,d))
+        def start():
+            return app.Queue(self.lib,calls,self.base/'limits.json')
+        q=start()
+        for invalid in (None,'../test','missing',str(custom/'missing')):
+            with self.assertRaisesRegex(app.Problem,'folder'):
+                q.action(dict(op='settings',folder=invalid))
+        q.action(dict(op='settings',folder=str(custom),nameLimit=128,rights=True))
+        self.assertEqual(start().config,q.config)
+        with self.assertRaisesRegex(app.Problem,'folder changed'):
+            q.action(batch('a',version=3,destination=str(self.lib)))
+        q.action(dict(op='pause',paused=True))
+        q.action(batch('a',version=3,destination=str(custom)))
+        q.action(dict(op='settings',folder=''))
+        job=q.waiting.popleft()
+        q.active['a']=job
+        q.run(job)
+        filename=custom/q.history[0]['filename']
+        self.assertTrue(filename.is_file())
+        filename.rename(self.base/'moved and renamed.mp4')
+        again=start()
+        self.assertEqual(again.action(dict(op='status'))['destination']['path'],str(self.lib))
+        self.assertIn('Queued 0',again.action(batch('a'))['note'])
+        self.assertEqual(calls.call_count,1)
+        self.assertFalse(self.lib.exists())
+
+    def test_max_name_on_disk(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+        maximum=app.os.pathconf(self.base,'PC_NAME_MAX')
+        self.assertEqual(q.action(dict(op='status'))['destination']['maxBytes'],maximum)
+        for key,metadata,limit in [('a',False,0),('b',False,0),('c',True,0),('d',True,64)]:
+            item=row(key)
+            item['info']['title']='Long '+'a'*maximum+' [720p]'
+            result=self.complete(q,batch(rows=[item],metadata=metadata,nameLimit=limit))
+            name=result['filename']
+            path=self.lib/name
+            self.assertTrue(path.is_file())
+            if limit:
+                self.assertEqual(len(path.stem.encode()),limit)
+            elif metadata:
+                self.assertEqual(len(path.with_suffix('.json').name.encode()),maximum)
+                self.assertTrue(path.with_suffix('.json').exists())
+            else:
+                self.assertEqual(len(name.encode()),maximum)
+            if key=='b':
+                self.assertTrue(name.endswith('[720p] (2).mp4'))
+            else:
+                self.assertTrue(name.endswith('[720p].mp4'))
+        for limit in (-1,1,True,'64'):
+            with self.assertRaisesRegex(app.Problem,'nameLimit'):
+                q.action(dict(op='settings',nameLimit=limit))
+
+    def test_staging_parent_false_positive(self):
+        source = self.base/'source.mp4'
+        clip(source)
+        self.lib.mkdir()
+        make_dir = tempfile.TemporaryDirectory
+        parents = []
+        def create(**kwargs):
+            parents.append(kwargs['dir'])
+            if kwargs['dir']==self.base:
+                raise PermissionError('private parent details')
+            return make_dir(**kwargs)
+        def local(job, path, pace):
+            self.assertEqual(path.parent.parent, self.lib)
+            shutil.copyfile(source,path)
+        q=app.Queue(self.lib,local)
+        with patch.object(tempfile,'TemporaryDirectory',side_effect=create):
+            result=self.complete(q,batch('a',diagnostics=True))
+        self.assertEqual(parents,[self.base,self.lib])
+        self.assertEqual((self.lib/result['filename']).read_bytes(),source.read_bytes())
+        self.assertFalse(list(self.lib.glob('.tube-stage-*')))
+        self.assertTrue(any('inside download folder' in e for e in q.events))
+        self.assertNotIn('private parent details',str(q.events))
+
+    def test_staging_both_denied(self):
+        self.lib.mkdir()
+        q=app.Queue(self.lib,Mock())
+        with patch.object(threading,'Thread'), patch.object(tempfile,'TemporaryDirectory',
+                                                         side_effect=PermissionError('private path')):
+            q.action(batch('a',diagnostics=True))
+            q.run(q.active['a'])
+        q.fetch.assert_not_called()
+        self.assertIn('temporary folder',q.failed['a']['state'])
+        self.assertNotIn('private path',str(q.events))
+        self.assertFalse(any('Connecting' in e for e in q.events))
+        self.assertEqual(q.failed['a']['received'],0)
+        self.assertNotIn('a',q.records)
+
+    def test_panel_position(self):
+        prefs=self.base/'limits.json'
+        q=app.Queue(self.lib,prefs=prefs)
+        self.assertEqual(q.config['dock'],'float')
+        for position in ('left','right','float'):
+            q.action(dict(op='settings',dock=position,wide=True))
+            again=app.Queue(self.lib,prefs=prefs)
+            self.assertEqual(again.action(dict(op='layout')),dict(dock=position,wide=True))
+        for bad in ('bottom',True,None):
+            with self.assertRaisesRegex(app.Problem,'dock'):
+                q.action(dict(op='settings',dock=bad))
+
+    def test_art_resources(self):
+        rendered=app.render_script('sample-key')
+        for name in app.ARTWORK:
+            folder=app.ROOT/'art'/name
+            icon=base64.b64encode((folder/'icons/icon-48.png').read_bytes()).decode()
+            self.assertIn(icon,rendered)
+            poster=app.Queue(self.lib).action(dict(op='poster',name=name))
+            self.assertEqual(base64.b64decode(poster['png']), (folder/'poster-560.png').read_bytes())
+            self.assertNotIn(poster['png'],rendered)
+        self.assertLess(len(rendered.encode()),110000)
+        for name in ('../private/key',None,'unknown'):
+            with self.assertRaisesRegex(app.Problem,'Artwork'):
+                app.Queue(self.lib).action(dict(op='poster',name=name))
+
+    def test_tab_success_receipt(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+        token='a'*32
+        item=dict(row(),tab=token)
+        with patch.object(q,'pump'):
+            state=q.action(batch(rows=[item]))
+            ticket=state['watch'][token]
+            request=dict(op='tabState',ticket=ticket,tab=token,id='a')
+            self.assertEqual(q.action(request),dict(state='waiting'))
+            self.assertEqual(q.action(dict(op='tabState',id='a')),dict(saved=False,minimum=720,queued=True))
+            self.assertFalse(q.action(batch(rows=[item]))['watch'])
+            job=q.waiting.popleft()
+            q.active['a']=job
+            self.assertEqual(q.action(request),dict(state='active'))
+            q.run(job)
+        self.assertEqual(q.action(request),dict(state='saved'))
+        self.assertEqual(q.action(dict(op='tabState',id='a')),dict(saved=True,minimum=720,queued=False))
+        self.assertFalse(q.action(batch(rows=[item]))['watch'])
+        for changes in [dict(tab='b'*32),dict(id='b'),dict(ticket='wrong')]:
+            self.assertEqual(q.action(dict(request,**changes)),dict(state='ended'))
+        self.assertNotIn(token,json.dumps(q.action(dict(op='status'))))
+        with self.assertRaisesRegex(app.Problem,'tab reference'):
+            q.action(batch(rows=[dict(row('b'),tab='bogus')]))
+
+    def test_tab_no_watch_without_opt_in(self):
+        with patch.object(app.Queue,'pump'):
+            q=app.Queue(self.lib)
+            first=q.action(batch('a'))
+            self.assertFalse(first['watch'])
+            self.assertIsNone(q.waiting[0]['tab'])
+            linked=q.action(batch(rows=[dict(row('b'),tab='a'*32)]))
+            ticket=linked['watch']['a'*32]
+            q.action(dict(op='cancel',id='b',ticket=ticket))
+            retry=q.action(dict(op='retry',id='b',ticket=ticket,closeSaved=False))
+            self.assertFalse(retry['watch'])
+            self.assertIsNone(q.waiting[-1]['tab'])
+            self.assertEqual(q.action(dict(op='tabState',id='b',tab='a'*32,ticket=ticket)),dict(state='ended'))
+
+    def test_tab_failure_and_retry(self):
+        token='a'*32
+        q=app.Queue(self.lib,Mock(side_effect=app.Problem('Network timeout')))
+        with patch.object(q,'pump'):
+            state=q.action(batch(rows=[dict(row(),tab=token)]))
+            ticket=state['watch'][token]
+            job=q.waiting.popleft()
+            q.active['a']=job
+            q.run(job)
+            request=dict(op='tabState',id='a',ticket=ticket,tab=token)
+            self.assertEqual(q.action(request),dict(state='ended'))
+            source=self.base/'sample.mp4'
+            clip(source)
+            q.fetch=lambda j,d,p:shutil.copyfile(source,d)
+            retried=q.action(dict(op='retry',id='a',ticket=ticket,closeSaved=True))
+            retry_ticket=retried['watch'][token]
+            self.assertNotEqual(retry_ticket,ticket)
+            job=q.waiting.popleft()
+            q.active['a']=job
+            q.run(job)
+        self.assertEqual(q.action(request),dict(state='ended'))
+        self.assertEqual(q.action(dict(request,ticket=retry_ticket)),dict(state='saved'))
+        self.assertEqual(len(q.receipts),1)

@@ -1,0 +1,1281 @@
+#!/usr/bin/python3
+"""Private TubePocket helper. Standard library, FFprobe and optional FFmpeg."""
+from collections import deque
+import base64
+import configparser
+import datetime
+import errno
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parent
+PRIVATE = ROOT / 'private'
+LIBRARY = Path.home() / 'Downloads' / 'TubeArr'
+ADDRESS = ('127.0.0.1', 38647)
+HOST = '%s:%d' % ADDRESS
+MAX_BODY = 4_000_000
+IDLE_SECONDS = 60
+try:
+    VERSION = (ROOT/'VERSION').read_text().strip()
+except OSError:
+    sys.exit('Missing VERSION. Extract the full TubePocket folder before running the helper.')
+if not re.fullmatch(r'[0-9]+[.][0-9]+[.][0-9]+',VERSION):
+    sys.exit(f'VERSION received {VERSION[:40]!r}. Use three numbers such as 1.0.0.')
+
+
+class Problem(Exception):
+    pass
+
+
+class Denied(Problem):
+    pass
+
+
+TOKENS = ('title','id','author','published','date','quality','height','playlist','site',
+          'headline','duration','tags','genre','language','views','likes','comments','categories')
+TOKEN = re.compile(r'\{([a-z]+)\}')
+
+
+ARTWORK = ('professional', 'oohlala', 'lololol')
+
+
+def artwork(name, poster=False):
+    if name not in ARTWORK:
+        raise Problem(f'Artwork received {str(name)[:30]!r}. Choose professional, oohlala or lololol')
+    asset = ROOT/'art'/name/('poster-560.png' if poster else 'icons/icon-48.png')
+    try:
+        return base64.b64encode(asset.read_bytes()).decode('ascii')
+    except OSError:
+        raise Problem(f'Cannot load {name} artwork from the art folder') from None
+
+
+def validate_pattern(value):
+    if (not isinstance(value, str) or not 1 <= len(value) <= 180
+            or not TOKEN.findall(value) or not set(TOKEN.findall(value)).issubset(TOKENS)
+            or re.search(r'[{}]', TOKEN.sub('', value))):
+        raise Problem(f'Filename {str(value)[:180]!r} needs 1 to 180 characters with fields from ' +
+                      ', '.join('{'+k+'}' for k in TOKENS))
+    return value
+
+
+def stem_for(job, measured, limit=None):
+    info = job['info']
+    height = measured['height']
+    fields = dict(info, height=height, quality=f'{height}p',
+                  date=str(info.get('published') or '')[:10])
+    def replace(match):
+        value = fields.get(match[1])
+        if isinstance(value, list):
+            value = ', '.join(str(part) for part in value)
+        return str(value) if value is not None and value != '' else 'Unknown'
+    return safe_title(TOKEN.sub(replace, job['pattern']), limit)
+
+
+def settings(data):
+    if not isinstance(data, dict):
+        raise Problem('Expected an object of download limits')
+    limits = {}
+    for key, low, high in [('minimum', 1, 8640), ('parallel', 1, 6), ('kib', 0, 1048576)]:
+        value = data.get(key)
+        if type(value) is not int or not low <= value <= high:
+            raise Problem(f'{key} received {str(value)[:30]}. Use an integer from {low} to {high}')
+        limits[key] = value
+    if type(data.get('metadata')) is not bool:
+        raise Problem('metadata must be true or false')
+    for field in ('diagnostics','embedTags','rights','wide'):
+        value = data.get(field, False)
+        if type(value) is not bool:
+            raise Problem(f'{field} received {str(value)[:30]}. Use true or false')
+        limits[field] = value
+    close = data.get('closePolicy','keep')
+    if close not in ('keep','pause','finish'):
+        raise Problem(f'closePolicy received {str(close)[:30]!r}. Use keep, pause or finish')
+    limits['closePolicy'] = close
+    dock = data.get('dock','float')
+    if dock not in ('float','left','right'):
+        raise Problem(f'dock received {str(dock)[:30]!r}. Use float, left or right')
+    limits['dock'] = dock
+    limit = data.get('nameLimit',0)
+    if type(limit) is not int or limit not in (0,64,128,220):
+        raise Problem(f'nameLimit received {str(limit)[:30]}. Use 0 (maximum), 64, 128 or 220 bytes')
+    folder = data.get('folder','')
+    if (not isinstance(folder, str) or len(folder)>4096 or re.search(r'[\x00-\x1f]',folder)
+            or (folder and not folder.startswith(('/', '~/'))) or '..' in Path(folder).parts):
+        raise Problem(f'folder received {str(folder)[:60]!r}. Use an absolute path, ~/folder or leave blank')
+    return dict(limits, metadata=data['metadata'], pattern=validate_pattern(data.get('pattern', '{title}')),
+                nameLimit=limit, folder=folder)
+
+
+def safe_title(value, limit=None):
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]', '_', value)
+    text = ' '.join(text.split()).strip('. ') or 'Video'
+    if re.match(r'^(con|prn|aux|nul|com\d|lpt\d)(\.|$)', text, re.I):
+        text = '_' + text
+    # Keep trailing quality/ID tokens intact where possible.
+    raw = text.encode()
+    if limit is not None and len(raw) > limit:
+        if limit < 8:
+            raise Problem('Download folder cannot fit the filename and extension')
+        tail = min(40, limit//4)
+        return raw[:limit-tail-3].decode(errors='ignore') + '…' + raw[-tail:].decode(errors='ignore')
+    return text
+
+
+def system_folder(home, kind='DOWNLOAD'):
+    fallback = home / ('Desktop' if kind=='DESKTOP' else 'Downloads')
+    directory = Path(os.environ.get('XDG_CONFIG_HOME') or home/'.config') if home==Path.home() else home/'.config'
+    try:
+        for line in (directory/'user-dirs.dirs').read_text().splitlines():
+            if line.startswith(f'XDG_{kind}_DIR='):
+                value = json.loads(line.partition('=')[2])
+                if value.startswith('$HOME/'):
+                    return home / value[6:]
+                if Path(value).is_absolute():
+                    return Path(value)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return fallback
+
+
+def firefox_running(proc=Path('/proc')):
+    # Tab unload, background throttling and closing the last matching page are not browser exit.
+    try:
+        uid = os.getuid()
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if entry.stat().st_uid != uid:
+                    continue
+                if (entry/'comm').read_bytes().strip() in (b'firefox',b'firefox-bin',b'firefox-esr'):
+                    state = (entry/'stat').read_bytes().rpartition(b') ')[2][:1]
+                    if state and state not in (b'X',b'Z'):
+                        return True
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+        return False
+    except OSError:
+        return None
+
+
+def firefox_profile(home):
+    profiles, defaults, active = set(), set(), set()
+    for base in (home/'.config/mozilla/firefox', home/'.mozilla/firefox',
+                 home/'snap/firefox/common/.mozilla/firefox', home/'.var/app/org.mozilla.firefox/.mozilla/firefox',
+                 home/'.var/app/org.mozilla.firefox/config/mozilla/firefox'):
+        ini = configparser.ConfigParser(interpolation=None)
+        try:
+            ini.read(base/'profiles.ini', encoding='utf8')
+        except (ValueError,configparser.Error):
+            continue
+        for name in ini.sections():
+            section = ini[name]
+            if name.startswith('Install') and section.get('Default'):
+                defaults.add(base/section['Default'])
+            if name.startswith('Profile') and section.get('Path'):
+                path = base/section['Path']
+                if (path/'prefs.js').is_file():
+                    profiles.add(path)
+                    if (path/'lock').is_symlink():
+                        active.add(path)
+                    if section.get('Default')=='1':
+                        defaults.add(path)
+    candidates = active or (profiles & defaults) or profiles
+    if len(candidates)==1:
+        return candidates.pop()
+
+
+def firefox_folder(home):
+    profile = firefox_profile(home)
+    if profile:
+        # Read only the two download preferences. Never execute preferences as JavaScript.
+        prefs = {}
+        try:
+            with (profile/'prefs.js').open(encoding='utf8') as f:
+                for line in f:
+                    m = re.fullmatch(r'user_pref\("browser\.download\.(folderList|dir)", (.+)\);',line.strip())
+                    if m:
+                        prefs[m[1]] = json.loads(m[2])
+            mode = prefs.get('folderList',1)
+            if mode==0:
+                return system_folder(home,'DESKTOP'), 'Firefox desktop'
+            if mode==1:
+                return system_folder(home), 'Firefox downloads'
+            if mode==2 and isinstance(prefs.get('dir'),str) and Path(prefs['dir']).is_absolute():
+                return Path(prefs['dir']), 'Firefox custom folder'
+        except (OSError,ValueError):
+            pass
+    return system_folder(home), 'Linux Downloads fallback'
+
+
+def destination(path, source):
+    try:
+        # Keep the resolved path on each queued job, even if the preference later changes.
+        path = path.resolve()
+        check = path if path.exists() else path.parent
+        if (not check.is_dir() or not os.access(check,os.W_OK|os.X_OK)
+                or (source=='Custom folder' and not path.is_dir())):
+            raise Problem(f'folder received {str(path)!r}. Choose an existing writable folder')
+        limit = os.pathconf(check, 'PC_NAME_MAX')
+        if limit <= 0:
+            raise Problem('Cannot determine the filename limit for this folder')
+        return dict(path=str(path),source=source,maxBytes=limit)
+    except (OSError,ValueError,RuntimeError):
+        raise Problem('Check the download folder and its permissions') from None
+
+
+def staging_folder(library):
+    # Portal parents can report writable even when creation is denied.
+    inside = library.is_dir()
+    if not inside or library.parent.stat().st_dev == library.stat().st_dev:
+        try:
+            return tempfile.TemporaryDirectory(prefix='.tube-stage-', dir=library.parent)
+        except OSError as exc:
+            if not isinstance(exc,PermissionError) and exc.errno != errno.EROFS:
+                raise
+            if not inside:
+                raise Problem('Cannot create temporary folder. Choose a writable download folder in Settings') from None
+    try:
+        return tempfile.TemporaryDirectory(prefix='.tube-stage-', dir=library)
+    except PermissionError:
+        raise Problem('Cannot create temporary folder. Choose a writable download folder in Settings') from None
+
+
+def media_url(value):
+    if not isinstance(value, str) or not value.isascii() or len(value) > 8192 or re.search(r'[\s\\#]', value):
+        raise Problem('Invalid media address')
+    url = urlsplit(value)
+    if url.scheme != 'https' or not re.fullmatch(
+            r'(?:[a-z0-9-]+\.)*(?:spankbang\.com|sb-cd\.com)', url.netloc):
+        raise Problem('Unapproved media host or protocol')
+    return url
+
+
+def validate(item, config):
+    if not isinstance(item, dict) or not isinstance(item.get('info'), dict) or not isinstance(item.get('best'), dict):
+        raise Problem('Expected reviewed video details')
+    info, best = item['info'], item['best']
+    if not isinstance(info.get('id'), str) or not re.fullmatch('[a-zA-Z0-9]{1,64}', info['id']):
+        raise Problem('Missing or invalid video ID')
+    title = info.get('title')
+    if not isinstance(title, str) or not title.strip():
+        raise Problem('Missing page title')
+    height = best.get('height')
+    if type(height) is not int or not config['minimum'] <= height <= 8640:
+        raise Problem(f"Height {height} must be at least {config['minimum']}p and at most 8640p")
+    if best.get('ext') not in ('mp4', 'webm', 'm4v'):
+        raise Problem('Expected an MP4, M4V or WebM file')
+    media_url(best.get('url'))
+    tags = info.get('tags', [])
+    if not isinstance(tags, list) or len(tags)>100 or any(
+            not isinstance(tag, str) or len(tag)>100 or '\x00' in tag for tag in tags):
+        raise Problem('Expected up to 100 text tags of at most 100 characters each')
+    tab = item.get('tab')
+    if tab is not None and (not isinstance(tab,str) or not re.fullmatch('[a-f0-9]{32}', tab)):
+        raise Problem('Invalid tab reference. Reload the video page')
+    return dict(tab=tab, id=info['id'], title=title[:500], height=height, ext=best['ext'],
+                url=best['url'], info=info, minimum=config['minimum'], metadata=config['metadata'],
+                pattern=config['pattern'], embedTags=config['embedTags'], nameLimit=config['nameLimit'],
+                ticket=secrets.token_hex(8),
+                state='Queued', received=0, total=None, cancel=threading.Event(),
+                meter=Meter())
+
+
+class Meter:
+    # Samples belong to the transfer, so opening another tab cannot reset the speed.
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.samples = deque(maxlen=16)
+        self.last = self.started = None
+        self.average = None
+
+    def begin(self, offset=0):
+        with self.lock:
+            self.started = self.last = self.clock()
+            self.offset = offset
+            self.samples.append((self.started, offset))
+
+    def record(self, count):
+        with self.lock:
+            self.last = self.clock()
+            if self.last - self.samples[-1][0] >= 0.25:
+                self.samples.append((self.last, count))
+
+    def end(self, count):
+        with self.lock:
+            if self.started is not None:
+                elapsed = self.clock() - self.started
+                if elapsed > 0 and count > self.offset:
+                    self.average = round((count - self.offset) / elapsed)
+
+    def read(self, count):
+        with self.lock:
+            if self.started is None:
+                return None, None
+            now = self.clock()
+            idle = max(0, int(now - self.last))
+            if self.average is not None:
+                return self.average, None
+            if idle >= 5:
+                return 0, idle
+            start, base = self.samples[0]
+            for t, n in self.samples:
+                if t > now - 3:
+                    break
+                start, base = t, n
+            return (round((count-base)/(now-start)) if count > self.offset and now-start >= 0.25 else None), idle
+
+
+
+class Pacer:
+    """All workers reserve small slices on a single monotonic timeline."""
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.rate = 0
+        self.next_time = 0
+
+    def set_rate(self, kib):
+        with self.lock:
+            if self.rate != kib * 1024:
+                self.rate = kib * 1024
+                self.next_time = self.clock()
+
+    def reserve(self, remaining):
+        with self.lock:
+            if not self.rate:
+                return min(remaining, 65536), 0
+            chunk = min(remaining, 65536, max(1, self.rate // 20))
+            now = self.clock()
+            self.next_time = max(now, self.next_time) + chunk / self.rate
+            return chunk, self.next_time - now
+
+
+def verify(path, minimum, keywords=None):
+    try:
+        output = subprocess.check_output([
+            '/usr/bin/ffprobe', '-v', 'error', '-protocol_whitelist', 'file',
+            '-format_whitelist', 'mov,matroska,webm', '-select_streams', 'V:0',
+            '-show_entries', 'stream=width,height,codec_name,avg_frame_rate:format=duration,format_name:format_tags=keywords',
+            '-of', 'json', path], timeout=40, stderr=subprocess.DEVNULL)
+        data = json.loads(output)
+        if keywords is not None:
+            tags = data['format'].get('tags', {})
+            if not any(k.lower() == 'keywords' and value == keywords for k,value in tags.items()):
+                raise Problem('Embedded keywords did not verify')
+        stream = data['streams'][0]
+        duration = float(data['format']['duration'])
+        if not math.isfinite(duration) or duration <= 0 or stream['width'] <= 0:
+            raise ValueError
+        if stream['height'] < minimum:
+            raise Problem(f"Skipped after verification ({stream['height']}p)")
+        return dict(stream, durationSeconds=duration, bytes=path.stat().st_size,
+                    container=data['format']['format_name'])
+    except (OSError, subprocess.SubprocessError, KeyError, IndexError, ValueError):
+        raise Problem('FFprobe could not verify this file') from None
+
+
+def embed_tags(stage, job):
+    keywords = ', '.join(job['info']['tags'])
+    target = stage.with_name('tagged')
+    output = ['-f', 'webm'] if job['ext']=='webm' else ['-movflags', 'use_metadata_tags', '-f', 'mp4']
+    subprocess.run(['/usr/bin/ffmpeg', '-nostdin', '-v', 'error', '-n',
+                    '-protocol_whitelist', 'file', '-format_whitelist', 'mov,matroska,webm',
+                    '-i', stage, '-map', '0', '-c', 'copy', '-metadata', 'keywords='+keywords,
+                    *output, target], check=True, timeout=600, stderr=subprocess.DEVNULL)
+    return target, verify(target, job['minimum'], keywords)
+
+
+def wait_for_transfer(job):
+    # Keep the socket and partial file open. Cancellation must still work while held.
+    ready = job.get('ready')
+    while ready is not None and not ready.is_set():
+        if job['cancel'].is_set():
+            raise Problem('Cancelled')
+        ready.wait(.2)
+    if job['cancel'].is_set():
+        raise Problem('Cancelled')
+
+
+def transfer(job, path, pacer):
+    url = media_url(job['url'])
+    client = http.client.HTTPSConnection(url.hostname, timeout=30)
+    try:
+        target = url.path or '/'
+        if url.query:
+            target += '?' + url.query
+        headers = {'User-Agent':f'TubePocket/{VERSION}', 'Accept-Encoding':'identity'}
+        offset = job['received']
+        if offset:
+            if not path.is_file() or path.stat().st_size != offset or not job.get('etag'):
+                job.pop('etag', None)
+                raise Problem('Partial file changed. Retry from the beginning')
+            headers.update({'Range': f'bytes={offset}-', 'If-Range': job['etag']})
+        wait_for_transfer(job)
+        client.request('GET', target, headers=headers)
+        response = client.getresponse()
+        if response.status in (401, 403, 429):
+            raise Denied(f'HTTP {response.status}. Stopped the queue')
+        if response.status == 416 and offset:
+            job.pop('etag', None)
+            raise Problem('Range rejected. Retry from the beginning')
+        if response.status != 200 and not (offset and response.status == 206):
+            raise Problem(f'HTTP {response.status}. No redirects or retries')
+        if response.getheader('Content-Encoding') not in (None, 'identity'):
+            raise Problem('Unsupported response encoding')
+        if response.headers.get_content_type() not in (
+                'video/mp4','video/webm','video/x-m4v','application/octet-stream','binary/octet-stream'):
+            raise Problem('Server did not return a direct video')
+        length = response.getheader('Content-Length')
+        if length is None or not length.isdigit() or int(length) <= 0 or response.getheader('Transfer-Encoding'):
+            raise Problem('No reliable file length')
+        tag = response.getheader('ETag') or ''
+        if response.status == 206:
+            # Never concatenate different versions, overlapping ranges or gaps.
+            total = job['total']
+            expected = f'bytes {offset}-{total-1}/{total}'
+            if (response.getheader('Content-Range') != expected or
+                    int(length) != total-offset or tag != job['etag']):
+                job.pop('etag', None)
+                raise Problem('Range mismatch. Retry from the beginning')
+            mode = 'ab'
+            job['state'] = 'Resuming'
+        else:
+            if response.getheader('Content-Range'):
+                raise Problem('Unexpected partial response')
+            mode = 'wb' if offset else 'xb'
+            job['state'] = 'Restarting · server sent the full file' if offset else 'Downloading'
+            total = int(length)
+        disk = os.statvfs(path.parent)
+        if total-offset > disk.f_bavail * disk.f_frsize:
+            raise Problem('Not enough disk space')
+        with path.open(mode) as dest:
+            if response.status == 200:
+                job['received'] = 0
+                job['total'] = total
+                job['etag'] = tag if re.fullmatch(r'"[!#-~]*"', tag) else None
+            job['meter'].begin(job['received'])
+            while job['received'] < total:
+                wait_for_transfer(job)
+                size, delay = pacer.reserve(total - job['received'])
+                if job['cancel'].wait(delay):
+                    raise Problem('Cancelled')
+                wait_for_transfer(job)
+                part = response.read(size)
+                if not part:
+                    raise Problem('Transfer ended early')
+                dest.write(part)
+                job['received'] += len(part)
+                job['meter'].record(job['received'])
+            dest.flush()
+            os.fsync(dest.fileno())
+    finally:
+        client.close()
+
+
+def sidecar(job, video):
+    # Keep the signed media URL and all browser state out of saved metadata.
+    info = job['info']
+    doc = {k: info[k] for k in ('id','title','site','headline','description','author',
+           'published','duration','tags','genre','language','license','views','heights',
+           'likes','comments','categories','playlist') if k in info and info[k] not in ('', [], None)}
+    doc.update(selectedHeight=job['height'], measured=video,
+               savedUTC=datetime.datetime.now(datetime.timezone.utc).isoformat())
+    return json.dumps(doc, ensure_ascii=False, indent=2) + '\n'
+
+
+def save_json(path, data):
+    if not path:
+        return
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as f:
+        try:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def save_history(path, records):
+    # A stable page reference, independent of titles, playlist routes and temporary CDN tokens.
+    save_json(path, {key:{'url':f'https://spankbang.com/{key}/video/', 'saved':times}
+                     for key,times in records.items()})
+
+
+def prior_saves(library):
+    # Only on first upgrade. A deliberately cleared history stays empty.
+    records = {}
+    if library.is_symlink():
+        return records
+    for path in library.glob('*.json'):
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BODY:
+                continue
+            doc = json.loads(path.read_text())
+            if (not isinstance(doc, dict) or not isinstance(doc.get('id'), str)
+                    or not re.fullmatch('[a-zA-Z0-9]{1,64}',doc['id'])
+                    or type(doc.get('selectedHeight')) is not int or not isinstance(doc.get('measured'),dict)):
+                continue
+            when = datetime.datetime.fromisoformat(doc['savedUTC'])
+            if not when.tzinfo:
+                continue
+            for ext in ('.mp4','.m4v','.webm'):
+                video = path.with_suffix(ext)
+                if (not video.is_symlink() and video.is_file()
+                        and video.stat().st_size == doc['measured'].get('bytes')):
+                    records.setdefault(doc['id'], []).append(when.timestamp())
+                    break
+        except (OSError, KeyError, ValueError, TypeError, RecursionError, OverflowError):
+            continue
+    return records
+
+
+class Queue:
+    def __init__(self, library=None, fetch=transfer, prefs=None, clock=time.time, browser=firefox_running):
+        self.library = library
+        self.default_folder = None
+        self.refresh_at = 0
+        self.fetch = fetch
+        self.pacer = Pacer()
+        self.guard = threading.RLock()
+        self.config = settings(dict(minimum=720, parallel=2, kib=0, metadata=True))
+        self.failed = {}
+        self.events = deque(maxlen=100)
+        self.serial = 0
+        self.batch_saved = 0
+        self.browser = browser
+        self.browser_hold = None
+        self.next_poll = 0
+        self.idle_since = None
+        self.pending_error = False
+        self.pending_path = prefs.with_name('pending.json') if prefs else None
+        self.pending = {}
+        if self.pending_path and self.pending_path.exists():
+            try:
+                pending = json.loads(self.pending_path.read_text())
+            except (OSError,ValueError,RecursionError):
+                raise Problem('Cannot read private/pending.json. Check the saved queue') from None
+            if not isinstance(pending,dict) or any(
+                    not re.fullmatch('[a-zA-Z0-9]{1,64}',key) or type(height) is not int or not 1<=height<=8640
+                    for key,height in pending.items()):
+                raise Problem('Invalid private/pending.json. Expected video IDs and heights from 1 to 8640')
+            self.pending = pending
+        self.solo = None
+        self.recent = set()
+        self.active = {}
+        self.waiting = deque()
+        self.history = deque(maxlen=100)
+        # Only successful, explicitly linked attempts get a short-lived receipt.
+        self.receipts = deque(maxlen=500)
+        self.clock = clock
+        self.records_path = prefs.with_name('history.json') if prefs else None
+        self.records = {}
+        self.history_error = False
+        if self.records_path:
+            if self.records_path.exists():
+                raw = json.loads(self.records_path.read_text())
+                if not isinstance(raw, dict) or not all(isinstance(item, dict) for item in raw.values()):
+                    raise Problem('Check the private history.json file before restarting')
+                self.records = {key:item.get('saved') for key,item in raw.items()}
+                if any(
+                        not re.fullmatch('[a-zA-Z0-9]{1,64}',key) or not isinstance(times,list)
+                        or not times or not all(type(t) in (int,float) and math.isfinite(t) for t in times)
+                        for key,times in self.records.items()):
+                    raise Problem('Invalid private history. Check history.json before restarting')
+            else:
+                self.records = prior_saves(library or LIBRARY)
+                save_history(self.records_path, self.records)
+        self.stopping = False
+        self.paused = False
+        self.prefs = prefs
+        if prefs and prefs.exists():
+            self.config = settings(json.loads(prefs.read_text()))
+            self.pacer.set_rate(self.config['kib'])
+
+    def folder(self, cfg, refresh=False):
+        if cfg['folder']:
+            return destination(Path(cfg['folder']).expanduser(), 'Custom folder')
+        if self.library:
+            return destination(self.library, 'Test folder')
+        if refresh or not self.default_folder or time.monotonic() >= self.refresh_at:
+            self.default_folder = firefox_folder(Path.home())
+            self.refresh_at = time.monotonic() + 5
+        return destination(*self.default_folder)
+
+    def update(self, config):
+        if config['folder'] != self.config['folder']:
+            self.folder(config, refresh=True)
+        if self.prefs and config != self.config:
+            try:
+                save_json(self.prefs, config)
+            except OSError:
+                raise Problem('Could not save download limits')
+        if not config['diagnostics']:
+            self.events.clear()
+        changed = config['closePolicy'] != self.config['closePolicy']
+        self.config = config
+        if changed:
+            self.check_browser()
+        self.pacer.set_rate(config['kib'])
+
+    def clear_history(self, period):
+        spans = {'hour':3600, 'day':86400, 'all':None}
+        if period not in spans:
+            raise Problem(f'History range received {str(period)[:30]}. Choose hour, day or all')
+        cutoff = self.clock() - spans[period] if spans[period] else -math.inf
+        kept = {}
+        for key,times in self.records.items():
+            older = [t for t in times if t < cutoff]
+            if older:
+                kept[key] = older
+        try:
+            save_history(self.records_path, kept)
+        except OSError:
+            raise Problem('Could not clear history. Check the private folder') from None
+        self.records = kept
+        self.history_error = False
+        self.history = deque((j for j in self.history if j['savedAt'] < cutoff), maxlen=100)
+
+    def event(self, job, message):
+        if self.config['diagnostics']:
+            stamp = datetime.datetime.now().strftime('%H:%M:%S')
+            self.events.appendleft(f"{stamp} · #{job['number']} · {message}")
+
+    @staticmethod
+    def discard_partial(job):
+        directory = job.pop('partial', None)
+        if directory:
+            directory.cleanup()
+
+    def check_browser(self):
+        policy = self.config['closePolicy']
+        state = True if policy=='keep' else self.browser()
+        # On an unreadable process list hold work until we can identify Firefox again.
+        hold = None if state else policy
+        if self.browser_hold!=hold:
+            self.browser_hold = hold
+            self.sync_holds()
+            if self.config['diagnostics']:
+                why = 'Firefox unavailable' if state is None else 'Firefox closed' if hold else 'Browser hold lifted'
+                self.events.appendleft(f'{why} · policy {policy}')
+
+    def poll_browser(self):
+        with self.guard:
+            if self.config['closePolicy']=='keep' or not (self.active or self.waiting or self.browser_hold):
+                return
+            self.check_browser()
+            self.pump(checked=True)
+
+    def review_list(self):
+        return [dict(id=key,height=height) for key,height in self.pending.items()]
+
+    def replace_pending(self, items):
+        if list(items.items()) != list(self.pending.items()):
+            try:
+                save_json(self.pending_path,items)
+            except OSError:
+                self.pending_error = True
+                raise Problem('Cannot save the review list. Check the private folder') from None
+            self.pending = items
+        self.pending_error = False
+
+    def tick(self, now=None):
+        now = time.monotonic() if now is None else now
+        if now<self.next_poll or self.stopping:
+            return
+        self.next_poll = now+1
+        with self.guard:
+            self.poll_browser()
+            # Paused sockets can close only after saving their review choices. A read,
+            # verification, tag operation or publication must finish on its own.
+            running = any(not self.pausable(j) or j['ready'].is_set() for j in self.active.values())
+            unfinished = bool(self.active or self.waiting or self.failed)
+            if running or ((unfinished or not self.serial) and self.browser() is not False):
+                self.idle_since = None
+                return
+            if self.idle_since is None:
+                self.idle_since = now
+            if now-self.idle_since < IDLE_SECONDS:
+                return
+            jobs = [*self.active.values(), *self.waiting, *self.failed.values()]
+            pending = {j['id']:j['height'] for j in jobs if not j.get('discard')}
+            try:
+                self.replace_pending({**pending,**self.pending})
+            except Problem:
+                return  # Keep attempts recoverable if private storage is full.
+            self.stopping = True
+            for job in self.active.values():
+                job['discard'] = True
+                job['cancel'].set()
+
+    def sync_holds(self):
+        for job in self.active.values():
+            hold = (self.browser_hold=='pause' or job.get('manual_hold')
+                    or (self.paused and not job.get('run_paused'))
+                    or (self.solo and job['ticket']!=self.solo))
+            ready = job['ready']
+            if hold:
+                ready.clear()
+            else:
+                ready.set()
+
+    def badge(self):
+        # Count files equally. Waiting sizes are unknown, so a byte total would be misleading.
+        active, waiting = len(self.active), len(self.waiting)
+        saved = self.batch_saved if active or waiting else 0
+        total = saved + active + waiting
+        percent = None
+        if total and all(j['total'] for j in self.active.values()):
+            partial = sum(min(1,j['received']/j['total']) for j in self.active.values())
+            percent = min(99,math.floor(100*(saved+partial)/total))
+        held = sum(self.pausable(j) and not j['ready'].is_set() for j in self.active.values())
+        result = dict(active=active-held,waiting=waiting,paused=self.paused or bool(self.browser_hold),
+                      saved=saved,percent=percent)
+        if held:
+            result['held']=held
+        return result
+
+    def enqueue(self, job):
+        if not self.active and not self.waiting:
+            self.batch_saved = 0
+        self.idle_since = None
+        self.serial += 1
+        job['number'] = self.serial
+        prior = self.failed.pop(job['id'], None)
+        if prior:
+            self.discard_partial(prior)
+        self.waiting.append(job)
+        self.event(job, 'Queued')
+
+    def action(self, data):
+        if not isinstance(data, dict):
+            raise Problem('Expected a command')
+        op = data.get('op')
+        if op == 'poster':
+            return dict(png=artwork(data.get('name'),poster=True))
+        with self.guard:
+            if self.stopping:
+                raise Problem('Helper is stopping. Start it again to continue.')
+            if op=='settings' or (op=='status' and data.get('reviewing') is True):
+                self.idle_since = None
+            signals = {}
+            added = []
+            note = ''
+            if op == 'tabState':
+                key, ticket = data.get('id'), data.get('ticket')
+                if not isinstance(key,str) or not key:
+                    raise Problem('Missing video ID')
+                current = self.active.get(key)
+                waiting = next((j for j in self.waiting if j['id']==key), None)
+                if ticket is None:
+                    return dict(saved=key in self.records, minimum=self.config['minimum'],
+                                queued=bool(current or waiting))
+                identity = (key, ticket, data.get('tab'))
+                if identity in self.receipts:
+                    return dict(state='saved')
+                job = current or waiting
+                if job and not job['cancel'].is_set() and identity == (key,job['ticket'],job['tab']):
+                    return dict(state='active' if current else 'waiting')
+                return dict(state='ended')
+            if op == 'badge':
+                return self.badge()
+            if op == 'layout':
+                return dict(dock=self.config['dock'],wide=self.config['wide'])
+            if op == 'submit':
+                if self.stopping or data.get('approved') is not True:
+                    raise Problem('Explicit approval required')
+                cfg = settings({**self.config, **data})
+                if data.get('version') == 3 and not self.config['rights']:
+                    raise Problem('Confirm permission before downloading')
+                if data.get('version') in (2,3) and cfg != self.config:
+                    raise Problem('Settings changed in another tab. Review the current selection again.')
+                rows = data.get('rows')
+                if not isinstance(rows, list) or not 1 <= len(rows) <= 250:
+                    raise Problem('Select 1 to 250 videos')
+                location = self.folder(cfg, refresh=True)
+                if data.get('version') == 3 and location['path'] != data.get('destination'):
+                    raise Problem('Download folder changed. Review the new location before submitting.')
+                if data.get('version') == 2 and not self.library and not cfg['folder']:
+                    location = destination(LIBRARY, 'Previous script')
+                jobs = [dict(validate(row, cfg), location=location) for row in rows]
+                seen = set(self.active) | {j['id'] for j in self.waiting}
+                fresh = []
+                for job, row in zip(jobs, rows):
+                    key = job['id']
+                    prior = self.records.get(key)
+                    # A second click from an old tab must not repeat a newer save.
+                    repeat = row.get('repeat')
+                    if key in seen or (prior and (type(repeat) not in (int,float) or repeat != max(prior))):
+                        continue
+                    fresh.append(job)
+                    seen.add(key)
+                if len(self.waiting) + len(fresh) > 500:
+                    raise Problem('Queue full. Wait for existing jobs to finish')
+                self.update(cfg)
+                accepted = {job['id'] for job in fresh}
+                if accepted.intersection(self.pending):
+                    self.replace_pending({k:h for k,h in self.pending.items() if k not in accepted})
+                for job in fresh:
+                    self.enqueue(job)
+                    added.append(job['ticket'])
+                    if job['tab']:
+                        signals[job['tab']] = job['ticket']
+                note = f'Queued {len(fresh)} · {len(jobs)-len(fresh)} already queued or saved'
+            elif op == 'settings':
+                self.update(settings({**self.config, **data}))
+                note = 'Settings saved'
+            elif op == 'pause':
+                paused = data.get('paused')
+                if type(paused) is not bool:
+                    raise Problem(f'paused received {str(paused)[:30]}. Use true or false')
+                if self.paused!=paused:
+                    self.paused = paused
+                    for active in self.active.values():
+                        active['run_paused'] = False
+                        self.event(active,'Queue paused' if paused else 'Queue resumed')
+                    self.sync_holds()
+                note = 'Queue paused. Active transfers stop at the next read.' if paused else 'Queue resumed.'
+            elif op == 'hold':
+                job = self.active.get(data.get('id'))
+                hold = data.get('paused')
+                if type(hold) is not bool:
+                    raise Problem(f'paused received {str(hold)[:30]}. Use true or false')
+                if not job or job['ticket']!=data.get('ticket') or not self.pausable(job):
+                    note = 'This attempt is no longer transferring'
+                else:
+                    if bool(job.get('manual_hold'))!=hold:
+                        job['manual_hold'] = hold
+                        self.sync_holds()
+                        self.event(job,'Paused by user' if hold else 'Individual pause removed')
+                    note = 'Pausing at the next read' if hold else (
+                        'Transfer resumed' if job['ready'].is_set() else 'Still paused by queue or browser')
+            elif op in ('next','now','solo'):
+                # A stale button must never reorder a replacement with the same video ID.
+                job = next((j for j in self.waiting if j['id'] == data.get('id')
+                            and j['ticket'] == data.get('ticket')), None)
+                if not job:
+                    note = 'This attempt is no longer waiting'
+                elif op!='next':
+                    if self.stopping or self.browser_hold:
+                        raise Problem('Firefox must be running and the helper available to start this item')
+                    if self.solo:
+                        raise Problem('Another priority download is running alone. Resume others first.')
+                    if op=='solo':
+                        self.solo = job['ticket']
+                    self.start_job(job, immediate=True)
+                    note = f"Starting #{job['number']} now" + (' · Other transfers held' if self.solo else '')
+                elif job is self.waiting[0]:
+                    note = 'Already next'
+                else:
+                    self.waiting.remove(job)
+                    self.waiting.appendleft(job)
+                    self.event(job,'Moved to front by user')
+                    note = f"#{job['number']} is next"
+            elif op == 'resumeOthers':
+                if self.solo and self.solo == data.get('ticket'):
+                    self.solo = None
+                    self.sync_holds()
+                    note = 'Temporary hold removed'
+            elif op == 'retry':
+                if data.get('version') == 3 and not self.config['rights']:
+                    raise Problem('Confirm permission before retrying')
+                prior = self.failed.get(data.get('id'))
+                if not prior or prior['ticket'] != data.get('ticket'):
+                    note = 'This attempt was already handled'
+                elif self.stopping or len(self.waiting) >= 500:
+                    raise Problem('Queue is unavailable or full')
+                else:
+                    job = validate({'info':prior['info'], 'best':prior}, self.config)
+                    job['location'] = prior['location']
+                    if prior.get('tab') and data.get('closeSaved') is True:
+                        job['tab'] = prior['tab']
+                        signals[job['tab']] = job['ticket']
+                    if 'partial' in prior:
+                        job.update(partial=prior.pop('partial'), received=prior['received'],
+                                   total=prior['total'], etag=prior['etag'])
+                    self.enqueue(job)
+                    added.append(job['ticket'])
+                    note = 'Resume queued' if job['received'] else 'Retry queued from the beginning'
+            elif op == 'cancel':
+                for job in list(self.waiting) + list(self.active.values()):
+                    if job['id'] == data.get('id') and data.get('ticket',job['ticket']) == job['ticket']:
+                        job['cancel'].set()
+                        if job in self.waiting:
+                            self.waiting.remove(job)
+                            self.finish(job, 'Cancelled')
+            elif op == 'clearPending':
+                if data.get('pending')==self.review_list():
+                    self.replace_pending({})
+                    note = 'Saved review list cleared. Current jobs kept.'
+                else:
+                    note = 'Saved list changed. Check it again.'
+            elif op == 'clearHistory':
+                self.clear_history(data.get('period'))
+                note = 'History cleared for the selected period. Files kept.'
+            elif op in ('clearQueue','clearCompleted'):
+                # A stale panel must not clear a new attempt in another tab.
+                tickets = set(data.get('tickets',[]))
+                if op == 'clearCompleted':
+                    self.history = deque((j for j in self.history if j['ticket'] not in tickets), maxlen=100)
+                    note = 'Completed entries cleared. Files kept.'
+                else:
+                    for job in [*self.waiting,*self.active.values(),*self.failed.values()]:
+                        if job['ticket'] not in tickets:
+                            continue
+                        job['discard'] = True
+                        job['cancel'].set()
+                        if job in self.waiting:
+                            self.waiting.remove(job)
+                        self.failed.pop(job['id'],None)
+                        if job['id'] not in self.active:
+                            self.discard_partial(job)
+                        self.event(job,'Cleared')
+                    note = 'Queue cleared. Active transfers are stopping.'
+            elif op != 'status':
+                raise Problem('Unknown command')
+            if added:
+                self.recent = set(added)
+            self.pump()
+            pending = list(self.active.values()) + list(self.waiting)
+            try:
+                location = self.folder(self.config)
+            except Problem as exc:
+                location = dict(error=str(exc))
+            return dict(settings=self.config, note=note, events=list(self.events), destination=location, watch=signals,
+                        pending=self.review_list(), pendingError=self.pending_error,
+                        added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
+                        jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
+                              for j in pending if not j.get('discard')] +
+                             [self.summary(j) for j in reversed(self.failed.values())],
+                        completed=list(self.history), seen={k:max(v) for k,v in self.records.items()},
+                        historyError=self.history_error, paused=self.paused)
+
+    @staticmethod
+    def pausable(job):
+        return ('ready' in job and not job['cancel'].is_set() and job['state'] in (
+            'Connecting','Preparing','Downloading','Resuming','Restarting · server sent the full file'))
+
+    @staticmethod
+    def summary(job):
+        data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
+        speed, idle = job['meter'].read(data['received'])
+        if Queue.pausable(job):
+            data['pausable'] = True
+            data['held'] = bool(job.get('manual_hold'))
+            if not job['ready'].is_set():
+                data['state'] = 'Paused'
+                idle, speed = None, None
+        return dict(data, bps=speed, idle=idle, retry=job.get('retry',False),
+                    filename=job.get('filename'), resumable=bool(job.get('retry') and 'partial' in job))
+
+    def finish(self, job, state):
+        job['state'] = state
+        self.event(job, state + f" · {job['received']} bytes")
+        if job.get('discard') or job['cancel'].is_set() or job.get('filename'):
+            self.discard_partial(job)
+        if job.get('discard'):
+            return
+        if job.get('filename'):
+            self.batch_saved += 1
+            self.history.appendleft(dict(self.summary(job), savedAt=job['savedAt']))
+            if job.get('tab'):
+                self.receipts.append((job['id'],job['ticket'],job['tab']))
+        else:
+            job['retry'] = True
+            self.failed[job['id']] = job
+            if len(self.failed)>500:
+                self.discard_partial(self.failed.pop(next(iter(self.failed))))
+
+    def start_job(self, job, immediate=False):
+        self.waiting.remove(job)
+        job['state'] = 'Preparing'
+        job['immediate'] = immediate
+        job['run_paused'] = immediate and self.paused
+        job['ready'] = threading.Event()
+        self.active[job['id']] = job
+        self.sync_holds()
+        try:
+            threading.Thread(target=self.run,args=(job,),daemon=False).start()
+        except RuntimeError:
+            self.active.pop(job['id'])
+            if self.solo==job['ticket']:
+                self.solo=None
+            self.sync_holds()
+            self.finish(job,'Could not start transfer worker')
+            raise Problem('Could not start a transfer. Retry from Queue.') from None
+        self.event(job,'Started alone by user' if self.solo else
+                   'Started now by user' if immediate else 'Preparing temporary folder')
+
+    def pump(self, checked=False):
+        if self.stopping or self.paused or self.solo or not self.waiting:
+            return
+        # Explicit Now attempts do not consume a regular worker slot.
+        available = self.config['parallel']-sum(not j.get('immediate') for j in self.active.values())
+        if available<=0:
+            return
+        if not checked:
+            self.check_browser()
+        if self.browser_hold:
+            return
+        for _ in range(min(available,len(self.waiting))):
+            self.start_job(self.waiting[0])
+
+    def publish(self, job, stage, measured):
+        library = Path(job['location']['path'])
+        library.mkdir(mode=0o700, exist_ok=True)
+        if library.resolve() != library:
+            raise Problem('Download folder changed during transfer')
+        maximum = os.pathconf(library, 'PC_NAME_MAX')
+        extension = max(len(job['ext'])+1, 5 if job['metadata'] else 0)
+        for index in range(1, 10001):
+            suffix = '' if index == 1 else f' ({index})'
+            budget = min(job['nameLimit'] or maximum, maximum-extension-len(suffix))
+            stem = stem_for(job, measured, budget) + suffix
+            if any((library / f'{stem}.{ext}').exists() for ext in ['json','mp4','webm','m4v']
+                   if len(stem.encode())+len(ext)+1 <= maximum):
+                continue
+            dest = library / f"{stem}.{job['ext']}"
+            try:
+                os.link(stage, dest)
+            except FileExistsError:
+                continue
+            job['filename'] = dest.name
+            job['savedAt'] = self.clock()
+            self.records.setdefault(job['id'], []).append(job['savedAt'])
+            try:
+                save_history(self.records_path, self.records)
+                self.history_error = False
+            except OSError:
+                self.history_error = True
+            if job['metadata']:
+                try:
+                    with (library / f'{stem}.json').open('x', encoding='utf8') as out:
+                        out.write(sidecar(job, measured))
+                except OSError:
+                    return 'Saved video · metadata failed'
+            return 'Saved'
+        raise Problem('Too many matching filenames')
+
+    def run(self, job):
+        state = 'Transfer failed'
+        try:
+            location = job['location']
+            library = Path(location['path'])
+            if destination(library, location['source'])['path'] != location['path']:
+                raise Problem('Download folder changed before transfer')
+            if 'partial' not in job:
+                job['partial'] = staging_folder(library)
+                if Path(job['partial'].name).parent == library:
+                    with self.guard:
+                        self.event(job, 'Staging inside download folder')
+            stage = Path(job['partial'].name) / 'video'
+            if job['cancel'].is_set():
+                raise Problem('Cancelled')
+            with self.guard:
+                job['state'] = 'Connecting'
+                self.event(job, 'Connecting')
+            wait_for_transfer(job)
+            self.fetch(job, stage, self.pacer)
+            job['meter'].end(job['received'])
+            job['state'] = 'Checking'
+            with self.guard:
+                self.event(job, 'Verifying file')
+            measured = verify(stage, job['minimum'])
+            tag_note = ''
+            if job['embedTags'] and job['info'].get('tags') and not job['cancel'].is_set():
+                job['state'] = 'Embedding tags'
+                try:
+                    stage, measured = embed_tags(stage, job)
+                    tag_note = ' · tags embedded'
+                except (Problem, OSError, subprocess.SubprocessError):
+                    # Retain the already verified original if the container cannot be remuxed.
+                    tag_note = ' · tag embedding failed, original kept'
+            with self.guard:
+                if job['cancel'].is_set():
+                    raise Problem('Cancelled')
+                job['state'] = 'Publishing'
+                self.event(job, 'Publishing verified file')
+                state = self.publish(job, stage, measured) + tag_note
+                if self.history_error:
+                    state += ' · history not saved'
+        except Denied as exc:
+            job.pop('etag', None)
+            state = str(exc)
+            with self.guard:
+                while self.waiting:
+                    self.finish(self.waiting.popleft(), 'Cancelled after denial or throttling')
+                for other in self.active.values():
+                    other['cancel'].set()
+        except Problem as exc:
+            state = str(exc)
+        except TimeoutError:
+            state = 'Network timeout'
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            state = f"{job['state']} failed · {type(exc).__name__}"
+            if isinstance(exc, OSError) and exc.errno:
+                state += ' · ' + errno.errorcode.get(exc.errno, str(exc.errno))
+        finally:
+            with self.guard:
+                if not (job.get('etag') and 0 < job['received'] < job['total']):
+                    self.discard_partial(job)
+                self.finish(job, state)
+                self.active.pop(job['id'])
+                if self.solo==job['ticket']:
+                    self.solo=None
+                    self.sync_holds()
+                self.pump()
+
+class LocalHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send_json(self, status, result):
+        raw = json.dumps(result).encode()
+        self.send_response(status)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length',str(len(raw)))
+        self.send_header('Cache-Control','no-store')
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self):
+        self.connection.settimeout(8)
+        credential = self.headers.get('X-Pocket-Key', '')
+        if (self.path != '/queue' or self.headers.get('Host') != HOST or
+                not secrets.compare_digest(credential.encode(), self.server.key.encode())):
+            self.send_json(403, dict(error='Check your private script and helper pairing'))
+            return
+        try:
+            size = int(self.headers.get('Content-Length','0'))
+            if not 0 < size <= MAX_BODY:
+                raise Problem('Batch too large. Use a smaller selection')
+            data = json.loads(self.rfile.read(size))
+            if data == {'op':'stop'}:
+                with self.server.queue.guard:
+                    if self.server.queue.active or self.server.queue.waiting:
+                        raise Problem('Finish or cancel jobs before stopping')
+                    self.server.queue.stopping = True
+                    for job in self.server.queue.failed.values():
+                        self.server.queue.discard_partial(job)
+                self.send_json(200,dict(note='Stopped'))
+                return
+            self.send_json(200, self.server.queue.action(data))
+        except Problem as exc:
+            self.send_json(400,dict(error=str(exc)))
+        except (ValueError, TypeError, RecursionError):
+            self.send_json(400,dict(error='Invalid request'))
+
+
+def render_script(key):
+    source = (ROOT/'pocket.js').read_text()
+    marker = '/*__ART_ICONS__*/{}'
+    if source.count('__LOCAL_KEY__') != 1 or source.count(marker)!=1 or source.count('__VERSION__')!=2:
+        raise Problem('Incomplete script template')
+    icons = {name:artwork(name) for name in ARTWORK}
+    return source.replace('__VERSION__',VERSION).replace('__LOCAL_KEY__',key).replace(marker,json.dumps(icons))
+
+
+def prepare():
+    PRIVATE.mkdir(mode=0o700, exist_ok=True)
+    keypath = PRIVATE/'key'
+    if not keypath.exists():
+        with keypath.open('x') as f:
+            f.write(secrets.token_hex(32))
+    key = keypath.read_text()
+    if not re.fullmatch('[a-f0-9]{64}',key):
+        raise Problem('Invalid private key file')
+    generated = PRIVATE/'TubePocket.user.js'
+    rendered = render_script(key)
+    if not generated.exists() or generated.read_text() != rendered:
+        with tempfile.NamedTemporaryFile(mode='w', dir=PRIVATE, delete=False) as f:
+            f.write(rendered)
+        os.replace(f.name,generated)
+    return key
+
+
+def client(key, op):
+    conn = http.client.HTTPConnection(*ADDRESS, timeout=3)
+    try:
+        conn.request('POST','/queue',json.dumps(dict(op=op)),{'X-Pocket-Key':key})
+        response = conn.getresponse()
+        data = json.load(response)
+        if response.status != 200:
+            raise Problem(data.get('error','Cannot contact paired helper'))
+        return data
+    finally:
+        conn.close()
+
+
+def serve(server):
+    # handle_request returns on timeout even with Firefox closed. Do not call
+    # BaseServer.shutdown from inside its own serve_forever loop.
+    server.timeout = 0.25
+    server.daemon_threads = False
+    while not server.queue.stopping:
+        server.handle_request()
+        server.queue.tick()
+
+
+def main(cmd):
+    os.umask(0o077)
+    if cmd not in ('start','stop','status','prepare','serve'):
+        raise Problem(f'Command {cmd!r} must be start, stop, status, prepare or serve')
+    key = (PRIVATE/'key').read_text() if cmd in ('status','stop') and (PRIVATE/'key').exists() else prepare()
+    if cmd == 'prepare':
+        print(f'TubePocket {VERSION} ready in private/TubePocket.user.js')
+        return
+    if cmd == 'serve':
+        with ThreadingHTTPServer(ADDRESS, LocalHandler) as server:
+            server.key = key
+            server.queue = Queue(prefs=PRIVATE/'limits.json')
+            serve(server)
+        return
+    try:
+        reply = client(key,'stop' if cmd=='stop' else 'status')
+    except ConnectionRefusedError:
+        if cmd != 'start':
+            print('Helper is stopped')
+            return
+        if not os.access('/usr/bin/ffprobe',os.X_OK):
+            raise Problem('Install FFprobe before starting')
+        process = subprocess.Popen(['/usr/bin/python3',str(Path(__file__).resolve()),'serve'],
+                                   cwd=ROOT, start_new_session=True, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(40):
+            time.sleep(0.1)
+            if process.poll() is not None:
+                break
+            try:
+                client(key,'status')
+                print('Helper started on loopback. Install the private script once.')
+                return
+            except ConnectionRefusedError:
+                continue
+        raise Problem('Helper could not bind to the local port')
+    if cmd == 'stop':
+        print(reply['note'])
+    else:
+        print('Helper running ·',sum(not j['retry']
+                                       for j in reply['jobs']),'pending or active')
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1] if len(sys.argv)>1 else 'start')
+    except (Problem, OSError, http.client.HTTPException, ValueError) as exc:
+        sys.exit(str(exc) if isinstance(exc,Problem) else 'Check the local port and private folder permissions')
+
