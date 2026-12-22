@@ -87,22 +87,40 @@ class Checks(unittest.TestCase):
                         'fd00::123','fe80::1','2002:7f00:1::','ff02::1']:
             bad=(socket.AF_INET6 if ':' in address else socket.AF_INET,socket.SOCK_STREAM,6,'',(address,443))
             with self.subTest(address=address),patch.object(socket,'getaddrinfo',return_value=[public,bad]), \
-                 patch.object(socket,'socket') as connect,patch.object(app.ssl,'create_default_context'):
+                 patch.object(socket,'socket') as connect,patch.object(client.tls,'wrap_socket'):
                 with self.assertRaisesRegex(app.Problem,'public addresses'):
                     client.connect()
                 connect.assert_not_called()
 
     def test_direct_connection_pins_address_and_tls_name(self):
-        client=app.DirectConnection('cdn.example.org',timeout=30)
         addr=('8.8.8.8',443)
         answers=[(socket.AF_INET,socket.SOCK_STREAM,6,'',addr)]
         with patch.object(socket,'getaddrinfo',return_value=answers) as resolve, \
              patch.object(socket,'socket') as raw,patch.object(app.ssl,'create_default_context') as tls:
+            tls.return_value.minimum_version=app.ssl.TLSVersion.MINIMUM_SUPPORTED
+            client=app.DirectConnection('cdn.example.org',timeout=30)
             client.connect()
             resolve.assert_called_once_with('cdn.example.org',443,type=socket.SOCK_STREAM)
             raw.return_value.connect.assert_called_once_with(addr)
+            self.assertEqual(tls.return_value.minimum_version,app.ssl.TLSVersion.TLSv1_2)
             tls.return_value.wrap_socket.assert_called_once_with(raw.return_value,server_hostname='cdn.example.org')
             self.assertIs(client.sock,tls.return_value.wrap_socket.return_value)
+
+    def test_direct_connection_retains_tls_verification(self):
+        addr=(socket.AF_INET,socket.SOCK_STREAM,6,'',('8.8.8.8',443))
+        with patch.object(socket,'getaddrinfo',return_value=[addr]),patch.object(socket,'socket'), \
+             patch.object(app.ssl.SSLContext,'wrap_socket',autospec=True) as wrap:
+            app.DirectConnection('cdn.example.org',timeout=30).connect()
+            context=wrap.call_args.args[0]
+            self.assertGreaterEqual(context.minimum_version,app.ssl.TLSVersion.TLSv1_2)
+            self.assertTrue(context.check_hostname)
+            self.assertEqual(context.verify_mode,app.ssl.CERT_REQUIRED)
+
+    def test_direct_connection_keeps_stricter_tls_policy(self):
+        with patch.object(app.ssl,'create_default_context') as tls:
+            tls.return_value.minimum_version=app.ssl.TLSVersion.TLSv1_3
+            client=app.DirectConnection('cdn.example.org',timeout=30)
+            self.assertEqual(client.tls.minimum_version,app.ssl.TLSVersion.TLSv1_3)
 
     def test_direct_transfer_and_history(self):
         identity='web'+'b'*61

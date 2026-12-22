@@ -435,6 +435,14 @@ def public_address(value):
 
 
 class DirectConnection(http.client.HTTPSConnection):
+    def __init__(self, host, *, timeout):
+        context = ssl.create_default_context()
+        # System defaults vary. Keep a stricter configured minimum if present.
+        if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+        super().__init__(host,timeout=timeout,context=context)
+        self.tls = context
+
     def connect(self):
         # Validate every answer, then connect to the numeric address without
         # resolving the name again. TLS must still authenticate the requested host.
@@ -452,7 +460,7 @@ class DirectConnection(http.client.HTTPSConnection):
                     raise
                 continue
             with raw:
-                self.sock = ssl.create_default_context().wrap_socket(raw,server_hostname=self.host)
+                self.sock = self.tls.wrap_socket(raw,server_hostname=self.host)
             return
 
 
