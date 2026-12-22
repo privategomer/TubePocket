@@ -5,6 +5,7 @@ import base64
 import configparser
 import datetime
 import errno
+import gzip
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -918,19 +919,42 @@ class Queue:
                     raise Problem(f'paused received {str(hold)[:30]}. Use true or false')
                 if not job or job['ticket']!=data.get('ticket') or not self.pausable(job):
                     note = 'This attempt is no longer transferring'
+                elif not hold and (self.browser_hold=='pause' or (self.solo and self.solo!=job['ticket'])):
+                    note = 'Still paused by the browser or priority download'
                 else:
-                    if bool(job.get('manual_hold'))!=hold:
+                    run_paused = self.paused and not hold
+                    if bool(job.get('manual_hold'))!=hold or job['run_paused']!=run_paused:
                         job['manual_hold'] = hold
+                        job['run_paused'] = run_paused
                         self.sync_holds()
-                        self.event(job,'Paused by user' if hold else 'Individual pause removed')
+                        self.event(job,'Paused by user' if hold else 'Resumed by user')
                     note = 'Pausing at the next read' if hold else (
-                        'Transfer resumed' if job['ready'].is_set() else 'Still paused by queue or browser')
-            elif op in ('next','now','solo'):
+                        'Only this transfer resumed. Queue stays paused.' if run_paused else 'Transfer resumed')
+            elif op in ('next','move','now','solo'):
                 # A stale button must never reorder a replacement with the same video ID.
                 job = next((j for j in self.waiting if j['id'] == data.get('id')
                             and j['ticket'] == data.get('ticket')), None)
                 if not job:
                     note = 'This attempt is no longer waiting'
+                elif op=='move':
+                    # Positions change while the user drags. Both ends must
+                    # still refer to the same waiting attempts under the lock.
+                    before = data.get('before','')
+                    if before is not None and (not isinstance(before,str) or not re.fullmatch('[a-f0-9]{16}',before)):
+                        raise Problem(f'before received {str(before)[:24]!r}. Use a waiting ticket or null for the end')
+                    dest = len(self.waiting) if before is None else next(
+                        (i for i,j in enumerate(self.waiting) if j['ticket']==before),None)
+                    if dest is None:
+                        note = 'Target is no longer waiting'
+                    else:
+                        start = self.waiting.index(job)
+                        if start < dest:
+                            dest -= 1
+                        if start != dest:
+                            self.waiting.remove(job)
+                            self.waiting.insert(dest,job)
+                            self.event(job,f'Moved from waiting position {start+1} to {dest+1}')
+                        note = f"#{job['number']} is waiting at position {dest+1}"
                 elif op!='next':
                     if self.stopping or self.browser_hold:
                         raise Problem('Firefox must be running and the helper available to start this item')
@@ -1247,8 +1271,17 @@ def render_script(key):
     marker = '/*__ART_ICONS__*/{}'
     if source.count('__LOCAL_KEY__') != 1 or source.count(marker)!=1 or source.count('__VERSION__')!=2:
         raise Problem('Incomplete script template')
+    # Compress only static interface markup. Keep the installed code readable.
+    source = source.replace('__VERSION__',VERSION)
+    start = '/*__PANEL__*/`'
+    prefix, sep, rest = source.partition(start)
+    markup, end, suffix = rest.partition('`/*__END_PANEL__*/')
+    if not sep or not end or not markup.startswith('\n<style>') or '${' in markup:
+        raise Problem('Incomplete panel template')
+    packed = base64.b64encode(gzip.compress(markup.encode(),mtime=0)).decode()
+    source = prefix + json.dumps(packed) + suffix
     icons = {name:artwork(name) for name in ARTWORK}
-    return source.replace('__VERSION__',VERSION).replace('__LOCAL_KEY__',key).replace(marker,json.dumps(icons))
+    return source.replace('__LOCAL_KEY__',key).replace(marker,json.dumps(icons))
 
 
 def pairing_key():

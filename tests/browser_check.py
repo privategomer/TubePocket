@@ -96,10 +96,15 @@ class Fixture(pocket.LocalHandler):
             function GM_setValue(k,v){localStorage.setItem(k,JSON.stringify(v))}
             function GM_addValueChangeListener(k,cb){
                 window.addEventListener('storage',e=>{
+                    if(window.skipWatch && k==='tabSignal' && e.key===k && JSON.parse(e.newValue).action==='watch'){
+                        window.missedWatch=true;
+                        return;
+                    }
                     if(e.key===k) cb(k,JSON.parse(e.oldValue),JSON.parse(e.newValue),true);
                 });
             }
             window.closeCalls=0;
+            window.receiptChecks=0;
             window.posterCalls=0;
             window.cardsBuilt=0;
             const makeElement=document.createElement.bind(document);
@@ -140,11 +145,19 @@ class Fixture(pocket.LocalHandler):
             function GM_xmlhttpRequest(opts) {
                 window.helperCalls++;
                 const op=JSON.parse(opts.data).op;
+                if(op==='tabState' && JSON.parse(opts.data).ticket){
+                    if(++window.receiptChecks<=window.failReads) return opts.onerror();
+                }
                 if(op==='poster') window.posterCalls++;
                 if(location.hash==='#idle' && op==='status') window.statusCalls++;
                 fetch('/queue',{method:'POST',headers:opts.headers,body:opts.data})
                   .then(async r=>{
-                    opts.onload({status:r.status,responseText:await r.text()});
+                    const reply={status:r.status,responseText:await r.text()};
+                    if(op==='submit' && window.deferSubmit){
+                        window.finishSubmit=()=>opts.onload(reply);
+                        return;
+                    }
+                    opts.onload(reply);
                     if(location.hash==='#idle' && op==='badge') window.badgeReplies++;
                   })
                   .catch(opts.onerror);
@@ -263,7 +276,7 @@ def run(tmp):
         return request('/execute/sync',dict(script="const root=document.documentElement.lastElementChild.shadowRoot;const $=id=>root.getElementById(id);"+body,args=[]))
     def click(key):
         if key=='toggle' and js("return !root"):
-            js("window.openPocket()")
+            js("return window.openPocket()")
             return
         target=js("return $('jobs').querySelector('.queueActions button:last-child')" if key=='jobAction' else "return $('"+key+"');")
         request('/element/'+next(iter(target.values()))+'/click',{})
@@ -317,6 +330,21 @@ def run(tmp):
             {'type':'pointerMove','x':x+dx,'y':y+dy,'duration':130},
             {'type':'pointerUp','button':0}]}]})
         request('/actions',method='DELETE')
+    def queue_mouse(selector,edge=None):
+        x,y=js("const n=root.querySelector("+json.dumps(selector)+");n.scrollIntoView({block:'nearest'});"
+               "const r=n.getBoundingClientRect();return [Math.round(r.x+r.width/2),Math.round(r.y+r.height/2)]")
+        button=2 if edge is None else 0
+        actions=[dict(type='pointerMove',x=x,y=y,duration=0),dict(type='pointerDown',button=button)]
+        if edge is not None:
+            end=js("return Math.round($('entries')."+("lastChild.getBoundingClientRect().bottom-10" if edge=='end'
+                                                        else "firstChild.getBoundingClientRect().top+10")+")")
+            actions.append(dict(type='pointerMove',x=x,y=end,duration=160))
+        actions.append(dict(type='pointerUp',button=button))
+        request('/actions',{'actions':[dict(type='pointer',id='mouse',parameters=dict(pointerType='mouse'),actions=actions)]})
+        request('/actions',method='DELETE')
+        if edge is None:
+            until(lambda:js("return $('rowMenu').matches(':popover-open')"))
+            assert js("const r=$('rowMenu').getBoundingClientRect();return r.x>=0 && r.y>=0 && r.right<=innerWidth && r.bottom<=innerHeight")
     def capture(name,selector="section"):
         if not os.getenv('POCKET_PREVIEW'):
             return
@@ -379,6 +407,36 @@ def run(tmp):
             until(lambda:not web.queue.paused)
             request('/window',{'handle':remote})
             until(lambda:js("return $('pause').textContent==='Pause queue'"))
+            # Sticky mode spans already activated tabs, new pages and minimization.
+            click('settings')
+            assert js("return !$('sticky').checked")
+            click('sticky')
+            click('work')
+            drag('resizeX',45)
+            width=js("return root.querySelector('section').offsetWidth")
+            request('/window',{'handle':first})
+            until(lambda:js("return $('sticky').checked && !$('queue').hidden && root.querySelector('section').offsetWidth")==width)
+            click('close')
+            request('/window',{'handle':remote})
+            until(lambda:js("return !$('toggle').hidden"))
+            click('toggle')
+            request('/window',{'handle':first})
+            until(lambda:js("return $('toggle').hidden && !$('queue').hidden"))
+            click('videos')
+            web.queue.action(dict(op='settings',rights=True))
+            request('/window',{'handle':remote})
+            before=len(web.requests)
+            request('/url',{'url':url+'/p/playlist/list'})
+            until(lambda:js("return root && $('sticky').checked && $('toggle').hidden && !$('scan').hidden"))
+            assert js("return $('scan').textContent==='Review playlist' && root.querySelector('section').offsetWidth")==width
+            assert not any(p.startswith('/p-') for p in web.requests[before:])
+            request('/window',{'handle':first})
+            click('settings')
+            click('sticky')
+            request('/window',{'handle':remote})
+            until(lambda:js("return !root"))
+            web.queue.action(dict(op='settings',rights=False))
+            js("localStorage.removeItem('panelPixels')")
             request('/url',{'url':url+'/blank'})
             request('/window',method='DELETE')
             request('/window',{'handle':first})
@@ -406,8 +464,15 @@ def run(tmp):
             until(lambda:web.queue.paused)
             click('videos')
             assert not calls and not web.queue.waiting
+            js("window.deferSubmit=true")
             click('save')
             until(lambda:len(web.queue.waiting)==1)
+            until(lambda:js("return !!window.finishSubmit"))
+            click('settings')
+            js("window.finishSubmit()")
+            until(lambda:js("return !$('results').children.length"))
+            assert js("return !$('preferences').hidden")
+            click('work')
             job=web.queue.waiting[0]
             identity=url+'/web/players\nhttps://cdn.example.org/high.mp4'
             assert job['id']=='web'+hashlib.sha256(identity.encode()).hexdigest()[:61]
@@ -599,6 +664,21 @@ def run(tmp):
             until(lambda:js("return root.querySelectorAll('.queuePick').length===2"))
             assert js("return root.querySelector('.nextUp').textContent.includes('Next up')")
             assert js("return root.querySelector('.queuePick').options[1].disabled && !root.querySelector('.queuePick').options[2].disabled")
+            queue_mouse('#entries .handle','end')
+            until(lambda:web.queue.waiting[0]['id']=='c')
+            until(lambda:js("return $('entries').firstChild.dataset.ticket")==web.queue.waiting[0]['ticket'])
+            queue_mouse('#entries .item:last-child .queueTitle')
+            assert js("return [...$('rowMenu').children].map(n=>n.textContent)")==['Move to top','Move to bottom','Remove from queue']
+            clickNode('#rowMenu button:first-child')
+            until(lambda:web.queue.waiting[0]['id']=='a')
+            until(lambda:js("return $('entries').firstChild.dataset.ticket")==web.queue.waiting[0]['ticket'])
+            queue_mouse('#entries .item:first-child .handle')
+            clickNode('#rowMenu button:nth-child(2)')
+            until(lambda:web.queue.waiting[0]['id']=='c')
+            until(lambda:js("return $('entries').firstChild.dataset.ticket")==web.queue.waiting[0]['ticket'])
+            queue_mouse('#entries .item:last-child .handle','start')
+            until(lambda:web.queue.waiting[0]['id']=='a')
+            until(lambda:js("return $('entries').firstChild.dataset.ticket")==web.queue.waiting[0]['ticket'])
             clickNode('#entries .item:last-child option[value=next]')
             until(lambda:web.queue.waiting[0]['id']=='c')
             assert web.queue.paused and not calls
@@ -865,6 +945,8 @@ def run(tmp):
                 request('/url',{'url':url+'/'+vid+'/video/title'})
                 click('toggle')
                 until(lambda:js("return sessionStorage.getItem('registered')==='video'"))
+                if vid=='live':
+                    js("window.skipWatch=true;window.failReads=1;Math.random=()=>0.1")
             request('/window',{'handle':owner})
             js("window.testTabIds=['low','unknown','live','leave'];window.confirm=()=>true")
             click('videos')
@@ -891,6 +973,9 @@ def run(tmp):
             assert js("return window.closeCalls===0")
             release.set()
             until(lambda:js("return window.closeCalls===1"))
+            assert js("return window.missedWatch && window.receiptChecks>=2")
+            until(lambda:js("return $('note').textContent.includes('Tab stayed open')"))
+            assert js("return window.closeCalls===1")
             until(lambda:'leave' in web.queue.records)
             request('/window',{'handle':handles['leave']})
             assert js("return window.closeCalls===0")
@@ -918,16 +1003,36 @@ def run(tmp):
             assert js("return $('jobs').scrollTop>100 && root.querySelector('#entries .item:last-child.recent')!==null")
             capture('last-added')
             js("$('jobs').scrollTop=0")
+            queue_mouse('#entries .item:first-child .queueTitle')
+            click('work')
+            assert js("return !$('rowMenu').matches(':popover-open')")
+            queue_mouse('#entries .item:first-child .queueTitle')
+            js("window.confirm=()=>false")
+            clickNode('#rowMenu button:last-child')
+            assert len(web.queue.waiting)==75
+            queue_mouse('#entries .item:first-child .queueTitle')
+            js("window.confirm=()=>true")
+            clickNode('#rowMenu button:last-child')
+            until(lambda:len(web.queue.waiting)==74)
+            assert web.queue.waiting[0]['id']=='q1' and not web.queue.failed
+            queue_mouse('#entries .item:first-child .queueTitle')
+            clickNode('#rowMenu button:nth-child(2)')
+            until(lambda:web.queue.waiting[-1]['id']=='q1')
+            until(lambda:js("return $('jobs').scrollTop>100"))
             click('jumpRecent')
             assert js("return $('jobs').scrollTop>100")
-            clickNode('#entries .item:last-child option[value=now]')
+            clickNode('#entries .item.recent option[value=now]')
             until(lambda:'other' in web.queue.active)
-            assert web.queue.paused and len(web.queue.waiting)==74
+            assert web.queue.paused and len(web.queue.waiting)==73
             until(lambda:js("return !!root.querySelector('.hold')"))
-            clickNode('.hold')
+            queue_mouse('#entries .hold')
+            assert js("return $('rowMenu').firstChild.textContent==='Pause'")
+            clickNode('#rowMenu button:first-child')
             until(lambda:js("return root.querySelector('.hold').textContent==='Resume'"))
             assert not web.queue.active['other']['ready'].is_set()
-            clickNode('.hold')
+            queue_mouse('#entries .hold')
+            assert js("return $('rowMenu').firstChild.textContent==='Resume'")
+            clickNode('#rowMenu button:first-child')
             until(lambda:web.queue.active['other']['ready'].is_set())
             clickNode('#entries .item:nth-child(2) option[value=solo]')
             until(lambda:js("return !$('resumeOthers').hidden"))
@@ -956,6 +1061,27 @@ def run(tmp):
             assert web.queue.pending=={'missing':1080}
             assert web.queue.waiting[-1]['height']==720 and web.queue.waiting[-1]['url'].endswith('/alt.mp4')
             assert len(calls)==prior
+            request('/url',{'url':url+'/blank'})
+            web.queue=pocket.Queue(tmp/'library',local)
+            release.clear()
+            web.queue.action(dict(op='submit',approved=True,rows=[row('onlyA'),row('onlyB'),row('later')]))
+            until(lambda:'onlyB' in calls and 'onlyA' in calls)
+            web.queue.action(dict(op='pause',paused=True))
+            request('/url',{'url':url+'/live/video/title'})
+            click('toggle')
+            click('work')
+            until(lambda:js("return root.querySelectorAll('.hold').length===2"))
+            assert js("return [...root.querySelectorAll('.hold')].every(b=>b.textContent==='Resume')")
+            clickNode('#entries .hold')
+            until(lambda:web.queue.active['onlyA']['ready'].is_set())
+            assert web.queue.paused and not web.queue.active['onlyB']['ready'].is_set() and 'later' not in calls
+            until(lambda:js("return root.querySelector('.hold').textContent==='Pause'"))
+            clickNode('#entries .hold')
+            until(lambda:not web.queue.active['onlyA']['ready'].is_set())
+            web.queue.action(dict(op='clearQueue',tickets=[j['ticket'] for j in web.queue.action(dict(op='status'))['jobs']]))
+            release.set()
+            until(lambda:not web.queue.active)
+            assert sorted(calls[prior:])==['onlyA','onlyB']
             print('PASS · saved queue recovery, long queue jump, hold, solo, now, browser policy, fixed detail modes, pinned presets, picker and submitted URL, incremental cards, saved lookup on demand, badge, priority, poster fit, cross-tab success and navigation, low/unknown quality, artwork choices, close after save, ineligible cleanup, group links, unloaded tabs, page reflow, real pointer drags, restored width, version badge, visible pin buttons, steady frame at two viewport sizes, left and right dock, Firefox restart, explicit repeat, auto-review, saved permission, tabs, long names, history, pause, ETA, panels, retry, cancel, clear, permission gate, dedup, 720p floor, highest, unknown, batch, navigation, JSON, single, replay, two tabs, progress, auto-save, completed, clear')
         finally:
             release.set()

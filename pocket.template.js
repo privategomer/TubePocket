@@ -22,14 +22,28 @@
 
 (() => {
 "use strict";
-let openPanel;
-GM_registerMenuCommand("Open TubePocket",()=>{
-  openPanel ??= initialize();
-  openPanel?.();
+let ready,manual=false;
+function preference(){
+  const value=GM_getValue("stickyPanel",null);
+  return typeof value?.open==="boolean" && ["videos","settings","jobs","completed"].includes(value.section)?value:null;
+}
+async function activate(requested=false){
+  if(requested) manual=true;
+  if(!ready && !requested && (!preference() || document.hidden)) return;
+  ready??=initialize();
+  const apply=await ready;
+  apply?.(preference(),requested);
+}
+GM_registerMenuCommand("Open TubePocket",()=>activate(true));
+GM_addValueChangeListener("stickyPanel",(_key,_old,_value,remote)=>{
+  if(remote) activate();
 });
+document.addEventListener("visibilitychange",()=>{
+  if(!document.hidden && preference()) activate();
+});
+activate();
 
-// No page reads, tab registration, UI or local connections before the menu command.
-function initialize(){
+async function initialize(){
 const key = "__LOCAL_KEY__";
 if(!/^[a-f0-9]{64}$/.test(key)){
   const notice=document.createElement("button");
@@ -55,7 +69,7 @@ async function pageId(href,file=""){
 
 function send(data) {
   return new Promise((resolve,reject)=>{
-    const fail = () => reject(new Error("Check tubepocket.socket or run /usr/bin/python3 pocket.py start in the TubePocket folder."));
+    const fail = () => reject(Object.assign(new Error("Check tubepocket.socket or run /usr/bin/python3 pocket.py start in the TubePocket folder."),{offline:true}));
     GM_xmlhttpRequest({
       method:"POST", url:"http://127.0.0.1:38647/queue", anonymous:true, timeout:7000,
       headers:{"Content-Type":"application/json","X-Pocket-Key":key},
@@ -173,7 +187,7 @@ function inspectPage(doc, href) {
 const box = document.createElement("div");
 box.style.cssText = "all:initial!important;position:fixed!important;right:18px!important;bottom:20px!important;z-index:2147483646!important";
 const shadow = box.attachShadow({mode:"closed"});
-shadow.innerHTML = `
+const packed=/*__PANEL__*/`
 <style>
 * {box-sizing:border-box} :host {color-scheme:dark}
 section,button,input{font:14px/1.45 system-ui,sans-serif;color:#eff4fc}
@@ -209,6 +223,16 @@ header,.line,.buttons,.item{display:flex;align-items:center;gap:9px}header,.line
 section.wide #online{white-space:normal;overflow-wrap:anywhere;text-overflow:clip}
 section:not(.wide) .queueTitle{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .queueActions{display:flex;flex-direction:column;gap:6px}
+#entries .handle{align-self:center;cursor:grab;touch-action:none;user-select:none;background:transparent;color:var(--edge);padding:6px;font:20px/1 system-ui}
+#entries .handle:hover,#entries .handle:focus-visible{background:#30394a;color:var(--accent)}
+#entries .handle:active{cursor:grabbing}
+#entries [data-drop]{position:relative}
+#entries [data-drop]::after{content:"";position:absolute;inset:0 0 auto;height:3px;background:var(--accent)}
+#entries [data-drop=end]::after{top:auto;bottom:0}
+#rowMenu{margin:0;inset:auto;padding:5px;border:1px solid #52627b;border-radius:10px;background:#141922;box-shadow:0 6px 20px #0009}
+#rowMenu button{display:block;text-align:left;width:100%;background:transparent;font-size:13px}
+#rowMenu button:hover,#rowMenu button:focus-visible{background:#30394a}
+#rowMenu button:last-child{color:#ffb4bf}
 #entries .hold{color:var(--accent)}
 #jobs .item .queueActions{flex:none}
 header strong{display:flex;align-items:center;font-size:16px;white-space:nowrap}
@@ -371,7 +395,9 @@ section>*{flex:none}
 <details id="poster"><summary>View poster</summary><small id="posterMessage"></small><canvas width="560" height="512" id="posterImage" hidden></canvas></details>
 <hr>
 <label class="item"><input type="checkbox" id="closeSaved">Close video tabs after a verified save</label>
-<small>Only linked, loaded video tabs can close. Firefox decides whether closing the last tab closes the window.</small>
+<small>Keep linked tabs loaded. Tampermonkey may leave the last tab in a window open.</small>
+<label class="item"><input type="checkbox" id="sticky">Sticky panel across windows</label>
+<small>Open on every HTTPS tab you visit. Share size, section and minimized state. Pages can be scanned, join tab collection and wake the helper.</small>
 <label id="closeLabel">When Firefox closes
 <select id="closePolicy">
 <option value="keep">Keep running</option>
@@ -408,6 +434,7 @@ section>*{flex:none}
 <div id="recentLine" hidden><small id="recentText"></small><button id="jumpRecent">Show</button></div>
 <button id="resumeOthers" hidden>Resume others</button>
 <div id="jobs"><div id="entries"></div><div id="queueArt" aria-hidden="true"></div></div>
+<div id="rowMenu" popover="manual" role="group" aria-label="Queue actions"></div>
 <details id="log" hidden><summary>Recent helper events</summary><pre id="events"></pre></details>
 <div id="historyControls" hidden>
 <strong>Download history</strong><small id="historyCount"></small>
@@ -418,7 +445,9 @@ section>*{flex:none}
 </div>
 </section>
 <div id="resizeX" class="grip" role="separator" aria-label="Resize width" aria-orientation="vertical" tabindex="0" title="Drag to resize width · Double-click to reset" hidden></div>
-<div id="resizeY" class="grip" role="separator" aria-label="Resize height" aria-orientation="horizontal" tabindex="0" title="Drag to resize height · Double-click to reset" hidden></div>`;
+<div id="resizeY" class="grip" role="separator" aria-label="Resize height" aria-orientation="horizontal" tabindex="0" title="Drag to resize height · Double-click to reset" hidden></div>`/*__END_PANEL__*/;
+const stream=new Blob([Uint8Array.from(atob(packed),c=>c.charCodeAt(0))]).stream();
+shadow.innerHTML=await new Response(stream.pipeThrough(new DecompressionStream("gzip"))).text();
 document.documentElement.append(box);
 const $ = id=>shadow.getElementById(id);
 const panel=shadow.querySelector("section");
@@ -549,13 +578,17 @@ function reservePage(side,width){
     "html:root body [data-tubepocket-fixed]{left:"+left+"px!important;right:"+right+"px!important;width:auto!important;box-sizing:border-box!important}";
   if(pageSpace.textContent!==rules) pageSpace.textContent=rules;
 }
-const sizes={};
-if(typeof GM_getValue==="function"){
-  const saved=GM_getValue("panelPixels",{});
+let sizes={};
+function loadSizes(saved=GM_getValue("panelPixels",{})){
+  sizes={};
   for(const k of ["pinned","floating","height"]){
     if(Number.isSafeInteger(saved?.[k]) && saved[k]>0) sizes[k]=saved[k];
   }
 }
+loadSizes();
+GM_addValueChangeListener("panelPixels",(_key,_old,value,remote)=>{
+  if(remote && $("sticky").checked){loadSizes(value);placePanel();}
+});
 function storeSizes(){
   if(typeof GM_setValue==="function") GM_setValue("panelPixels",{...sizes});
 }
@@ -567,6 +600,7 @@ for(const button of choices) click(button,()=>{
   autosave("dock");
 });
 function placePanel(){
+  if(!box.isConnected || !document.defaultView) return;
   const dock=$("dock").value;
   const pinned=dock!=="float" && !panel.hidden;
   const edge=pinned?"0px":"18px";
@@ -664,7 +698,10 @@ function panelState() {
   for(const [id,name] of Object.entries({videos:"videos",work:"jobs",done:"completed",settings:"settings"}))
     $(id).setAttribute("aria-pressed",page===name);
 }
+let navigation=0;
 function switchPanel(name){
+  ++navigation;
+  menu.hidePopover();
   page=name;
   note(notices[page]||"");
   panelState();
@@ -1049,6 +1086,111 @@ function downloadPicker(item,nextUp){
   return picker;
 }
 
+// Firefox fires contextmenu before pointerup, which dismisses auto popovers.
+const menu=$("rowMenu");
+shadow.addEventListener("pointerdown",e=>{if(!menu.contains(e.target)) menu.hidePopover();},true);
+window.addEventListener("pointerdown",e=>{if(e.target!==box) menu.hidePopover();},true);
+menu.onkeydown=e=>{if(e.key==="Escape") menu.hidePopover();};
+function queueTools(line,item,queued,nextUp){
+  const {id,ticket}=item;
+  const view=$("jobs");
+  const move=async(op,before)=>{
+    await command({op,id,ticket,before});
+    reveal(ticket);
+  };
+  function showMenu(e){
+    if(!e.isTrusted || !online) return;
+    e.preventDefault();
+    menu.hidePopover();
+    menu.replaceChildren();
+    function add(label,task,disabled=false){
+      const b=el("button",label);
+      b.disabled=disabled;
+      click(b,()=>{menu.hidePopover();return task();});
+      menu.append(b);
+    }
+    if(queued){
+      add("Move to top",()=>move("next"),nextUp);
+      add("Move to bottom",()=>move("move",null),!line.nextElementSibling?.querySelector(".handle"));
+    }
+    if(line.querySelector(".hold"))
+      add(item.state==="Paused"?"Resume":"Pause",()=>holdTransfer(item));
+    if(item.retry) add(item.resumable?"Resume":"Retry",()=>retry(item),!snapshot.settings.rights);
+    add("Remove from queue",()=>{
+      if(confirm("Remove #"+item.number+" from the queue and discard any partial download?"))
+        return command({op:"clearQueue",tickets:[ticket]});
+    });
+    menu.showPopover();
+    const r=line.getBoundingClientRect();
+    menu.style.left=clamp(e.clientX||r.left,4,innerWidth-menu.offsetWidth-4)+"px";
+    menu.style.top=clamp(e.clientY||r.top,4,innerHeight-menu.offsetHeight-4)+"px";
+    menu.querySelector(":enabled").focus();
+  }
+  line.oncontextmenu=showMenu;
+  if(!queued) return;
+  const grip=el("button","⠿");
+  grip.className="handle";
+  grip.title="Drag to reorder or click for actions";
+  grip.setAttribute("aria-label","Move #"+item.number+" or open actions");
+  line.prepend(grip);
+  let dragged=false;
+  grip.onclick=e=>{if(!dragged || !e.detail) showMenu(e);};
+  grip.onpointerdown=start=>{
+    if(!start.isTrusted || start.button || !start.isPrimary || !online) return;
+    dragged=false;
+    const pointer=start.pointerId;
+    grip.setPointerCapture(pointer);
+    let frame,mark,before,point=start;
+    function clear(){
+      if(mark) delete mark.dataset.drop;
+      mark=null;
+      cancelAnimationFrame(frame);
+    }
+    function track(){
+      clear();
+      if(!grip.hasPointerCapture(pointer)) return;
+      const {clientX:x,clientY:y}=point;
+      const r=view.getBoundingClientRect();
+      if(x<r.left || x>r.right || y<r.top || y>r.bottom) return;
+      const speed=y<r.top+22?-9:y>r.bottom-22?9:0;
+      if(speed){
+        view.scrollTop+=speed;
+        frame=requestAnimationFrame(track);
+      }
+      const rows=Array.from($("entries").querySelectorAll(".handle"),g=>g.parentNode);
+      const target=rows.find(row=>{
+        const box=row.getBoundingClientRect();
+        return y<box.top+box.height/2;
+      });
+      mark=target||rows.at(-1);
+      before=target?.dataset.ticket??null;
+      if(mark) mark.dataset.drop=target?"start":"end";
+    }
+    grip.onpointermove=e=>{
+      if(e.pointerId!==pointer || !e.isTrusted) return;
+      point=e;
+      if(dragged || Math.abs(e.clientY-start.clientY)>4){dragged=true;track();}
+    };
+    grip.onpointerup=e=>{
+      if(e.pointerId!==pointer || !e.isTrusted || !grip.hasPointerCapture(pointer)) return;
+      if(dragged){point=e;track();}
+      if(mark && before!==ticket) move("move",before).catch(err=>note(err.message));
+      clear();
+    };
+    grip.onlostpointercapture=clear;
+    grip.onkeydown=e=>{
+      if(e.key==="Escape" && grip.hasPointerCapture(pointer)) grip.releasePointerCapture(pointer);
+    };
+  };
+}
+async function retry(item){
+  await flush();
+  await command({version:3,closeSaved:autoClose(),op:"retry",id:item.id,ticket:item.ticket});
+}
+function holdTransfer(item){
+  return command({op:"hold",id:item.id,ticket:item.ticket,paused:item.state!=="Paused"});
+}
+
 async function command(data) {
   const reply=await send(data);
   ++sequence;
@@ -1166,22 +1308,21 @@ function renderQueue(){
         action.disabled=true;
         action.title="Confirm permission in Settings";
       }
-      click(action,async()=>{
-        if(item.retry) await flush();
-        await command({version:3,closeSaved:autoClose(),op:item.retry?"retry":"cancel",id:item.id,ticket:item.ticket});
-      });
+      click(action,()=>item.retry?retry(item):command({op:"cancel",id:item.id,ticket:item.ticket}));
       const controls=el("div");
       controls.className="queueActions";
-      if(item.pausable && (item.state!=="Paused" || item.held)){
-        const hold=el("button",item.held?"Resume":"Pause");
+      if(item.pausable && snapshot.browserHold!=="pause" && (!snapshot.solo || snapshot.solo===item.ticket)){
+        const paused=item.state==="Paused";
+        const hold=el("button",paused?"Resume":"Pause");
         hold.className="hold";
         hold.disabled=!online;
-        hold.title=item.held?"Remove this transfer’s pause":"Pause this transfer at the next read";
-        click(hold,()=>command({op:"hold",id:item.id,ticket:item.ticket,paused:!item.held}));
+        hold.title=paused?"Resume only this transfer":"Pause this transfer at the next read";
+        click(hold,()=>holdTransfer(item));
         controls.append(hold);
       }
       controls.append(action);
       line.append(controls);
+      queueTools(line,item,queued,nextUp);
     }
     list.push(line);
   }
@@ -1194,10 +1335,8 @@ function renderQueue(){
   $("log").hidden=page!=="jobs" || !snapshot.settings.diagnostics;
   $("events").textContent=events.join("\n")||"No recent events";
 }
-click($("videos"),()=>switchPanel("videos"));
-click($("work"),()=>switchPanel("jobs"));
-click($("done"),()=>switchPanel("completed"));
-click($("settings"),()=>switchPanel("settings"));
+for(const [id,name] of Object.entries({videos:"videos",work:"jobs",done:"completed",settings:"settings"}))
+  click($(id),()=>{switchPanel(name);sharePanel();});
 click($("pause"),()=>command({op:"pause",paused:!snapshot.paused}));
 click($("forget"),async()=>{
   const select=$("period");
@@ -1215,6 +1354,14 @@ function jobs(reply) {
   const location=reply.destination;
   const changedLimit=location.maxBytes!==snapshot?.destination?.maxBytes;
   snapshot=reply;
+  // A background tab can miss its watch signal. A queue match only identifies
+  // a candidate. The helper must confirm the attempt and this exact page.
+  if(samePage(pageToken) && autoClose()){
+    const matches=job=>job.id===singleId;
+    const active=reply.jobs.find(matches);
+    const item=active||reply.completed.find(matches);
+    if(item && !item.retry) watch(item.ticket,!active);
+  }
   $("nameLimit").options[0].textContent=location.maxBytes?"Filesystem max ("+location.maxBytes+" bytes)":"Filesystem maximum";
   $("location").textContent=location.error || location.source+" · "+location.path;
   syncSettings(reply.settings);
@@ -1231,6 +1378,7 @@ function jobs(reply) {
 }
 let statusPending=false;
 async function status() {
+  if(suspended) return;
   if(polling){statusPending=true;return;}
   polling=true;
   const seq=sequence;
@@ -1270,13 +1418,28 @@ function show(){
   startPolling();
   previewPoster();
 }
-click($("toggle"),show);
-click($("close"),async()=>{
+let suspended=false;
+function sharePanel(){
+  if($("sticky").checked) GM_setValue("stickyPanel",{open:!panel.hidden,section:page});
+}
+click($("toggle"),()=>{show();sharePanel();});
+function minimize(){
+  menu.hidePopover();
   panel.hidden=true;$("toggle").hidden=false;clearInterval(timer);placePanel();
   refreshBadge();
   scanning?.abort();
+}
+click($("close"),async()=>{
+  minimize();
+  sharePanel();
   if(dirty.size) await flush();
 });
+$("sticky").onchange=e=>{
+  if(!e.isTrusted) return;
+  manual=true;
+  if($("sticky").checked){storeSizes();sharePanel();}
+  else GM_setValue("stickyPanel",null);
+};
 $("all").onchange=()=>{
   for(const row of rows) if(row.saved==null) row.checked=$("all").checked;
   draw();
@@ -1284,13 +1447,14 @@ $("all").onchange=()=>{
 
 const tabSupport=typeof GM_getTabs==="function" && typeof GM_saveTab==="function";
 const canSignal=typeof GM_addValueChangeListener==="function" && typeof GM_setValue==="function";
-let lastTab,pageToken,watchTimer,watchTicket,closing=false;
+let lastTab,pageToken,watchTimer,watchTicket,awaitingSave=false,closing=false;
 function newPageToken(){
   return Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("");
 }
 function stopWatching(){
   clearTimeout(watchTimer);
   watchTicket=null;
+  awaitingSave=false;
 }
 function resetTab(){
   stopWatching();
@@ -1306,23 +1470,38 @@ function samePage(token){
 function closePage(token){
   if(!samePage(token)) return;
   closing=true;
-  window.close();
   setTimeout(()=>{
     if(token!==pageToken) return;
     closing=false;
-    note("Firefox kept this tab open. You can close it manually.");
+    note("Tab stayed open. Check Tampermonkey’s window.close permission or close it manually.");
   },750);
+  try{window.close();}catch{} // The delayed notice also covers a rejected request.
 }
-async function watchSave(token,ticket){
-  if(!samePage(token) || !autoClose() || watchTicket!==ticket) return;
+function watch(ticket,completed=false){
+  if(watchTicket===ticket && !(completed && awaitingSave) || !/^[a-f0-9]{16}$/.test(ticket)) return;
+  clearTimeout(watchTimer);
+  watchTicket=ticket;
+  watchSave(pageToken,ticket);
+}
+async function watchSave(token,ticket,failures=0){
+  const valid=()=>samePage(token) && autoClose() && watchTicket===ticket;
+  if(!valid()) return;
+  awaitingSave=false;
   let result;
   try{
     result=await send({op:"tabState",id:singleId,tab:token,ticket});
-  }catch{return;}
-  if(!samePage(token) || !autoClose() || watchTicket!==ticket) return;
+  }catch(error){
+    if(!valid()) return;
+    if(error.offline && failures<3)
+      watchTimer=setTimeout(()=>watchSave(token,ticket,failures+1),Math.random()*1000*2**failures);
+    else note("Could not verify this save. Tab left open.");
+    return;
+  }
+  if(!valid()) return;
   if(result.state==="saved"){
     closePage(token);
   }else if(result.state==="active" || result.state==="waiting"){
+    awaitingSave=true;
     watchTimer=setTimeout(()=>watchSave(token,ticket),result.state==="waiting"?15000:3000);
   }
 }
@@ -1331,11 +1510,7 @@ async function handleSignal(msg){
   if(!samePage(token) || !Number.isFinite(msg?.time) || Math.abs(Date.now()-msg.time)>30000) return;
   const request=msg.targets?.[token];
   if(!request) return;
-  if(msg.action==="watch" && autoClose() && /^[a-f0-9]{16}$/.test(request)){
-    clearTimeout(watchTimer);
-    watchTicket=request;
-    await watchSave(token,request);
-  }
+  if(msg.action==="watch" && autoClose()) watch(request);
   if(msg.action!=="cleanup" || !["saved","low"].includes(request)) return;
   const state=await send({op:"tabState",id:singleId});
   if(!samePage(token) || state.queued!==false) return;
@@ -1372,14 +1547,19 @@ if(canSignal){
   });
   GM_addValueChangeListener("closeSaved",(_key,_before,enabled,remote)=>{
     if(remote) $("closeSaved").checked=enabled===true;
-    if(!enabled) stopWatching();
+    if(remote && !enabled) unlinkTab();
   });
+}
+function unlinkTab(){
+  resetTab();
+  lastTab=undefined;
+  inspectSingle();
 }
 $("closeSaved").disabled=!canSignal;
 $("closeSaved").checked=autoClose();
 $("closeSaved").onchange=evt=>{
   if(!evt.isTrusted || !canSignal) return;
-  if(!$("closeSaved").checked) stopWatching();
+  if(!$("closeSaved").checked) unlinkTab();
   GM_setValue("closeSaved",$("closeSaved").checked);
 };
 function cleanupList(){
@@ -1433,6 +1613,7 @@ function registerTab(fresh){
 }
 let inspection=0,singleId="";
 async function inspectSingle(){
+  if(suspended) return;
   if(current!==location.href){
     scanning?.abort();
     if(busy) return;
@@ -1579,7 +1760,7 @@ click($("pasteGroup"),async()=>{
   await review(group.list,{...group,loaded});
 });
 function refreshSoon(){
-  if(scanTimer) return;
+  if(suspended || scanTimer) return;
   scanTimer=setTimeout(()=>{scanTimer=null;inspectSingle();},350);
 }
 window.addEventListener("pagehide",()=>{
@@ -1607,7 +1788,7 @@ function stopBadge(){
 async function refreshBadge(){
   clearTimeout(badgeTimer);
   const seq=++badgeSequence;
-  if(!panel.hidden || document.hidden) return;
+  if(suspended || !panel.hidden || document.hidden) return;
   let delay=6000;
   const badge=$("badge");
   try{
@@ -1632,7 +1813,11 @@ async function refreshBadge(){
   }
   badgeTimer=setTimeout(refreshBadge,delay);
 }
-document.addEventListener("visibilitychange",()=>document.hidden?stopBadge():refreshBadge());
+document.addEventListener("visibilitychange",()=>{
+  if(document.hidden) return stopBadge();
+  if(singleId && autoClose()) status();
+  refreshBadge();
+});
 new ResizeObserver(previewPoster).observe($("queueArt"));
 panelState();
 document.addEventListener("loadedmetadata",refreshSoon,true);
@@ -1685,6 +1870,11 @@ function autoReview(){
      !online || !$("rights").checked || !snapshot?.settings.rights) return;
   const list=members(document,current);
   if(!list) return;
+  if(!manual){
+    $("scan").hidden=false;
+    $("scan").textContent="Review playlist";
+    return;
+  }
   if(!list.length){
     note("Waiting for playlist links. Scroll the page to load more entries.");
     return;
@@ -1694,7 +1884,7 @@ function autoReview(){
 click($("scan"),()=>{
   if(scanning){scanning.abort();return;}
   if(!$("rights").checked) return note("Confirm permission before reviewing.");
-  autoStarted=false;submitted="";autoReview();
+  manual=true;autoStarted=false;submitted="";autoReview();
 });
 async function loadDetails(row){
   if(!row.deferred || busy || !online || !$("rights").checked || !snapshot?.settings.rights ||
@@ -1791,6 +1981,7 @@ click($("save"),async()=>{
   }));
   const selected=selectedFiles();
   if(!selected.length) return;
+  const started=navigation;
   busy=true; $("scan").disabled=true; selection();
   try {
     const reviewed=config();
@@ -1805,14 +1996,35 @@ click($("save"),async()=>{
     ++sequence;
     submitted=current;
     notifyAccepted(reply);
-    rows=[];draw();jobs(reply);note(reply.note,"videos");switchPanel("jobs");
-    note(reply.note+(Object.keys(reply.watch||{}).length?" · Linked tabs close after saving.":" · You can close this tab."));
+    rows=[];draw();jobs(reply);note(reply.note,"videos");
+    if(started===navigation && !document.hidden && !panel.hidden && !$("sticky").checked) switchPanel("jobs");
+    note(reply.note+(Object.keys(reply.watch||{}).length?" · Linked tabs close after saving.":" · You can close this tab."),"jobs");
     if(reply.added?.length) reveal(reply.added[0]);
   } finally {
     busy=false;$("scan").disabled=false;selection();
     if(location.href!==current) inspectSingle();
   }
 });
-return show;
+return (shared,requested)=>{
+  $("sticky").checked=!!shared;
+  if(!shared && !manual){
+    suspended=true;
+    ++inspection;
+    resetTab();registerTab(null);stopBadge();minimize();box.remove();
+    return;
+  }
+  if(suspended){suspended=false;document.documentElement.append(box);}
+  if(shared){
+    loadSizes();
+    if(page!==shared.section) switchPanel(shared.section);
+    placePanel();
+    if(!requested && !shared.open){
+      if(!panel.hidden) minimize();
+      return;
+    }
+  }
+  if(requested || shared?.open) show();
+  if(requested){sharePanel();autoReview();}
+};
 }
 })();

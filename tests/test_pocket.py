@@ -904,6 +904,49 @@ pocket.main('activated')
         self.assertEqual([j['id'] for j in q.waiting],['b','c'])
         self.assertEqual(q.action(badge)['percent'],0)
 
+    def test_move_waiting_by_attempt(self):
+        q=app.Queue(self.lib,Mock())
+        q.action(dict(op='pause',paused=True))
+        state=q.action(batch('a','b','c','d',diagnostics=True))
+        a,b,c,d=[j['ticket'] for j in state['jobs']]
+        first=q.active['a']=q.waiting.popleft()
+        def order():
+            return ''.join(job['id'] for job in q.waiting)
+        move=dict(op='move',id='d',ticket=d,before=c)
+        for _ in range(2):
+            reply=q.action(move)
+            self.assertEqual(order(),'bdc')
+        self.assertEqual(sum('Moved' in line for line in reply['events']),1)
+        for changes in [dict(ticket=b),dict(id='a',ticket=a),dict(before=a),
+                        dict(before=d),dict(before='0'*16)]:
+            q.action(dict(move,**changes))
+            self.assertEqual(order(),'bdc')
+        with self.assertRaisesRegex(app.Problem,'before'):
+            q.action(dict(op='move',id='b',ticket=b))
+        q.action(dict(op='next',id='d',ticket=d))
+        self.assertEqual(order(),'dbc')
+        q.action(dict(move,before=None))
+        self.assertEqual(order(),'bcd')
+        q.action(dict(op='move',id='b',ticket=b,before=d))
+        self.assertEqual(order(),'cbd')
+        self.assertIs(q.active.pop('a'),first)
+        self.assertTrue(q.paused)
+        q.fetch.assert_not_called()
+        q.browser=lambda:False
+        q.tick(100)
+        q.tick(100+app.IDLE_SECONDS)
+        self.assertEqual(list(q.pending),list('cbd'))
+
+    def test_move_rejects_replaced_ticket_and_anchor(self):
+        q=app.Queue(self.lib,Mock())
+        q.action(dict(op='pause',paused=True))
+        a,b,c=[j['ticket'] for j in q.action(batch('a','b','c'))['jobs']]
+        q.action(dict(op='clearQueue',tickets=[a]))
+        q.action(batch('a'))
+        for request in [dict(id='a',ticket=a,before=b),dict(id='b',ticket=b,before=a)]:
+            q.action(dict(op='move',**request))
+            self.assertEqual([j['id'] for j in q.waiting],list('bca'))
+
     def test_now_bypasses_slots_once(self):
         q=app.Queue(self.lib,Mock())
         with patch.object(threading.Thread,'start') as starts:
@@ -1036,6 +1079,35 @@ pocket.main('activated')
         self.assertTrue(two.wait(8))
         self.assertEqual(calls,['a','b'])
         self.assertEqual([j['state'] for j in q.history],['Saved','Saved'])
+
+    def test_resume_one_during_queue_pause(self):
+        q=app.Queue(self.lib,Mock())
+        with patch.object(threading.Thread,'start'):
+            a,b,c=q.action(batch('a','b','c'))['jobs']
+            pause=dict(op='pause',paused=True)
+            q.action(pause)
+            resume=dict(op='hold',id='a',ticket=a['ticket'],paused=False)
+            q.action(dict(resume,ticket=b['ticket']))
+            self.assertFalse(q.active['a']['ready'].is_set())
+            for _ in range(2):
+                result=q.action(resume)
+                self.assertTrue(result['paused'])
+                self.assertEqual([j['state'] for j in result['jobs']],['Preparing','Paused','Queued'])
+                self.assertEqual([j['ticket'] for j in q.waiting],[c['ticket']])
+            q.action(dict(resume,paused=True))
+            self.assertFalse(q.active['a']['ready'].is_set())
+            q.action(resume)
+            q.action(dict(pause,paused=False))
+            q.action(pause)
+            self.assertFalse(q.active['a']['ready'].is_set())
+            for attr,value in [('solo',b['ticket']),('browser_hold','pause')]:
+                setattr(q,attr,value)
+                q.action(resume)
+                setattr(q,attr,None)
+                q.sync_holds()
+                self.assertFalse(q.active['a']['ready'].is_set())
+            q.action(dict(pause,paused=False))
+            self.assertTrue(all(job['ready'].is_set() for job in q.active.values()))
 
     def test_hold_before_read(self):
         for cancel in (True,False):
