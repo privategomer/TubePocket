@@ -18,7 +18,7 @@ You need Firefox with [Tampermonkey](https://addons.mozilla.org/firefox/addon/ta
 
    For **manual startup** instead, run `/usr/bin/python3 pocket.py start` each session. Both commands prepare the paired script
 
-2. Open the generated **`private/TubePocket.user.js`** in a text editor. The source file `pocket.js` is an unpaired template
+2. Open the generated **`private/TubePocket.user.js`** in a text editor. Leave `pocket.template.js` in the project folder. It has no pairing key
 3. In Tampermonkey choose **Create a new script**, replace the template with the entire generated file and save with **Ctrl+S**. Review the grants for the local connection, tab information, preferences and tab closure
 4. Reload the relevant tabs. Open **TubePocket** from the corner of the page or from the Tampermonkey menu. Check that the panel says **Connected** and shows your intended destination
 

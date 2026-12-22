@@ -16,6 +16,8 @@ import pocket
 from test_pocket import clip, row
 
 def fixture(path):
+    if path=='/template':
+        return '<title>Unpaired</title><script defer src="/template.js"></script>'
     if path == '/p/playlist/list':
         return """<!doctype html><title>Sample collection</title>
         <style>body{margin:0;width:100vw}header{position:fixed;inset:0 auto auto 0;width:100vw}
@@ -64,8 +66,11 @@ class Fixture(pocket.LocalHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
         content = fixture(self.path)
-        if self.path=='/bridge.js':
+        if self.path in ('/template.js','/bridge.js'):
+            script = ((pocket.ROOT/'pocket.template.js').read_text() if self.path=='/template.js'
+                      else pocket.render_script(self.server.key))
             content = """
+            window.helperCalls=0;
             function GM_getValue(k,def){return JSON.parse(localStorage.getItem(k))??def}
             function GM_setValue(k,v){localStorage.setItem(k,JSON.stringify(v))}
             function GM_addValueChangeListener(k,cb){
@@ -109,6 +114,7 @@ class Fixture(pocket.LocalHandler):
                 window.setInterval=fn=>{window.pollNow=fn;return 0};
             }
             function GM_xmlhttpRequest(opts) {
+                window.helperCalls++;
                 const op=JSON.parse(opts.data).op;
                 if(op==='poster') window.posterCalls++;
                 if(location.hash==='#idle' && op==='status') window.statusCalls++;
@@ -119,10 +125,10 @@ class Fixture(pocket.LocalHandler):
                   })
                   .catch(opts.onerror);
             }
-            """ + pocket.render_script('__LOCAL_KEY__').replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
+            """ + script.replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
         raw=content.encode()
         self.send_response(200)
-        self.send_header('Content-Type','text/javascript; charset=utf-8' if self.path=='/bridge.js' else 'text/html; charset=utf-8')
+        self.send_header('Content-Type','text/javascript; charset=utf-8' if self.path.endswith('.js') else 'text/html; charset=utf-8')
         self.send_header('Content-Security-Policy',"default-src 'self'; style-src 'unsafe-inline'; media-src 'none'")
         self.send_header('Content-Length',str(len(raw)))
         self.end_headers()
@@ -292,7 +298,7 @@ def run(tmp):
         Path(os.environ['POCKET_PREVIEW'],name+'.png').write_bytes(base64.b64decode(encoded))
     with pocket.ThreadingHTTPServer(('127.0.0.1',0),Fixture) as web:
         web.requests=[]
-        web.key='__LOCAL_KEY__'
+        web.key='a'*64
         web.queue=pocket.Queue(tmp/'library',local)
         pocket.HOST='%s:%d'%web.server_address
         url='http://'+pocket.HOST
@@ -313,6 +319,9 @@ def run(tmp):
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
+            request('/url',{'url':url+'/template'})
+            assert js("return window.helperCalls") == 0
+            assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
             # Idle polling must not reactivate the helper. Another tab changing
             # the queue must still wake an open panel without a polling timer.
             web.queue.on_demand=True

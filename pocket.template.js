@@ -24,6 +24,15 @@
 (() => {
 "use strict";
 const key = "__LOCAL_KEY__";
+if(!/^[a-f0-9]{64}$/.test(key)){
+  const notice=document.createElement("button");
+  notice.type="button";
+  notice.style.cssText="position:fixed;right:18px;bottom:18px;z-index:2147483647;max-width:320px;padding:14px;background:#141922;color:white;border:2px solid #81edce;border-radius:12px;font:14px/1.5 system-ui";
+  notice.textContent="TubePocket is unpaired. Replace this template in Tampermonkey with private/TubePocket.user.js from your installation. Click to dismiss.";
+  notice.onclick=()=>notice.remove();
+  document.body.append(notice);
+  return;
+}
 const allowed = u => u.protocol==="https:" && !u.port && /(^|\.)(spankbang\.com|sb-cd\.com)$/.test(u.hostname);
 
 function send(data) {

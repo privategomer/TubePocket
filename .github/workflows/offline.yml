@@ -20,6 +20,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Check helper and userscript with synthetic fixtures
         run: |
-          node --check pocket.js
+          node --check pocket.template.js
           /usr/bin/python3 -B -m unittest discover -s tests
           /usr/bin/python3 -B tests/browser_check.py

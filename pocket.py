@@ -1189,7 +1189,7 @@ class LocalHandler(BaseHTTPRequestHandler):
 
 
 def render_script(key):
-    source = (ROOT/'pocket.js').read_text()
+    source = (ROOT/'pocket.template.js').read_text()
     marker = '/*__ART_ICONS__*/{}'
     if source.count('__LOCAL_KEY__') != 1 or source.count(marker)!=1 or source.count('__VERSION__')!=2:
         raise Problem('Incomplete script template')
