@@ -434,7 +434,7 @@ section>*{flex:none}
 </div><label class="item"><input id="wide" type="checkbox" aria-label="Expand all details"><span id="sizing">Expand</span></label>
 <button id="close" aria-label="Minimize" title="Minimize">×</button></div></header>
 <div class="item"><small id="tagline">is that a tube in your pocket, or ...?</small>
-<button id="dismissHere" hidden title="Dismiss on this page until you navigate, reload or reopen from Tampermonkey">Dismiss here</button></div>
+<button id="dismissHere" hidden title="Hide until you navigate, reload or reopen from Tampermonkey">Dismiss for this page</button></div>
 <div class="line"><small id="online">Connecting to local queue…</small><small id="saved" aria-live="polite">Auto-save</small></div>
 <nav aria-label="TubePocket panels">
 <button id="videos">Videos</button><button id="work">Queue</button><button id="done">Completed</button><button id="settings">Settings</button>
@@ -1536,7 +1536,7 @@ function suspendPanel(){
 }
 click($("dismissHere"),async()=>{
   if(!$("sticky").checked) return;
-  dismissed=location.href;
+  dismissed=location.pathname;
   manual=false;
   suspendPanel();
   if(dirty.size) await flush();
@@ -1897,11 +1897,11 @@ click($("pasteGroup"),async()=>{
   await review(group.list,{...group,loaded});
 });
 function refreshSoon(){
-  if(dismissed && dismissed!==location.href) return activate();
   if(suspended || scanTimer) return;
   scanTimer=setTimeout(()=>{scanTimer=null;inspectSingle();},350);
 }
-window.addEventListener("pagehide",()=>{
+window.addEventListener("pagehide",evt=>{
+  if(evt.isTrusted) dismissed="";
   ++inspection;
   clearTimeout(scanTimer);scanTimer=null;
   resetTab();
@@ -1912,7 +1912,7 @@ window.addEventListener("pagehide",()=>{
   releasePage();
 });
 window.addEventListener("pageshow",evt=>{
-  if(evt.persisted && dismissed){dismissed="";activate();return;}
+  if(evt.persisted && suspended) return activate();
   if(evt.persisted && panel.hidden) refreshBadge();
   if(evt.persisted && !panel.hidden){placePanel();startPolling();}
 });
@@ -1961,12 +1961,22 @@ new ResizeObserver(previewPoster).observe($("queueArt"));
 panelState();
 for(const event of ["loadedmetadata","resize","playing","emptied","canplay"])
   document.addEventListener(event,e=>{if(e.target.localName==="video") refreshSoon();},true);
-window.addEventListener("popstate",refreshSoon);
-window.addEventListener("hashchange",refreshSoon);
-window.navigation?.addEventListener("currententrychange",refreshSoon);
+// A player may replace the query or fragment when hidden. Focus and
+// position updates must never undo a dismissal in the current entry.
+function navigate(evt){
+  if(dismissed && evt.isTrusted && (dismissed!==location.pathname ||
+      evt.type!=="currententrychange" || ["push","traverse"].includes(evt.navigationType))){
+    dismissed="";
+    return activate();
+  }
+  refreshSoon();
+}
+window.addEventListener("popstate",navigate);
+window.addEventListener("hashchange",navigate);
+window.navigation?.addEventListener("currententrychange",navigate);
 const mediaNodes="video,source,script,meta,a[href],"+controls+","+configs;
 new MutationObserver(changes=>{
-  if(suspended) return refreshSoon();
+  if(suspended) return;
   if(current!==location.href || changes.some(m=>
       m.type==="attributes" || m.target.matches("title,script,"+controls) ||
       [...m.addedNodes,...m.removedNodes].some(n=>n.nodeType===1 && (n.matches(mediaNodes)||n.querySelector(mediaNodes))))) refreshSoon();
@@ -2150,7 +2160,7 @@ click($("save"),async()=>{
   }
 });
 return (shared,requested)=>{
-  if(!requested && dismissed===location.href) return;
+  if(!requested && dismissed) return;
   dismissed="";
   stickyControls(!!shared);
   if(!shared && !manual) return suspendPanel();

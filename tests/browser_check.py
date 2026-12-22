@@ -611,18 +611,42 @@ def run(tmp):
             until(lambda:js("return $('sticky').checked && !$('queue').hidden && root.querySelector('section').offsetWidth")==width)
             # Dismiss the current document only, even when both tabs share a URL.
             pref=js("return localStorage.stickyPanel")
+            clickNode('button[data-dock="left"]')
+            until(lambda:web.queue.config['dock']=='left')
+            assert js("return document.documentElement.getBoundingClientRect().x>0")
             until(lambda:js("return sessionStorage.registered==='video'"))
             click('dismissHere')
             assert js("return !root && sessionStorage.registered==='empty' && localStorage.stickyPanel")==pref
+            assert js("return document.documentElement.getBoundingClientRect().x===0")
             calls_before=js("return window.helperCalls")
+            rect=request('/window/rect',method='GET')
+            request('/window/minimize',{})
+            request('/window/rect',rect)
+            js("""window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));
+                window.dispatchEvent(new PopStateEvent('popstate'))""")
+            assert js("return !root && sessionStorage.registered==='empty' && window.helperCalls")==calls_before
+            # Players can record a position on visibility changes without navigating.
+            js("""document.addEventListener('visibilitychange',()=>{
+                if(document.hidden) history.replaceState(null,'','?position=12#idle');
+            },{once:true})""")
             request('/window',{'handle':remote})
             assert js("return !$('queue').hidden && $('toggle').hidden")
             click('settings')
             request('/window',{'handle':first})
-            assert js("return !root && window.helperCalls")==calls_before
+            assert js("return location.search==='?position=12'")
+            assert js("return !root && sessionStorage.registered==='empty' && window.helperCalls")==calls_before
             click('toggle')
             until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            assert js("return $('dismissHere').textContent")=='Dismiss for this page'
+            clickNode('button[data-dock="float"]')
+            until(lambda:web.queue.config['dock']=='float')
             assert js("return root.querySelector('section').offsetWidth")==width
+            click('dismissHere')
+            js("history.pushState(null,'','?position=24#idle')")
+            until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            click('dismissHere')
+            js("history.replaceState(null,'','/live/video/title#idle')")
+            until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
             click('dismissHere')
             js("location.hash='another-page'")
             until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
@@ -630,7 +654,7 @@ def run(tmp):
             request('/refresh',{})
             until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
             click('work')
-            print('PASS · local sticky dismissal, remote section changes, menu, navigation and reload')
+            print('PASS · sticky dismissal, window restore, tab switch, player position, menu, navigation and reload')
             click('close')
             request('/window',{'handle':remote})
             until(lambda:js("return !$('toggle').hidden"))
