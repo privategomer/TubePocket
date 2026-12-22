@@ -253,14 +253,22 @@ def check_hls(js,click,clickNode,queue,net):
     click('checkHls')
     until(lambda:js("return !$('downloadHls').hidden && !$('downloadHls').disabled"))
     assert js("return $('downloadHls').textContent.includes('720p') && $('hlsInfo').textContent.includes('English')")
+    js("document.title='Updated title'")
+    until(lambda:js("return $('results').textContent.includes('Updated title')"))
+    assert js("return !$('downloadHls').hidden && !$('downloadHls').disabled"),'Title change cleared HLS'
+    assert js("let row;GM_getTabs(t=>row=t.one.tubePocket);return row.playerMax===1080 && !!row.token")
     assert js("let tabs;GM_getTabs(t=>tabs=t);return !JSON.stringify(tabs).includes('m3u8')")
     assert net.requests[2:]==['https://media.example.org/low.m3u8','https://media.example.org/mid.m3u8',
                               'https://audio.example.org/en.m3u8']
     click('downloadHls')
     until(lambda:len(queue.waiting)==1)
     job=queue.waiting[0]
-    assert job['height']==720 and job['hls'].variant.audio=='English' and not job['url']
+    assert job['height']==720 and job['hls'].variant.audio=='English' and not job['url'] and job['title']=='Updated title'
     assert len(net.requests)==5
+    js("""document.body.insertAdjacentHTML('beforeend',
+      '<video src="https://media.example.org/other.m3u8"></video>')""")
+    until(lambda:js("return $('hlsSource').options.length===2"))
+    assert js("let row;GM_getTabs(t=>row=t.one.tubePocket);return row && !row.token"),'Ambiguous tab still linked'
     queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
     print('PASS · passive HLS discovery, stale reply, below-minimum override, selected variant and audio in paused queue')
 

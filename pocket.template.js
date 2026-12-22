@@ -974,11 +974,20 @@ function clearHls(){
   $("allowHls").checked=false;
 }
 function setSources(sources){
-  if(JSON.stringify(sources)===JSON.stringify(hlsSources)) return;
+  // Refresh display metadata without losing approval for an unchanged source.
+  const same=sources.length===hlsSources.length && sources.every(({url,height,info},i)=>{
+    const old=hlsSources[i];
+    return old.url===url && old.height===height && old.info.id===info.id;
+  });
   hlsSources=sources;
+  if(same) return false;
   clearHls();
   $("hlsSource").replaceChildren(...sources.map(({url,height},i)=>
     new Option("HLS "+(i+1)+" · "+new URL(url).hostname+(height?" · "+height+"p":""),String(i))));
+  return true;
+}
+function reviewedHeight(){
+  return Math.max(hlsReady?.height||0,...hlsOptions.map(option=>option.height));
 }
 function hlsSource(){
   return hlsSources[$("hlsSource").selectedIndex];
@@ -1049,6 +1058,7 @@ async function reviewHls(variant){
       $("hlsVariant").replaceChildren(...options.map((_,i)=>new Option("",String(i))));
     }
     note(hlsReady?"Check the media hosts before downloading.":"Choose a resolution and audio, then check the listed playlists.","videos");
+    await inspectSingle();
   }catch(error){
     if(hlsRequest===request && href===location.href) note(error.message,"videos");
   }finally{
@@ -1790,7 +1800,7 @@ async function handleSignal(msg){
   if(request==="saved" && state.saved===true) closePage(token);
   if(request==="low"){
     const fresh=inspectPage(document,current).videos;
-    if(fresh.length!==1) return;
+    if(fresh.length!==1 || reviewedHeight()>=state.minimum) return;
     if(below(fresh[0],state.minimum)) closePage(token);
   }
 }
@@ -1935,11 +1945,16 @@ async function inspectSingle(force=false){
     $("report").textContent=report;
     $("player").textContent=labels;
   }
-  setSources(sources);
-  const id=videos.length===1?videos[0].info.id:!videos.length && sources.length===1?sources[0].info.id:"";
-  if(singleId && singleId!==id){resetTab();lastTab=undefined;}
+  const changedSources=setSources(sources);
+  const ambiguous=videos.length>1 || sources.some(source=>source.separate);
+  const id=ambiguous?"":videos[0]?.info.id || sources[0]?.info.id || "";
+  if(pageToken && (ambiguous || (singleId && (singleId!==id || changedSources)))){
+    resetTab();
+    lastTab=undefined;
+  }
   singleId=id;
   if(singleId && !pageToken) pageToken=newPageToken();
+  if(singleId && videos.length) videos[0].playerMax=Math.max(videos[0].playerMax,reviewedHeight());
   registerTab(videos.length===1?videos[0]:videos.length?videos:null);
   if(mode!=="page" || busy || submitted===current) return;
   $("scan").hidden=!!videos.length || !autoStarted;
