@@ -163,6 +163,31 @@ function playerSettings(text,add,addFiles,facts){
   }
   visit(root,0);
 }
+function groupFileVersions(variants,activePlayers){
+  // Identical heights alone are common across unrelated clips. Require
+  // links sharing a stem and an explicit resolution or codec difference.
+  const families=new Map(),metadata=[];
+  for(const file of variants.values()){
+    if(["JSON-LD","Open Graph"].includes(file.via)) metadata.push(file);
+    if(file.via!=="Link") continue;
+    const {origin,pathname}=new URL(file.url);
+    const match=pathname.split("/").pop().match(/^(.+?)[_.-](\d{3,4})p(?:[._-](av1|av01|h264|avc1|hevc|h265|vp9))?\.(mp4|m4v|webm)$/i);
+    if(!match || Number(match[2])!==file.height) continue;
+    const [,stem,,codec]=match;
+    if(codec) file.codec=({av01:"av1",avc1:"h264",h265:"hevc"})[codec.toLowerCase()]||codec.toLowerCase();
+    const folder=/^\d{5,}$/.test(stem)?"":pathname.slice(0,pathname.lastIndexOf("/")+1);
+    const key=origin+"/"+folder+stem;
+    if(!families.has(key)) families.set(key,[]);
+    families.get(key).push(file);
+  }
+  for(const links of families.values()){
+    if(new Set(links.map(f=>f.height+"/"+(f.codec||""))).size<2) continue;
+    const family={versions:true,localName:"a"};
+    for(const file of links) file.group=family;
+    if(activePlayers<=1 && metadata.length===1 && variants.size===links.length+1 &&
+       links.some(f=>f.height===metadata[0].height)) metadata[0].group=family;
+  }
+}
 function inspectPage(doc, href, playback){
   const player=new Set(),facts=new Set();
   const base = new URL(href);
@@ -339,13 +364,9 @@ function inspectPage(doc, href, playback){
     }
     if(playlists.size>listed) facts.add("HLS preload link · player unconfirmed");
   }
-  if(blob && playback){
-    const before=playlists.size;
-    for(const url of playback(listed)) add(url,0,"hls",null,"Playback");
-    if(playlists.size>before) facts.add("HLS address seen during playback · player unconfirmed");
-  }
   // Group sources from one player. Separate players and distinct links at
   // the same height must never disappear into a quality picker.
+  groupFileVersions(variants,activePlayers);
   const groups=new Map();
   for(const {group:source,basis,...file} of variants.values()){
     if(facts.size<20) facts.add(file.via+" · "+(file.height?file.height+"p ("+basis+")":"unknown height"));
@@ -356,11 +377,19 @@ function inspectPage(doc, href, playback){
   }
   if(!groups.size && info.id && !playlists.size) groups.set(null,[]);
   const playerMax=Math.max(decoded,...player);
-  const videos=[...groups.values()].map(files=>{
-    files.sort(bestFirst);
+  const videos=[...groups].map(([group,files])=>{
+    const rank=f=>f.via!=="Link"?2:f.codec?1:0;
+    files.sort((a,b)=>bestFirst(a,b) || (group?.versions?rank(a)-rank(b):0));
     const heights=[...new Set(files.map(f=>f.height).filter(Boolean))];
-    return {info:{...info,heights},playerMax,best:files[0],alternates:heights.slice(1).map(h=>files.find(f=>f.height===h))};
+    return {info:{...info,heights},playerMax,best:files[0],versions:!!group?.versions,
+      alternates:group?.versions?files.slice(1):heights.slice(1).map(h=>files.find(f=>f.height===h))};
   });
+  const soloBlob=blob && activePlayers===1 && !playlists.size && groups.size<=1;
+  if(blob && playback){
+    const before=playlists.size;
+    for(const url of playback(listed,soloBlob)) add(url,0,"hls",null,"Playback");
+    if(playlists.size>before) facts.add("HLS address seen during playback · player unconfirmed");
+  }
   // One player can publish several signed playlists. Count independent
   // owners, not quality labels, empty video placeholders or playback hints.
   const entries=[...playlists.values()];
@@ -371,6 +400,7 @@ function inspectPage(doc, href, playback){
   const sources=entries.sort(bestFirst).map(({url,height,group,observed,preload})=>{
     const owner=group?.owner||group;
     let scope="source";
+    if(soloBlob && observed && url===entries[0].url) scope="stream";
     if(!observed && groups.size<=1 && activePlayers<=1){
       if(preload){
         if(lonePreload && (!fileOwner || fileOwner.localName==="a")) scope="stream";
@@ -382,7 +412,7 @@ function inspectPage(doc, href, playback){
     return {url,height,info:{...info},scope,observed,preload};
   });
   if(facts.has("HLS") && !sources.length) facts.add("No usable HLS playlist address");
-  return {videos,player,facts,decoded,sources};
+  return {videos,player,facts,decoded,sources,soloBlob,activePlayers,playerNumber,directFiles:variants.size};
 }
 const box = document.createElement("div");
 box.style.cssText = "all:initial!important;position:fixed!important;right:18px!important;bottom:20px!important;z-index:2147483646!important";
@@ -435,10 +465,10 @@ section:not(.wide) .queueTitle{display:-webkit-box;-webkit-line-clamp:2;-webkit-
 #entries [data-drop]{position:relative}
 #entries [data-drop]::after{content:"";position:absolute;inset:0 0 auto;height:3px;background:var(--accent)}
 #entries [data-drop=end]::after{top:auto;bottom:0}
-#rowMenu,#dismissActions{margin:0;inset:auto;padding:5px;border:1px solid #52627b;border-radius:10px;background:#141922;box-shadow:0 6px 20px #0009}
-:is(#rowMenu,#dismissActions) button{display:block;text-align:left;width:100%;background:transparent;font-size:13px}
-:is(#rowMenu,#dismissActions) button:is(:hover,:focus-visible){background:#30394a}
-#rowMenu button:last-child{color:#ffb4bf}
+#rowMenu,#dismissActions,#clearActions{margin:0;inset:auto;padding:5px;border:1px solid #52627b;border-radius:10px;background:#141922;box-shadow:0 6px 20px #0009}
+:is(#rowMenu,#dismissActions,#clearActions) button{display:block;text-align:left;width:100%;background:transparent;font-size:13px}
+:is(#rowMenu,#dismissActions,#clearActions) button:is(:hover,:focus-visible){background:#30394a}
+#rowMenu button:last-child,#clearAllJobs,.deleteSaved{color:#ffb4bf}
 #entries .hold{color:var(--accent)}
 #jobs .item .queueActions{flex:none}
 header strong{display:flex;align-items:center;font-size:16px;white-space:nowrap}
@@ -517,7 +547,7 @@ header .item{gap:5px;margin:0;color:#d3deef}
 #tagline{font-style:italic;color:#c3cfe4}
 #subtitle{display:flex;align-items:center;gap:6px;justify-content:space-between}
 #dismiss{font-size:12px;color:var(--accent);padding:4px 8px;white-space:nowrap}
-#dismissActions{max-width:min(310px,96vw);max-height:45vh;overflow:auto}
+#dismissActions,#clearActions{max-width:min(310px,96vw);max-height:45vh;overflow:auto}
 #dismissActions button{overflow-wrap:anywhere}
 #debugActive{color:var(--fill);font-size:12px}
 #debugStatus{margin:6px 0}
@@ -656,7 +686,7 @@ section>*{flex:none}
 <label>HLS segments per video<input id="hlsParallel" type="number" min="1" max="10" value="2" required disabled></label>
 <small>1 to 10 at a time for each video. Changes apply when a transfer starts. All videos share Global KiB/s.</small>
 <label class="item"><input id="autoHls" type="checkbox">Check the best stream automatically</label>
-<small>When Videos is open on a visible page, check the first playlist and its best quality. Downloads still wait for your click.</small>
+<small>When Videos is visible, check the first playlist and its best quality. With one active player and no listing, look for a playlist during playback. Downloads wait for your click.</small>
 <label class="item"><input id="retryHls" type="checkbox">Retry with the site name after HTTP 412</label>
 <small>Start without sharing. If a playlist host replies 412, send it this page’s HTTPS site name to retry once and on that host’s requests for the selected stream. No page path or cookies.</small>
 <small id="hlsUpgrade" hidden>Update the helper after the queue drains to enable automatic checks and retry.</small>
@@ -666,6 +696,8 @@ section>*{flex:none}
 <small>Use an existing writable path or clear this field to follow Firefox. Queued items keep their folder.</small>
 <label class="item"><input type="checkbox" id="preallocate">Reserve disk space before each download</label>
 <small>Reserve the remaining space for a direct file or one segment at a time for HLS. A failed reservation pauses the queue. Assembling an MP4 and embedding tags can need extra space.</small>
+<small id="partialSize"></small>
+<button id="clearPartials" disabled>Clear partial downloads…</button>
 <hr>
 <label class="item"><input type="checkbox" id="metadata" checked>Save matching metadata JSON</label>
 <label class="item"><input type="checkbox" id="embedTags">Embed detected tags in the video</label>
@@ -674,13 +706,17 @@ section>*{flex:none}
 <label class="item"><input type="checkbox" id="diagnostics">Show private event log in Queue</label>
 <hr>
 <label class="item"><input type="checkbox" id="debug" disabled>Save troubleshooting log for this page</label>
-<small>Records checks, choices, submissions and HLS results seen on this page in TubePocket-debug.log beside pocket.py. No uploads, URLs or titles. Stops on navigation. Logs stay on disk until cleared.</small>
+<small>Records source types, qualities, choices, download results and tab closure decisions for this page in TubePocket-debug.log beside pocket.py. No uploads, URLs or titles. Stops on navigation. Logs stay on disk until cleared.</small>
 <small id="debugUpgrade" hidden>Update the helper after the queue drains to enable logging.</small>
 <small id="debugStatus" role="status"></small>
 <button id="clearDebug" disabled>Clear troubleshooting log</button>
 </div>
 <div id="queue" hidden>
 <div class="line"><button id="pause">Pause queue</button><button id="clear" disabled>Clear queue</button></div>
+<div id="clearActions" popover role="group" aria-label="Clear queue">
+<button id="keepActive">Keep active downloads</button>
+<button id="clearAllJobs">Cancel active downloads too</button>
+</div>
 <small id="spaceError" role="alert" hidden></small>
 <div id="pendingLine" class="line" hidden>
 <button id="reviewPending">Review saved queue</button><select id="pendingPage" aria-label="Saved queue batch" hidden></select>
@@ -727,15 +763,22 @@ function click(node,fn) {
 }
 // Consent belongs to one page. Never sync it with settings, sticky tabs or
 // queue submissions. Ignore delayed replies from an earlier recording.
-let debugSession,debugSnapshot={},debugWrites=Promise.resolve(),clearingDebug=false;
+let debugSession,debugSnapshot={},debugCounts={},debugWrites=Promise.resolve(),clearingDebug=false;
 // Tickets stay in this document. A matching title or height could belong
 // to a different tab, or to an earlier attempt at the same download.
 const pageTransfers=new Map();
-function trackTransfer(reply,session,context){
-  const ticket=reply.added?.[0];
-  if(!ticket || !reply.hlsOutcomes) return;
-  if(session && session===debugSession) context.attempt=++session.attempt;
-  pageTransfers.set(ticket,{session,context});
+function trackTransfer(reply,session,context,direct=false){
+  if(!reply.hlsOutcomes || (direct && !reply.tabDiagnostics)) return;
+  for(const ticket of reply.added||[]){
+    const fields={...context};
+    if(session && session===debugSession){
+      fields.attempt=++session.attempt;
+      // A multi-file submission numbers its attempts consecutively.
+      if(ticket===reply.added[0]) context.attempt=fields.attempt;
+      if(reply.tabDiagnostics && reply.watch?.[pageToken]===ticket) session.links.set(ticket,fields.attempt);
+    }
+    pageTransfers.set(ticket,{session,context:fields,direct});
+  }
 }
 function observeTransfers(reply){
   if(!pageTransfers.size || suspended || current!==location.href) return;
@@ -751,8 +794,9 @@ function observeTransfers(reply){
       note(message,"videos");
     }
     if(entry.session && entry.session===debugSession){
-      recordDebug(entry.session,"transfer_hls",{...entry.context,codec:item.hlsCodec,...item.hlsFailure,
+      recordDebug(entry.session,entry.direct?"transfer_direct":"transfer_hls",{...entry.context,codec:item.hlsCodec,...item.hlsFailure,
         result:item.filename?"saved":"failed",segments:item.segments,segmentsDone:item.segmentsDone,
+        resumable:reply.tabDiagnostics && item.retry?item.resumable:undefined,
         hlsParallel:item.hlsParallel,measuredHeight:item.filename?item.height:item.hlsFailure?.measuredHeight});
     }
   }
@@ -770,9 +814,36 @@ function stopDebug(message=""){
   $("debugStatus").textContent=message;
   debugControls();
 }
+function linkState(){
+  if(!canSignal) return "unavailable";
+  if(!autoClose()) return "off";
+  if(hlsSource()?.observed && hlsSource().url!==playbackMaster) return "unconfirmed";
+  return !singleId?"ambiguous":"unlinked";
+}
+function logDirect(){
+  if(snapshot?.tabDiagnostics && mode==="page") recordDebug(debugSession,"select_direct");
+}
+function directChoices(){
+  const choices=[];
+  for(const [i,row] of rows.entries()){
+    for(const file of [row.best,...(row.alternates||[])]){
+      if(!file?.via) continue;
+      choices.push({row:i+1,via:file.via,height:file.height>0 && file.height<=8640?file.height:null,
+        codec:file.codec||null,selected:!!(row.checked && eligible(row) && chosenFile(row)===file)});
+      if(choices.length===16) return choices;
+    }
+  }
+  return choices;
+}
 function recordDebug(session,event,fields={}){
   if(!session || session!==debugSession || session.href!==location.href) return;
   const data={op:"troubleshoot",approved:true,event,...debugSnapshot,...fields};
+  if(snapshot?.tabDiagnostics){
+    Object.assign(data,debugCounts);
+    if(["start","redetect","submit_direct","select_direct"].includes(event) && mode==="page")
+      data.directChoices=directChoices();
+    if(["start","redetect","submit_hls","submit_direct"].includes(event)) data.tabLink??=linkState();
+  }
   if(snapshot?.hlsRetry){
     data.session=session.id;
     data.step=++session.step;
@@ -806,7 +877,7 @@ function logChoice(event,fields={}){
 click($("debug"),()=>{
   if(!$("debug").checked) return stopDebug("Logging stopped.");
   if(!online || snapshot?.troubleshooting!==true || current!==location.href) return stopDebug();
-  debugSession={href:current,id:crypto.getRandomValues(new Uint32Array(1))[0],step:0,attempt:0};
+  debugSession={href:current,id:crypto.getRandomValues(new Uint32Array(1))[0],step:0,attempt:0,links:new Map()};
   debugControls();
   // When automatic review preceded recording, report the visible result
   // and effective sharing decision without replaying any earlier actions.
@@ -1053,7 +1124,7 @@ function panelState() {
   debugControls();
   $("pause").disabled=!online;
   $("closePolicy").disabled=!online || !snapshot?.canStartNow;
-  if(!online){$("clear").disabled=true;$("forget").disabled=true;}
+  if(!online){$("clear").disabled=$("clearPartials").disabled=$("forget").disabled=true;}
   $("reviewPanel").hidden=page!=="videos";
   $("preferences").hidden=page!=="settings";
   $("queue").hidden=page!=="jobs" && page!=="completed";
@@ -1066,6 +1137,7 @@ let navigation=0;
 function switchPanel(name){
   ++navigation;
   menu.hidePopover();
+  $("clearActions").hidePopover();
   page=name;
   note(notices[page]||"");
   panelState();
@@ -1134,7 +1206,7 @@ for(const name of inputs) {
 }
 function setQualityPicker(enabled){
   $("qualityPicker").checked=enabled===true;
-  if(!enabled) for(const row of rows) if(!row.recovered) delete row.quality;
+  if(!enabled) for(const row of rows) if(!row.recovered && !row.fileChoice) delete row.quality;
   draw();
 }
 $("qualityPicker").checked=GM_getValue("qualityPicker",false)===true;
@@ -1155,36 +1227,46 @@ function meetsMinimum(file){
 function chosenFile(row){
   if(!row.quality) return row.best;
   // Never silently replace a user's choice if the offered files or minimum change.
-  return [row.best,...(row.alternates||[])].find(v=>v?.height===row.quality);
+  return [row.best,...(row.alternates||[])].find(v=>v?.height===row.quality && (!row.fileChoice || v.url===row.fileChoice));
 }
 function qualityControl(row){
-  if((!$("qualityPicker").checked && !row.recovered) || row.queued) return null;
   const available=[row.best,...(row.alternates||[])].filter(v=>v?.height);
+  const versions=row.fileChoice || (row.versions && available.length>row.info.heights.length);
+  if((!versions && !$("qualityPicker").checked && !row.recovered) || row.queued) return null;
   if(available.length<2 && !row.quality) return null;
   const label=el("label","Quality");
   label.className="quality";
   const select=el("select");
   select.setAttribute("aria-label","Download quality for "+row.info.title);
-  select.add(new Option(available.length?"Best · "+available[0].height+"p":"Best available",""));
-  for(const file of available){
-    if(file!==row.best || file.height===row.quality)
-      select.add(new Option(file.height+"p · "+file.ext.toUpperCase()+(meetsMinimum(file)?"":" · below minimum"),String(file.height)));
+  function describe(file){
+    return [file.height+"p",file.ext.toUpperCase(),file.codec?.toUpperCase(),versions && file.via,
+      !meetsMinimum(file) && "below minimum"].filter(Boolean).join(" · ");
   }
-  if(row.quality && !chosenFile(row)){
+  const best=available[0];
+  select.add(new Option(best?"Best · "+(versions?describe(best):best.height+"p"):"Best available",""));
+  const chosen=chosenFile(row);
+  for(const [index,file] of available.entries()){
+    if(file!==row.best || (row.quality && chosen===file))
+      select.add(new Option(describe(file),versions?"file-"+index:String(file.height)));
+  }
+  if(row.quality && !chosen){
     const missing=new Option(row.quality+"p unavailable",String(row.quality));
     missing.disabled=true;
     select.add(missing);
   }
-  select.value=row.quality?String(row.quality):"";
+  select.value=!row.quality?"":versions && chosen?"file-"+available.indexOf(chosen):String(row.quality);
   select.onchange=()=>{
     if(mode==="page") chooseDirect();
     delete row.override;
-    row.quality=Number(select.value)||undefined;
+    const exact=select.value.startsWith("file-")?available[Number(select.value.slice(5))]:null;
+    row.quality=exact?.height || Number(select.value)||undefined;
+    row.fileChoice=exact?.url;
     const card=label.closest("article");
     const fresh=videoCard(row);
     card.replaceWith(fresh);
     fresh.querySelector("select")?.focus({preventScroll:true});
     selection();
+    logDirect();
   };
   label.append(select);
   return label;
@@ -1207,7 +1289,11 @@ function priorText(stamp,enabled){
 }
 function matchHistory(row){
   const id=row.info.id;
-  const stamp=savedAt(id);
+  let stamp=savedAt(id);
+  for(const key of row.previousIds||[]){
+    const previous=snapshot?.seen?.[key];
+    if(previous!=null && (stamp==null || previous>stamp)) stamp=previous;
+  }
   const queued=!!snapshot?.jobs.some(job=>job.id===id && !job.retry);
   if(row.saved===stamp && row.queued===queued) return false;
   if(stamp!=null || queued) row.checked=false;
@@ -1471,14 +1557,15 @@ click($("hlsSettings"),()=>{
   $(setting).focus();
   $(setting).scrollIntoView({block:"center"});
 });
-function visibleReview(){
+function visibleVideos(){
   return !document.hidden && !panel.hidden && !suspended && mode==="page" && page==="videos" &&
-    !$("hls").hidden && current===location.href && online && $("rights").checked && snapshot?.settings.rights;
+    current===location.href && online && $("rights").checked && snapshot?.settings.rights;
 }
+function visibleReview(){return visibleVideos() && !$("hls").hidden;}
 function autoCheck(){
   const source=hlsSource();
   if(autoChecked || !autoEnabled() || !visibleReview() || busy || hlsRequest || hlsError || hlsReady ||
-     hlsOptions.length || !source || source.observed || hlsBlock() || submitted===current ||
+     hlsOptions.length || !source || (source.observed && source.scope!=="stream") || hlsBlock() || submitted===current ||
      snapshot.jobs.some(job=>job.id===source.info.id && !job.retry)) return;
   reviewHls(false,"automatic");
 }
@@ -1500,7 +1587,8 @@ async function reviewHls(variant,trigger="button"){
     recordDebug(session,event,lastCheck);
   }
   hlsError="";
-  const request=hlsRequest={op:"reviewHls",version:3,approved:true,id:source.info.id,
+  const masterId=!variant && snapshot.playbackMaster?source.masterId:undefined;
+  const request=hlsRequest={op:"reviewHls",version:3,approved:true,id:masterId?source.previousId:source.info.id,masterId,
     ...(sharedPage===href && canShareOrigin()?{pageOrigin}:{}),
     ...(retryEnabled()?{retryOrigin:pageOrigin}:{}),
     ...(variant?{choice:selected.choice}:{url:source.url,height:context.height})};
@@ -1511,6 +1599,10 @@ async function reviewHls(variant,trigger="button"){
     if(hlsRequest!==request || location.href!==href || suspended || !$("rights").checked) return;
     checked({result:options[0].segments?"ready":"qualities",
       heights:[...new Set(options.map(o=>o.height).filter(h=>h!=null))],segments:options[0].segments||undefined},retries412);
+    if(masterId){
+      playbackMaster=options[0].segments?"":source.url;
+      source.info.id=playbackMaster?masterId:source.previousId;
+    }
     if(options[0].segments) hlsReady=options[0];
     else{
       hlsOptions=options.sort(bestFirst);
@@ -1556,6 +1648,7 @@ $("hlsVariant").onchange=evt=>{
 };
 function pageControls(){
   const local=mode==="page" && !autoStarted && $("scan").hidden;
+  monitorPlayback(local);
   $("redetect").hidden=$("detection").hidden=!local;
   $("redetect").disabled=busy;
   $("player").hidden=!local || !$("wide").checked || !$("player").textContent;
@@ -1714,6 +1807,7 @@ function videoCard(row){
     row.checked=check.checked;
     row.override=check.checked && !meetsMinimum(chosenFile(row))?exceptionKey(row):undefined;
     selection();
+    logDirect();
   };
   const name=el("span",row.info.title||"Untitled");
   const file=chosenFile(row);
@@ -1847,6 +1941,13 @@ const menu=$("rowMenu");
 shadow.addEventListener("pointerdown",e=>{if(!menu.contains(e.target)) menu.hidePopover();},true);
 window.addEventListener("pointerdown",e=>{if(e.target!==box) menu.hidePopover();},true);
 menu.onkeydown=e=>{if(e.key==="Escape") menu.hidePopover();};
+function removeJob(item){
+  if(confirm("Remove #"+item.number+" from the queue and discard any partial download?"))
+    return command({op:"clearQueue",tickets:[item.ticket]});
+}
+function retryLabel(item){
+  return item.resumable?"Resume":item.segments?"Restart":"Retry";
+}
 function queueTools(line,item,queued,nextUp){
   const {id,ticket}=item;
   const view=$("jobs");
@@ -1871,11 +1972,8 @@ function queueTools(line,item,queued,nextUp){
     }
     if(line.querySelector(".hold"))
       add(item.state==="Paused"?"Resume":"Pause",()=>holdTransfer(item));
-    if(item.retry) add(item.resumable?"Resume":"Retry",()=>retry(item),!snapshot.settings.rights);
-    add("Remove from queue",()=>{
-      if(confirm("Remove #"+item.number+" from the queue and discard any partial download?"))
-        return command({op:"clearQueue",tickets:[ticket]});
-    });
+    if(item.retry) add(retryLabel(item),()=>retry(item),!snapshot.settings.rights);
+    add("Remove from queue",()=>removeJob(item));
     menu.showPopover();
     const r=line.getBoundingClientRect();
     menu.style.left=clamp(e.clientX||r.left,4,innerWidth-menu.offsetWidth-4)+"px";
@@ -1945,8 +2043,8 @@ async function retry(item){
   const reply=await command({version:3,closeSaved:autoClose(),op:"retry",id:item.id,ticket:item.ticket});
   if(prior && href===location.href && href===current && !suspended && reply.added?.length){
     const context={...prior.context};
-    trackTransfer(reply,session,context);
-    recordDebug(session,"retry_hls",{...context,result:"queued"});
+    trackTransfer(reply,session,context,prior.direct);
+    recordDebug(session,prior.direct?"retry_direct":"retry_hls",{...context,result:"queued"});
     observeTransfers(reply);
   }
 }
@@ -2019,6 +2117,11 @@ function renderQueue(){
     }
   }
   $("done").textContent="Completed ("+completed.length+")";
+  const bytes=work.reduce((sum,item)=>sum+(item.partialBytes||0),0);
+  $("clearPartials").disabled=!online || !bytes || !snapshot.canClearPartials;
+  $("partialSize").textContent=snapshot.canClearPartials?
+    units(bytes)+" kept for Resume. Clearing keeps the rows. Active downloads and saved files stay untouched.":
+    "Update the helper after the queue drains to clear partial downloads.";
   if($("queue").hidden) return;
   $("pause").textContent=snapshot.paused?"Resume queue":"Pause queue";
   $("pause").setAttribute("aria-pressed",snapshot.paused);
@@ -2031,7 +2134,8 @@ function renderQueue(){
   const count=Object.keys(snapshot.seen).length;
   $("historyCount").textContent=count+" unique video"+(count===1?"":"s")+" remembered";
   $("forget").disabled=!count;
-  $("clear").textContent=page==="jobs"?"Clear queue":"Clear completed";
+  $("clear").textContent=page==="jobs"?"Clear queue ▾":"Clear completed";
+  $("keepActive").disabled=!snapshot.canClearInactive || !work.some(inactive);
   $("clear").disabled=!snapshot[page].length;
   const target=$("entries");
   const previous=$("jobs").scrollTop;
@@ -2052,7 +2156,7 @@ function renderQueue(){
     const queued=page==="jobs" && item.state==="Queued";
     const nextUp=queued && first===item;
     const cached=old.get(item.ticket);
-    const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow].join("/"):null;
+    const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes].join("/"):null;
     if(queued && cached?.waitingStamp===stamp){
       list.push(cached);
       continue;
@@ -2075,15 +2179,15 @@ function renderQueue(){
     const meta=el("small","#"+item.number+" · "+quality+" · "+state+(snapshot.solo===item.ticket?" · Running alone":""));
     if(nextUp) meta.className="nextUp";
     title.append(meta);
-    if(item.total && !item.filename){
-      const pct=Math.min(100,100*item.received/item.total);
+    if((item.segments || item.total) && !item.filename){
+      const pct=Math.min(100,100*(item.segments?item.segmentsDone/item.segments:item.received/item.total));
       const text=pct>0 && pct<0.1?"<0.1%":pct<100&&pct>99.9?">99.9%":pct.toFixed(1)+"%";
       const wrap=el("div"); wrap.className="transfer";
       const bar=el("div"); bar.className="meter";
       bar.setAttribute("role","progressbar");
       bar.setAttribute("aria-label","Download "+item.number);
       bar.setAttribute("aria-valuenow",String(pct));
-      bar.setAttribute("aria-valuetext",text);
+      bar.setAttribute("aria-valuetext",text+(item.segments?" of segments":""));
       const fill=el("i"); fill.style.width=pct+"%";
       const number=el("span",text); number.className="percent";
       bar.append(fill); wrap.append(bar,number); title.append(wrap);
@@ -2100,6 +2204,26 @@ function renderQueue(){
       title.append(el("small","Reopen the video page to check for new streams."));
     }
     line.append(title);
+    const controls=el("div");
+    controls.className="queueActions";
+    if(item.retry || page==="completed"){
+      const remove=el("button","Remove");
+      remove.className="remove";
+      remove.title=item.retry?"Remove attempt and discard partial data":"Remove from list and keep saved files and history";
+      click(remove,()=>item.retry?removeJob(item):command({op:"clearCompleted",tickets:[item.ticket]}));
+      controls.append(remove);
+    }
+    if(page==="completed" && item.canDelete){
+      const erase=el("button","Delete…");
+      erase.className="deleteSaved";
+      erase.title="Delete from disk and forget this save";
+      click(erase,()=>{
+        if(confirm("Permanently delete "+item.filename+(item.hasMetadata?" and its matching JSON":"")+
+          " from disk and forget this save? This cannot be undone."))
+          return command({op:"deleteSaved",ticket:item.ticket,approved:true});
+      });
+      controls.append(erase);
+    }
     if(page==="jobs"){
       if(queued){
         const picker=downloadPicker(item,nextUp);
@@ -2107,14 +2231,12 @@ function renderQueue(){
         picker.options[2].disabled=picker.options[3].disabled=!snapshot.canStartNow || !!snapshot.solo || !!snapshot.browserHold;
         title.append(picker);
       }
-      const action=el("button",item.retry?(item.resumable?"Resume":"Retry"):"Cancel");
+      const action=el("button",item.retry?retryLabel(item):"Cancel");
       if(item.retry && !snapshot.settings.rights){
         action.disabled=true;
         action.title="Confirm permission in Settings";
       }
       click(action,()=>item.retry?retry(item):command({op:"cancel",id:item.id,ticket:item.ticket}));
-      const controls=el("div");
-      controls.className="queueActions";
       if(item.pausable && snapshot.browserHold!=="pause" && (!snapshot.solo || snapshot.solo===item.ticket)){
         const paused=item.state==="Paused";
         const hold=el("button",paused?"Resume":"Pause");
@@ -2125,9 +2247,9 @@ function renderQueue(){
         controls.append(hold);
       }
       controls.append(action);
-      line.append(controls);
       queueTools(line,item,queued,nextUp);
     }
+    line.append(controls);
     list.push(line);
   }
   const retained=new Set(list);
@@ -2147,10 +2269,26 @@ click($("forget"),async()=>{
   if(!confirm("Forget download history for "+select.selectedOptions[0].textContent.toLowerCase()+" across all tabs? Saved files stay on disk.")) return;
   await command({op:"clearHistory",period:select.value});
 });
-click($("clear"),async()=>{
-  const list=snapshot[page];
-  if(page==="jobs" && list.some(j=>!j.retry) && !confirm("Cancel unfinished downloads and clear these queue entries across tabs? Saved files will stay on disk.")) return;
-  await command({op:page==="jobs"?"clearQueue":"clearCompleted",tickets:list.map(j=>j.ticket)});
+function inactive(item){return item.retry || item.state==="Queued";}
+click($("clearPartials"),()=>{
+  const partials=snapshot.jobs.filter(j=>j.partialBytes>0);
+  const size=units(partials.reduce((sum,item)=>sum+item.partialBytes,0));
+  if(partials.length && confirm("Discard "+size+" of partial data for "+partials.length+
+    " failed or waiting downloads? These downloads will start over. Active downloads and saved files stay untouched."))
+    return command({op:"clearPartials",approved:true,tickets:partials.map(j=>j.ticket)});
+});
+click($("clear"),()=>{
+  if(page==="jobs") return $("clearActions").showPopover();
+  return command({op:"clearCompleted",tickets:snapshot.completed.map(j=>j.ticket)});
+});
+for(const keep of [true,false]) click($(keep?"keepActive":"clearAllJobs"),()=>{
+  $("clearActions").hidePopover();
+  if(page!=="jobs" || !online) return;
+  const list=keep?snapshot.jobs.filter(inactive):snapshot.jobs;
+  const action=keep?"Remove waiting and failed downloads across tabs? Active downloads will continue.":
+    "Cancel active downloads and clear the whole queue across tabs?";
+  if(list.length && confirm(action+" Partial data for removed downloads will be discarded. Saved files will stay on disk."))
+    return command({op:keep?"clearInactive":"clearQueue",tickets:list.map(j=>j.ticket)});
 });
 function jobs(reply) {
   if(!reply.seen || !reply.destination || !reply.watch || !reply.canStartNow) throw new Error("Restart the updated TubePocket helper after your queue drains.");
@@ -2225,9 +2363,9 @@ function show(){
   previewPoster();
 }
 let suspended=false,dismissed="",hostVisit="";
-$("dismissActions").onbeforetoggle=e=>{
+for(const id of ["dismiss","clear"]) $(id+"Actions").onbeforetoggle=e=>{
   if(e.newState!=="open") return;
-  const rect=$("dismiss").getBoundingClientRect(),style=$("dismissActions").style;
+  const rect=$(id).getBoundingClientRect(),style=$(id+"Actions").style;
   style.right=Math.max(4,Math.min(innerWidth-rect.right,innerWidth-314))+"px";
   style.top=Math.min(rect.bottom+3,innerHeight*.54)+"px";
 };
@@ -2250,6 +2388,8 @@ function sharePanel(enabling=false){
 click($("toggle"),()=>{show();sharePanel();});
 function minimize(){
   menu.hidePopover();
+  monitorPlayback(false);
+  $("clearActions").hidePopover();
   $("dismissActions").hidePopover();
   panel.hidden=true;$("toggle").hidden=false;clearInterval(timer);placePanel();
   refreshBadge();
@@ -2265,7 +2405,7 @@ function suspendPanel(){
   pageTransfers.clear();
   stopDebug();
   clearOrigin();
-  playback=[];
+  playback=[];playbackMaster="";soloBlob=false;
   setSources([]);
   ++inspection;
   clearTimeout(scanTimer);scanTimer=null;
@@ -2301,6 +2441,7 @@ $("all").onchange=()=>{
   if(mode==="page") chooseDirect();
   for(const row of rows) if(autoPick(row)) row.checked=$("all").checked;
   draw();
+  logDirect();
 };
 
 const tabSupport=typeof GM_getTabs==="function" && typeof GM_saveTab==="function";
@@ -2315,6 +2456,8 @@ function stopWatching(){
   awaitingSave=false;
 }
 function resetTab(){
+  const attempt=debugSession?.links.get(watchTicket);
+  if(attempt) recordDebug(debugSession,"tab_close",{tabLink:"changed",attempt});
   stopWatching();
   pageToken=null;
   closing=false;
@@ -2329,12 +2472,13 @@ function tabFor(id){
 function samePage(token){
   return !!token && token===pageToken && !closing && location.href===current && !!singleId;
 }
-function closePage(token){
+function closePage(token,report){
   if(!samePage(token)) return;
   closing=true;
   setTimeout(()=>{
     if(token!==pageToken) return;
     closing=false;
+    report?.("stayed_open");
     note("Tab stayed open. Check Tampermonkey’s window.close permission or close it manually.");
   },750);
   try{window.close();}catch{} // The delayed notice also covers a rejected request.
@@ -2348,6 +2492,13 @@ function watch(ticket,completed=false){
 async function watchSave(token,ticket,failures=0){
   const valid=()=>samePage(token) && autoClose() && watchTicket===ticket;
   if(!valid()) return;
+  const session=debugSession,attempt=session?.links.get(ticket);
+  function report(tabLink){
+    if(attempt){
+      recordDebug(session,"tab_close",{tabLink,attempt});
+      session.links.delete(ticket);
+    }
+  }
   awaitingSave=false;
   let result;
   try{
@@ -2356,18 +2507,26 @@ async function watchSave(token,ticket,failures=0){
     if(!valid()) return;
     if(error.offline && failures<3)
       watchTimer=setTimeout(()=>watchSave(token,ticket,failures+1),Math.random()*1000*2**failures);
-    else note("Could not verify this save. Tab left open.");
+    else{
+      report("check_failed");
+      note("Could not verify this save. Tab left open.");
+    }
     return;
   }
   if(!valid()) return;
   if(result.state==="saved"){
     // A second player can appear before the debounced page scan runs.
     if(hlsSources.length) await inspectSingle();
-    if(valid()) closePage(token);
+    if(!valid()) return;
+    if(attempt){
+      report("requested");
+      await debugWrites;
+    }
+    if(valid()) closePage(token,report);
   }else if(result.state==="active" || result.state==="waiting"){
     awaitingSave=true;
     watchTimer=setTimeout(()=>watchSave(token,ticket),result.state==="waiting"?15000:3000);
-  }
+  }else report("no_receipt");
 }
 async function handleSignal(msg){
   const token=pageToken;
@@ -2478,18 +2637,39 @@ function registerTab(fresh){
   if(Array.isArray(fresh)) GM_saveTab({directVideos:fresh});
   else GM_saveTab(fresh?{tubePocket:{...fresh,token,page:location.origin+location.pathname}}:{});
 }
-let inspection=0,singleId="",playback=[],pageStart=0;
+let inspection=0,singleId="",playback=[],pageStart=0,soloBlob=false,playbackMaster="",observing=false,observer;
+function mayDiscover(){
+  return visibleVideos() && autoEnabled() && snapshot.hls && !busy && !autoStarted && !autoChecked &&
+    !directTouched && submitted!==current;
+}
+function monitorPlayback(local){
+  const needed=local && soloBlob && !hlsSources.length && mayDiscover();
+  if(observing===needed) return;
+  observing=needed;
+  observer?.disconnect();
+  if(!needed) return;
+  // The helper may have connected after the player started. A late
+  // playlist can also arrive without any further change to the DOM.
+  refreshSoon();
+  if(typeof PerformanceObserver==="function"){
+    observer=new PerformanceObserver(list=>{
+      if(observing && list.getEntries().some(entry=>timedPlaylist(entry))) refreshSoon();
+    });
+    observer.observe({entryTypes:["resource"]});
+  }
+}
+function timedPlaylist({name,initiatorType,startTime}){
+  return startTime>=pageStart && ["fetch","xmlhttprequest","video","other"].includes(initiatorType) &&
+    name.length<=8192 && /^https:\/\/[^?#]+\.m3u8(?:[?#]|$)/i.test(name);
+}
 function playbackStreams(){
-  // Read only on Redetect. No observer, request interception or new requests.
   const matches=new Set();
   const entries=performance.getEntriesByType?.("resource")||[];
-  for(let i=entries.length-1;i>=0 && matches.size<16;i--){
-    const {name,initiatorType,startTime}=entries[i];
-    if(startTime<pageStart || !["fetch","xmlhttprequest","video","other"].includes(initiatorType)) continue;
-    if(name.length<=8192 && /^https:\/\/[^?#]+\.m3u8(?:[?#]|$)/i.test(name)) matches.add(name);
+  for(const entry of entries.slice(-1000)){
+    if(timedPlaylist(entry)) matches.add(entry.name);
   }
-  // Within the recent set, offer the first request before its child tracks.
-  return [...matches].reverse();
+  // Keep the first occurrence of a master ahead of its child tracks.
+  return [...matches].slice(-16);
 }
 click($("redetect"),()=>{
   if(busy || mode!=="page" || autoStarted) return;
@@ -2503,11 +2683,12 @@ async function inspectSingle(force=false,includePlayback=false){
     stopDebug();
     clearOrigin();
     autoChecked=directTouched=false;
-    debugSnapshot={};
+    debugSnapshot={};debugCounts={};
     scanning?.abort();
     if(busy) return;
     setSources([]);
-    playback=[];
+    playback=[];playbackMaster="";soloBlob=false;
+    monitorPlayback(false);
     if(current) pageStart=performance.now();
     resetTab();pageToken=newPageToken();lastTab=undefined;
     current=location.href;
@@ -2515,22 +2696,28 @@ async function inspectSingle(force=false,includePlayback=false){
     rows=[];draw();registerTab(null);
   }
   const seq=++inspection,href=current,session=debugSession;
-  let videos,player,facts,decoded,sources;
+  let videos,player,facts,decoded,sources,activePlayers,playerNumber,directFiles;
   try{
-    ({videos,player,facts,decoded,sources}=inspectPage(document,href,listed=>{
-      if(force && (includePlayback || !listed || playback.length || (hlsError && !hlsReady))) playback=playbackStreams();
+    ({videos,player,facts,decoded,sources,soloBlob,activePlayers,playerNumber,directFiles}=inspectPage(document,href,(listed,solo)=>{
+      if((force && (includePlayback || !listed || playback.length || (hlsError && !hlsReady))) ||
+         (solo && !playback.length && mayDiscover())) playback=playbackStreams();
       return playback;
     }));
     if(!sources.some(source=>source.observed)) playback=[];
     const page=await pageId(href);
     await Promise.all(videos.map(async row=>{
       row.info.id=videos.length>1?await pageId(href,row.best.url):page;
+      if(row.versions) row.previousIds=await Promise.all([row.best,...row.alternates].map(file=>pageId(href,file.url)));
     }));
     const stream=sources.some(s=>s.scope==="stream")?await pageId(href,"hls"):null;
     await Promise.all(sources.map(async source=>{
       const exact=await pageId(href,"hls\n"+source.url);
       if(source.scope==="source") source.info.id=exact;
-      else{
+      else if(source.observed){
+        source.masterId=stream;
+        source.previousId=exact;
+        source.info.id=source.url===playbackMaster?stream:exact;
+      }else{
         source.info.id=source.scope==="page"?page:stream;
         source.previousId=exact;
       }
@@ -2545,7 +2732,9 @@ async function inspectSingle(force=false,includePlayback=false){
   if(seq!==inspection || href!==location.href) return;
   const best=Math.max(0,...videos.map(row=>row.best?.height||0));
   debugSnapshot={decoded:decoded||null,direct:best||null,sources:sources.length,playback:sources.some(s=>s.observed)};
-  if(force) recordDebug(session,"redetect");
+  debugCounts={directRows:videos.filter(v=>v.best).length,directFiles,
+    players:Math.min(250,playerNumber),activePlayers:Math.min(250,activePlayers),
+    playbackSources:sources.filter(s=>s.observed).length};
   const streams=["HLS","DASH"].filter(type=>facts.has(type)).join(", ");
   const labels=[
     decoded && "Player · "+decoded+"p decoded.",
@@ -2564,7 +2753,8 @@ async function inspectSingle(force=false,includePlayback=false){
   const playbackNote=foundPlayback?"New stream found. Choose Playback in the HLS menu.":"";
   const previous=hlsSources;
   const changedSources=setSources(sources);
-  const primary=sources.find(source=>source.scope!=="source");
+  if(!sources.some(s=>s.scope==="stream" && s.observed && s.url===playbackMaster)) playbackMaster="";
+  const primary=sources.find(source=>source.scope!=="source" && (!source.observed || source.url===playbackMaster));
   const id=sources.length?primary?.info.id:videos.length===1?videos[0].info.id:"";
   // A refreshed signature invalidates review of that URL, but a download
   // already in flight still belongs to this page. A different player does not.
@@ -2583,6 +2773,7 @@ async function inspectSingle(force=false,includePlayback=false){
   pageControls();
   if(!videos.length){
     if(rows.length && !autoStarted){rows=[];draw();}
+    if(force) recordDebug(session,"redetect");
     if(!autoStarted && !panel.hidden){
       if(force || !members(document,href)) note(playbackNote || (force && !changed?"No change. ":"")+
         (sources.length && autoEnabled()?"Review the stream below.":"No direct video found. "+
@@ -2598,12 +2789,14 @@ async function inspectSingle(force=false,includePlayback=false){
   });
   const signature=row=>JSON.stringify([row.info,row.best,row.alternates,row.sourceTab]);
   if(next.length===rows.length && next.every((row,i)=>signature(row)===signature(rows[i]))){
+    if(force) recordDebug(session,"redetect");
     if(force) note(changedSources && sources.length?playbackNote || "Found an HLS stream. Check it below.":
       (changed?"Updated detection details.":"No change in detected sources.")+
       (!sources.length?" No HLS address found.":""),"videos");
     return;
   }
   rows=next;draw();
+  if(force) recordDebug(session,"redetect");
   note(sources.length?playbackNote || (autoEnabled()?"":"Review the available videos below."):
     force?"Updated sources. Check your selection.":"Review the selected videos and their sources before downloading.","videos");
 }
@@ -2648,8 +2841,8 @@ async function collectTabs(refresh){
       const fresh=list.get(old.info.id);
       if(!fresh) continue;
       list.delete(old.info.id);
-      const {checked,quality,saved,queued,expanded,showName,override}=old;
-      rows.push({...fresh,checked,quality,saved,queued,expanded,showName,override});
+      const {checked,quality,fileChoice,saved,queued,expanded,showName,override}=old;
+      rows.push({...fresh,checked,quality,fileChoice,saved,queued,expanded,showName,override});
     }
     for(const fresh of list.values()){
       if(!dismissedTabs.has(fresh.info.id)) rows.push({...fresh,checked:false});
@@ -2712,6 +2905,7 @@ function refreshSoon(){
   scanTimer=setTimeout(()=>{scanTimer=null;inspectSingle();},350);
 }
 window.addEventListener("pagehide",evt=>{
+  monitorPlayback(false);
   stopDebug();
   clearOrigin();
   if(evt.isTrusted) dismissed=hostVisit="";
@@ -2771,7 +2965,7 @@ async function refreshBadge(){
   badgeTimer=setTimeout(refreshBadge,delay);
 }
 document.addEventListener("visibilitychange",()=>{
-  if(document.hidden) return stopBadge();
+  if(document.hidden){monitorPlayback(false);return stopBadge();}
   pageControls();
   if(singleId && autoClose()) status();
   refreshBadge();
@@ -2975,8 +3169,10 @@ async function submit(stream){
       return note("Selection or settings changed. Review again.");
     }
     const reply=await send({op:"submit",version:3,approved:true,destination,...reviewed,rows:selected});
-    if(stream && current===location.href && !suspended) trackTransfer(reply,session,context);
-    recordDebug(session,event,{...context,result:reply.added?.length?"queued":"skipped",added:reply.added?.length||0});
+    if(current===location.href && !suspended) trackTransfer(reply,session,context,!stream);
+    const result=reply.added?.length?"queued":"skipped";
+    const link=reply.tabDiagnostics?{tabLink:Object.keys(reply.watch).length?"linked":result==="skipped"?"skipped":linkState()}:{};
+    recordDebug(session,event,{...context,...link,result,added:reply.added?.length||0});
     ++sequence;
     if(!stream) submitted=current;
     notifyAccepted(reply);

@@ -1,11 +1,15 @@
 """Bounded, unencrypted VOD playlists. Never hand a playlist to a media tool."""
 from dataclasses import dataclass
 import hashlib
+import http.client
 import json
 import math
 import os
 import random
 import re
+import socket
+import ssl
+import stat
 import subprocess
 import threading
 import time
@@ -104,6 +108,8 @@ CODECS = {'h264':'H.264','hevc':'HEVC','av1':'AV1','vp9':'VP9','aac':'AAC','opus
 ATTRIBUTES = {
     '#EXT-X-STREAM-INF': {'BANDWIDTH','AVERAGE-BANDWIDTH','RESOLUTION','CODECS','FRAME-RATE',
                           'AUDIO','CLOSED-CAPTIONS','VIDEO-RANGE','HDCP-LEVEL','PROGRAM-ID','NAME'},
+    '#EXT-X-I-FRAME-STREAM-INF': {'BANDWIDTH','AVERAGE-BANDWIDTH','RESOLUTION','CODECS','URI',
+                                  'VIDEO','VIDEO-RANGE','HDCP-LEVEL','PROGRAM-ID','NAME'},
     '#EXT-X-MEDIA': {'TYPE','GROUP-ID','NAME','LANGUAGE','ASSOC-LANGUAGE','CHARACTERISTICS',
                      'DEFAULT','AUTOSELECT','CHANNELS','URI'},
     '#EXT-X-MAP': {'URI'}
@@ -158,6 +164,7 @@ def parse(raw, base):
     if lines[0]!='#EXTM3U':
         raise Problem('Expected an HLS playlist',reason='invalid_header')
     streams, audio, segments = [], {}, []
+    seek_tracks = 0
     init = ''
     duration = 0
     pending = None
@@ -189,11 +196,20 @@ def parse(raw, base):
             pending = None
         elif pending is not None:
             raise Problem('Missing HLS resource',reason='missing_resource',line=number)
-        elif tag=='#EXT-X-STREAM-INF':
-            pending = attributes(tag,value,number)
-            if (not re.fullmatch('[1-9][0-9]{0,14}',pending.get('BANDWIDTH','')) or
-                    pending.get('HDCP-LEVEL','NONE')!='NONE' or pending.get('CLOSED-CAPTIONS','NONE')!='NONE'):
+        elif tag in ('#EXT-X-STREAM-INF','#EXT-X-I-FRAME-STREAM-INF'):
+            attrs = attributes(tag,value,number)
+            if (not re.fullmatch('[1-9][0-9]{0,14}',attrs.get('BANDWIDTH','')) or
+                    attrs.get('HDCP-LEVEL','NONE')!='NONE' or attrs.get('CLOSED-CAPTIONS','NONE')!='NONE'):
                 raise Problem('Unsupported HLS variant',reason='unsupported_variant',tag=tag[1:],line=number)
+            if tag=='#EXT-X-STREAM-INF':
+                pending = attrs
+            else:
+                # RFC 8216 §4.3.4.3 carries a standalone seeking track. It
+                # neither consumes a following URI nor offers a playable copy.
+                seek_tracks += 1
+                if seek_tracks>MAX_VARIANTS:
+                    raise Problem('Too many HLS seeking tracks',reason='variant_limit',line=number)
+                resolve(base,attrs.get('URI',''),playlist=True)
         elif tag=='#EXT-X-MEDIA':
             attrs = attributes(tag,value,number)
             group, name = attrs.get('GROUP-ID'), attrs.get('NAME')
@@ -225,7 +241,7 @@ def parse(raw, base):
                           reason='unsupported_tag',tag=name,line=number)
     if pending is not None:
         raise Problem('Incomplete HLS playlist',reason='incomplete_playlist')
-    if not streams and not audio:
+    if not streams and not audio and not seek_tracks:
         if not end or not segments or '#EXT-X-TARGETDURATION' not in seen:
             raise Problem('Expected a complete on-demand HLS playlist',reason='incomplete_vod')
         if len(set(segments))!=len(segments) or init in segments:
@@ -343,7 +359,11 @@ class Client:
         url = public_url(value,playlist=playlist)
         site = self.origin or (self.retry_origin if url.hostname in self.shared_hosts else None)
         try:
-            return self.request(url, value, playlist, consume, site)
+            try:
+                return self.request(url, value, playlist, consume, site)
+            except (ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError, http.client.HTTPException) as exc:
+                reason = 'request_timeout' if isinstance(exc,TimeoutError) else 'request_failed'
+                raise Problem('HLS connection interrupted',reason=reason) from None
         except Problem as exc:
             if stage:
                 # Attach context to this request's exception. A parallel
@@ -429,7 +449,7 @@ class Client:
             raise Problem('Site sharing changed. Check the stream again')
         self.shared_hosts = set(choice.shared_hosts)
 
-    def review(self, video_id, url, height):
+    def review(self, video_id, url, height, *, master_id=None):
         self.shared_hosts.clear()
         if height is not None and (type(height) is not int or not 1<=height<=8640):
             raise Problem('HLS height must be an integer from 1 to 8640 or null',reason='no_height')
@@ -439,7 +459,9 @@ class Client:
             # the same individual approval as an unlabeled direct file.
             variant = Variant(height,'Included',(url,))
             return [confirmed(video_id,variant,(ref,),[result],self.sharing())]
-        return [Choice(video_id,v,(ref,),hosts(v.urls),**self.sharing()) for v in result]
+        # Only a declared master can represent the single player's
+        # qualities. A standalone playback hint keeps its exact identity.
+        return [Choice(master_id or video_id,v,(ref,),hosts(v.urls),**self.sharing()) for v in result]
 
     def confirm(self, choice):
         self.restore(choice)
@@ -508,15 +530,42 @@ def sample_segment(path, fmt):
     return None
 
 
+def check_prefix(client, output, pieces):
+    # A same-size edit is enough to corrupt a remux. Verify each complete
+    # response, including initialization, before appending to this track.
+    info = os.fstat(output.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size!=pieces[-1][0]:
+        raise Problem('Partial HLS track changed. Restart the download')
+    for end,expected in pieces:
+        digest = hashlib.sha256()
+        while output.tell()<end:
+            client.check()
+            data = output.read(min(end-output.tell(),1024*1024))
+            if not data:
+                raise Problem('Partial HLS track changed. Restart the download')
+            digest.update(data)
+        if digest.digest()!=expected:
+            raise Problem('Partial HLS track changed. Restart the download')
+
+
+def interrupted(issue):
+    return (issue.get('reason') in ('request_failed','request_timeout','incomplete_segment','incomplete_playlist')
+            or issue.get('status')==408 or 500<=issue.get('status',0)<600)
+
+
 def download_track(client, job, stage, pacer, reserve, track, path, fmt, track_index):
     # Only allocating a file range needs playlist order. Each worker writes
     # its own range, even when later requests finish first.
     changed = threading.Condition()
-    base = job['received']
-    offset = 0
-    turn = -1 if track.init else 0
+    pieces = job.setdefault('checkpoints',{}).setdefault(track_index,[])
+    first = -1 if track.init else 0
+    turn = first+len(pieces)
+    offset = pieces[-1][0] if pieces else 0
+    base = job['received']-offset
+    completed = {}
     failure = None
-    pending = iter(enumerate(track.segments))
+    skip = max(0,turn)
+    pending = iter(enumerate(track.segments[skip:],skip))
 
     def consume(index, response, size):
         nonlocal turn,offset
@@ -538,6 +587,7 @@ def download_track(client, job, stage, pacer, reserve, track, path, fmt, track_i
             offset = end
             turn += 1
             changed.notify_all()
+        digest = hashlib.sha256()
         while size:
             client.check()
             count, delay = pacer.reserve(size)
@@ -549,14 +599,20 @@ def download_track(client, job, stage, pacer, reserve, track, path, fmt, track_i
                 part = response.read1(count)
                 if not part or len(part)>count or os.pwrite(output.fileno(),part,start)!=len(part):
                     raise Problem('Incomplete HLS segment',reason='incomplete_segment')
+                digest.update(part)
                 start += len(part)
                 count -= len(part)
                 size -= len(part)
                 with changed:
                     job['received'] += len(part)
                     job['meter'].record(job['received'])
-        if index>=0:
-            with changed:
+        with changed:
+            # A later worker can finish before an earlier response fails.
+            # Only the contiguous prefix can be reused on the next attempt.
+            completed[index] = (end,digest.digest())
+            while first+len(pieces) in completed:
+                pieces.append(completed.pop(first+len(pieces)))
+            if index>=0:
                 job['segmentsDone'] += 1
 
     def fetch(index,url):
@@ -586,9 +642,18 @@ def download_track(client, job, stage, pacer, reserve, track, path, fmt, track_i
         except Exception as exc:
             stop(exc)
 
-    with path.open('xb',buffering=0) as output:
-        if track.init:
-            fetch(-1,track.init)
+    mode = 'r+b' if pieces else 'xb'
+    with open(path,mode,buffering=0,opener=lambda p,f:os.open(p,f|os.O_NOFOLLOW,0o600)) as output:
+        if pieces:
+            check_prefix(client,output,pieces)
+        if turn<0:
+            try:
+                fetch(-1,track.init)
+            except Problem as exc:
+                if interrupted(exc.issue):
+                    path.unlink()
+                    job['received'] = base
+                raise
         if job['height'] is None and not job['segmentsDone']:
             fetch(*next(pending))
             client.check()
@@ -608,15 +673,25 @@ def download_track(client, job, stage, pacer, reserve, track, path, fmt, track_i
             for thread in threads:
                 thread.join()
             job.pop('segmentFailed',None)
+        if isinstance(failure,Problem) and interrupted(failure.issue):
+            # Release partially written ranges and any preallocated tail
+            # only after the last writer has stopped.
+            retained = pieces[-1][0] if pieces else 0
+            output.truncate(retained)
+            if not pieces:
+                path.unlink()
+            job['received'] = base+retained
+            job['segmentsDone'] -= sum(i>=0 for i in completed)
         if failure is not None:
             raise failure
 
 
 def transfer(client, job, stage, pacer, *, reserve):
-    job.update(received=0,segmentsDone=0)
+    if not job.get('checkpoints'):
+        job.update(received=0,segmentsDone=0)
     tracks = client.recheck(job['hls'])
     job['state'] = 'Downloading'
-    job['meter'].begin()
+    job['meter'].begin(job['received'])
 
     inputs = []
     for index, track in enumerate(tracks):

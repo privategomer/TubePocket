@@ -608,6 +608,54 @@ def save_history(path, records):
                      for key,times in records.items()})
 
 
+def file_identity(info):
+    return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns
+
+
+def remove_publication(publication, commit):
+    # Work inside the original directory. Move the exact files aside before
+    # committing history so a racing replacement is never blindly unlinked.
+    library,folder,files = publication
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(library,flags)
+    temp = '.tube-delete-'+secrets.token_hex(12)
+    def check(directory,name):
+        info = os.stat(name,dir_fd=directory,follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or file_identity(info)!=files[name]:
+            raise Problem('A saved file changed. Check the video and metadata in the download folder.')
+    try:
+        if file_identity(os.fstat(parent))[:2]!=folder:
+            raise Problem('The original download folder changed. Files kept.')
+        for name in files:
+            check(parent,name)
+        os.mkdir(temp,0o700,dir_fd=parent)
+        staged = os.open(temp,flags,dir_fd=parent)
+        moved = []
+        try:
+            for name in files:
+                os.rename(name,name,src_dir_fd=parent,dst_dir_fd=staged)
+                moved.append(name)
+                check(staged,name)
+            commit()
+        except (OSError,Problem):
+            # Never overwrite a new file that arrived during rollback.
+            for name in moved:
+                os.link(name,name,src_dir_fd=staged,dst_dir_fd=parent,follow_symlinks=False)
+                os.unlink(name,dir_fd=staged)
+            raise
+        else:
+            for name in moved:
+                os.unlink(name,dir_fd=staged)
+        finally:
+            os.close(staged)
+            try:
+                os.rmdir(temp,dir_fd=parent)
+            except OSError:
+                raise Problem(f'File cleanup incomplete. Check {temp} in the original download folder.') from None
+    finally:
+        os.close(parent)
+
+
 def prior_saves(library):
     # Only on first upgrade. A deliberately cleared history stays empty.
     records = {}
@@ -639,7 +687,9 @@ def prior_saves(library):
 LOG_CHOICES = {
     'event': ('start','redetect','check_source','check_quality','submit_hls','submit_direct',
               'choose_source','choose_quality','site_sharing','select_hls','hls_settings',
-              'transfer_hls','retry_hls','find_stream'),
+              'transfer_hls','retry_hls','find_stream','select_direct','transfer_direct','retry_direct','tab_close'),
+    'tabLink': ('off','unavailable','unlinked','linked','ambiguous','unconfirmed','changed',
+                'requested','stayed_open','no_receipt','check_failed','skipped'),
     'trigger': ('automatic','button','menu','playback','quality'),
     'result': ('failed','ready','qualities','queued','skipped','saved'),
     'stage': (*hls.REQUEST_STAGES,'queue','preparation','recheck','media','assembly','verification','publication'),
@@ -663,6 +713,8 @@ LOG_CHOICES = {
     'encoding': ('br','deflate','zstd','gzip','unknown')
 }
 LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
+              'directRows':(0,250),'directFiles':(0,250),'playbackSources':(0,16),
+              'activePlayers':(0,250),'players':(0,250),
               'status':(100,599),'segments':(1,2*hls.MAX_SEGMENTS),'added':(0,250),
               'session':(0,2**32-1),'step':(1,65536),'variant':(1,hls.MAX_VARIANTS),
               'retries412':(0,3),'elapsedMs':(0,86400000),'attempt':(1,65536),
@@ -675,6 +727,12 @@ def log_entry(data, now):
     # again here because the paired client is outside the helper process.
     def height(value):
         return type(value) is int and 1<=value<=8640
+    def direct(choice):
+        return (isinstance(choice,dict) and set(choice)=={'row','via','height','codec','selected'} and
+                type(choice['row']) is int and 1<=choice['row']<=250 and
+                choice['via'] in ('Player','Link','Player list','Page script','JSON-LD','Open Graph') and
+                (choice['height'] is None or height(choice['height'])) and
+                choice['codec'] in (None,'av1','hevc','h264','vp9') and type(choice['selected']) is bool)
     if 'event' not in data:
         raise Problem('Missing troubleshooting event')
     fields = {}
@@ -690,8 +748,10 @@ def log_entry(data, now):
             valid = value is None or height(value)
         elif key=='heights':
             valid = isinstance(value,list) and len(value)<=hls.MAX_VARIANTS and all(map(height,value))
+        elif key=='directChoices':
+            valid = isinstance(value,list) and len(value)<=16 and all(map(direct,value))
         elif key in ('playback','preload','shareOrigin','reserveDisk','autoHls','retryHls','selected','override',
-                    'sentOrigin','otherHost','hasQuery','playlistQuery'):
+                    'sentOrigin','otherHost','hasQuery','playlistQuery','resumable'):
             valid = type(value) is bool
         else:
             raise Problem('Unknown troubleshooting field')
@@ -773,6 +833,7 @@ class Queue:
         self.active = {}
         self.waiting = deque()
         self.history = deque(maxlen=100)
+        self.publications = {}
         # Only successful, explicitly linked attempts get a short-lived receipt.
         self.receipts = deque(maxlen=500)
         self.clock = clock
@@ -849,6 +910,43 @@ class Queue:
         self.records = kept
         self.history_error = False
         self.history = deque((j for j in self.history if j['savedAt'] < cutoff), maxlen=100)
+        self.prune_publications()
+
+    def prune_publications(self):
+        recent = {item['ticket'] for item in self.history}
+        for ticket in self.publications.keys()-recent:
+            del self.publications[ticket]
+
+    def delete_saved(self, data):
+        ticket = data.get('ticket')
+        if (set(data)!={'op','ticket','approved'} or data.get('approved') is not True or
+                not isinstance(ticket,str) or not re.fullmatch('[a-f0-9]{16}',ticket)):
+            raise Problem('Deleting a save requires confirmation and one completed ticket')
+        item = next((j for j in self.history if j['ticket']==ticket),None)
+        if not item:
+            return 'Completed entry already removed. No files changed.'
+        key, stamp = item['id'],item['savedAt']
+        if ticket not in self.publications or stamp not in self.records.get(key,[]):
+            raise Problem('Cannot identify this save. Check the original download folder.')
+        kept = dict(self.records)
+        kept[key] = kept[key].copy()
+        kept[key].remove(stamp)
+        if not kept[key]:
+            del kept[key]
+
+        def commit():
+            save_history(self.records_path,kept)
+            self.records = kept
+            self.history.remove(item)
+            del self.publications[ticket]
+            self.receipts = deque((r for r in self.receipts if r[1]!=ticket),maxlen=500)
+            self.history_error = False
+            self.event(item,'Deleted save and removed its history entry')
+        try:
+            remove_publication(self.publications[ticket],commit)
+        except OSError:
+            raise Problem('Could not delete this save. Check the original files and history folder.') from None
+        return 'Deleted the saved files and forgot this save.'
 
     def event(self, job, message):
         if self.config['diagnostics']:
@@ -858,8 +956,28 @@ class Queue:
     @staticmethod
     def discard_partial(job):
         directory = job.pop('partial', None)
+        job.pop('checkpoints',None)
         if directory:
             directory.cleanup()
+
+    def clear_partials(self, data):
+        tickets = data.get('tickets')
+        if (data.get('approved') is not True or set(data)!={'op','tickets','approved'}
+                or not isinstance(tickets,list) or len(tickets)>1000 or not all(
+                    isinstance(t,str) and re.fullmatch('[a-f0-9]{16}',t) for t in tickets)):
+            raise Problem('Clearing partial downloads requires confirmation and the displayed tickets')
+        selected = set(tickets)
+        count = 0
+        for job in [*self.waiting,*self.failed.values()]:
+            if job['ticket'] not in selected or 'partial' not in job:
+                continue
+            self.discard_partial(job)
+            job.update(received=0,total=None,segmentsDone=0,meter=Meter())
+            job.pop('etag',None)
+            job.pop('sample',None)
+            self.event(job,'Partial data cleared by user. Start from beginning')
+            count += 1
+        return f'Cleared partial downloads · {count}. Active downloads and saved files kept.'
 
     def check_browser(self):
         policy = self.config['closePolicy']
@@ -922,6 +1040,8 @@ class Queue:
             except Problem:
                 return  # Keep attempts recoverable if private storage is full.
             self.stopping = True
+            for job in [*self.waiting,*self.failed.values()]:
+                self.discard_partial(job)
             for job in self.active.values():
                 job['discard'] = True
                 job['cancel'].set()
@@ -952,8 +1072,12 @@ class Queue:
         saved = self.batch_saved if active or waiting else 0
         total = saved + active + waiting
         percent = None
-        if total and all(j['total'] for j in self.active.values()):
-            partial = sum(min(1,j['received']/j['total']) for j in self.active.values())
+        def fraction(job):
+            if job.get('hls'):
+                return job.get('segmentsDone',0)/job['hls'].segments
+            return job['received']/job['total']
+        if total and all(j.get('hls') or j['total'] for j in self.active.values()):
+            partial = sum(min(1,fraction(j)) for j in self.active.values())
             percent = min(99,math.floor(100*(saved+partial)/total))
         held = sum(self.pausable(j) and not j['ready'].is_set() for j in self.active.values())
         result = dict(active=active-held,waiting=waiting,paused=self.paused or bool(self.browser_hold),
@@ -995,6 +1119,9 @@ class Queue:
                 raise Problem('Confirm permission and explicitly review HLS')
             if not isinstance(video_id,str) or not re.fullmatch('[a-zA-Z0-9]{1,64}',video_id):
                 raise Problem('Missing or invalid video ID')
+            if 'masterId' in data and ('choice' in data or not isinstance(data['masterId'],str)
+                    or not re.fullmatch('[a-zA-Z0-9]{1,64}',data['masterId'])):
+                raise Problem('masterId requires a valid video ID on the initial review')
             if self.reviewing>=2:
                 raise Problem('Two HLS reviews in progress. Try again shortly')
             choice = None
@@ -1016,7 +1143,7 @@ class Queue:
             client = hls.Client(DirectConnection,VERSION,gate=check,origin=data.get('pageOrigin'),
                                 retry_origin=data.get('retryOrigin'))
             options = ([client.confirm(choice)] if choice else
-                       client.review(video_id,data.get('url'),data.get('height')))
+                       client.review(video_id,data.get('url'),data.get('height'),master_id=data.get('masterId')))
             with self.guard:
                 check()
                 self.expire_choices()
@@ -1212,7 +1339,7 @@ class Queue:
                             data.get('version')!=3 or not self.config['rights']):
                         raise Problem('Confirm permission in the updated script before retrying')
                     if prior.get('hls'):
-                        if (not self.config['rights'] or self.clock()>=prior['expires']
+                        if (not self.config['rights'] or ('partial' not in prior and self.clock()>=prior['expires'])
                                 or self.permission_epoch!=prior['epoch']):
                             raise Problem('Review HLS again before retrying')
                         best = dict(kind='hls',choice=None,height=prior['height'],ext='mp4')
@@ -1225,8 +1352,13 @@ class Queue:
                         job['tab'] = prior['tab']
                         signals[job['tab']] = job['ticket']
                     if 'partial' in prior:
-                        job.update(partial=prior.pop('partial'), received=prior['received'],
-                                   total=prior['total'], etag=prior['etag'])
+                        job.update(partial=prior.pop('partial'),received=prior['received'])
+                        if prior.get('hls'):
+                            job.update(checkpoints=prior.pop('checkpoints'),segmentsDone=prior['segmentsDone'])
+                            if prior.get('sample'):
+                                job['sample'] = prior['sample']
+                        else:
+                            job.update(total=prior['total'],etag=prior['etag'])
                     self.enqueue(job)
                     added.append(job['ticket'])
                     note = 'Resume queued' if job['received'] else 'Retry queued from the beginning'
@@ -1246,14 +1378,21 @@ class Queue:
             elif op == 'clearHistory':
                 self.clear_history(data.get('period'))
                 note = 'History cleared for the selected period. Files kept.'
-            elif op in ('clearQueue','clearCompleted'):
+            elif op == 'deleteSaved':
+                note = self.delete_saved(data)
+            elif op == 'clearPartials':
+                note = self.clear_partials(data)
+            elif op in ('clearQueue','clearInactive','clearCompleted'):
                 # A stale panel must not clear a new attempt in another tab.
                 tickets = set(data.get('tickets',[]))
                 if op == 'clearCompleted':
                     self.history = deque((j for j in self.history if j['ticket'] not in tickets), maxlen=100)
+                    self.prune_publications()
                     note = 'Completed entries cleared. Files kept.'
                 else:
-                    for job in [*self.waiting,*self.active.values(),*self.failed.values()]:
+                    # A waiting attempt can start while the confirmation is open.
+                    active = self.active.values() if op=='clearQueue' else ()
+                    for job in [*self.waiting,*active,*self.failed.values()]:
                         if job['ticket'] not in tickets:
                             continue
                         job['discard'] = True
@@ -1264,7 +1403,8 @@ class Queue:
                         if job['id'] not in self.active:
                             self.discard_partial(job)
                         self.event(job,'Cleared')
-                    note = 'Queue cleared. Active transfers are stopping.'
+                    note = ('Cleared waiting and failed entries. Active downloads kept.' if op=='clearInactive'
+                            else 'Removed the selected queue entries. Saved files kept.')
             elif op != 'status':
                 raise Problem('Unknown command')
             if added:
@@ -1278,8 +1418,9 @@ class Queue:
             return dict(settings=self.config, onDemand=self.on_demand, note=note, events=list(self.events), destination=location, watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
+                        canClearInactive=True, canClearPartials=True, playbackMaster=True,
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
-                        troubleshooting=self.debug_path is not None, hlsRetry=True, hlsOutcomes=True,
+                        troubleshooting=self.debug_path is not None, hlsRetry=True, hlsOutcomes=True, tabDiagnostics=True,
                         jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
                              [self.summary(j) for j in reversed(self.failed.values())],
@@ -1313,6 +1454,8 @@ class Queue:
             if not job['ready'].is_set():
                 data['state'] = 'Paused'
                 idle, speed = None, None
+        if job.get('retry') or job['state']=='Queued':
+            data['partialBytes'] = job['received'] if 'partial' in job else 0
         return dict(data, bps=speed, idle=idle, retry=job.get('retry',False),
                     filename=job.get('filename'), resumable=bool(job.get('retry') and 'partial' in job))
 
@@ -1334,7 +1477,11 @@ class Queue:
             completed = dict(self.summary(job), savedAt=job['savedAt'])
             if completed['height'] is None:
                 completed['height'] = job['measuredHeight']
+            if 'publication' in job:
+                self.publications[job['ticket']] = job['publication']
+                completed.update(canDelete=True,hasMetadata=len(job['publication'][2])==2)
             self.history.appendleft(completed)
+            self.prune_publications()
             if job.get('tab'):
                 self.receipts.append((job['id'],job['ticket'],job['tab']))
         else:
@@ -1384,6 +1531,8 @@ class Queue:
         if library.resolve() != library:
             raise Problem('Download folder changed during transfer')
         maximum = os.pathconf(library, 'PC_NAME_MAX')
+        folder = file_identity(library.stat())[:2]
+        video = file_identity(stage.stat())
         extension = max(len(job['ext'])+1, 5 if job['metadata'] else 0)
         for index in range(1, 10001):
             suffix = '' if index == 1 else f' ({index})'
@@ -1398,6 +1547,8 @@ class Queue:
             except FileExistsError:
                 continue
             job['filename'] = dest.name
+            files = {dest.name:video}
+            job['publication'] = library,folder,files
             job['measuredHeight'] = measured['height']
             job['savedAt'] = self.clock()
             self.records.setdefault(job['id'], []).append(job['savedAt'])
@@ -1410,6 +1561,9 @@ class Queue:
                 try:
                     with (library / f'{stem}.json').open('x', encoding='utf8') as out:
                         out.write(sidecar(job, measured))
+                        out.flush()
+                        identity = file_identity(os.fstat(out.fileno()))
+                    files[f'{stem}.json'] = identity
                 except OSError:
                     return 'Saved video · metadata failed'
             return 'Saved'
@@ -1510,7 +1664,11 @@ class Queue:
                 state += ' · ' + errno.errorcode.get(exc.errno, str(exc.errno))
         finally:
             with self.guard:
-                if not (job.get('etag') and 0 < job['received'] < job['total']):
+                if (job.get('checkpoints') and job['segmentsDone'] and hls.interrupted(job.get('hlsFailure',{}))
+                        and not job['cancel'].is_set()
+                        and job['epoch']==self.permission_epoch and not job.get('discard')):
+                    self.event(job,f"Retained {job['segmentsDone']} complete segments for Resume")
+                elif not (job.get('etag') and 0 < job['received'] < job['total']):
                     self.discard_partial(job)
                 self.active.pop(job['id'])
                 if reservation_failed and not job['cancel'].is_set() and not job.get('discard'):

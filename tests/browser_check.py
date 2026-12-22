@@ -346,6 +346,7 @@ def check_queued_hls(js,click,clickNode,queue,net,request,url,capture):
     assert failure['event']=='transfer_hls' and failure['stage']=='video_segment'
     assert failure['attempt']==entries()[1]['attempt']==1 and failure['result']=='failed' and failure['status']==404
     assert failure['segment']==1 and failure['segmentsDone']==0 and failure['segments']==1
+    assert failure['resumable'] is False
     assert failure['otherHost'] and failure['hasQuery'] and not failure['sentOrigin']
     assert js("""return $('entries').textContent.includes('Video segment 1') && $('note').textContent.includes('404')
         && !$('note').textContent.includes('close this tab') && !window.timingReads""")
@@ -375,7 +376,45 @@ def check_queued_hls(js,click,clickNode,queue,net,request,url,capture):
     click('work')
     until(lambda:js("return $('entries').textContent.includes('Video playlist not found')"))
     assert path.read_bytes()==lines
-    queue.action(dict(op='clearQueue',tickets=[job['ticket'] for job in (second,third)]))
+    js("window.confirm=()=>false")
+    clickNode('#jobs .remove')
+    assert third['id'] in queue.failed
+    js("window.confirm=()=>true")
+    clickNode('#jobs .remove')
+    until(lambda:not queue.failed)
+    # One complete segment, then a connection failure. Clear only the
+    # retained bytes and check that the failed job can still start over.
+    net.files[alternate]=b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n'
+    net.files['https://cdn.example.org/a.ts']=b'abc'
+    net.files['https://cdn.example.org/b.ts']=lambda:Response(b'stop',503)
+    parallel=queue.config['hlsParallel']
+    queue.action(dict(op='settings',hlsParallel=1))
+    until(lambda:js("return $('hlsParallel').value==='1' && !root.querySelector('#entries .queueActions')"))
+    click('videos')
+    click('reviewHls')
+    until(lambda:js("return $('selectHls').checked && !$('save').disabled"))
+    click('save')
+    click('work')
+    failed=run_waiting()
+    until(lambda:js("return root.querySelector('#jobs .queueActions button:last-child')?.textContent==='Resume'"))
+    assert js("""const bar=root.querySelector('#jobs [role="progressbar"]');
+        return bar.getAttribute('aria-valuenow')==='50' && bar.firstChild.style.width==='50%'""")
+    click('settings')
+    assert js("return $('partialSize').textContent.includes('3 B') && !$('clearPartials').disabled")
+    js("window.confirm=()=>false")
+    click('clearPartials')
+    assert 'partial' in failed
+    js("window.confirm=()=>true")
+    click('clearPartials')
+    until(lambda:js("return $('clearPartials').disabled"))
+    assert 'partial' not in failed and failed['id'] in queue.failed
+    click('work')
+    assert js("return $('entries').textContent.includes('Restart')")
+    click('clear')
+    click('keepActive')
+    until(lambda:not queue.failed)
+    queue.action(dict(op='settings',hlsParallel=parallel))
+    until(lambda:js("return $('hlsParallel').value==="+json.dumps(str(parallel))))
     # A new recording may observe an unrelated result in the shared Queue.
     # Only record the ticket that this document submitted while recording.
     net.files[alternate]=TRACK
@@ -413,7 +452,7 @@ def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
     def helper():
         def direct(job,path,rate):
             shutil.copyfile(tmp/'test.mp4',path)
-        queue=pocket.Queue(directory/'library',direct,prefs=directory/'settings.json')
+        queue=pocket.Queue(directory/'library',direct,prefs=directory/'settings.json',debug_path=directory/'events.log')
         queue.action(dict(op='settings',rights=True))
         queue.action(dict(op='pause',paused=True))
         return queue
@@ -441,7 +480,17 @@ def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
               script.textContent=script.textContent.replace('high.m3u8','high.m3u8?sig='+sig);
             }else{
               script.remove();
-              if(kind==='preload'){
+              if(kind==='playback'){
+                window.resources=[];
+                window.timingReads=0;
+                performance.getEntriesByType=()=>{window.timingReads++;return window.resources};
+                window.play=()=>{
+                  window.resources=['list.m3u8?sig='+sig,'high.m3u8?sig='+sig,'extra.m3u8','list.m3u8?sig='+sig]
+                    .map(name=>({name:'https://cdn.example.org/'+name,initiatorType:'fetch',startTime:performance.now()}));
+                  document.querySelector('video').dispatchEvent(new Event('playing'));
+                };
+                if(sig==='b') window.play();
+              }else if(kind==='preload'){
                 const hint=document.createElement('link');
                 Object.assign(hint,{media:'not all',rel:'preload',as:'fetch',href:'https://cdn.example.org/list.m3u8?sig='+sig});
                 document.head.append(hint);
@@ -450,6 +499,13 @@ def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
             if(kind!=='direct') Object.defineProperty(document.querySelector('video'),'currentSrc',{value:'blob:example'});
             """)
         click('toggle')
+        if kind=='playback' and sig=='a':
+            until(lambda:js("return window.timingReads>0"))
+            assert js("return $('hls').hidden")
+            click('settings')
+            click('debug')
+            click('videos')
+            js('window.play()')
         until(lambda:js("return !$('selectHls').disabled" if kind!='direct' else
                         "return $('online').textContent.startsWith('Connected') && $('results').children.length===1"))
     def submit():
@@ -538,6 +594,41 @@ def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
     until(lambda:js("return window.closeCalls===1"))
     open_page('direct')
     assert js("return !!root.querySelector('#results .saved .prior') && $('save').disabled && !window.closeCalls")
+    click('done')
+    video=directory/'library'/direct['filename']
+    metadata=video.with_suffix('.json')
+    assert video.exists() and metadata.exists()
+    js("window.confirm=msg=>{window.question=msg;return false}")
+    clickNode('#entries .deleteSaved')
+    assert js("return window.question.includes('JSON')") and video.exists() and metadata.exists()
+    js("window.confirm=()=>true")
+    clickNode('#entries .deleteSaved')
+    until(lambda:direct['id'] not in queue.records)
+    assert not video.exists() and not metadata.exists()
+    until(lambda:js("return $('done').textContent==='Completed (1)'"))
+    clickNode('#entries .remove')
+    until(lambda:not queue.history)
+    assert third['id'] in queue.records and (directory/'library'/third['filename']).exists()
+    def entries():
+        return [json.loads(line) for line in queue.debug_path.read_text().splitlines()]
+    start_play=len(net.requests)
+    open_page('playback')
+    assert js("return $('selectHls').checked && $('hlsSource').options.length===3")
+    assert net.requests[start_play:]==[cdn+'list.m3u8?sig=a',cdn+'high.m3u8?sig=a']
+    playing=submit()
+    assert playing['id']==fingerprint('hls')
+    finish(playing)
+    until(lambda:js("return window.closeCalls===1"))
+    until(lambda:any(x.get('tabLink')=='stayed_open' for x in entries()))
+    events=entries()
+    assert [x['trigger'] for x in events if x['event'].startswith('check_')]==['automatic','automatic']
+    assert [x['tabLink'] for x in events if x['event']=='tab_close']==['requested','stayed_open']
+    assert any(x['event']=='submit_hls' and x['tabLink']=='linked' and x['playbackSources']==3 for x in events)
+    assert all(s not in queue.debug_path.read_text() for s in ('example.org','sig=',playing['id'],playing['ticket']))
+    open_page('playback','b')
+    saved()
+    assert js("return !window.closeCalls")
+    print('PASS · automatic playback discovery before and after opening, selected master, receipt and closure diagnostics')
     click('settings')
     click('closeSaved')
     # An earlier build stored the full playlist fingerprint. Only an exact match is recoverable.
@@ -549,9 +640,72 @@ def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
     open_page('old','b')
     assert js("return $('selectHls').checked && !$('save').disabled")
     assert not queue.waiting
+    queue.debug_path=directory/'direct.log'
+    check_file_versions(js,click,clickNode,queue,request,url)
     web.queue,net.files=original,files
     del net.requests[start:]
     print('PASS · verified HLS tab closure, signed links, repeated qualities, restart history, separate players and direct files')
+
+def check_file_versions(js,click,clickNode,queue,request,url):
+    request('/url',{'url':url+'/web/streams'})
+    js("""document.querySelector('script[type="application/json"]').remove();
+        document.querySelector('a').remove();
+        for(const version of ['480p','720p-av1','720p']){
+          const link=document.createElement('a');
+          link.href='https://media.example.org/download/123456-'+version+'.mp4?private=1';
+          link.textContent='Download';
+          document.body.append(link);
+        }
+        const data=document.createElement('script');
+        data.type='application/ld+json';
+        data.textContent=JSON.stringify({'@type':'VideoObject',height:720,contentUrl:'https://cdn.example.org/file.mp4'});
+        document.body.append(data)""")
+    click('toggle')
+    until(lambda:js("return !$('save').disabled"))
+    assert js("""const rows=$('results').children, menu=rows[0]?.querySelector('select');
+        return rows.length===1 && $('count').textContent==='1 selected · 0 skipped' &&
+          menu?.options.length===4 && menu.options[1].text.includes('AV1') &&
+          menu.options[2].text.includes('JSON-LD') && menu.options[3].text.includes('480p')""")
+    click('settings')
+    click('debug')
+    click('videos')
+    clickNode('#results select option:nth-child(2)')
+    assert js("return $('results').textContent.includes('720p-av1.mp4')")
+    js("window.av1=document.querySelector('a[href*=av1]');window.av1.remove()")
+    click('redetect')
+    until(lambda:js("return $('save').disabled && $('results').textContent.includes('unavailable')"))
+    js("document.body.append(window.av1)")
+    click('redetect')
+    until(lambda:js("return !$('save').disabled"))
+    click('save')
+    until(lambda:len(queue.waiting)==1)
+    job,=queue.waiting
+    assert job['url'].endswith('720p-av1.mp4?private=1')
+    queue.action(dict(op='now',id=job['id'],ticket=job['ticket']))
+    def entries():
+        return [json.loads(line) for line in queue.debug_path.read_text().splitlines()]
+    until(lambda:entries()[-1]['event']=='transfer_direct')
+    events=entries()
+    first=events[0]
+    assert first['directRows']==1 and first['directFiles']==4 and first['players']==1
+    assert [(x['row'],x['via'],x['height'],x['codec'],x['selected']) for x in first['directChoices']]==[
+        (1,'Link',720,None,True),(1,'Link',720,'av1',False),(1,'JSON-LD',720,None,False),(1,'Link',480,None,False)]
+    assert events[1]['event']=='select_direct' and events[1]['directChoices'][1]['selected']
+    assert events[-2]['event']=='submit_direct' and events[-2]['tabLink']=='off'
+    assert events[-1]['result']=='saved' and events[-1]['attempt']==events[-2]['attempt']
+    assert all(s not in queue.debug_path.read_text() for s in ('example.org','123456-','private=',job['ticket']))
+    queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
+    queue.action(dict(op='clearCompleted',tickets=[job['ticket']]))
+    click('settings')
+    js("window.confirm=()=>true")
+    click('clearDebug')
+    until(lambda:not queue.debug_path.exists())
+    click('videos')
+    js("""document.querySelector('script[type="application/ld+json"]').remove();
+        document.body.insertAdjacentHTML('beforeend','<a href="https://media.example.org/download/234567-720p.mp4">Other</a>')""")
+    click('redetect')
+    until(lambda:js("return $('results').children.length===2"))
+    print('PASS · grouped file versions, exact codec selection, stale choice, independent clip and direct diagnostics')
 
 def check_automatic(js,click,clickNode,queue,net,request,url,capture):
     original=net.files.copy()
@@ -2292,7 +2446,9 @@ def run(tmp):
                     until(lambda:js("return $('jobs').textContent.includes('Cancel')"))
                     click('jobAction')
                     until(lambda:js("return $('jobs').textContent.includes('Retry')"))
+                    js("window.confirm=()=>true")
                     click('clear')
+                    click('clearAllJobs')
                     until(lambda:js("return $('work').textContent==='Queue (0)'"))
                     assert calls.count('f')==1
                     assert js("return window.closeCalls===0")

@@ -418,6 +418,54 @@ class Reviews(unittest.TestCase):
             self.select()
         self.assertEqual(self.net.requests,[ROOT,ROOT,self.mid,self.audio])
 
+    def test_playback_identity_requires_a_declared_master(self):
+        for invalid in (12,'',None,'a/b'):
+            with self.assertRaises(pocket.Problem):
+                self.queue.action(dict(self.source,masterId=invalid))
+        self.assertFalse(self.net.requests)
+        self.source.update(masterId='stream')
+        choice=self.queue.action(self.source)['options'][1]['choice']
+        check=dict(op='reviewHls',choice=choice,id='stream',**self.approval)
+        for change in (dict(id='example'),dict(masterId='another')):
+            with self.assertRaises(pocket.Problem):
+                self.queue.action(dict(check,**change))
+        option,=self.queue.action(check)['options']
+        self.assertEqual(self.net.requests,[ROOT,self.mid,self.audio])
+        with self.assertRaises(pocket.Problem):
+            self.queue.action(self.submit(option))
+        self.source.update(url=self.mid,height=720)
+        option=self.select(0)
+        self.assertEqual(self.queue.choices[option['choice']][1].video_id,'example')
+        self.queue.action(self.submit(option))
+        self.assertEqual(self.queue.waiting[0]['id'],'example')
+
+    def test_seek_tracks_do_not_hide_normal_variants_or_fetch_extra_resources(self):
+        hint=b'#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=11000,RESOLUTION=3840x2160,CODECS="avc1.4d401e",URI="seek.m3u8"\n'
+        decorated=MASTER+hint
+        self.assertEqual(hls.parse(decorated,ROOT),hls.parse(MASTER,ROOT))
+        self.net.files[ROOT]=decorated
+        self.assertEqual(self.select()['height'],720)
+        self.assertEqual(self.net.requests,[ROOT,self.mid,self.audio])
+        for bad in [b'#EXTM3U\n'+hint,TRACK.replace(b'#EXTINF',hint+b'#EXTINF'),
+                    MASTER+hint.replace(b'BANDWIDTH=11000,',b''),
+                    MASTER+hint.replace(b'URI="seek.m3u8"',b'URI=""'),
+                    MASTER+hint.replace(b'seek.m3u8',b'http://127.0.0.1/key'),
+                    MASTER+hint.replace(b'URI=',b'URI="other",URI='),
+                    MASTER+hint*(hls.MAX_VARIANTS+1),decorated+b'other.m3u8\n',
+                    decorated+b'#EXT-X-SESSION-KEY:METHOD=AES-128,URI="key"\n',
+                    TRACK.replace(b'#EXTINF',b'#EXT-X-I-FRAMES-ONLY\n#EXTINF')]:
+            with self.subTest(bad=bad[:80]),self.assertRaises(hls.Problem):
+                hls.parse(bad,ROOT)
+
+    def test_segment_badge_counts_completed_parts_until_published(self):
+        self.queue.action(self.submit(self.select()))
+        job=self.queue.waiting.popleft()
+        self.queue.active[job['id']]=job
+        self.assertEqual(job['hls'].segments,2)
+        for parts,expected in [(0,0),(1,50),(2,99)]:
+            job.update(segmentsDone=parts,received=1000,total=None)
+            self.assertEqual(self.queue.action(dict(op='badge'))['percent'],expected)
+
     def test_invalid_responses_and_reset(self):
         for status, headers in [(302,{}),(401,{}),(403,{}),(429,{}),(200,{'Content-Encoding':'gzip'}),
                                 (200,{'Content-Length':'9999'}),(200,{'Transfer-Encoding':'chunked'})]:
@@ -847,6 +895,42 @@ class Reviews(unittest.TestCase):
                 self.assertEqual(job['segmentsDone'],len(chunks))
                 self.assertEqual(pocket.Queue.summary(job)['hlsParallel'],workers)
 
+    def test_parallel_resume_drops_completed_ranges_after_a_hole(self):
+        urls=self.segment_fixture(4)
+        later=threading.Event()
+        class Gap(Response):
+            def read1(self,n):
+                if self.tell():
+                    if not later.wait(4):
+                        raise AssertionError('Expected the third segment to finish')
+                    raise ConnectionResetError()
+                return super().read1(1)
+        def last():
+            # With two workers and the second response held open, the
+            # fourth request proves that the third finished writing.
+            later.set()
+            return Response(b'four')
+        self.net.files.update(dict(zip(urls,[b'first',lambda:Gap(b'second'),b'third',last])))
+        self.queue.action(dict(op='settings',hlsParallel=2,preallocate=True))
+        self.queue.action(self.submit(self.select(0)))
+        job=self.run_next()
+        self.assertTrue(later.is_set())
+        self.assertEqual(job['hlsFailure']['segment'],2)
+        self.assertEqual((job['segmentsDone'],job['received']),(1,5))
+        folder=Path(job['partial'].name)
+        self.assertEqual((folder/'track0').read_bytes(),b'first')
+        self.retry(job)
+        self.net.requests.clear()
+        self.net.files[urls[1]]=b'second'
+        def inspect(args,**kwargs):
+            self.assertEqual((folder/'track0').read_bytes(),b'firstsecondthirdfour')
+            raise OSError('stop at assembly')
+        with patch.object(hls.subprocess,'run',side_effect=inspect) as assemble:
+            self.run_next()
+            assemble.assert_called_once()
+        self.assertCountEqual(self.net.requests,[self.mid,*urls[1:]])
+        self.assertFalse(folder.exists())
+
     def test_parallel_pause_and_cancel(self):
         for cancel in (False,True):
             urls=self.segment_fixture(4)
@@ -1027,6 +1111,114 @@ class Reviews(unittest.TestCase):
             for file in self.directory.glob(name+'*'):
                 self.net.files[base+file.name] = file.read_bytes()
 
+    def retry(self,job):
+        return self.queue.action(dict(op='retry',id=job['id'],ticket=job['ticket'],version=3))
+
+    def test_resume_verified_tracks_after_interruptions(self):
+        self.fixtures()
+        self.queue.action(dict(op='settings',hlsParallel=1,preallocate=True))
+        self.queue.action(self.submit(self.select()))
+        video=hls.parse(self.net.files[self.mid],self.mid)
+        audio=hls.parse(self.net.files[self.audio],self.audio)
+        for track,index in [(video,2),(audio,1)]:
+            url=track.segments[index]
+            part=self.net.files[url]
+            self.net.files[url]=lambda:Response(part[:-8],**{'Content-Length':str(len(part))})
+            job=self.run_next()
+            self.net.files[url]=part
+            completed=[video.init,*video.segments[:2]] if track is video else [
+                video.init,*video.segments,audio.init,audio.segments[0]]
+            retained=sum(len(self.net.files[k]) for k in completed)
+            self.assertTrue(self.queue.summary(job)['resumable'],job['state'])
+            self.assertEqual(job['received'],retained)
+            self.assertEqual(job['segmentsDone'],2 if track is video else 5)
+            self.assertEqual(sum(p.stat().st_size for p in Path(job['partial'].name).iterdir()),retained)
+            if track is audio:
+                self.assertEqual(self.net.requests,[ROOT,self.mid,self.audio,*video.segments[2:],audio.init,*audio.segments[:2]])
+            self.now+=hls.REVIEW_SECONDS+1
+            self.net.requests.clear()
+            resumed,=self.retry(job)['jobs']
+            self.assertEqual(resumed['received'],retained)
+            self.assertFalse(self.retry(job)['added'])
+        job=self.run_next()
+        self.assertIn('filename',job,job['state'])
+        self.assertEqual(self.net.requests,[ROOT,self.mid,self.audio,*audio.segments[1:]])
+        self.assertEqual(job['segmentsDone'],job['hls'].segments)
+        self.assertNotIn('partial',job)
+
+    def interrupted(self):
+        urls=self.segment_fixture(3)
+        self.queue.action(dict(op='settings',hlsParallel=1))
+        self.net.files.update(dict(zip(urls,[b'abc',lambda:Response(b'stop',503),b'end'])))
+        self.queue.action(self.submit(self.select(0)))
+        job=self.run_next()
+        self.assertTrue(self.queue.summary(job)['resumable'],job['state'])
+        self.net.requests.clear()
+        return job
+
+    def test_resume_rejects_changed_playlist_bytes_and_permission(self):
+        for change in ('playlist','bytes','permission'):
+            job=self.interrupted()
+            folder=Path(job['partial'].name)
+            if change=='permission':
+                for rights in (False,True):
+                    self.queue.action(dict(op='settings',rights=rights))
+                with self.assertRaisesRegex(pocket.Problem,'Review HLS'):
+                    self.retry(job)
+                self.queue.action(dict(op='clearInactive',tickets=[job['ticket']]))
+            else:
+                if change=='playlist':
+                    self.net.files[self.mid]+=b'#different'
+                else:
+                    (folder/'track0').write_bytes(b'xyz')
+                self.retry(job)
+                result=self.run_next()
+                self.assertIn('changed',result['state'])
+                self.assertFalse(self.queue.summary(result)['resumable'])
+                self.assertEqual(self.net.requests,[self.mid])
+            self.assertFalse(folder.exists())
+            self.assertFalse(self.queue.history or self.queue.receipts)
+
+    def test_exit_releases_partial_tracks_after_persisting_only_the_choice(self):
+        job=self.interrupted()
+        folder=Path(job['partial'].name)
+        self.browser=False
+        self.queue.tick(1)
+        self.queue.tick(62)
+        self.assertTrue(self.queue.stopping)
+        self.assertFalse(folder.exists())
+        self.assertEqual(json.loads((self.directory/'pending.json').read_text()),{'example':720})
+
+    def test_clear_partials_preserves_attempts_and_protects_newer_work(self):
+        job=self.interrupted()
+        folder=Path(job['partial'].name)
+        clear=dict(op='clearPartials',tickets=[job['ticket']])
+        for invalid in [clear,dict(clear,approved=False),dict(clear,approved=1),dict(clear,approved=True,path='other')]:
+            with self.assertRaises(pocket.Problem):
+                self.queue.action(invalid)
+            self.assertTrue(folder.exists())
+        clear['approved']=True
+        new,=self.retry(job)['jobs']
+        self.assertEqual(self.queue.action(clear)['jobs'][0]['partialBytes'],3)
+        self.assertTrue(folder.exists())
+        clear.update(tickets=[new['ticket']])
+        active=self.queue.waiting.popleft()
+        self.queue.active[active['id']]=active
+        self.queue.action(clear)
+        self.assertTrue(folder.exists())
+        self.queue.waiting.append(self.queue.active.pop(active['id']))
+        for _ in range(2):
+            row,=self.queue.action(clear)['jobs']
+            self.assertEqual((row['received'],row['segmentsDone'],row['partialBytes']),(0,0,0))
+            self.assertFalse(row['resumable'] or folder.exists())
+        again=self.run_next()
+        self.assertEqual(self.net.requests[1],self.mid.replace('mid.m3u8','p0.ts'))
+        self.assertTrue(self.queue.summary(again)['resumable'])
+        clear['tickets']=[again['ticket']]
+        failed,=self.queue.action(clear)['jobs']
+        self.assertTrue(failed['retry'])
+        self.assertFalse(failed['resumable'] or failed['partialBytes'])
+
     def test_first_segment_sample(self):
         self.fixtures()
         for name,height,audio in [('hi',1080,True),('mux',720,True),('mid',720,False),('en',None,True)]:
@@ -1206,7 +1398,11 @@ class Reviews(unittest.TestCase):
                 self.queue.action(self.submit(self.select(0)))
                 job = self.run_next()
                 self.assertTrue(job.get('retry'),job['state'])
-                self.assertNotIn('partial',job)
+                if failure=='early EOF':
+                    self.assertTrue(self.queue.summary(job)['resumable'])
+                    self.assertEqual(job['segmentsDone'],1)
+                else:
+                    self.assertNotIn('partial',job)
                 self.assertFalse(self.library.exists() or self.queue.history or self.queue.receipts or self.queue.records)
                 expected = {'no audio':'assemble','wrong height':'height','early EOF':'Incomplete','denial':'403',
                             'gap':'timeline'}

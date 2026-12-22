@@ -86,6 +86,20 @@ class Checks(unittest.TestCase):
             self.assertFalse(path.exists())
         self.assertFalse(app.Queue(self.lib).action(dict(op='status'))['troubleshooting'])
 
+    def test_troubleshooting_only_allows_bounded_source_and_tab_decisions(self):
+        choice=dict(row=1,via='Link',height=720,codec='av1',selected=True)
+        data=dict(event='submit_direct',directChoices=[choice],directRows=1,directFiles=3,
+                  activePlayers=1,players=3,playbackSources=0,tabLink='linked')
+        self.assertEqual(json.loads(app.log_entry(data,0))['directChoices'],[choice])
+        for change in (dict(via='example.org'),dict(codec='video.mp4'),dict(url='example.org'),
+                       dict(height=True),dict(row=0),dict(selected=1)):
+            with self.assertRaises(app.Problem):
+                app.log_entry(dict(data,directChoices=[dict(choice,**change)]),0)
+        for change in (dict(tabLink='private'),dict(directChoices=[choice]*17),
+                       dict(directRows=251),dict(activePlayers=True),dict(playbackSources=17)):
+            with self.assertRaises(app.Problem):
+                app.log_entry(dict(data,**change),0)
+
     def test_troubleshooting_preserves_other_files(self):
         target=self.base/'keep'
         original='{"log":"TubePocket","other":true}\n'
@@ -757,6 +771,24 @@ pocket.main('activated')
         self.assertFalse(q.action(dict(op='status'))['jobs'])
         self.assertFalse(self.lib.exists())
 
+    def test_clear_inactive_rechecks_membership_under_the_queue_lock(self):
+        q=app.Queue(self.lib,Mock())
+        q.action(dict(op='pause',paused=True))
+        shown=q.action(batch('a','b','c'))
+        request=dict(op='clearInactive',tickets=[j['ticket'] for j in shown['jobs']])
+        q.action(batch('new'))
+        active=q.active['a']=q.waiting.popleft()
+        active.update(state='Downloading',ready=threading.Event(),manual_hold=True)
+        failed=q.waiting.popleft()
+        q.finish(failed,'Interrupted')
+        for _ in range(2):
+            reply=q.action(request)
+            self.assertEqual([(j['id'],j['state']) for j in reply['jobs']],[('a','Paused'),('new','Queued')])
+        self.assertFalse(active['cancel'].is_set() or q.failed)
+        q.action(dict(request,op='clearQueue'))
+        self.assertTrue(active['cancel'].is_set())
+        self.assertEqual([j['id'] for j in q.waiting],['new'])
+
     def test_preallocate_setting(self):
         prefs=self.base/'limits.json'
         q=app.Queue(self.lib,Mock(),prefs)
@@ -952,6 +984,31 @@ pocket.main('activated')
                         q.action(dict(op='clearQueue',tickets=[j['ticket']]))
                         self.assertFalse(list(self.base.glob('.tube-stage-*')))
 
+    def test_clear_direct_partial_keeps_retry_but_drops_range(self):
+        q=app.Queue(self.lib)
+        with patch.object(q,'pump'),patch.object(app,'DirectConnection') as ctor:
+            r=ctor.return_value.getresponse.return_value
+            r.status=200
+            r.headers.get_content_type.return_value='video/mp4'
+            r.getheader.side_effect={'Content-Length':'8','ETag':'"v1"'}.get
+            r.read.side_effect=[b'1234',b'',b'']
+            q.action(batch('a'))
+            j=q.waiting.popleft()
+            q.active['a']=j
+            q.run(j)
+            self.assertEqual(q.summary(j)['partialBytes'],4)
+            reply=q.action(dict(op='clearPartials',approved=True,tickets=[j['ticket']]))
+            row,=reply['jobs']
+            self.assertTrue(row['retry'] and reply['canClearPartials'])
+            self.assertFalse(row['resumable'] or row['partialBytes'] or row['received'])
+            self.assertNotIn('etag',j)
+            self.assertFalse(list(self.base.glob('.tube-stage-*')))
+            q.action(dict(op='retry',id='a',ticket=j['ticket']))
+            j=q.waiting.popleft()
+            q.active['a']=j
+            q.run(j)
+            self.assertNotIn('Range',ctor.return_value.request.call_args.kwargs['headers'])
+
     def test_resume_meter(self):
         now=[0]
         meter=app.Meter(lambda:now[0])
@@ -971,6 +1028,75 @@ pocket.main('activated')
             queue.run(j)
         self.assertNotIn(j['id'],queue.failed)
         return queue.history[0]
+
+    def test_delete_one_completion_preserves_other_saves_and_forgets_only_its_stamp(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        now=[100.]
+        q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d),self.base/'settings.json',clock=lambda:now[0])
+        one=self.complete(q,batch('a'))
+        now[0]=200.
+        two=self.complete(q,batch(rows=[dict(row('a'),repeat=100.)]))
+        first=self.lib/one['filename']
+        second=self.lib/two['filename']
+        self.assertTrue(one['canDelete'] and one['hasMetadata'])
+        request=dict(op='deleteSaved',ticket=one['ticket'],approved=True)
+        for extra in [dict(approved=1),dict(path=str(second)),dict(ticket=None)]:
+            with self.assertRaises(app.Problem):
+                q.action(dict(request,**extra))
+        with patch.object(app,'save_history',side_effect=OSError):
+            with self.assertRaises(app.Problem):
+                q.action(request)
+        self.assertTrue(first.is_file() and first.with_suffix('.json').is_file())
+        self.assertEqual(q.records['a'],[100.,200.])
+        for _ in range(2):
+            reply=q.action(request)
+            self.assertEqual([x['ticket'] for x in reply['completed']],[two['ticket']])
+        self.assertFalse(first.exists() or first.with_suffix('.json').exists())
+        self.assertTrue(second.is_file() and second.with_suffix('.json').is_file())
+        self.assertEqual(json.loads(q.records_path.read_text())['a']['saved'],[200.])
+        q.action(dict(op='clearCompleted',tickets=[two['ticket']]))
+        q.action(dict(request,ticket=two['ticket']))
+        self.assertTrue(second.is_file())
+        self.assertEqual(q.records['a'],[200.])
+
+    def test_delete_saved_refuses_changed_targets_and_ignores_unowned_metadata(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+        def delete(item):
+            return q.action(dict(op='deleteSaved',ticket=item['ticket'],approved=True))
+        single=self.complete(q,batch('a',metadata=False))
+        video=self.lib/single['filename']
+        video.with_suffix('.json').write_text('unrelated')
+        self.assertFalse(single['hasMetadata'])
+        delete(single)
+        self.assertFalse(video.exists() or q.records)
+        self.assertEqual(video.with_suffix('.json').read_text(),'unrelated')
+        for key in ('edited','replaced','missing','linked','folder'):
+            with self.subTest(key=key):
+                item=self.complete(q,batch(key))
+                video=self.lib/item['filename']
+                sidecar=video.with_suffix('.json')
+                if key=='edited':
+                    sidecar.write_text('user edits')
+                elif key=='replaced':
+                    video.rename(self.base/'original.mp4')
+                    shutil.copyfile(source,video)
+                elif key=='missing':
+                    sidecar.rename(self.base/'moved.json')
+                elif key=='linked':
+                    video.rename(self.base/'moved.mp4')
+                    video.symlink_to(source)
+                else:
+                    self.lib.rename(self.base/'old-library')
+                    self.lib.mkdir()
+                    video.write_text('replacement')
+                with self.assertRaises(app.Problem):
+                    delete(item)
+                self.assertTrue(video.exists() and source.is_file())
+                self.assertIn(key,q.records)
+                self.assertEqual(q.history[0]['ticket'],item['ticket'])
 
     def test_history(self):
         source=self.base/'sample.mp4'
@@ -1072,6 +1198,9 @@ pocket.main('activated')
                 self.assertIn('tags embedded',done['state'])
                 saved=self.lib/done['filename']
                 app.verify(saved,720,'test, café, A & B')
+                keywords=subprocess.check_output(['/usr/bin/ffprobe','-v','error','-show_entries',
+                    'format_tags=keywords','-of','default=nw=1',saved],text=True)
+                self.assertEqual(keywords.strip().lower(),'tag:keywords=test, café, a & b')
                 with self.assertRaisesRegex(app.Problem,'keywords'):
                     app.verify(saved,720,'other')
                 original=packets(source)

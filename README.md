@@ -55,7 +55,7 @@ Since 0.8.0, you can dismiss sticky mode for a whole hostname. **Expand** opens 
 
 **New network behavior in 0.9.0** After permission acknowledgement, a visible Videos panel can check the best HLS playlist automatically, including in sticky mode. If a playlist host returns HTTP 412, the helper can retry once with the name of the site you visited. Both options start on. You can turn either off under **Settings → HLS streams**. See [which hosts receive the site name](#when-a-playlist-host-returns-http-412).
 
-Videos lists direct files and HLS streams together. HLS downloads request up to two segments per video at once by default. Set **HLS segments per video** to 1 for sequential requests. The speed limit still covers all downloads together.
+Videos lists direct files and HLS streams together. With one active player and no listed playlist, automatic checks can use an address seen during playback. HLS downloads request up to two segments per video at once by default. Set **HLS segments per video** to 1 for sequential requests. The speed limit covers all downloads together. Interrupted transfers can keep several GiB for **Resume** while the helper runs. Use **Settings → Clear partial downloads** to free that space.
 
 An in-place upgrade keeps the pairing, settings, duplicate history and any saved queue choices. To keep partial progress, let the current helper finish those downloads before upgrading. If you prefer to restart them later, pause the queue and let the helper exit normally after closing Firefox. Use **Review saved queue** after upgrading. Each transfer starts over. The recent Completed list clears on helper exit.
 
@@ -74,14 +74,17 @@ To reload a whole window, [right-click a Firefox tab](https://support.mozilla.or
 
 Group entries by `session`, a random number for one recording, then read `step` in order. **Start** includes the current check result if available. The log records source and quality changes, automatic and manual checks, sharing, exceptions and queue submissions. It includes UTC times, version, detection counts, heights, source and variant numbers, playback and preload indicators, disk reservation, check duration in milliseconds and the number of 412 retries. A refusal can include an HTTP status, compression type, line number and recognized HLS tag or attribute name. Unrecognized names appear as `unknown`.
 
-For HLS failures after submission, start recording **before** clicking Download or retrying a download from this page. Keep the panel open until Queue shows the result. The page records a `transfer_hls` result for each attempt it observes during that recording. Match it to the submission or retry by `attempt`. A failure can identify the stage, HTTP status, track, segment number, whether the request sent the site name, whether the host changed, whether each address had a query, or the property that failed verification. The helper does not keep recording after the page closes.
+Start recording **before** clicking Download or retrying from this page. Keep the panel open until Queue shows the result. The log includes player counts and up to 16 direct choices with row number, source type, height, codec hint and selection. Match `transfer_direct` or `transfer_hls` to the submission or retry by `attempt`. For tab closure look for `tabLink` on submission and `tab_close` afterward. A request to close a tab can be refused by the browser.
+
+For a batch of files, `attempt` on submission is the first number and `added` gives the count. A failed transfer records whether it can resume. An HLS failure can identify the stage, HTTP status, track, segment number, whether the request sent the site name, whether the host changed, whether each address had a query, or the property that failed verification. Only results observed during the recording are available. Closing the page ends recording.
 
 The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values, playlist contents and credentials. Nothing from the log is uploaded. Keep it private because timestamps can reveal activity. Only your user account has file permissions. At 64 KiB recording stops until you clear the file and turn it back on.
 
 ## Review and save
 
 - **Videos** picks the highest labeled file meeting your minimum for each player. Review the selected rows and media hosts. Different players can share a page title. On a recognized playlist, manually opening Videos after acknowledgement checks links already on the page. Automatically opened panels wait for **Review playlist**. Scroll to load more and choose **Review again**. No automatic pagination. Each review handles up to 250 items
-- **Videos → Redetect** checks the current page again without reloading, starting playback or fetching a stream. TubePocket also checks the page when a player changes its source or video dimensions. It keeps checks and quality choices for matching videos
+- **Videos → Redetect** checks the current page again without reloading or starting playback. TubePocket also checks the page when a player changes its source or video dimensions. It keeps checks and quality choices for matching videos
+- Links with a common filename and different resolution or codec suffixes can share one row, including a matching page metadata file. Use its picker to choose between versions at the same resolution. A codec in a link is a filename hint. If your choice disappears, choose again
 - **Expand** shows the playback summary and opens all details, including **Detection details**, **Filename pattern** and **Metadata**. **Compact** hides the summary and closes the details. You can still open any section individually. Redetect leaves it as you set it
 - **Detection details** numbers the players. A player can decode 1080p through a blob while the only direct file is a 360p MP4. Menu labels describe playback. **Metadata → Direct resolutions** lists only direct file heights
 - **Select new** skips files below your minimum, files with unknown height and previous downloads. Check any of these individually to download it. **Choose quality per video** lets you pick a lower resolution before checking it. The exception applies only to that source. A changed file or minimum needs a fresh check. Missing files, unavailable choices and active queue entries stay disabled
@@ -106,7 +109,9 @@ For an unlabeled download, **Queue** can show the height and audio detected in t
 
 **Page link** identifies a playlist the page asks Firefox to preload. When this is the only listed stream and there is one player, TubePocket can remember the stream separately from an independent file link and close the submitting tab after a verified save. The player association remains unconfirmed.
 
-If a blob player has no listed stream or a check fails, try **Redetect** during playback. TubePocket checks for additional HTTPS `.m3u8` addresses Firefox recorded on this page. Choose **Playback** from the menu or use **Select Playback #2** when offered. These links can belong to other players. TubePocket marks them **unconfirmed**, keeps them separate and leaves the tab open. Remote player lists stay unloaded.
+With one active blob player and no listed stream, automatic checks can find the first suitable HTTPS `.m3u8` address in this page’s recent resource timings. Open **Videos** and start playback if necessary. TubePocket checks that playlist and its best unambiguous quality. It skips separate seeking tracks. Only a master playlist with declared qualities can link that playback source to the page for history and verified tab closure. Check the hosts before downloading because the player association is inferred.
+
+In manual mode or after a failed check, try **Redetect** during playback. Choose **Playback** from the menu or use **Select Playback #2** when offered. Other playback addresses can belong to different players. They remain separate and leave the tab open. Remote player lists stay unloaded.
 
 #### When a playlist host returns HTTP 412
 
@@ -120,13 +125,15 @@ The separate manual **Share** checkbox starts off. When available, it sends the 
 
 The helper rechecks the playlists before fetching media. One queue entry covers both tracks. **Queue** shows the transfer rate, segment progress and the limit in effect. Concurrent requests can reduce time spent waiting for a response. At a shared limit of 2048 KiB/s, two equally fast videos can each use about 1024 KiB/s regardless of segment count.
 
-With **Reserve disk space before each download** on, the helper reserves space for each initialization file and segment as the server reports its size. Allow additional space for the assembled MP4. Pausing holds the current attempt. Retry starts from the first segment. Recheck the stream after a playlist changes, after the ten-minute choice expires or after helper restart.
+With **Reserve disk space before each download** on, the helper reserves space for each initialization file and segment as the server reports its size. Allow additional space for the assembled MP4. The progress bar counts complete segments across both tracks. Assembly and verification still have to finish after 100%.
 
 This trial accepts complete on-demand H.264, HEVC, AV1 and VP9 video with included or separate AAC audio. Inputs can be MPEG-TS or fragmented MP4 with one fixed initialization map per track. FFmpeg copies the tracks into an MP4 without transcoding. Your player must support the original codec. The helper checks the chosen height, declared video codec, audio, timing and packet continuity before saving. Live, keyed, partial, discontinuous, byte-range and nested master playlists are unsupported. Highly variable frame timing may fail verification.
 
 #### If a queued stream fails
 
-**HTTP 404** means the host did not serve a requested file. Queue identifies the playlist, initialization file or numbered segment. In the original tab, click **Choose stream** to look for updated links and recent playback options locally. Select another source or reload the page for fresh links. **Retry** uses the original addresses. A 404 never turns on site sharing.
+**Resume** appears after a connection interruption, short segment, HTTP 408 or server error when the helper kept complete segments. It keeps only the consecutive segments before the first gap in each track. For example, if segment 2 fails after segment 3 completes, Resume starts with 2. The helper rechecks all original playlists and verifies the retained bytes before appending. Changed playlists or partial files prevent reuse. Resuming a retained attempt can outlast the ten-minute initial choice, but temporary links can expire and a change in permission requires another review.
+
+**Restart** starts over using the original addresses. Recheck the stream if the choice has expired. **HTTP 404** means the host did not serve a requested file. Queue identifies the playlist, initialization file or numbered segment. In the original tab, click **Choose stream** to look for updated links and recent playback options locally. Select another source or reload the page for fresh links. A 404 never turns on site sharing.
 
 All segments can arrive and the assembled file can still fail verification. Check the reported height, codec or timing problem. Try a different quality or audio choice. Only verified saves appear in Completed.
 
@@ -139,13 +146,14 @@ Settings save automatically. Reset the acknowledgement in Settings to stop futur
 | Control | Behavior |
 | --- | --- |
 | Minimum height | 720p by default, inclusive |
-| Choose quality per video | Off by default. Enable for a picker on videos with multiple direct resolutions. Changes affect this review and update the preview. Turning it off restores Best |
+| Choose quality per video | Off by default. Enable to choose a lower direct resolution. Versions at the same resolution always have a picker |
 | Check the best stream automatically | On by default. Turn off to choose each playlist and quality before checking |
 | Retry with the site name after HTTP 412 | On by default. Turn off to prevent automatic site disclosure during playlist checks |
 | Concurrent and Global KiB/s | Two simultaneous videos by default, adjustable from 1 to 6. Use 0 for unlimited or 5120 for a shared 5 MiB/s payload cap |
 | HLS segments per video | 2 by default, adjustable from 1 to 10. Set 1 for sequential requests. The helper reads this setting when each transfer starts. Active downloads keep their current limit |
 | Download folder | Blank follows the saved Firefox preference with a labeled Linux fallback. Override with an existing writable absolute path or a path starting with `~/`. Queued jobs keep their destination |
 | Reserve disk space before each download | Off by default. The helper checks this setting when a transfer starts. It reserves the remaining bytes for direct files and each incoming segment for HLS. The rest of the queue takes no space in advance |
+| Clear partial downloads | Shows retained bytes for failed and waiting direct and HLS transfers. Confirm to discard that data and keep the rows. They start from the beginning next time. Active transfers, including paused ones, and completed files stay intact |
 | Metadata | Matching JSON is on by default. Tag embedding is optional, needs extra temporary space and retains the verified original on failure. Sharing files can share their tags |
 | Artwork | Choose Professional, Ooh la la or LOL. Click the header icon to preview the poster. It also fills spare space below short Queue and Completed lists |
 | Placement | Drag the inner edge when pinned. Drag the left or top edge when floating. Double-click a grip to reset. Expand and Compact change detail visibility without resizing the panel |
@@ -160,6 +168,14 @@ If a background tab misses the close message, TubePocket checks the queue again 
 
 **Close ineligible** asks before closing linked tabs already saved or below the minimum. Check the count because tabs may span windows. Unloaded tabs cannot receive close requests. Pasted links must match a unique loaded page.
 
+### Read embedded tags
+
+Turn on **Embed detected tags in the video** before queueing. If the page supplies tags and verification succeeds, Completed says **tags embedded**. To read the Keywords field from a saved file, run the following command with its path. An empty result means there is no Keywords field. The separate JSON file can still contain detected tags.
+
+```bash
+ffprobe -v error -show_entries format_tags=keywords -of default=nw=1 "/path/to/video.mp4"
+```
+
 ## Queue and history
 
 - A failed reservation pauses the queue and leaves the video waiting at the front. Check the message in Queue. Free space or resolve the storage issue, then click **Resume queue**. If storage does not support reservations, turn off the setting first. An interrupted transfer releases any unwritten space. Embedding tags may still need space for a second file
@@ -169,10 +185,12 @@ If a background tab misses the close message, TubePocket checks the queue again 
 - **Download… → Next** moves a waiting item to the front. **Now** starts that one item even if regular slots are full or the queue is paused. It shares the speed cap. **Now + pause others** holds other transfers until this one finishes, fails or is cancelled. **Resume others** ends that hold early
 - **Pause queue** holds current transfers and prevents regular starts. Click **Resume** on one paused row to run just that transfer while the queue stays paused. Browser and priority holds still apply. **Pause** on a row holds that transfer even after **Resume queue**. Pauses take effect at the next read. Verification and saving can finish. Long pauses can cause the server to disconnect
 - The helper checks for Firefox about once per second when needed for a close policy or idle exit. Closing a tab or minimizing Firefox does not count as exiting. If detection is unavailable, the selected hold applies. The minimized badge counts active, held and waiting transfers. Each file contributes equally to overall progress
-- **Resume** uses a matching file validator and range where possible. **Retry** starts fresh. Expired links need a new review. **Cancel** drops partial data. The queue, pause state and retry data survive Firefox restarts while the helper runs. After automatic exit use **Review saved queue**
+- **Resume** uses a matching validator and range for direct files or [verified complete segments for HLS](#if-a-queued-stream-fails). **Retry** and **Restart** start fresh. **Cancel** drops partial data. The queue, pause state and retry data survive Firefox restarts while the helper runs. After automatic exit use **Review saved queue**
+- **Clear queue → Keep active downloads** removes waiting and failed attempts. **Cancel active downloads too** includes running and paused transfers. Both discard partial data for removed attempts after confirmation. Use **Remove** on a failed row for just that attempt
+- In **Completed**, **Remove** hides one result and keeps its files and history. **Delete…** permanently deletes that video, its matching JSON if written and that save’s history entry after confirmation. Other saves remain. Only recent results from the running helper have this action. The helper refuses deletion if it cannot identify the original files
 - **Downloaded before** shows the last save date and leaves the video unchecked. Qualities from one player share history with its matching direct file. Changing a temporary playlist signature on that page keeps the match. Check the row to download another copy
 - **Clear completed** clears the recent display. **Clear history** forgets saves from the last hour, last 24 hours or all time. Older saves still count. Neither deletes files
-- History keeps save times and IDs. Existing short IDs retain their canonical links. Other IDs use a fingerprint of the page address. Changing the page query can identify a different video. Separate players and playback-only links also depend on the media address. Review unmatched items manually and resolve their pending entries before downgrading
+- History keeps save times and IDs. Existing short IDs retain their canonical links. Other IDs use a fingerprint of the page address. Changing the page query can identify a different video. Separate players and unconfirmed alternatives also depend on the media address. Review unmatched items manually and resolve their pending entries before downgrading
 
 ## Help and changes
 
