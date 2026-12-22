@@ -108,8 +108,38 @@ function videoId(path) {
   return m?.[1] || "";
 }
 const controls='[data-quality],[data-resolution],[role=menuitemradio],[class*="quality" i] :is(li,button,[data-value])';
-const configs="[data-sources],[data-setup],[data-media-definitions]";
-function inspectPage(doc, href) {
+const configs="[data-sources],[data-setup],[data-media-definitions],[data-hls],[data-hls-url]";
+const streamAddress=/^(?:(?:https:)?\/\/|\.{0,2}\/|[^\s?#"']+\.m3u8(?:[?#]|$))/i;
+function bestFirst(a,b){
+  return (b.height||0)-(a.height||0);
+}
+// Some players put a codec map under sources.hls instead of a sources array.
+// Parse literal JSON only, including a single assignment. Never run page code.
+function nestedStreams(text,add){
+  if(!text || text.length>2000000 || !/["']hls(?:Url|Src)?["']/i.test(text)) return;
+  const literal=text.trim().replace(/^(?:(?:var|let|const)\s+)?[\w$.]+\s*=\s*/,"").replace(/;$/,"");
+  let root;
+  try{root=JSON.parse(literal);}catch{return;}
+  let remaining=3000;
+  function visit(node,depth,stream=false,hint){
+    if(depth>12 || !node || typeof node!=="object" || node.remote) return;
+    const height=node.height||node.quality||node.label||hint;
+    for(const [key,value] of Object.entries(node)){
+      if(--remaining<0) break;
+      if(/^(ads?|related|recommendations|previews?|thumbs?|thumbnails?|fallbackUrls|mediaDefinitions|av1|hevc|h265)$/i.test(key)) continue;
+      const hlsKey=/^hls(?:Url|Src)?$/i.test(key);
+      const keyHeight=Array.isArray(node)?0:heightOf(key);
+      if(typeof value==="string"){
+        if((hlsKey || stream && (keyHeight || /^(url|src|file|videoUrl|h264|avc1)$/i.test(key))) && streamAddress.test(value))
+          add(value,keyHeight||height,"hls",node,"Player settings");
+      }else if(value && typeof value==="object"){
+        visit(value,depth+1,stream||hlsKey,stream?keyHeight||hint:undefined);
+      }
+    }
+  }
+  visit(root,0);
+}
+function inspectPage(doc, href, playback){
   const player=new Set(),facts=new Set();
   const base = new URL(href);
   const meta = key => tidy(doc.querySelector('meta[property="'+key+'"],meta[name="'+key+'"]')?.content,4000);
@@ -206,12 +236,13 @@ function inspectPage(doc, href) {
   }
   // An empty player and a playing blob can coexist. Only the current URL
   // can inherit a video's measured height, never a separate metadata file.
-  let decoded=0,playerNumber=0;
+  let decoded=0,playerNumber=0,blob=false;
   for(const v of doc.querySelectorAll("video")){
     if(previewCard(v)) continue;
     const h=v.videoHeight,src=v.currentSrc;
     if(h) decoded=Math.max(decoded,h);
     const kind=/^blob:/i.test(src)?"blob":src?"source set":"no current source";
+    if(kind==="blob") blob=true;
     if(++playerNumber<=10) facts.add("Player "+playerNumber+" · "+kind+(h?" · "+h+"p decoded":""));
     if(src) add(src,h,"",v,"Player",!!h);
   }
@@ -229,6 +260,11 @@ function inspectPage(doc, href) {
   for(const el of doc.querySelectorAll("script:not([src]),"+configs)) {
     if(previewCard(el)) continue;
     const data=el.dataset;
+    const explicit=data.hlsUrl||data.hls;
+    if(explicit && streamAddress.test(explicit))
+      add(explicit,data.height||data.quality,"hls",el,"Player settings");
+    if(el.localName==="script") nestedStreams(el.textContent,add);
+    for(const config of [data.setup,data.sources]) nestedStreams(config,add);
     const text=[el.localName==="script"?el.textContent:"",data.setup,
       data.sources && "sources:"+data.sources,data.mediaDefinitions && "mediaDefinitions:"+data.mediaDefinitions].join("\n");
     // Read literal JSON arrays only. Player code and lookup endpoints stay untouched.
@@ -260,6 +296,13 @@ function inspectPage(doc, href) {
     for (const m of text.matchAll(/\bstream_url_(\d{3,4}p?|4k|8k)\s*=\s*['"]([^'"]+)['"]/gi))
       add(m[2].replace(/\\\//g,"/"),m[1],"",null,"Page script");
   }
+  // A timing entry belongs to the document, not necessarily to its player.
+  // Never inherit a decoded height or auto-close a tab for this fallback.
+  if(blob && !playlists.size && playback){
+    for(const url of playback()) add(url,0,"hls",null,"Playback");
+    for(const entry of playlists.values()) entry.observed=true;
+    if(playlists.size) facts.add("HLS address seen during playback · player unconfirmed");
+  }
   // Group sources from one player. Separate players and distinct links at
   // the same height must never disappear into a quality picker.
   const groups=new Map();
@@ -273,15 +316,15 @@ function inspectPage(doc, href) {
   if(!groups.size && info.id && !playlists.size) groups.set(null,[]);
   const playerMax=Math.max(decoded,...player);
   const videos=[...groups.values()].map(files=>{
-    files.sort((a,b)=>(b.height||0)-(a.height||0));
+    files.sort(bestFirst);
     const heights=[...new Set(files.map(f=>f.height).filter(Boolean))];
     return {info:{...info,heights},playerMax,best:files[0],alternates:heights.slice(1).map(h=>files.find(f=>f.height===h))};
   });
-  const sources=[...playlists.values()].map(({url,height,group})=>{
+  const sources=[...playlists.values()].sort(bestFirst).map(({url,height,group,observed})=>{
     const owner=group?.owner||group;
-    const separate=playlists.size>1 || groups.size>1 ||
+    const separate=observed || playlists.size>1 || groups.size>1 ||
       (groups.size && !groups.has(owner) && (owner?.localName || !groups.has(null)));
-    return {url,height,info:{...info},separate:!!separate};
+    return {url,height,info:{...info},separate:!!separate,observed};
   });
   if(facts.has("HLS") && !sources.length) facts.add("No usable HLS playlist address");
   return {videos,player,facts,decoded,sources};
@@ -298,7 +341,7 @@ button{border:0;background:#30394a;border-radius:10px;cursor:pointer;padding:9px
 button:hover{filter:brightness(1.14)}button:disabled{opacity:.45;cursor:default}
 strong{font-size:17px;letter-spacing:-.4px}small,#note{font:12px/1.5 system-ui;color:#b9c6da;display:block;overflow-wrap:anywhere}
 header,.line,.buttons,.item{display:flex;align-items:center;gap:9px}header,.line{justify-content:space-between}
-#toggle,#save{background:var(--accent);color:#0a3028}
+#toggle,#save,#downloadHls{background:var(--accent);color:#0a3028}
 #toggle{box-shadow:0 4px 25px #0006;border:1px solid #74bba8;border-radius:30px;padding:10px 17px}
 #toggle{padding:6px 14px 6px 7px;display:flex;align-items:center;gap:7px;border-color:var(--accent)}
 #toggle canvas{width:32px;height:32px}
@@ -323,8 +366,11 @@ header,.line,.buttons,.item{display:flex;align-items:center;gap:9px}header,.line
 .quality{margin:7px 0 0 25px;display:flex;align-items:center;gap:9px;font-size:12px;color:#c5d1e3}
 .quality select{min-width:0;max-width:100%;font:600 12px system-ui;background:#202835;color:#f5f9ff;border:1px solid #52627b;padding:4px 6px;border-radius:6px}
 #hls{padding:9px 12px;margin:6px 0;background:#202835;border-radius:12px}
-#hls select{max-width:100%;font:inherit}
-#hls small{margin:4px 0}
+#hls select{flex:1 1 170px;min-width:0;max-width:100%;font:inherit;color:inherit;border:1px solid #52627b;background:#0c1017;padding:6px;border-radius:7px}
+#hls small{margin:6px 0;overflow-wrap:anywhere;white-space:pre-line}
+#hls .line{margin:6px 0}
+#hlsSettings{margin-bottom:8px}
+#downloadHls{width:100%}
 section.wide #online{white-space:normal;overflow-wrap:anywhere;text-overflow:clip}
 section:not(.wide) .queueTitle{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .queueActions{display:flex;flex-direction:column;gap:6px}
@@ -487,14 +533,16 @@ section>*{flex:none}
 <div id="reviewPanel">
 <small id="player" hidden></small>
 <div id="hls" hidden>
-<div class="line"><select id="hlsSource" aria-label="Playlist host"></select><button id="reviewHls">Review HLS</button></div>
+<strong>HLS stream</strong>
+<div class="line"><select id="hlsSource" aria-label="Stream quality and host"></select><button id="reviewHls">Check stream</button></div>
 <div id="hlsVariants" class="line" hidden><select id="hlsVariant" aria-label="HLS quality and audio"></select>
-<button id="checkHls">Check variant</button></div>
+<button id="checkHls">Check quality</button></div>
 <small id="hlsInfo" role="status"></small>
+<button id="hlsSettings" hidden>Open Settings</button>
 <label class="item" id="hlsException" hidden><input id="allowHls" type="checkbox"><span id="hlsReason"></span></label>
 <button id="downloadHls" hidden>Download HLS</button>
 </div>
-<div class="line"><button id="redetect" title="Check this page again without starting playback">Redetect</button><button id="collect">Collect loaded tabs</button><button id="refreshTabs" hidden>Refresh open tabs</button><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste group links</button><button id="scan" hidden>Review again</button></div>
+<div class="line"><button id="redetect" title="Check the page and recent playback for stream addresses without fetching media">Redetect</button><button id="collect">Collect loaded tabs</button><button id="refreshTabs" hidden>Refresh open tabs</button><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste group links</button><button id="scan" hidden>Review again</button></div>
 <details id="detection"><summary>Detection details</summary><small id="report"></small>
 <small>Playback options can come from menus or streams. A link may be separate from the player.</small></details>
 <small id="tabHelp" hidden>Choose Open TubePocket from Tampermonkey in each tab you want to collect.</small>
@@ -507,6 +555,7 @@ section>*{flex:none}
 <small>Open Metadata to insert a field. The final resolution or collision number can change the saved name.</small>
 <small>{id} {date} {published} {height} {playlist} {site} {headline} {duration} {tags} {genre} {language} {views} {likes} {comments} {categories}</small>
 </details>
+<strong id="directHeading" hidden>Direct files</strong>
 <div id="pick" class="line" hidden><label class="item"><input id="all" type="checkbox">Select new</label><small id="count"></small></div>
 <div id="cleanup" hidden><button id="prune">Close ineligible</button><small id="unreachable"></small></div>
 <div id="results"></div>
@@ -556,7 +605,7 @@ section>*{flex:none}
 <div id="pendingLine" class="line" hidden>
 <button id="reviewPending">Review saved queue</button><select id="pendingPage" aria-label="Saved queue batch" hidden></select>
 <button id="clearPending">Forget list</button>
-<small>Check direct files again. For HLS, reopen the original video and repeat Review HLS.</small></div>
+<small>Check direct files again. For HLS, reopen the original video and check the stream again.</small></div>
 <div id="recentLine" hidden><small id="recentText"></small><button id="jumpRecent">Show</button></div>
 <button id="resumeOthers" hidden>Resume others</button>
 <div id="jobs"><div id="entries"></div><div id="queueArt" aria-hidden="true"></div></div>
@@ -577,7 +626,7 @@ shadow.innerHTML=await new Response(stream.pipeThrough(new DecompressionStream("
 document.documentElement.append(box);
 const $ = id=>shadow.getElementById(id);
 const panel=shadow.querySelector("section");
-let hlsSources=[],hlsOptions=[],hlsReady,hlsRequest,hlsException;
+let hlsSources=[],hlsOptions=[],hlsReady,hlsRequest,hlsException,hlsError="";
 const notices={videos:$("note").textContent};
 function note(message,target=page){
   notices[target]=message;
@@ -809,8 +858,7 @@ function panelState() {
       row.showName=expanded;
       row.expanded=expanded;
     }
-    for(const details of $("results").querySelectorAll(".metadata,.preview")) details.open=expanded;
-    $("log").open=expanded;
+    for(const details of panel.querySelectorAll("details")) details.open=expanded;
   }
   $("sizing").textContent=expanded?"Compact":"Expand";
   $("permission").hidden=page!=="settings" && ($("rights").checked || page!=="videos");
@@ -976,21 +1024,23 @@ function eligible(row) {
 }
 function clearHls(){
   hlsRequest=hlsReady=hlsException=null;
+  hlsError="";
   hlsOptions=[];
   $("hlsVariant").replaceChildren();
   $("allowHls").checked=false;
 }
 function setSources(sources){
   // Refresh display metadata without losing approval for an unchanged source.
-  const same=sources.length===hlsSources.length && sources.every(({url,height,info},i)=>{
+  const same=sources.length===hlsSources.length && sources.every(({url,height,info,observed},i)=>{
     const old=hlsSources[i];
-    return old.url===url && old.height===height && old.info.id===info.id;
+    return old.url===url && old.height===height && old.info.id===info.id && old.observed===observed;
   });
   hlsSources=sources;
   if(same) return false;
   clearHls();
-  $("hlsSource").replaceChildren(...sources.map(({url,height},i)=>
-    new Option("HLS "+(i+1)+" · "+new URL(url).hostname+(height?" · "+height+"p":""),String(i))));
+  const labels=sources.map(({url,height})=>(height?height+"p":"Unknown quality")+" · "+new URL(url).hostname);
+  $("hlsSource").replaceChildren(...labels.map((label,i)=>
+    new Option(labels.indexOf(label)===labels.lastIndexOf(label)?label:label.replace(" · "," #"+(i+1)+" · "),String(i))));
   return true;
 }
 function reviewedHeight(){
@@ -999,27 +1049,44 @@ function reviewedHeight(){
 function hlsSource(){
   return hlsSources[$("hlsSource").selectedIndex];
 }
+function hlsBlock(){
+  if(!online) return {message:"Connect to the helper."};
+  if(!snapshot?.hls) return {message:"HLS requires the updated helper and FFmpeg."};
+  if(!$("rights").checked || !snapshot.settings.rights) return {message:"Confirm permission to check this stream."};
+  if(!hlsReady) return;
+  if(!snapshot.destination.path) return {message:"Choose a writable download folder in Settings.",setting:"folder"};
+  if(!$("minimum").validity.valid) return {message:"Set a minimum height from 1 to 8640 in Settings.",setting:"minimum"};
+  if($("preallocate").checked) return {
+    message:"The stream size is unknown. Turn off “Reserve disk space before each download” in Settings.",setting:"preallocate"};
+  if(snapshot.jobs.some(job=>job.id===hlsSource().info.id && !job.retry)) return {message:"Already in the queue."};
+}
 function hlsSelection(){
   const info=hlsSource()?.info;
-  if(!info || !hlsReady || suspended || mode!=="page" || !snapshot?.settings.rights ||
-      !snapshot.destination.path || !$("minimum").validity.valid || $("preallocate").checked ||
-      snapshot.jobs.some(job=>job.id===info.id && !job.retry)) return [];
-  const repeat=Object.hasOwn(snapshot.seen,info.id)?snapshot.seen[info.id]:null;
-  const override=!meetsMinimum(hlsReady);
-  if((repeat!=null || override) && !$("allowHls").checked) return [];
+  if(!info || !hlsReady || suspended || mode!=="page" || hlsBlock()) return [];
+  const {reason,repeat,override}=hlsExceptionFor(info.id);
+  if(reason && !$("allowHls").checked) return [];
   const {choice,height}=hlsReady;
   return [{info,best:{kind:"hls",choice,height,ext:"mp4"},override,repeat,
     tab:autoClose() && !hlsSource().separate && info.id===singleId?pageToken:undefined}];
 }
+function hlsExceptionFor(id){
+  const repeat=Object.hasOwn(snapshot.seen,id)?snapshot.seen[id]:null;
+  const override=!meetsMinimum(hlsReady);
+  const reason=[override && "Below minimum",repeat!=null && "Downloaded before"].filter(Boolean).join(" · ");
+  return {reason,repeat,override};
+}
 function showHls(local){
   const source=hlsSource();
-  const permission=$("rights").checked && snapshot?.settings.rights;
-  if(!permission || !snapshot?.hls) clearHls();
+  if(!$("rights").checked || !snapshot?.settings.rights || !snapshot.hls) clearHls();
   $("hls").hidden=!local || !source;
+  $("directHeading").hidden=$("hls").hidden || !rows.length;
   if($("hls").hidden) return;
   const disabled=busy || !!hlsRequest;
+  const block=hlsBlock();
   $("hlsSource").disabled=$("hlsVariant").disabled=disabled;
-  $("reviewHls").disabled=$("checkHls").disabled=disabled || !online || !permission || !snapshot.hls;
+  $("reviewHls").disabled=$("checkHls").disabled=disabled || !online || (!hlsReady && !!block);
+  $("reviewHls").textContent=hlsReady || hlsOptions.length?"Recheck stream":
+    source.height?"Check "+source.height+"p":"Find qualities";
   $("hlsVariants").hidden=!hlsOptions.length;
   $("checkHls").hidden=!!hlsReady;
   for(const [i,variant] of hlsOptions.entries()){
@@ -1027,32 +1094,41 @@ function showHls(local){
     if($("hlsVariant").options[i].text!==label) $("hlsVariant").options[i].text=label;
   }
   $("hlsException").hidden=$("downloadHls").hidden=!hlsReady;
+  $("downloadHls").disabled=true;
   const option=hlsReady || hlsOptions[$("hlsVariant").selectedIndex];
-  let message=!online?"Connect to the helper.":!snapshot.hls?"HLS requires the updated helper and FFmpeg.":
-    !permission?"Confirm permission to review HLS.":hlsRequest?"Checking playlists…":option?
-    (hlsReady?"Media":"Playlists")+" · "+option.hosts.join(", "):"Review loads the playlist only.";
+  let message="Check availability on "+new URL(source.url).hostname+" without saving video.";
   if(hlsReady){
-    const id=source.info.id;
-    const saved=Object.hasOwn(snapshot.seen,id)?snapshot.seen[id]:null;
-    const reason=[!meetsMinimum(option) && "Below minimum",saved!=null && "Downloaded before"].filter(Boolean).join(" · ");
-    const key=JSON.stringify([option.choice,saved,$("minimum").value]);
+    const {reason,repeat}=hlsExceptionFor(source.info.id);
+    const key=JSON.stringify([option.choice,repeat,$("minimum").value]);
     if(key!==hlsException) $("allowHls").checked=false;
     hlsException=key;
     $("hlsException").hidden=!reason;
     $("hlsReason").textContent=reason+" · Allow this download";
-    $("downloadHls").disabled=disabled || !online || !hlsSelection().length;
+    $("downloadHls").disabled=disabled || !hlsSelection().length;
     $("downloadHls").textContent="Download "+option.height+"p HLS";
-    message+=" · "+option.audio+" · "+option.segments+" segments. "+
-      ($("preallocate").checked?"Turn off disk reservation for unknown sizes.":"Needs space for the tracks and MP4.");
-    if(snapshot.jobs.some(job=>job.id===id && !job.retry)) message+=" Already queued.";
+    message="MP4 · "+(option.audio==="Included"?"Audio included":option.audio+" audio")+" · "+option.hosts.join(", ");
+  }else if(option){
+    $("checkHls").textContent="Check "+option.height+"p";
+    message="Choose quality and audio, then check availability on "+option.hosts.join(", ")+".";
   }
-  $("hlsInfo").textContent=message;
+  $("hlsSettings").hidden=!block?.setting;
+  if(hlsRequest) message="Checking the stream…";
+  else if(block || hlsError) message=(option?message+"\n":"")+(block?.message || hlsError);
+  $("hlsInfo").textContent=(source.observed?"Seen during playback · player unconfirmed. ":"")+message;
 }
+click($("hlsSettings"),()=>{
+  const setting=hlsBlock()?.setting;
+  if(!setting) return;
+  switchPanel("settings");
+  $(setting).focus();
+  $(setting).scrollIntoView({block:"center"});
+});
 async function reviewHls(variant){
   const source=hlsSource(),href=location.href;
   if(hlsRequest || !source || href!==current || busy || !$("rights").checked || !snapshot?.hls) return;
   const choice=hlsOptions[$("hlsVariant").selectedIndex]?.choice;
   if(!variant) clearHls();
+  hlsError="";
   const request=hlsRequest={op:"reviewHls",version:3,approved:true,id:source.info.id,
     ...(variant?{choice}:{url:source.url,height:source.height})};
   pageControls();
@@ -1061,13 +1137,12 @@ async function reviewHls(variant){
     if(hlsRequest!==request || location.href!==href || suspended || !$("rights").checked) return;
     if(options[0].segments) hlsReady=options[0];
     else{
-      hlsOptions=options;
+      hlsOptions=options.sort(bestFirst);
       $("hlsVariant").replaceChildren(...options.map((_,i)=>new Option("",String(i))));
     }
-    note(hlsReady?"Check the media hosts before downloading.":"Choose a resolution and audio, then check the listed playlists.","videos");
     await inspectSingle();
   }catch(error){
-    if(hlsRequest===request && href===location.href) note(error.message,"videos");
+    if(hlsRequest===request && href===location.href) hlsError=error.message;
   }finally{
     if(hlsRequest===request) hlsRequest=null;
     pageControls();
@@ -1076,7 +1151,7 @@ async function reviewHls(variant){
 click($("reviewHls"),()=>reviewHls(false));
 click($("checkHls"),()=>reviewHls(true));
 $("hlsSource").onchange=()=>{clearHls();pageControls();};
-$("hlsVariant").onchange=()=>{hlsReady=hlsException=null;pageControls();};
+$("hlsVariant").onchange=()=>{hlsReady=hlsException=null;hlsError="";pageControls();};
 $("allowHls").onchange=pageControls;
 function pageControls(){
   const local=mode==="page" && !autoStarted && $("scan").hidden;
@@ -1095,7 +1170,8 @@ function selection() {
   $("all").disabled=!fresh.length;
   $("all").checked=fresh.length>0 && fresh.every(r=>r.checked);
   $("all").indeterminate=!$("all").checked && fresh.some(r=>r.checked);
-  $("save").textContent=chosen.length?"Download "+chosen.length:"Download selected";
+  $("save").hidden=!rows.length;
+  $("save").textContent=chosen.length?"Download "+chosen.length:$("hls").hidden?"Download selected":"Download direct files";
   $("save").disabled=!online || !snapshot?.destination?.path || busy || !chosen.length || !$("rights").checked || !snapshot?.settings.rights;
   $("collect").disabled=busy;
   $("collect").hidden=!tabSupport && mode==="page";
@@ -1199,7 +1275,7 @@ function showMetadata(row) {
         autosave("pattern");
       });
       term.append(button);
-    } else term.textContent=key==="heights"?"Resolutions":key;
+    } else term.textContent=key==="heights"?"Direct resolutions":key;
     list.append(term,el("dd",value));
   }
   details.append(el("small","Click a field to insert it into the filename."),list);
@@ -1712,6 +1788,7 @@ click($("close"),async()=>{
 });
 function suspendPanel(){
   suspended=true;
+  playback=[];
   setSources([]);
   ++inspection;
   clearTimeout(scanTimer);scanTimer=null;
@@ -1915,11 +1992,22 @@ function registerTab(fresh){
   if(Array.isArray(fresh)) GM_saveTab({directVideos:fresh});
   else GM_saveTab(fresh?{tubePocket:{...fresh,token:pageToken,page:location.origin+location.pathname}}:{});
 }
-let inspection=0,singleId="";
+let inspection=0,singleId="",playback=[],pageStart=0;
+function playbackStreams(){
+  // Read only on Redetect. No observer, request interception or new requests.
+  const matches=new Set();
+  const entries=performance.getEntriesByType?.("resource")||[];
+  for(let i=entries.length-1;i>=0 && matches.size<16;i--){
+    const {name,initiatorType,startTime}=entries[i];
+    if(startTime<pageStart || !["fetch","xmlhttprequest","video","other"].includes(initiatorType)) continue;
+    if(name.length<=8192 && /^https:\/\/[^?#]+\.m3u8(?:[?#]|$)/i.test(name)) matches.add(name);
+  }
+  // Within the recent set, offer the first request before its child tracks.
+  return [...matches].reverse();
+}
 click($("redetect"),()=>{
   if(busy || mode!=="page" || autoStarted) return;
   submitted="";
-  $("detection").open=true;
   return inspectSingle(true);
 });
 async function inspectSingle(force=false){
@@ -1928,6 +2016,8 @@ async function inspectSingle(force=false){
     scanning?.abort();
     if(busy) return;
     setSources([]);
+    playback=[];
+    if(current) pageStart=performance.now();
     resetTab();pageToken=newPageToken();lastTab=undefined;
     current=location.href;
     mode="page";autoStarted=false;submitted="";singleId="";
@@ -1936,7 +2026,11 @@ async function inspectSingle(force=false){
   const seq=++inspection,href=current;
   let videos,player,facts,decoded,sources;
   try{
-    ({videos,player,facts,decoded,sources}=inspectPage(document,href));
+    ({videos,player,facts,decoded,sources}=inspectPage(document,href,()=>{
+      if(force) playback=playbackStreams();
+      return playback;
+    }));
+    if(!sources.some(source=>source.observed)) playback=[];
     await Promise.all(videos.map(async row=>{
       row.info.id=await pageId(href,videos.length>1?row.best.url:"");
     }));
@@ -1983,7 +2077,7 @@ async function inspectSingle(force=false){
     if(rows.length && !autoStarted){rows=[];draw();}
     if(!autoStarted && !panel.hidden){
       if(force || !members(document,href)) note((force && !changed?"No change. ":"")+"No direct video found. "+
-        (sources.length?"Review a playlist to check for unencrypted HLS.":"No supported HLS address found."),"videos");
+        (sources.length?"Use the HLS controls below.":"No supported HLS address found."),"videos");
       if(!force) autoReview();
     }
     return;
@@ -1995,11 +2089,14 @@ async function inspectSingle(force=false){
   });
   const signature=row=>JSON.stringify([row.info,row.best,row.alternates,row.sourceTab]);
   if(next.length===rows.length && next.every((row,i)=>signature(row)===signature(rows[i]))){
-    if(force) note(changed?"Updated detection details.":"No change in detected sources.","videos");
+    if(force) note(changedSources && sources.length?"Found an HLS stream. Check it below.":
+      (changed?"Updated detection details.":"No change in detected sources.")+
+      (!sources.length?" No HLS address found.":""),"videos");
     return;
   }
   rows=next;draw();
-  note(force?"Updated sources. Check your selection.":"Review the selected videos and their sources before downloading.","videos");
+  note(sources.length?"Choose an HLS stream or a direct file below.":
+    force?"Updated sources. Check your selection.":"Review the selected videos and their sources before downloading.","videos");
 }
 async function loadedVideos(){
   if(!tabSupport) return new Map();
@@ -2187,7 +2284,7 @@ new MutationObserver(changes=>{
       m.type==="attributes" || m.target.matches("title,script,"+controls) ||
       [...m.addedNodes,...m.removedNodes].some(n=>n.nodeType===1 && (n.matches(mediaNodes)||n.querySelector(mediaNodes))))) refreshSoon();
 }).observe(document.documentElement,{childList:true,subtree:true,attributes:true,
-  attributeFilter:["src","data-src","data-sources","data-setup","data-media-definitions","href","data-quality","data-resolution","data-res","res","label","content","data-height"]});
+  attributeFilter:["src","data-src","data-sources","data-setup","data-media-definitions","data-hls","data-hls-url","href","data-quality","data-resolution","data-res","res","label","content","data-height"]});
 function members(doc, href) {
   const base = new URL(href);
   const id = base.pathname.match(/^\/([a-z0-9]+)\/playlist(?:\/|$)/i)?.[1];
@@ -2365,6 +2462,9 @@ async function submit(stream){
     if(started===navigation && !document.hidden && !panel.hidden && !$("sticky").checked) switchPanel("jobs");
     note(reply.note+(Object.keys(reply.watch||{}).length?" · Linked tabs close after saving.":" · You can close this tab."),"jobs");
     if(reply.added?.length) reveal(reply.added[0]);
+  } catch(error) {
+    if(stream && location.href===current && selected[0].best.choice===hlsReady?.choice) hlsError=error.message;
+    throw error;
   } finally {
     busy=false;$("scan").disabled=false;selection();
     if(location.href!==current) inspectSingle();
