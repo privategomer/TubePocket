@@ -45,7 +45,7 @@ The helper exits 60 seconds after the last job leaves the queue. With Firefox cl
 2. Open TubePocket on the original video tabs, then choose **Queue → Review saved queue**. TubePocket matches up to 250 saved choices to activated tabs and can look up older video IDs from their original site. It keeps the requested resolution when available and prompts for a new choice otherwise
 3. Check each restored direct file individually and confirm the current folder before clicking **Download**. For HLS, return to the original page and review the playlist and audio again. A matching height alone cannot identify the source. **Forget list** clears the saved choices and leaves running downloads alone
 
-The private restart list in `private/pending.json` holds only video IDs and chosen heights. An unlabeled direct file has a null height. Temporary download links, partial files, tab links and the recent results display expire on helper exit. Restored transfers start from the beginning. If a page needs a different link, open it manually to review it again. Keep the folder private. A crash or forced shutdown can lose current jobs.
+The private restart list in `private/pending.json` holds only video IDs and chosen heights. An unlabeled file or stream has a null height. Temporary download links, partial files, tab links and the recent results display expire on helper exit. Restored transfers start from the beginning. If a page needs a different link, open it manually to review it again. Keep the folder private. A crash or forced shutdown can lose current jobs.
 
 ### Updating and troubleshooting
 
@@ -87,10 +87,12 @@ The helper saves UTC times, version, detection counts, resolutions, source numbe
 ### Download an unencrypted HLS video
 
 1. Under **HLS stream**, choose a source. Known resolutions appear highest first. Check the hostname and click **Check 1080p** or the displayed quality. **Find qualities** checks a source whose resolution is unknown. These buttons request a list of available video or audio files without downloading the video
-2. If a second list appears, choose quality and audio. Check the hosts shown and click **Check 720p** or the displayed quality. If a check fails, the reason appears beside the controls. A stream with no quality choices needs a height declared with its address
-3. Check the media hosts. For an exception, check **Allow this download**. Click **Download 720p HLS** or the corresponding resolution to queue that stream alone. Direct files have a separate download button
+2. If a second list appears, choose quality and audio. Check the hosts shown and click **Check 720p** or the displayed quality. If a check fails, the reason appears beside the controls
+3. Review the media hosts, filename and metadata. Streams and direct files share one scrolling list. **Download HLS** queues only the chosen stream. The button at the bottom applies to direct files
 
-If a blob player has no listed stream or a stream check fails, try **Redetect** during playback. TubePocket checks for additional HTTPS `.m3u8` addresses Firefox recorded on this page. They appear as **Playback** alongside listed sources. These can belong to other players. TubePocket marks them **unconfirmed**, keeps them separate and leaves the tab open. A blob or playback label alone cannot supply a stream address or confirm its resolution. Remote player lists stay unloaded.
+For a stream below your minimum, a previous download or a complete stream of **Unknown resolution**, check **Allow this download** before clicking Download. This applies to that choice only. A playlist without a resolution can contain audio alone or a lower quality than expected. TubePocket measures and verifies the assembled video before saving it. The filename, completed entry and measured metadata use the final resolution. A declared resolution must match exactly.
+
+**Page link** identifies a playlist the page asks Firefox to preload. If a blob player has no listed stream or a stream check fails, try **Redetect** during playback. TubePocket checks for additional HTTPS `.m3u8` addresses Firefox recorded on this page. Choose **Playback** from the stream menu to check a newly discovered address. These links can belong to other players. TubePocket marks them **unconfirmed**, keeps them separate and leaves the tab open. A blob or playback label alone cannot supply a stream address or confirm its resolution. Remote player lists stay unloaded.
 
 **HTTP 412** means the server rejected the request because a precondition failed. TubePocket cannot tell which condition failed. Redetect checks for other sources locally. It does not retry the rejected request.
 

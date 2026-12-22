@@ -1286,7 +1286,10 @@ class Queue:
             return
         if job.get('filename'):
             self.batch_saved += 1
-            self.history.appendleft(dict(self.summary(job), savedAt=job['savedAt']))
+            completed = dict(self.summary(job), savedAt=job['savedAt'])
+            if completed['height'] is None:
+                completed['height'] = job['measuredHeight']
+            self.history.appendleft(completed)
             if job.get('tab'):
                 self.receipts.append((job['id'],job['ticket'],job['tab']))
         else:
@@ -1350,6 +1353,7 @@ class Queue:
             except FileExistsError:
                 continue
             job['filename'] = dest.name
+            job['measuredHeight'] = measured['height']
             job['savedAt'] = self.clock()
             self.records.setdefault(job['id'], []).append(job['savedAt'])
             try:
@@ -1399,14 +1403,17 @@ class Queue:
                 self.event(job, 'Verifying file')
             measured = verify(stage, job['minimum'])
             if job.get('hls'):
-                hls.verify(stage,job['height'],duration)
+                # Keep the requested height null for metadata and restart. A
+                # remux must preserve even a resolution learned after download.
+                expected = job['height'] if job['height'] is not None else measured['height']
+                hls.verify(stage,expected,duration)
             tag_note = ''
             if job['embedTags'] and job['info'].get('tags') and not job['cancel'].is_set():
                 job['state'] = 'Embedding tags'
                 try:
                     tagged, result = embed_tags(stage, job)
                     if job.get('hls'):
-                        hls.verify(tagged,job['height'],duration)
+                        hls.verify(tagged,expected,duration)
                     stage, measured = tagged, result
                     tag_note = ' · tags embedded'
                 except (Problem, OSError, subprocess.SubprocessError):

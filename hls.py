@@ -77,7 +77,7 @@ def resolve(base, value, *, playlist=False):
 
 @dataclass(frozen=True)
 class Variant:
-    height: int
+    height: int | None
     audio: str
     urls: tuple
 
@@ -313,10 +313,12 @@ class Client:
             client.close()
 
     def review(self, video_id, url, height):
+        if height is not None and (type(height) is not int or not 1<=height<=8640):
+            raise Problem('HLS height must be an integer from 1 to 8640 or null',reason='no_height')
         result, ref = self.get(url,playlist=True)
         if isinstance(result,Track):
-            if type(height) is not int or not 1<=height<=8640:
-                raise Problem('This stream has no declared height. Try another source.',reason='no_height')
+            # A standalone playlist can omit resolution. Submission then needs
+            # the same individual approval as an unlabeled direct file.
             variant = Variant(height,'Included',(url,))
             return [confirmed(video_id,variant,(ref,),[result])]
         return [Choice(video_id,v,(ref,),hosts(v.urls)) for v in result]
@@ -422,7 +424,8 @@ def verify(path, height, duration):
         data = subprocess.check_output([*args,'-show_entries','stream=codec_name,height,duration,start_time',
                                         '-of','json',path],timeout=40,stderr=subprocess.DEVNULL)
         video, audio = json.loads(data)['streams']
-        if video['codec_name']!='h264' or video['height']!=height or audio['codec_name']!='aac':
+        if (video['codec_name']!='h264' or video['height']!=height or audio['codec_name']!='aac'
+                or type(height) is not int or not 1<=height<=8640):
             raise Problem('HLS output does not match selected H.264 height and AAC audio')
         for stream in (video,audio):
             if not (abs(float(stream['duration'])-duration)<=.25 and abs(float(stream['start_time']))<=.25):

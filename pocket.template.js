@@ -109,6 +109,7 @@ function videoId(path) {
 }
 const controls='[data-quality],[data-resolution],[role=menuitemradio],[class*="quality" i] :is(li,button,[data-value])';
 const configs="[data-sources],[data-setup],[data-media-definitions],[data-hls],[data-hls-url]";
+const preloads='link[rel~="preload" i][href]';
 const streamAddress=/^(?:(?:https:)?\/\/|\.{0,2}\/|[^\s?#"']+\.m3u8(?:[?#]|$))/i;
 function bestFirst(a,b){
   return (b.height||0)-(a.height||0);
@@ -132,6 +133,9 @@ function nestedStreams(text,add){
       if(typeof value==="string"){
         if((hlsKey || stream && (keyHeight || /^(url|src|file|videoUrl|h264|avc1)$/i.test(key))) && streamAddress.test(value))
           add(value,keyHeight||height,"hls",node,"Player settings");
+        // A fallback can be a different rendition from the labeled primary.
+        else if(stream && key==="fallback" && /^[^?#]+\.m3u8(?:[?#]|$)/i.test(value))
+          add(value,0,"hls",node,"Player settings");
       }else if(value && typeof value==="object"){
         visit(value,depth+1,stream||hlsKey,stream?keyHeight||hint:undefined);
       }
@@ -206,6 +210,7 @@ function inspectPage(doc, href, playback){
     if(/(?:^|[\/_.-])(?:previews?|thumbs?|thumbnails?)(?:[\/_.-]|$)/i.test(url.pathname)) return;
     url.hash="";
     const hls=/\.m3u8$/i.test(url.pathname) || /hls|mpegurl/i.test(type);
+    if(via==="Preload" && !hls) return;
     if(hls || /\.mpd$/i.test(url.pathname)){
       facts.add(hls?"HLS":"DASH");
       for(const q of [].concat(hint)) option(q);
@@ -215,7 +220,8 @@ function inspectPage(doc, href, playback){
         const height=measured || Array.isArray(hint)?0:heightOf(hint);
         const old=playlists.get(url.href);
         if(old && height && height!==old.height) old.height=old.height===0?height:null;
-        if(!old && playlists.size<64) playlists.set(url.href,{url:url.href,height,group,observed:via==="Playback"});
+        if(!old && playlists.size<64) playlists.set(url.href,{url:url.href,height,group,
+          observed:via==="Playback",preload:via==="Preload"});
       }
       return;
     }
@@ -296,12 +302,20 @@ function inspectPage(doc, href, playback){
     for (const m of text.matchAll(/\bstream_url_(\d{3,4}p?|4k|8k)\s*=\s*['"]([^'"]+)['"]/gi))
       add(m[2].replace(/\\\//g,"/"),m[1],"",null,"Page script");
   }
-  // A timing entry belongs to the document, not necessarily to its player.
-  // Never inherit a decoded height or auto-close a tab for this fallback.
+  // Page hints and timing entries can belong to a different player. Keep
+  // listed heights authoritative and never link a fallback to tab closure.
   const listed=playlists.size;
+  if(playback){
+    for(const link of doc.querySelectorAll(preloads)){
+      if(!previewCard(link) && ["","fetch","video"].includes(link.as))
+        add(link.getAttribute("href"),0,"",null,"Preload");
+    }
+    if(playlists.size>listed) facts.add("HLS preload link · player unconfirmed");
+  }
   if(blob && playback){
+    const before=playlists.size;
     for(const url of playback(listed)) add(url,0,"hls",null,"Playback");
-    if(playlists.size>listed) facts.add("HLS address seen during playback · player unconfirmed");
+    if(playlists.size>before) facts.add("HLS address seen during playback · player unconfirmed");
   }
   // Group sources from one player. Separate players and distinct links at
   // the same height must never disappear into a quality picker.
@@ -320,12 +334,12 @@ function inspectPage(doc, href, playback){
     const heights=[...new Set(files.map(f=>f.height).filter(Boolean))];
     return {info:{...info,heights},playerMax,best:files[0],alternates:heights.slice(1).map(h=>files.find(f=>f.height===h))};
   });
-  const sources=[...playlists.values()].sort(bestFirst).map(({url,height,group,observed})=>{
+  const sources=[...playlists.values()].sort(bestFirst).map(({url,height,group,observed,preload})=>{
     const owner=group?.owner||group;
     // An extra playback candidate must not change a listed source's history ID.
-    const separate=observed || listed>1 || groups.size>1 ||
+    const separate=observed || preload || listed>1 || groups.size>1 ||
       (groups.size && !groups.has(owner) && (owner?.localName || !groups.has(null)));
-    return {url,height,info:{...info},separate:!!separate,observed};
+    return {url,height,info:{...info},separate:!!separate,observed,preload};
   });
   if(facts.has("HLS") && !sources.length) facts.add("No usable HLS playlist address");
   return {videos,player,facts,decoded,sources};
@@ -366,7 +380,11 @@ header,.line,.buttons,.item{display:flex;align-items:center;gap:9px}header,.line
 #resumeOthers{margin:0 0 6px}
 .quality{margin:7px 0 0 25px;display:flex;align-items:center;gap:9px;font-size:12px;color:#c5d1e3}
 .quality select{min-width:0;max-width:100%;font:600 12px system-ui;background:#202835;color:#f5f9ff;border:1px solid #52627b;padding:4px 6px;border-radius:6px}
-#hls{padding:9px 12px;margin:6px 0;background:#202835;border-radius:12px}
+#hls{padding:10px 0;margin:6px 0;border-block:1px solid #374150}
+#hls strong,#directHeading{font-size:14px;color:var(--accent);letter-spacing:0}
+#hls .metadata,#hls .preview{margin-left:0}
+#hlsException{align-items:flex-start}
+#hlsException input{margin-top:2px}
 #hls select{flex:1 1 170px;min-width:0;max-width:100%;font:inherit;color:inherit;border:1px solid #52627b;background:#0c1017;padding:6px;border-radius:7px}
 #hls small{margin:6px 0;overflow-wrap:anywhere;white-space:pre-line}
 #hls .line{margin:6px 0}
@@ -407,7 +425,7 @@ header strong{display:flex;align-items:center;font-size:16px;white-space:nowrap}
 input[type=number]{display:block;width:100%;min-width:0;padding:8px;margin-top:5px;background:#0c1017;border:1px solid #384356;border-radius:8px}
 input[type=checkbox]{accent-color:var(--accent);flex:none;width:16px;height:16px;margin:0}
 label.item{cursor:pointer;font-size:13px;margin:9px 0}.item>div,.item>span{flex:1;min-width:0;overflow-wrap:anywhere}
-#results,#jobs{overflow:auto;scrollbar-gutter:stable;padding-right:5px}
+#videoList,#jobs{overflow:auto;scrollbar-gutter:stable;padding-right:5px}
 #results .item,#jobs .item{border-top:1px solid #2c3544;padding:9px 0;margin:0}
 #jobs .item{font-size:13px}
 #note{background:#202835;border-radius:10px;padding:10px;margin:12px 0}
@@ -496,12 +514,13 @@ section{display:flex;flex-direction:column}
 section>*{flex:none}
 #reviewPanel,#queue{display:flex;flex-direction:column;flex:1 1 0;min-height:160px;overflow:auto}
 #reviewPanel>*,#queue>*{flex:none}
-#reviewPanel #results,#queue #jobs{flex:1 1 0;min-height:75px}
+#reviewPanel #videoList,#queue #jobs{flex:1 1 0;min-height:75px}
+#videoList>.line:first-of-type{margin-top:6px}
 #folder{width:100%;background:#0c1017;color:white;border:1px solid #384356;border-radius:8px;padding:8px;margin:6px 0}
 #limitLabel{font-size:13px;margin:5px 0;display:flex;align-items:center;justify-content:space-between;gap:5px;flex-wrap:wrap}
 #pendingPage,#historyControls select,#nameLimit{font:13px system-ui;background:#202835;color:#f5f9ff;border:1px solid #52627b;padding:6px;border-radius:6px}
 #options summary,#detection summary{color:var(--accent)}
-#report{white-space:pre-line;max-height:9em;overflow:auto}
+#report{white-space:pre-line}
 #pause[aria-pressed=true]{color:var(--fill);background:#30394a}
 #pause[aria-pressed=false]{background:#30394a}
 #save{min-height:40px}
@@ -538,17 +557,8 @@ section>*{flex:none}
 <div id="note" role="status">Open a video or a playlist to start.</div>
 <label class="item" id="permission"><input type="checkbox" id="rights" disabled><span>I have permission for automated access and saving the files I choose.<small>Remember on this helper. Reset in Settings.</small></span></label>
 <div id="reviewPanel">
+<div id="videoList">
 <small id="player" hidden></small>
-<div id="hls" hidden>
-<strong>HLS stream</strong>
-<div class="line"><select id="hlsSource" aria-label="Stream quality and host"></select><button id="reviewHls">Check stream</button></div>
-<div id="hlsVariants" class="line" hidden><select id="hlsVariant" aria-label="HLS quality and audio"></select>
-<button id="checkHls">Check quality</button></div>
-<small id="hlsInfo" role="status"></small>
-<button id="hlsSettings" hidden>Open Settings</button>
-<label class="item" id="hlsException" hidden><input id="allowHls" type="checkbox"><span id="hlsReason"></span></label>
-<button id="downloadHls" hidden>Download HLS</button>
-</div>
 <div class="line"><button id="redetect" title="Check the page and recent playback for stream addresses without fetching media">Redetect</button><button id="collect">Collect loaded tabs</button><button id="refreshTabs" hidden>Refresh open tabs</button><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste group links</button><button id="scan" hidden>Review again</button></div>
 <details id="detection"><summary>Detection details</summary><small id="report"></small>
 <small>Playback options can come from menus or streams. A link may be separate from the player.</small></details>
@@ -562,10 +572,22 @@ section>*{flex:none}
 <small>Open Metadata to insert a field. The final resolution or collision number can change the saved name.</small>
 <small>{id} {date} {published} {height} {playlist} {site} {headline} {duration} {tags} {genre} {language} {views} {likes} {comments} {categories}</small>
 </details>
+<article id="hls" hidden>
+<strong>HLS stream</strong>
+<div class="line"><select id="hlsSource" aria-label="Stream quality and host"></select><button id="reviewHls">Check stream</button></div>
+<div id="hlsVariants" class="line" hidden><select id="hlsVariant" aria-label="HLS quality and audio"></select>
+<button id="checkHls">Check quality</button></div>
+<small id="hlsInfo" role="status"></small>
+<button id="hlsSettings" hidden>Open Settings</button>
+<div id="hlsDetails"></div>
+<label class="item" id="hlsException" hidden><input id="allowHls" type="checkbox"><span id="hlsReason"></span></label>
+<button id="downloadHls" hidden>Download HLS</button>
+</article>
 <strong id="directHeading" hidden>Direct files</strong>
 <div id="pick" class="line" hidden><label class="item"><input id="all" type="checkbox">Select new</label><small id="count"></small></div>
 <div id="cleanup" hidden><button id="prune">Close ineligible</button><small id="unreachable"></small></div>
 <div id="results"></div>
+</div>
 <div class="buttons"><button id="save" disabled>Download selected</button></div>
 </div>
 <div id="preferences" hidden>
@@ -639,7 +661,7 @@ shadow.innerHTML=await new Response(stream.pipeThrough(new DecompressionStream("
 document.documentElement.append(box);
 const $ = id=>shadow.getElementById(id);
 const panel=shadow.querySelector("section");
-let hlsSources=[],hlsOptions=[],hlsReady,hlsRequest,hlsException,hlsError="";
+let hlsSources=[],hlsOptions=[],hlsReady,hlsRequest,hlsException,hlsError="",hlsRow;
 const notices={videos:$("note").textContent};
 function note(message,target=page){
   notices[target]=message;
@@ -923,7 +945,7 @@ function panelState() {
   const expanded=$("wide").checked;
   if(panel.classList.contains("wide")!==expanded){
     panel.classList.toggle("wide",expanded);
-    for(const row of rows){
+    for(const row of displayedRows()){
       row.showName=expanded;
       row.expanded=expanded;
     }
@@ -1102,16 +1124,18 @@ function clearHls(){
 function setSources(sources){
   // Refresh display metadata without losing approval for an unchanged source.
   const selected=hlsSource();
-  const same=sources.length===hlsSources.length && sources.every(({url,height,info,observed},i)=>{
+  const same=sources.length===hlsSources.length && sources.every(({url,height,info,observed,preload},i)=>{
     const old=hlsSources[i];
-    return old.url===url && old.height===height && old.info.id===info.id && old.observed===observed;
+    return old.url===url && old.height===height && old.info.id===info.id && old.observed===observed && old.preload===preload;
   });
   hlsSources=sources;
   if(same) return false;
   clearHls();
   const hasListed=sources.some(source=>!source.observed);
-  const labels=sources.map(({url,height,observed})=>
-    (height?height+"p":observed && hasListed?"Playback":"Unknown quality")+" · "+new URL(url).hostname);
+  const labels=sources.map(({url,height,observed,preload})=>{
+    const label=preload?"Page link":observed && hasListed?"Playback":height?height+"p":"Unknown quality";
+    return label+" · "+new URL(url).hostname;
+  });
   $("hlsSource").replaceChildren(...labels.map((label,i)=>
     new Option(labels.indexOf(label)===labels.lastIndexOf(label)?label:label.replace(" · "," #"+(i+1)+" · "),String(i))));
   const index=sources.findIndex(source=>source.url===selected?.url);
@@ -1145,15 +1169,27 @@ function hlsSelection(){
 function hlsExceptionFor(id){
   const repeat=Object.hasOwn(snapshot.seen,id)?snapshot.seen[id]:null;
   const override=!meetsMinimum(hlsReady);
-  const reason=[override && "Below minimum",repeat!=null && "Downloaded before"].filter(Boolean).join(" · ");
+  const reason=[override && (hlsReady.height?"Below minimum":"Unknown resolution"),
+    repeat!=null && "Downloaded before"].filter(Boolean).join(" · ");
   return {reason,repeat,override};
+}
+function showHlsDetails(source,height){
+  if(hlsRow?.info===source.info && hlsRow.best.height===height) return;
+  const previous=hlsRow?.info.id===source.info.id?hlsRow:null;
+  hlsRow={info:source.info,best:{kind:"hls",ext:"mp4",height},
+    expanded:previous?.expanded,showName:previous?.showName};
+  $("hlsDetails").replaceChildren();
+  appendFileDetails($("hlsDetails"),hlsRow);
 }
 function showHls(local){
   const source=hlsSource();
   if(!$("rights").checked || !snapshot?.settings.rights || !snapshot.hls) clearHls();
   $("hls").hidden=!local || !source;
   $("directHeading").hidden=$("hls").hidden || !rows.length;
-  if($("hls").hidden) return;
+  if($("hls").hidden){
+    if(hlsRow){hlsRow=null;$("hlsDetails").replaceChildren();}
+    return;
+  }
   const disabled=busy || !!hlsRequest;
   const block=hlsBlock();
   $("hlsSource").disabled=$("hlsVariant").disabled=disabled;
@@ -1169,6 +1205,7 @@ function showHls(local){
   $("hlsException").hidden=$("downloadHls").hidden=!hlsReady;
   $("downloadHls").disabled=true;
   const option=hlsReady || hlsOptions[$("hlsVariant").selectedIndex];
+  showHlsDetails(source,option?option.height:source.height||null);
   let message="Check availability on "+new URL(source.url).hostname+" without saving video.";
   if(hlsReady){
     const {reason,repeat}=hlsExceptionFor(source.info.id);
@@ -1178,8 +1215,9 @@ function showHls(local){
     $("hlsException").hidden=!reason;
     $("hlsReason").textContent=reason+" · Allow this download";
     $("downloadHls").disabled=disabled || !hlsSelection().length;
-    $("downloadHls").textContent="Download "+option.height+"p HLS";
-    message="MP4 · "+(option.audio==="Included"?"Audio included":option.audio+" audio")+" · "+option.hosts.join(", ");
+    $("downloadHls").textContent=option.height?"Download "+option.height+"p HLS":"Download HLS";
+    const audio=option.audio==="Included"?"Audio included":option.audio+" audio";
+    message="MP4 · "+(option.height?audio:"Resolution and audio checked after download")+" · "+option.hosts.join(", ");
     if($("preallocate").checked) message+=" · Reserves space one segment at a time";
   }else if(option){
     $("checkHls").textContent="Check "+option.height+"p";
@@ -1188,7 +1226,8 @@ function showHls(local){
   $("hlsSettings").hidden=!block?.setting;
   if(hlsRequest) message="Checking the stream…";
   else if(block || hlsError) message=(option?message+"\n":"")+(block?.message || hlsError);
-  $("hlsInfo").textContent=(source.observed?"Seen during playback · player unconfirmed. ":"")+message;
+  const hint=source.observed?"Seen during playback":source.preload?"Page preload":"";
+  $("hlsInfo").textContent=(hint?hint+" · player unconfirmed. ":"")+message;
 }
 click($("hlsSettings"),()=>{
   const setting=hlsBlock()?.setting;
@@ -1207,13 +1246,13 @@ async function reviewHls(variant){
   if(!variant) clearHls();
   hlsError="";
   const request=hlsRequest={op:"reviewHls",version:3,approved:true,id:source.info.id,
-    ...(variant?{choice:selected.choice}:{url:source.url,height:source.height})};
+    ...(variant?{choice:selected.choice}:{url:source.url,height:context.height})};
   pageControls();
   try{
     const {options}=await send(request);
     if(hlsRequest!==request || location.href!==href || suspended || !$("rights").checked) return;
     recordDebug(session,event,{...context,result:options[0].segments?"ready":"qualities",
-      heights:[...new Set(options.map(o=>o.height))],segments:options[0].segments||undefined});
+      heights:[...new Set(options.map(o=>o.height).filter(h=>h!=null))],segments:options[0].segments||undefined});
     if(options[0].segments) hlsReady=options[0];
     else{
       hlsOptions=options.sort(bestFirst);
@@ -1254,7 +1293,8 @@ function selection() {
   $("all").checked=fresh.length>0 && fresh.every(r=>r.checked);
   $("all").indeterminate=!$("all").checked && fresh.some(r=>r.checked);
   $("save").hidden=!rows.length;
-  $("save").textContent=chosen.length?"Download "+chosen.length:$("hls").hidden?"Download selected":"Download direct files";
+  const direct=chosen.length===1?"1 direct file":(chosen.length?chosen.length+" ":"")+"direct files";
+  $("save").textContent="Download "+($("hls").hidden?chosen.length||"selected":direct);
   $("save").disabled=!online || !snapshot?.destination?.path || busy || !chosen.length || !$("rights").checked || !snapshot?.settings.rights;
   $("collect").disabled=busy;
   $("collect").hidden=!tabSupport && mode==="page";
@@ -1283,7 +1323,7 @@ function displayValue(value) {
 // Match the helper's stem_for and safe_title without sending unselected data to it.
 function preview(row, pattern) {
   const file=chosenFile(row);
-  if(!file?.height || row.error || !row.info.title) return "";
+  if((!file?.height && file?.kind!=="hls") || row.error || !row.info.title) return "";
   const data=metadata(row), missing=new Set();
   const token=/\{([a-z]+)\}/g;
   const keys=[...pattern.matchAll(token)].map(m=>m[1]);
@@ -1314,7 +1354,10 @@ function preview(row, pattern) {
   }
   return {filename:stem+"."+file.ext,full,limit,missing:[...missing]};
 }
-function updatePreviews(items=rows){
+function displayedRows(){
+  return hlsRow?[hlsRow,...rows]:rows;
+}
+function updatePreviews(items=displayedRows()){
   for(const row of items){
     if(!row.output) continue;
     const result=preview(row,$("pattern").value);
@@ -1364,6 +1407,15 @@ function showMetadata(row) {
   details.append(el("small","Click a field to insert it into the filename."),list);
   return details;
 }
+function appendFileDetails(card,row){
+  row.output=el("details");
+  row.output.open=row.showName??$("wide").checked;
+  row.output.ontoggle=()=>{row.showName=row.output.open;};
+  row.output.className="preview";
+  card.append(row.output);
+  if(!row.error) card.append(showMetadata(row));
+  updatePreviews([row]);
+}
 function videoCard(row){
   const line=el("label"); line.className="item";
   const check=el("input"); check.type="checkbox";
@@ -1398,10 +1450,6 @@ function videoCard(row){
     });
     prior.append(dismiss);card.append(prior);
   }
-  row.output=el("details");
-  row.output.open=row.showName??$("wide").checked;
-  row.output.ontoggle=()=>{row.showName=row.output.open;};
-  row.output.className="preview";
   card.append(line);
   if(file){
     const media=new URL(file.url);
@@ -1416,10 +1464,8 @@ function videoCard(row){
   }else{
     const picker=qualityControl(row);
     if(picker) card.append(picker);
-    card.append(row.output);
-    if(!row.error) card.append(showMetadata(row));
+    appendFileDetails(card,row);
   }
-  updatePreviews([row]);
   return card;
 }
 function appendReview(row){
@@ -1431,11 +1477,11 @@ function appendReview(row){
   if(row.saved==null) selection();
 }
 function draw(){
-  const scroll=$("results").scrollTop;
+  const scroll=$("videoList").scrollTop;
   rows.forEach(matchHistory);
   const ordered=rows.slice().sort((a,b)=>Number(b.saved!=null)-Number(a.saved!=null));
   $("results").replaceChildren(...ordered.map(videoCard));
-  $("results").scrollTop=scroll;
+  $("videoList").scrollTop=scroll;
   selection();
 }
 function units(n){
@@ -2157,6 +2203,9 @@ async function inspectSingle(force=false){
     $("report").textContent=report;
     $("player").textContent=labels;
   }
+  const foundPlayback=force && sources.some(source=>!source.observed) &&
+    sources.some(source=>source.observed && !hlsSources.some(old=>old.url===source.url));
+  const playbackNote=foundPlayback?"New stream found. Choose Playback in the HLS menu.":"";
   const changedSources=setSources(sources);
   const ambiguous=videos.length>1 || sources.some(source=>source.separate);
   const id=ambiguous?"":videos[0]?.info.id || sources[0]?.info.id || "";
@@ -2174,7 +2223,7 @@ async function inspectSingle(force=false){
   if(!videos.length){
     if(rows.length && !autoStarted){rows=[];draw();}
     if(!autoStarted && !panel.hidden){
-      if(force || !members(document,href)) note((force && !changed?"No change. ":"")+"No direct video found. "+
+      if(force || !members(document,href)) note(playbackNote || (force && !changed?"No change. ":"")+"No direct video found. "+
         (sources.length?"Use the HLS controls below.":"No supported HLS address found."),"videos");
       if(!force) autoReview();
     }
@@ -2187,13 +2236,13 @@ async function inspectSingle(force=false){
   });
   const signature=row=>JSON.stringify([row.info,row.best,row.alternates,row.sourceTab]);
   if(next.length===rows.length && next.every((row,i)=>signature(row)===signature(rows[i]))){
-    if(force) note(changedSources && sources.length?"Found an HLS stream. Check it below.":
+    if(force) note(changedSources && sources.length?playbackNote || "Found an HLS stream. Check it below.":
       (changed?"Updated detection details.":"No change in detected sources.")+
       (!sources.length?" No HLS address found.":""),"videos");
     return;
   }
   rows=next;draw();
-  note(sources.length?"Choose an HLS stream or a direct file below.":
+  note(sources.length?playbackNote || "Choose an HLS stream or a direct file below.":
     force?"Updated sources. Check your selection.":"Review the selected videos and their sources before downloading.","videos");
 }
 async function loadedVideos(){
@@ -2376,14 +2425,14 @@ function navigate(evt){
 window.addEventListener("popstate",navigate);
 window.addEventListener("hashchange",navigate);
 window.navigation?.addEventListener("currententrychange",navigate);
-const mediaNodes="video,source,script,meta,a[href],"+controls+","+configs;
+const mediaNodes="video,source,script,meta,a[href],"+controls+","+configs+","+preloads;
 new MutationObserver(changes=>{
   if(suspended) return;
   if(current!==location.href || changes.some(m=>
       m.type==="attributes" || m.target.matches("title,script,"+controls) ||
       [...m.addedNodes,...m.removedNodes].some(n=>n.nodeType===1 && (n.matches(mediaNodes)||n.querySelector(mediaNodes))))) refreshSoon();
 }).observe(document.documentElement,{childList:true,subtree:true,attributes:true,
-  attributeFilter:["src","data-src","data-sources","data-setup","data-media-definitions","data-hls","data-hls-url","href","data-quality","data-resolution","data-res","res","label","content","data-height"]});
+  attributeFilter:["src","data-src","data-sources","data-setup","data-media-definitions","data-hls","data-hls-url","href","rel","as","data-quality","data-resolution","data-res","res","label","content","data-height"]});
 function members(doc, href) {
   const base = new URL(href);
   const id = base.pathname.match(/^\/([a-z0-9]+)\/playlist(?:\/|$)/i)?.[1];

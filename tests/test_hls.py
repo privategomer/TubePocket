@@ -336,10 +336,39 @@ class Reviews(unittest.TestCase):
         self.queue.run(job)
         return job
 
-    def test_unknown_and_low_media(self):
+    def test_unknown_media_needs_its_own_override(self):
         self.net.files[ROOT] = TRACK
+        for invalid in (0,False,-1,8641,'480'):
+            with self.subTest(height=invalid),self.assertRaises(pocket.Problem):
+                self.queue.action(dict(self.source,height=invalid))
+        self.source['height'] = None
+        option = self.select(0)
+        self.assertIsNone(option['height'])
+        self.assertEqual(option['segments'],1)
         with self.assertRaises(pocket.Problem):
-            self.queue.action(self.source)
+            self.queue.action(self.submit(option))
+        with self.assertRaises(pocket.Problem):
+            self.queue.action(self.submit(dict(option,height=720),override=True))
+        self.assertFalse(self.queue.waiting)
+        self.queue.action(self.submit(option,override=True))
+        job, = self.queue.waiting
+        self.assertTrue(job['override'])
+        self.assertIsNone(job['height'])
+        self.assertEqual(job['minimum'],1)
+        self.assertEqual(self.queue.config['minimum'],720)
+        self.assertEqual(self.net.requests,[ROOT])
+        self.browser = False
+        self.queue.tick(1)
+        self.queue.tick(pocket.IDLE_SECONDS+2)
+        self.assertTrue(self.queue.stopping)
+        recovered = pocket.Queue(self.library,prefs=self.queue.prefs)
+        self.assertEqual(recovered.action(dict(op='status'))['pending'],[dict(id='example',height=None)])
+        self.assertFalse(recovered.waiting or recovered.choices)
+        with self.assertRaises(pocket.Problem):
+            recovered.action(self.submit(option,override=True))
+
+    def test_low_media(self):
+        self.net.files[ROOT] = TRACK
         self.source['height'] = 360
         low = self.select(0)
         with self.assertRaises(pocket.Problem):
@@ -468,19 +497,30 @@ class Reviews(unittest.TestCase):
         packed=gzip.compress(self.net.files[high],mtime=0)
         self.net.files[high]=lambda:Response(packed,**{'Content-Encoding':'gzip'})
         self.queue.action(dict(op='settings',embedTags=True,preallocate=True))
-        for index,height,segments in [(1,720,9),(0,1080,4),(0,720,4)]:
+        for index,height,segments in [(1,720,9),(0,1080,4),(0,720,4),(0,None,4)]:
             if len(self.queue.history)==2:
                 self.source.update(url=self.mid.replace('mid','mux'),height=720)
+            if height is None:
+                self.source['height']=None
+                self.queue.action(dict(op='settings',minimum=1080,pattern='{title} [{quality}]'))
             self.now += 1
             choice = self.select(index)
             self.assertEqual(choice['segments'],segments)
-            self.queue.action(self.submit(choice,repeat=self.now-1))
+            self.queue.action(self.submit(choice,repeat=self.now-1,override=height is None))
             job = self.run_next()
             self.assertIn('tags embedded',job['state'])
             self.assertEqual(job['segmentsDone'],segments)
             self.assertEqual(self.queue.receipts[-1],('example',job['ticket'],'a'*32))
             target = self.library/job['filename']
-            self.assertEqual(pocket.verify(target,1)['height'],height)
+            expected=height if height is not None else 720
+            self.assertEqual(pocket.verify(target,1)['height'],expected)
+            if height is None:
+                self.assertEqual(target.name,'Example [720p].mp4')
+                self.assertEqual(self.queue.history[0]['height'],720)
+                data=json.loads(target.with_suffix('.json').read_text())
+                self.assertIsNone(data['selectedHeight'])
+                self.assertEqual(data['measured']['height'],720)
+                self.assertEqual(self.queue.config['minimum'],1080)
             # Compare every decoded frame and the encoded AAC including priming.
             for args in [('-map','0:v:0','-f','framemd5'),('-map','0:a:0','-c','copy','-f','adts')]:
                 def payload(file):
@@ -490,7 +530,7 @@ class Reviews(unittest.TestCase):
                     frames = [line.split(b',')[-1] for line in out.splitlines() if not line.startswith(b'#')]
                     self.assertEqual(len(frames),48)
                     return frames
-                self.assertEqual(payload(target),payload(f'{height}.mp4'))
+                self.assertEqual(payload(target),payload(f'{expected}.mp4'))
             self.assertNotIn('https:',target.with_suffix('.json').read_text())
 
     def test_assembly_failures(self):
