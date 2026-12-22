@@ -23,19 +23,23 @@
 (() => {
 "use strict";
 let ready,manual=false;
+// A preference per exact hostname lets two tabs update different sites independently.
+const panelHost=location.hostname.toLowerCase().replace(/\.$/,"");
+const hostKey="dismissedHost:"+panelHost;
+const hostDismissed=()=>GM_getValue(hostKey,false)===true;
 function preference(){
   const value=GM_getValue("stickyPanel",null);
   return typeof value?.open==="boolean" && ["videos","settings","jobs","completed"].includes(value.section)?value:null;
 }
 async function activate(requested=false){
   if(requested) manual=true;
-  if(!ready && !requested && (!preference() || document.hidden)) return;
+  if(!ready && !requested && (document.hidden || hostDismissed() || !preference())) return;
   ready??=initialize();
   const apply=await ready;
   apply?.(preference(),requested);
 }
 GM_registerMenuCommand("Open TubePocket",()=>activate(true));
-GM_addValueChangeListener("stickyPanel",(_key,_old,_value,remote)=>{
+for(const name of ["stickyPanel",hostKey]) GM_addValueChangeListener(name,(_key,_old,_value,remote)=>{
   if(remote) activate();
 });
 document.addEventListener("visibilitychange",()=>{
@@ -409,8 +413,9 @@ header{flex-wrap:wrap;gap:4px}
 #resizeY::after{width:50px;height:3px}
 #preferences{flex:1 1 auto;min-height:80px;overflow:auto;scrollbar-gutter:stable;padding-right:4px}
 header .item{gap:5px;margin:0;color:#d3deef}
-#tagline{font-style:italic;color:#c3cfe4;flex:1}
-#dismissHere{font-size:12px;color:var(--accent);padding:3px 8px}
+#tagline{font-style:italic;color:#c3cfe4}
+#dismissActions{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+#dismissActions button{font-size:12px;color:var(--accent);padding:4px 8px;max-width:100%;overflow-wrap:anywhere}
 #online{margin:0;max-width:78%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #wide{position:absolute;opacity:0;width:1px;height:1px}
 #sizing{font-size:12px;background:#30394a;padding:5px 10px;border-radius:8px}
@@ -469,8 +474,10 @@ section>*{flex:none}
 <button data-dock="left">Pin left</button><button data-dock="float">Float</button><button data-dock="right">Pin right</button>
 </div><label class="item"><input id="wide" type="checkbox" aria-label="Expand all details"><span id="sizing">Expand</span></label>
 <button id="close" aria-label="Minimize" title="Minimize">×</button></div></header>
-<div class="item"><small id="tagline">is that a tube in your pocket, or ...?</small>
-<button id="dismissHere" hidden title="Hide until you navigate, reload or reopen from Tampermonkey">Dismiss for this page</button></div>
+<small id="tagline">is that a tube in your pocket, or ...?</small>
+<div id="dismissActions" hidden>
+<button id="dismissHere" hidden title="Hide until you navigate, reload or reopen from Tampermonkey">Dismiss for this page</button>
+<button id="dismissDomain" hidden></button></div>
 <div class="line"><small id="online">Connecting to local queue…</small><small id="saved" aria-live="polite">Auto-save</small></div>
 <nav aria-label="TubePocket panels">
 <button id="videos">Videos</button><button id="work">Queue</button><button id="done">Completed</button><button id="settings">Settings</button>
@@ -513,7 +520,7 @@ section>*{flex:none}
 <label class="item"><input type="checkbox" id="closeSaved">Close video tabs after a verified save</label>
 <small>Keep linked tabs loaded. Tampermonkey may leave the last tab in a window open.</small>
 <label class="item"><input type="checkbox" id="sticky">Sticky panel across windows</label>
-<small>Open on every HTTPS tab you visit. Share size, section and minimized state. Pages can be scanned, join tab collection and wake the helper.</small>
+<small>Open on HTTPS tabs except dismissed domains. Share size, section and minimized state. Pages can be scanned, join tab collection and wake the helper. Use the Tampermonkey menu to restore a dismissed domain.</small>
 <label id="closeLabel">When Firefox closes
 <select id="closePolicy">
 <option value="keep">Keep running</option>
@@ -1676,15 +1683,20 @@ function show(){
   startPolling();
   previewPoster();
 }
-let suspended=false,dismissed="";
+let suspended=false,dismissed="",hostVisit="";
 function stickyControls(enabled){
+  const blocked=hostDismissed();
   $("sticky").checked=enabled;
-  $("dismissHere").hidden=!enabled;
-  $("close").title=enabled?"Minimize across windows":"Minimize";
+  for(const id of ["dismissActions","dismissHere","dismissDomain"]) $(id).hidden=!enabled && !blocked;
+  $("dismissDomain").textContent=(blocked?"Restore on ":"Dismiss for ")+panelHost;
+  $("dismissDomain").title=blocked?"Allow sticky mode on this hostname again":
+    "Hide across tabs and reloads. Reopen from Tampermonkey to restore.";
+  $("close").title=enabled && !blocked?"Minimize across windows":"Minimize";
   $("close").setAttribute("aria-label",$("close").title);
 }
-function sharePanel(){
-  if($("sticky").checked) GM_setValue("stickyPanel",{open:!panel.hidden,section:page});
+function sharePanel(enabling=false){
+  if($("sticky").checked && (enabling || !hostDismissed()))
+    GM_setValue("stickyPanel",{open:!panel.hidden,section:page});
 }
 click($("toggle"),()=>{show();sharePanel();});
 function minimize(){
@@ -1706,17 +1718,25 @@ function suspendPanel(){
   resetTab();registerTab(null);stopBadge();minimize();box.remove();
 }
 click($("dismissHere"),async()=>{
-  if(!$("sticky").checked) return;
+  if(!$("sticky").checked && !hostVisit) return;
+  hostVisit="";
   dismissed=location.pathname;
   manual=false;
   suspendPanel();
+  if(dirty.size) await flush();
+});
+click($("dismissDomain"),async()=>{
+  if(!$("sticky").checked && !hostVisit) return;
+  // Apply the action shown, even if a second tab made the same choice.
+  GM_setValue(hostKey,!hostVisit);
+  await activate();
   if(dirty.size) await flush();
 });
 $("sticky").onchange=e=>{
   if(!e.isTrusted) return;
   manual=true;
   stickyControls($("sticky").checked);
-  if($("sticky").checked){storeSizes();sharePanel();}
+  if($("sticky").checked){storeSizes();sharePanel(true);}
   else GM_setValue("stickyPanel",null);
 };
 function autoPick(row){
@@ -2086,7 +2106,7 @@ function refreshSoon(){
   scanTimer=setTimeout(()=>{scanTimer=null;inspectSingle();},350);
 }
 window.addEventListener("pagehide",evt=>{
-  if(evt.isTrusted) dismissed="";
+  if(evt.isTrusted) dismissed=hostVisit="";
   ++inspection;
   clearTimeout(scanTimer);scanTimer=null;
   resetTab();
@@ -2097,7 +2117,7 @@ window.addEventListener("pagehide",evt=>{
   releasePage();
 });
 window.addEventListener("pageshow",evt=>{
-  if(evt.persisted && suspended) return activate();
+  if(evt.persisted && (suspended || hostDismissed())) return activate();
   if(evt.persisted && panel.hidden) refreshBadge();
   if(evt.persisted && !panel.hidden){placePanel();startPolling();}
 });
@@ -2149,9 +2169,10 @@ for(const event of ["loadedmetadata","resize","playing","emptied","canplay"])
 // A player may replace the query or fragment when hidden. Focus and
 // position updates must never undo a dismissal in the current entry.
 function navigate(evt){
-  if(dismissed && evt.isTrusted && (dismissed!==location.pathname ||
+  const path=dismissed || hostVisit;
+  if(path && evt.isTrusted && (path!==location.pathname ||
       evt.type!=="currententrychange" || ["push","traverse"].includes(evt.navigationType))){
-    dismissed="";
+    dismissed=hostVisit="";
     return activate();
   }
   refreshSoon();
@@ -2350,6 +2371,16 @@ async function submit(stream){
   }
 }
 return (shared,requested)=>{
+  const blocked=hostDismissed();
+  // Only the menu can open an exception. Sticky broadcasts must neither
+  // reopen a dismissed tab nor take over a one-page manual visit.
+  if(blocked && !requested){
+    if(hostVisit) return stickyControls(!!shared);
+    manual=false;
+    if(!suspended) suspendPanel();
+    return;
+  }
+  hostVisit=blocked?location.pathname:"";
   if(!requested && dismissed) return;
   dismissed="";
   stickyControls(!!shared);

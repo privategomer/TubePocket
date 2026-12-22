@@ -130,6 +130,9 @@ class Fixture(pocket.LocalHandler):
             # Only the synthetic provider paths simulate the original host.
             script=script.replace('.test(location.hostname)', '''.test(location.pathname.startsWith('/web/')?
                 location.hostname:'spankbang.com')''')
+            # Share the mock userscript storage across two synthetic hostnames.
+            script=script.replace('const panelHost=location.hostname',
+                "const panelHost=(location.pathname.startsWith('/web/')?'docs.example.org':'example.org')")
             content = """
             window.helperCalls=0;
             function GM_getValue(k,def){return JSON.parse(localStorage.getItem(k))??def}
@@ -147,13 +150,17 @@ class Fixture(pocket.LocalHandler):
             window.receiptChecks=0;
             window.posterCalls=0;
             window.cardsBuilt=0;
+            window.divsBuilt=0;
             const makeElement=document.createElement.bind(document);
             document.createElement=function(name,...rest){
               if(name==="article") window.cardsBuilt++;
+              if(name==="div") window.divsBuilt++;
               return makeElement(name,...rest);
             };
             let tabData;
             function GM_saveTab(tab){
+                if(document.hidden && tabData?.tubePocket && !tab.tubePocket)
+                    localStorage.setItem('hiddenUnregistered','yes');
                 tabData=tab;
                 sessionStorage.setItem('registered',tab.tubePocket?'video':'empty');
                 if(tab.tubePocket) localStorage.setItem('mockTab-'+tab.tubePocket.info.id,JSON.stringify(tab));
@@ -222,6 +229,54 @@ def until(fn, seconds=15):
             return
         time.sleep(.1)
     raise AssertionError('Timed out waiting for browser or queue')
+
+def check_domain_dismissal(js,click,request,url,first,remote):
+    pref=js("return localStorage.stickyPanel")
+    assert js("return $('dismissDomain')?.textContent==='Dismiss for example.org'"),'Missing hostname action'
+    js("localStorage.removeItem('hiddenUnregistered');$('dismissDomain').click()")
+    assert js("return !!root && !GM_getValue('dismissedHost:example.org',false)")
+    click('dismissDomain')
+    assert js("return !root && sessionStorage.registered==='empty' && localStorage.stickyPanel")==pref
+    # Check the background tab before switching to it can trigger a visibility refresh.
+    until(lambda:js("return localStorage.hiddenUnregistered==='yes'"))
+    request('/window',{'handle':remote})
+    until(lambda:js("return !root && sessionStorage.registered==='empty'"))
+    request('/url',{'url':url+'/live/video/title'})
+    assert js("return !root && !window.helperCalls && !window.cardsBuilt && !window.divsBuilt && !!window.openPocket")
+    request('/refresh',{})
+    assert js("return !root && !window.helperCalls && !window.divsBuilt && !!window.openPocket")
+    request('/window',{'handle':first})
+    request('/url',{'url':url+'/web/players'})
+    until(lambda:js("return root && !$('queue').hidden && $('dismissDomain').textContent==='Dismiss for docs.example.org'"))
+    click('settings')
+    request('/window',{'handle':remote})
+    assert js("return !root && !window.helperCalls")
+    click('toggle')
+    until(lambda:js("return root && $('dismissDomain').textContent==='Restore on example.org'"))
+    click('videos')
+    assert js("return GM_getValue('stickyPanel').section==='settings' && GM_getValue('dismissedHost:example.org')")
+    js("history.pushState(null,'','/other/video/title')")
+    until(lambda:js("return !root && sessionStorage.registered==='empty'"))
+    request('/window',{'handle':first})
+    request('/url',{'url':url+'/other/video/title'})
+    assert js("return !root && !window.helperCalls")
+    request('/window',{'handle':remote})
+    click('toggle')
+    until(lambda:js("return root && !$('dismissDomain').hidden"))
+    click('settings')
+    click('sticky')
+    assert js("return !GM_getValue('stickyPanel') && !$('dismissDomain').hidden")
+    click('sticky')
+    assert js("return GM_getValue('stickyPanel').open && GM_getValue('dismissedHost:example.org')")
+    click('dismissDomain')
+    until(lambda:js("return $('dismissDomain').textContent==='Dismiss for example.org'"))
+    assert js("return GM_getValue('dismissedHost:example.org')===false")
+    request('/window',{'handle':first})
+    until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+    request('/refresh',{})
+    until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+    click('work')
+    print('PASS · persistent exact-host dismissal, inactive tabs, menu exception, navigation and restore')
 
 def check_hls(js,click,clickNode,queue,net):
     click('toggle')
@@ -699,7 +754,7 @@ def run(tmp):
             until(lambda:js("return $('pause').textContent==='Pause queue'"))
             # Sticky mode spans already activated tabs, new pages and minimization.
             click('settings')
-            assert js("return !$('sticky').checked && $('dismissHere').hidden")
+            assert js("return !$('sticky').checked && $('dismissHere').hidden && $('dismissDomain').hidden")
             click('sticky')
             assert js("return !$('dismissHere').hidden && $('close').title==='Minimize across windows'")
             click('work')
@@ -753,6 +808,7 @@ def run(tmp):
             until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
             click('work')
             print('PASS · sticky dismissal, window restore, tab switch, player position, menu, navigation and reload')
+            check_domain_dismissal(js,click,request,url,first,remote)
             click('close')
             request('/window',{'handle':remote})
             until(lambda:js("return !$('toggle').hidden"))

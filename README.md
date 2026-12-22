@@ -28,7 +28,12 @@ The script matches all HTTPS sites. By default it registers the menu command and
 
 **Settings → Sticky panel across windows** opens TubePocket automatically as you visit HTTPS tabs. Use this only if you want those pages scanned and available for tab collection. It can wake Python. Open or minimize the panel, drag a grip or choose a section to update other tabs using the same userscript storage. Each window fits the shared dimensions to the available space. Video selections remain local to each review. Turning sticky mode off removes panels opened only by that setting and restores menu activation for new pages.
 
-With sticky mode on, **Dismiss for this page** hides the panel and launcher in this tab. They stay hidden when you switch tabs, restore the window or the player updates its position in the current history entry. Reload, navigate to a new page or choose **Tampermonkey → Open TubePocket** to bring them back. Dismissing stops scanning, removes this page from future tab collections and breaks its auto-close link. Queued work continues. TubePocket keeps no list of dismissed pages. **×** still minimizes across windows.
+With sticky mode on, you can hide the panel and launcher in two ways.
+
+- **Dismiss for this page** lasts until you navigate, reload or choose **Tampermonkey → Open TubePocket**. Switching tabs, restoring the window or updating playback position keeps the page hidden
+- **Dismiss for example.org** applies across tabs and reloads on the exact hostname shown. Other hosts, including subdomains, keep their own settings. Choose **Tampermonkey → Open TubePocket** to open it just for the current page. Choose **Restore on example.org** to allow sticky mode there again
+
+Dismissal stops scanning, removes affected tabs from future collections and breaks their auto-close links. Queued work continues. Tampermonkey keeps a true or false preference for each hostname you dismiss or restore. This preference contains no page paths or queries. **×** still minimizes across windows except on a manually opened dismissed host, where it minimizes only that tab.
 
 Automatic startup enables a [systemd user socket](https://man7.org/linux/man-pages/man5/systemd.socket.5.html) at login. Opening TubePocket connects to the socket and starts Python as needed. A local connection can wake the helper, but queue access still requires your pairing key. Empty panels and badges stop polling in automatic mode. Downloads still require approval.
 
@@ -46,7 +51,7 @@ The private restart list in `private/pending.json` holds only video IDs and chos
 
 **Upgrading to 0.9.0** Finish transfers and wanted retries, close activated tabs and stop the helper before updating the entire project in place, including `hls.py`. Preserve `private/`. With the socket already enabled, run `/usr/bin/python3 pocket.py prepare` to regenerate the script. Manual users can run **start**. Replace the existing Tampermonkey entry with the generated copy. Keep one enabled copy. The panel version should match [VERSION](VERSION). From 0.7.0, review the expanded HTTPS access and use **Open TubePocket** to activate the panel.
 
-Since 0.8.0, **Expand** shows the playback summary, linked preview cards are filtered out and you can check skipped direct files individually. **Review HLS** is available on pages with a supported playlist address. No new userscript permissions are required. Before returning to 0.8.0, finish or forget pending HLS and unknown-height choices, then restore the matching helper and script while idle.
+Since 0.8.0, you can dismiss sticky mode for a whole hostname. **Expand** shows the playback summary, linked preview cards are filtered out and you can check skipped direct files individually. **Review HLS** is available on pages with a supported playlist address. No new userscript permissions are required. Before returning to 0.8.0, finish or forget pending HLS and unknown-height choices, then restore the matching helper and script while idle.
 
 An in-place upgrade keeps the pairing, settings, duplicate history and any saved queue choices. To keep partial progress, let the current helper finish those downloads before upgrading. If you prefer to restart them later, pause the queue and let the helper exit normally after closing Firefox. Use **Review saved queue** after upgrading. Each transfer starts over. The recent Completed list clears on helper exit.
 
