@@ -22,7 +22,8 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import urlsplit
+import hls
+from hls import Problem, Denied, ReservationError
 
 ROOT = Path(__file__).resolve().parent
 PRIVATE = ROOT / 'private'
@@ -37,18 +38,6 @@ except OSError:
     sys.exit('Missing VERSION. Extract the full TubePocket folder before running the helper.')
 if not re.fullmatch(r'[0-9]+[.][0-9]+[.][0-9]+',VERSION):
     sys.exit(f'VERSION received {VERSION[:40]!r}. Use three numbers such as 1.0.0.')
-
-
-class Problem(Exception):
-    pass
-
-
-class Denied(Problem):
-    pass
-
-
-class ReservationError(Problem):
-    """No payload consumed. Keep this ticket available for explicit resume."""
 
 
 TOKENS = ('title','id','author','published','date','quality','height','playlist','site',
@@ -262,27 +251,19 @@ def staging_folder(library):
 
 
 WEB_ID = re.compile(r'web[0-9a-f]{61}')
-DOMAIN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}')
 
 
 def media_url(value, *, direct=False):
-    if (not isinstance(value,str) or not value.isascii() or not value.isprintable()
-            or len(value)>8192 or re.search(r'[\s\\#]',value)):
-        raise Problem('Invalid media address')
-    url = urlsplit(value)
     if direct:
-        if (url.scheme!='https' or len(url.netloc)>253 or not DOMAIN.fullmatch(url.netloc)
-                or url.netloc.endswith(('.local','.localhost','.internal','.home.arpa'))
-                or url.path.lower().endswith(('.m3u8','.mpd'))):
-            raise Problem('Expected a public HTTPS video address on the standard port')
-        return url
+        return hls.public_url(value)
+    url = hls.address(value)
     if url.scheme != 'https' or not re.fullmatch(
             r'(?:[a-z0-9-]+\.)*(?:spankbang\.com|sb-cd\.com)', url.netloc):
         raise Problem('Unapproved media host or protocol')
     return url
 
 
-def validate(item, config, *, reviewed=False):
+def validate(item, config, *, reviewed=False, resolve_choice=None):
     if not isinstance(item, dict) or not isinstance(item.get('info'), dict) or not isinstance(item.get('best'), dict):
         raise Problem('Expected reviewed video details')
     info, best = item['info'], item['best']
@@ -292,11 +273,31 @@ def validate(item, config, *, reviewed=False):
     if not isinstance(title, str) or not title.strip():
         raise Problem('Missing page title')
     height = best.get('height')
-    if type(height) is not int or not config['minimum'] <= height <= 8640:
+    if 'override' in item and (not reviewed or type(item['override']) is not bool):
+        raise Problem('Expected a reviewed height override of true or false')
+    override = item.get('override',False)
+    if override and 'height' in best and height is None:
+        minimum = 1
+    elif type(height) is not int or not 1 <= height <= 8640 or (height < config['minimum'] and not override):
         raise Problem(f"Height {height} must be at least {config['minimum']}p and at most 8640p")
+    else:
+        minimum = min(height, config['minimum'])
     if best.get('ext') not in ('mp4', 'webm', 'm4v'):
         raise Problem('Expected an MP4, M4V or WebM file')
-    media_url(best.get('url'),direct=reviewed)
+    choice = None
+    if best.get('kind')=='hls':
+        if (not reviewed or not resolve_choice or best['ext']!='mp4' or
+                set(best)!={'kind','choice','ext','height'}):
+            raise Problem('Expected a reviewed HLS choice')
+        choice = resolve_choice(best['choice'],info['id'])
+        if not choice.segments or choice.variant.height!=height:
+            raise Problem('Check the selected HLS variant again')
+        if config['preallocate']:
+            raise Problem('HLS size is unknown. Turn off disk reservation before submitting')
+    elif 'kind' in best or 'choice' in best:
+        raise Problem('Unknown media choice')
+    else:
+        media_url(best.get('url'),direct=reviewed)
     tags = info.get('tags', [])
     if not isinstance(tags, list) or len(tags)>100 or any(
             not isinstance(tag, str) or len(tag)>100 or '\x00' in tag for tag in tags):
@@ -305,7 +306,8 @@ def validate(item, config, *, reviewed=False):
     if tab is not None and (not isinstance(tab,str) or not re.fullmatch('[a-f0-9]{32}', tab)):
         raise Problem('Invalid tab reference. Reload the video page')
     return dict(tab=tab, id=info['id'], title=title[:500], height=height, ext=best['ext'],
-                url=best['url'], info=info, minimum=config['minimum'], metadata=config['metadata'],
+                url=best.get('url'), hls=choice, info=info, minimum=minimum,
+                override=minimum<config['minimum'] or height is None, metadata=config['metadata'],
                 pattern=config['pattern'], embedTags=config['embedTags'], nameLimit=config['nameLimit'],
                 ticket=secrets.token_hex(8),
                 state='Queued', received=0, total=None, cancel=threading.Event(),
@@ -660,9 +662,10 @@ class Queue:
             except (OSError,ValueError,RecursionError):
                 raise Problem('Cannot read private/pending.json. Check the saved queue') from None
             if not isinstance(pending,dict) or any(
-                    not re.fullmatch('[a-zA-Z0-9]{1,64}',key) or type(height) is not int or not 1<=height<=8640
+                    not re.fullmatch('[a-zA-Z0-9]{1,64}',key) or
+                    (height is not None and (type(height) is not int or not 1<=height<=8640))
                     for key,height in pending.items()):
-                raise Problem('Invalid private/pending.json. Expected video IDs and heights from 1 to 8640')
+                raise Problem('Invalid private/pending.json. Expected video IDs and heights from 1 to 8640 or null')
             self.pending = pending
         self.solo = None
         self.recent = set()
@@ -672,6 +675,9 @@ class Queue:
         # Only successful, explicitly linked attempts get a short-lived receipt.
         self.receipts = deque(maxlen=500)
         self.clock = clock
+        self.choices = {}
+        self.reviewing = 0
+        self.permission_epoch = 0
         self.records_path = prefs.with_name('history.json') if prefs else None
         self.records = {}
         self.history_error = False
@@ -717,6 +723,9 @@ class Queue:
         if not config['diagnostics']:
             self.events.clear()
         changed = config['closePolicy'] != self.config['closePolicy']
+        if config['rights']!=self.config['rights']:
+            self.permission_epoch += 1
+            self.choices.clear()
         self.config = config
         if changed:
             self.check_browser()
@@ -797,7 +806,8 @@ class Queue:
             # A layout lookup can activate an empty helper. Let it sleep again,
             # but never lose a manual pause before the user submits work.
             keep_session = not self.serial and (not self.on_demand or self.paused)
-            if running or ((unfinished or keep_session) and self.browser() is not False):
+            self.expire_choices()
+            if running or self.reviewing or ((unfinished or keep_session or self.choices) and self.browser() is not False):
                 self.idle_since = None
                 return
             if self.idle_since is None:
@@ -863,12 +873,70 @@ class Queue:
         if prior:
             self.discard_partial(prior)
         self.waiting.append(job)
-        self.event(job, 'Queued')
+        self.event(job, 'Queued with individual height override' if job['override'] else 'Queued')
+
+    def expire_choices(self):
+        now = self.clock()
+        self.choices = {k:v for k,v in self.choices.items() if v[0]>now}
+
+    def resolve_choice(self, token, video_id):
+        if isinstance(token,str) and token in self.choices:
+            until, choice = self.choices[token]
+            if self.clock()<until and choice.video_id==video_id:
+                return choice
+        raise Problem('Missing, mismatched or expired choice. Review HLS again')
+
+    def review_hls(self, data):
+        video_id = data.get('id')
+        with self.guard:
+            if (self.stopping or not self.config['rights'] or data.get('version')!=3
+                    or data.get('approved') is not True):
+                raise Problem('Confirm permission and explicitly review HLS')
+            if not isinstance(video_id,str) or not re.fullmatch('[a-zA-Z0-9]{1,64}',video_id):
+                raise Problem('Missing or invalid video ID')
+            if self.reviewing>=2:
+                raise Problem('Two HLS reviews in progress. Try again shortly')
+            choice = None
+            if 'choice' in data:
+                choice = self.resolve_choice(data['choice'],video_id)
+                if choice.segments or 'url' in data:
+                    raise Problem('Expected an unchecked HLS variant')
+            epoch = self.permission_epoch
+            self.reviewing += 1
+            self.idle_since = None
+
+        def check():
+            with self.guard:
+                if self.stopping or self.permission_epoch!=epoch:
+                    raise Problem('HLS review cancelled')
+
+        try:
+            client = hls.Client(DirectConnection,VERSION,gate=check)
+            options = ([client.confirm(choice)] if choice else
+                       client.review(video_id,data.get('url'),data.get('height')))
+            with self.guard:
+                check()
+                self.expire_choices()
+                display = []
+                for option in options:
+                    if len(self.choices)>=256:
+                        self.choices.pop(next(iter(self.choices)))
+                    token = secrets.token_hex(16)
+                    self.choices[token] = (self.clock()+hls.REVIEW_SECONDS,option)
+                    display.append(option.display(token))
+                return dict(options=display)
+        except (OSError,http.client.HTTPException,ValueError):
+            raise Problem('HLS playlist request failed') from None
+        finally:
+            with self.guard:
+                self.reviewing -= 1
 
     def action(self, data):
         if not isinstance(data, dict):
             raise Problem('Expected a command')
         op = data.get('op')
+        if op=='reviewHls':
+            return self.review_hls(data)
         if op == 'poster':
             return dict(png=artwork(data.get('name'),poster=True))
         with self.guard:
@@ -915,7 +983,8 @@ class Queue:
                     raise Problem('Download folder changed. Review the new location before submitting.')
                 if data.get('version') == 2 and not self.library and not cfg['folder']:
                     location = destination(LIBRARY, 'Previous script')
-                jobs = [dict(validate(row,cfg,reviewed=data.get('version')==3),location=location) for row in rows]
+                jobs = [dict(validate(row,cfg,reviewed=data.get('version')==3,
+                                      resolve_choice=self.resolve_choice),location=location) for row in rows]
                 seen = set(self.active) | {j['id'] for j in self.waiting}
                 fresh = []
                 for job, row in zip(jobs, rows):
@@ -934,6 +1003,8 @@ class Queue:
                 if accepted.intersection(self.pending):
                     self.replace_pending({k:h for k,h in self.pending.items() if k not in accepted})
                 for job in fresh:
+                    if job['hls']:
+                        job.update(expires=self.clock()+hls.REVIEW_SECONDS,epoch=self.permission_epoch)
                     self.enqueue(job)
                     added.append(job['ticket'])
                     if job['tab']:
@@ -1021,7 +1092,19 @@ class Queue:
                 elif self.stopping or len(self.waiting) >= 500:
                     raise Problem('Queue is unavailable or full')
                 else:
-                    job = validate({'info':prior['info'], 'best':prior},self.config,reviewed=True)
+                    best = prior
+                    if (prior.get('override') or prior.get('hls')) and (
+                            data.get('version')!=3 or not self.config['rights']):
+                        raise Problem('Confirm permission in the updated script before retrying')
+                    if prior.get('hls'):
+                        if (not self.config['rights'] or self.clock()>=prior['expires']
+                                or self.permission_epoch!=prior['epoch']):
+                            raise Problem('Review HLS again before retrying')
+                        best = dict(kind='hls',choice=None,height=prior['height'],ext='mp4')
+                    job = validate({'info':prior['info'], 'best':best, 'override':prior['override']},self.config,
+                                   reviewed=True,resolve_choice=lambda token,key:prior['hls'])
+                    if prior.get('hls'):
+                        job.update(expires=prior['expires'],epoch=prior['epoch'])
                     job['location'] = prior['location']
                     if prior.get('tab') and data.get('closeSaved') is True:
                         job['tab'] = prior['tab']
@@ -1080,6 +1163,7 @@ class Queue:
             return dict(settings=self.config, onDemand=self.on_demand, note=note, events=list(self.events), destination=location, watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
+                        hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True,
                         jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
                              [self.summary(j) for j in reversed(self.failed.values())],
@@ -1094,6 +1178,8 @@ class Queue:
     @staticmethod
     def summary(job):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
+        if job.get('hls'):
+            data.update(segments=job['hls'].segments,segmentsDone=job.get('segmentsDone',0))
         if job.get('spaceError'):
             data['spaceError'] = job['spaceError']
         speed, idle = job['meter'].read(data['received'])
@@ -1216,17 +1302,28 @@ class Queue:
                 job['preallocate'] = self.config['preallocate']
                 self.event(job, 'Connecting')
             wait_for_transfer(job)
-            self.fetch(job, stage, self.pacer)
+            if job.get('hls'):
+                if job['preallocate']:
+                    raise ReservationError('HLS size is unknown. Turn off disk reservation and resume')
+                client = hls.Client(DirectConnection,VERSION,gate=lambda:wait_for_transfer(job),seconds=86400)
+                duration = hls.transfer(client,job,stage,self.pacer)
+            else:
+                self.fetch(job, stage, self.pacer)
             job['meter'].end(job['received'])
             job['state'] = 'Checking'
             with self.guard:
                 self.event(job, 'Verifying file')
             measured = verify(stage, job['minimum'])
+            if job.get('hls'):
+                hls.verify(stage,job['height'],duration)
             tag_note = ''
             if job['embedTags'] and job['info'].get('tags') and not job['cancel'].is_set():
                 job['state'] = 'Embedding tags'
                 try:
-                    stage, measured = embed_tags(stage, job)
+                    tagged, result = embed_tags(stage, job)
+                    if job.get('hls'):
+                        hls.verify(tagged,job['height'],duration)
+                    stage, measured = tagged, result
                     tag_note = ' · tags embedded'
                 except (Problem, OSError, subprocess.SubprocessError):
                     # Retain the already verified original if the container cannot be remuxed.
@@ -1244,7 +1341,7 @@ class Queue:
             reservation_failed = True
         except Denied as exc:
             job.pop('etag', None)
-            state = str(exc)
+            state = str(exc)+('. Stopped the queue' if job.get('hls') else '')
             with self.guard:
                 while self.waiting:
                     self.finish(self.waiting.popleft(), 'Cancelled after denial or throttling')
@@ -1259,7 +1356,7 @@ class Queue:
             if isinstance(exc,OSError) and exc.errno in SPACE_ERRORS:
                 # Even creating the staging file can exhaust the last free block.
                 state = SPACE_ERRORS[exc.errno]
-                if not job['received']:
+                if job.get('hls') or not job['received']:
                     reservation_failed = True
                 else:
                     with self.guard:

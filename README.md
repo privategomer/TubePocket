@@ -8,7 +8,7 @@ TubePocket is a Tampermonkey userscript with a local Linux helper. Review videos
 
 ## Install
 
-You need Firefox with [Tampermonkey](https://addons.mozilla.org/firefox/addon/tampermonkey/), Linux, Python 3.10 or newer at `/usr/bin/python3` and FFprobe at `/usr/bin/ffprobe`. Optional tag embedding uses `/usr/bin/ffmpeg`. The destination filesystem must support hard links.
+You need Firefox with [Tampermonkey](https://addons.mozilla.org/firefox/addon/tampermonkey/), Linux, Python 3.10 or newer at `/usr/bin/python3` and FFprobe at `/usr/bin/ffprobe`. HLS and optional tag embedding also require `/usr/bin/ffmpeg`. The destination filesystem must support hard links.
 
 1. Extract the whole project into a private, writable folder you intend to keep. For **automatic startup** on Linux with a systemd user session, open a terminal there and run this once as your regular user
 
@@ -38,13 +38,15 @@ The helper exits 60 seconds after the last job leaves the queue. With Firefox cl
 
 1. With automatic startup, open TubePocket. With manual startup, first run `/usr/bin/python3 pocket.py start` from the project folder
 2. Open TubePocket on the original video tabs, then choose **Queue → Review saved queue**. TubePocket matches up to 250 saved choices to activated tabs and can look up older video IDs from their original site. It keeps the requested resolution when available and prompts for a new choice otherwise
-3. Check the choices and the current folder, then click **Download**. Unsubmitted choices stay available. **Forget list** clears the saved choices and leaves running downloads alone
+3. Check each restored direct file individually and confirm the current folder before clicking **Download**. For HLS, return to the original page and review the playlist and audio again. A matching height alone cannot identify the source. **Forget list** clears the saved choices and leaves running downloads alone
 
-The private restart list in `private/pending.json` holds only video IDs and chosen heights. Temporary download links, partial files, tab links and the recent results display expire on helper exit. Restored transfers start from the beginning. If a page needs a different link, open it manually to review it again. Keep the folder private. A crash or forced shutdown can lose current jobs.
+The private restart list in `private/pending.json` holds only video IDs and chosen heights. An unlabeled direct file has a null height. Temporary download links, partial files, tab links and the recent results display expire on helper exit. Restored transfers start from the beginning. If a page needs a different link, open it manually to review it again. Keep the folder private. A crash or forced shutdown can lose current jobs.
 
 ### Updating and troubleshooting
 
-**Upgrading from 0.7.0** Finish transfers and wanted retries, close activated tabs and stop the helper before updating in place. Preserve `private/`. With the socket already enabled, run `/usr/bin/python3 pocket.py prepare` to regenerate the script. Manual users can run **start**. Replace the existing Tampermonkey script with the generated copy and review its expanded HTTPS access. Keep one enabled copy. The panel version should match [VERSION](VERSION). The menu now starts review on every site, including sites that previously showed the launcher immediately.
+**Upgrading to 0.9.0** Finish transfers and wanted retries, close activated tabs and stop the helper before updating the entire project in place, including `hls.py`. Preserve `private/`. With the socket already enabled, run `/usr/bin/python3 pocket.py prepare` to regenerate the script. Manual users can run **start**. Replace the existing Tampermonkey entry with the generated copy. Keep one enabled copy. The panel version should match [VERSION](VERSION). From 0.7.0, review the expanded HTTPS access and use **Open TubePocket** to activate the panel.
+
+Since 0.8.0, **Expand** shows the playback summary, linked preview cards are filtered out and you can check skipped direct files individually. **Review HLS** is available on pages with a supported playlist address. No new userscript permissions are required. Before returning to 0.8.0, finish or forget pending HLS and unknown-height choices, then restore the matching helper and script while idle.
 
 An in-place upgrade keeps the pairing, settings, duplicate history and any saved queue choices. To keep partial progress, let the current helper finish those downloads before upgrading. If you prefer to restart them later, pause the queue and let the helper exit normally after closing Firefox. Use **Review saved queue** after upgrading. Each transfer starts over. The recent Completed list clears on helper exit.
 
@@ -58,14 +60,26 @@ To reload a whole window, [right-click a Firefox tab](https://support.mozilla.or
 
 - **Videos** picks the highest labeled file meeting your minimum for each player. Review the selected rows and media hosts. Different players can share a page title. On a recognized playlist, manually opening Videos after acknowledgement checks links already on the page. Automatically opened panels wait for **Review playlist**. Scroll to load more and choose **Review again**. No automatic pagination. Each review handles up to 250 items
 - **Videos → Redetect** checks the current page again without reloading, starting playback or fetching a stream. TubePocket also checks when a player changes its source or video dimensions. It keeps checks and quality choices for matching videos. **Detection details** numbers the players so you can tell which one reported a height
-- The **Player** summary shows the highest decoded resolution reported by the video elements. A player can decode 1080p through a browser blob while the page lists only a 360p MP4. The file keeps its own label. HLS and DASH listings are clues about the page. TubePocket leaves remote source lists and stream playlists unloaded
-- **Playback options** shows quality labels found in player menus and stream descriptions on the page. A 1080p playback option can exist without a direct 1080p file. **Metadata → Resolutions** lists the detected direct file heights for that video. **Choose quality per video** offers the files that meet your minimum
+- **Expand** shows **Player** and **Playback options**. **Compact** hides them. A player can decode 1080p through a blob while the only direct file is a 360p MP4. Menu labels describe playback. **Metadata → Resolutions** lists detected direct file heights
+- **Select new** skips files below your minimum, files with unknown height and previous downloads. Check any of these individually to download it. **Choose quality per video** lets you pick a lower resolution before checking it. The exception applies only to that source. A changed file or minimum needs a fresh check. Missing files, unavailable choices and active queue entries stay disabled
 - Check the source beside the filename. **Player** means a video element, **Player list** means an embedded list of files, and **Open Graph** and **JSON-LD** identify page metadata. A **Link** or **Page script** may point to a separate file. TubePocket skips recognizable previews and thumbnails. **Close ineligible** skips low-quality cleanup when a playback label or decoded height meets the minimum
 - **Collect loaded tabs** combines [Tampermonkey snapshots](https://www.tampermonkey.net/documentation.php?locale=en&q=GM_tabs) by video ID. Open TubePocket in each tab first. Containers may limit visible tabs. **Paste group links** handles recognized video links from the current site. Paste only intended links. The clipboard may retain them
 - **Refresh open tabs** updates a loaded-tab review after you open or close tabs. It keeps the order, checks and quality choices for remaining videos, removes absent ones and adds each new video once, unchecked. If a chosen quality disappears, choose again. Refresh leaves downloads alone. **Back to page** ends this review
 - Playlist and pasted-link reviews request missing pages individually on the current origin without cookies. **Saved items** appear first and unchecked. Their page requests are skipped. Select **Load details** if needed, then check an item to save another copy. **Dismiss** hides it for this review
-- Check the selection and click **Download** to submit. The helper checks file length and verifies minimum height and positive duration with FFprobe before saving. It keeps existing files and numbers collisions
-- TubePocket looks for direct MP4, WebM and M4V files in the top page’s video elements, links and metadata. The helper requires an HTTPS hostname on port 443 with public addresses. Private networks, embedded frames, unknown heights, blob URLs, encrypted streams, HLS, DASH, redirects, required logins and missing lengths are unsupported. Respect denials and rate limits
+- Check the selection and click **Download** to submit. The helper checks file length, positive duration and height with FFprobe before saving. With an exception, the selected lower height becomes the floor. Unlabeled files still need a measurable positive height. Existing files are kept and collisions numbered
+- TubePocket looks for direct MP4, WebM and M4V files and HLS playlists in the top page’s video elements, links and metadata. The helper requires an HTTPS hostname on port 443 with public addresses. Private networks, embedded frames, blob URLs, encrypted streams, DASH, redirects, required logins and missing media lengths are unsupported. Respect denials and rate limits
+
+### Review an unencrypted HLS video
+
+1. On the original video page, check the playlist host and choose **Review HLS**. Only this action requests the playlist. A playback label alone cannot supply a URL. Remote player lists stay unloaded
+2. For a master playlist, choose a resolution and audio, check the displayed playlist hosts, then choose **Check variant**. A standalone media playlist needs a height declared with that source
+3. Review the media hosts. For an exception, check **Allow this download**. Click **Download 720p HLS** or the corresponding resolution to queue that stream alone. Direct file selections have a separate download button
+
+The helper rechecks the playlists before fetching media. One queue entry covers both tracks. Allow space for the tracks and the assembled MP4. Whole-file disk reservation is incompatible with unknown HLS sizes. Pausing holds the current attempt. Retry starts from the first segment. Review again after a playlist changes, after the ten-minute choice expires or after helper restart.
+
+This trial accepts complete H.264/AAC video on demand with included or separate audio in MPEG-TS or fragmented MP4 with one fixed initialization map per track. FFmpeg copies local tracks into an MP4. The helper checks the chosen height, audio, timing and packet continuity before saving. Live, keyed, partial, discontinuous, byte-range and nested master playlists are unsupported. Highly variable frame timing may fail verification.
+
+Limits include 2 MiB per playlist, 8192 characters per address, 64 choices, 16 media hosts, 10000 segments and 12 hours per track, and 32 GiB of downloaded media. Review has a 40-second budget and transfer has a 24-hour budget, checked between reads. The queue also applies the shared speed limit.
 
 ## Settings
 
@@ -74,7 +88,7 @@ Settings save automatically. Reset the acknowledgement in Settings to stop futur
 | Control | Behavior |
 | --- | --- |
 | Minimum height | 720p by default, inclusive |
-| Choose quality per video | Off by default. Enable for a picker on videos with multiple eligible resolutions. Changes affect this review and update the preview. Turning it off restores Best |
+| Choose quality per video | Off by default. Enable for a picker on videos with multiple direct resolutions. Changes affect this review and update the preview. Turning it off restores Best |
 | Concurrent and Global KiB/s | Two simultaneous transfers by default, adjustable from 1 to 6. Use 0 for unlimited or 5120 for a shared 5 MiB/s payload cap |
 | Download folder | Blank follows the saved Firefox preference with a labeled Linux fallback. Override with an existing writable absolute path or a path starting with `~/`. Queued jobs keep their destination |
 | Reserve disk space before each download | Off by default. The helper checks this setting when a transfer starts. Once the server confirms the file length, it reserves the remaining bytes in the temporary file. The rest of the queue takes no space in advance |

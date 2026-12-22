@@ -13,6 +13,8 @@ import unittest
 from unittest.mock import patch, Mock
 import pocket as app
 
+SCRIPT_BUDGET_BYTES = 200_000
+
 
 def row(key='a',height=720):
     return dict(info=dict(title='Same: title',id=key,views=0,secret='private'),
@@ -48,6 +50,28 @@ class Checks(unittest.TestCase):
             q.action(batch('x',approved=False))
         with self.assertRaises(app.Problem):
             q.action(batch(rows=[row(),row('x',480)]))
+        q.fetch.assert_not_called()
+
+    def test_individual_override(self):
+        q=app.Queue(self.lib,Mock(),prefs=self.base/'settings.json')
+        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='pause',paused=True))
+        item=row('low',360)
+        submit=dict(op='submit',version=3,approved=True,rows=[item],destination=str(self.lib))
+        for value in [None,1,'true',False]:
+            with self.assertRaises(app.Problem):
+                q.action(dict(submit,rows=[dict(item,override=value)]))
+        item['override']=True
+        with self.assertRaises(app.Problem):
+            q.action(dict(submit,version=2))
+        for bad in [0,False,8641,-1]:
+            with self.assertRaises(app.Problem):
+                q.action(dict(submit,rows=[dict(row('bad',bad),override=True)]))
+        q.action(dict(submit,rows=[item,dict(row('unknown',None),override=True),row('normal')]))
+        self.assertEqual([j['minimum'] for j in q.waiting],[360,1,720])
+        self.assertEqual(q.config['minimum'],720)
+        q.replace_pending({j['id']:j['height'] for j in q.waiting})
+        self.assertEqual(app.Queue(self.lib,prefs=q.prefs).pending,{'low':360,'unknown':None,'normal':720})
         q.fetch.assert_not_called()
 
     def test_host_scope(self):
@@ -284,7 +308,7 @@ class Checks(unittest.TestCase):
             self.assertEqual(script,(app.PRIVATE/'TubePocket.user.js').read_text())
             header=(app.ROOT/'pocket.template.js').read_text().split('// ==/UserScript==')[0]
             self.assertTrue(script.startswith(header.replace('__VERSION__',app.VERSION)+'// ==/UserScript=='))
-            self.assertLess(len(script.encode()),110000)
+            self.assertLess(len(script.encode()),SCRIPT_BUDGET_BYTES)
             self.assertIn(one,script)
             self.assertEqual(next(line.split()[-1] for line in script.splitlines() if '@version' in line),
                              (app.ROOT/'VERSION').read_text().strip())
@@ -1424,7 +1448,7 @@ pocket.main('activated')
             poster=app.Queue(self.lib).action(dict(op='poster',name=name))
             self.assertEqual(base64.b64decode(poster['png']), (folder/'poster-560.png').read_bytes())
             self.assertNotIn(poster['png'],rendered)
-        self.assertLess(len(rendered.encode()),110000)
+        self.assertLess(len(rendered.encode()),SCRIPT_BUDGET_BYTES)
         for name in ('../private/key',None,'unknown'):
             with self.assertRaisesRegex(app.Problem,'Artwork'):
                 app.Queue(self.lib).action(dict(op='poster',name=name))

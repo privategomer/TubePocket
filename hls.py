@@ -1,0 +1,402 @@
+"""Bounded, unencrypted VOD playlists. Never hand a playlist to a media tool."""
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import threading
+import time
+from urllib.parse import urljoin, urlsplit
+
+MAX_PLAYLIST = 2 * 1024 * 1024
+MAX_VARIANTS = 64
+MAX_SEGMENTS = 10000
+MAX_MEDIA = 32 * 1024**3
+MAX_SECONDS = 12 * 3600
+MAX_HOSTS = 16
+REVIEW_SECONDS = 600
+DOMAIN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}')
+
+
+class Problem(Exception):
+    pass
+
+
+class Denied(Problem):
+    pass
+
+
+class ReservationError(Problem):
+    """Keep the ticket queued for explicit resume after a storage problem."""
+
+
+def address(value):
+    if (not isinstance(value,str) or not value.isascii() or not value.isprintable()
+            or len(value)>8192 or re.search(r'[\s\\#]',value)):
+        raise Problem('Invalid media address')
+    try:
+        return urlsplit(value)
+    except ValueError:
+        raise Problem('Invalid media address') from None
+
+
+def public_url(value, *, playlist=False):
+    url = address(value)
+    if (url.scheme!='https' or len(url.netloc)>253 or not DOMAIN.fullmatch(url.netloc)
+            or url.netloc.endswith(('.local','.localhost','.internal','.home.arpa'))
+            or url.path.lower().endswith('.mpd') or (not playlist and url.path.lower().endswith('.m3u8'))):
+        raise Problem('Expected a public HTTPS video address on the standard port')
+    return url
+
+
+def resolve(base, value, *, playlist=False):
+    part = address(value)
+    if not value or '{$' in value or (part.scheme and not part.netloc) or value.startswith('///'):
+        raise Problem('Invalid HLS reference')
+    url = urljoin(base,value)
+    public_url(url,playlist=playlist)
+    if url == base:
+        raise Problem('Recursive HLS reference')
+    return url
+
+
+@dataclass(frozen=True)
+class Variant:
+    height: int
+    audio: str
+    urls: tuple
+
+
+@dataclass(frozen=True)
+class Track:
+    init: str
+    segments: tuple
+    duration: float
+
+
+ATTRIBUTE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^",\s]+)(?:,|$)')
+
+
+def attributes(value, allowed):
+    result = {}
+    pos = 0
+    while pos < len(value):
+        match = ATTRIBUTE.match(value,pos)
+        if not match or match[1] in result or match[1] not in allowed or value.endswith(','):
+            raise Problem('Unsupported or malformed HLS attributes')
+        result[match[1]] = match[2].strip('"')
+        pos = match.end()
+    return result
+
+
+def parse(raw, base):
+    public_url(base,playlist=True)
+    if len(raw)>MAX_PLAYLIST:
+        raise Problem('HLS playlist too large')
+    try:
+        lines = raw.decode('utf-8').replace('\r\n','\n').split('\n')
+    except UnicodeError:
+        raise Problem('Expected a UTF-8 HLS playlist') from None
+    if lines[0]!='#EXTM3U':
+        raise Problem('Expected an HLS playlist')
+    streams, audio, segments = [], {}, []
+    init = ''
+    duration = 0
+    pending = None
+    end = False
+    seen = set()
+    for line in lines[1:]:
+        if not line or (line.startswith('#') and not line.startswith('#EXT')):
+            continue
+        if not line.isprintable() or line.strip()!=line or end:
+            raise Problem('Malformed HLS playlist')
+        tag, _, value = line.partition(':')
+        if tag in ('#EXT-X-KEY','#EXT-X-SESSION-KEY'):
+            if line=='#EXT-X-KEY:METHOD=NONE' and pending is None:
+                seen.add(tag)
+                continue
+            raise Problem('Encrypted or keyed HLS is unsupported')
+        if not line.startswith('#'):
+            if pending is None:
+                raise Problem('Unrecognized HLS resource')
+            if isinstance(pending,dict):
+                streams.append((pending,resolve(base,line,playlist=True)))
+                if len(streams)>MAX_VARIANTS:
+                    raise Problem('Too many HLS variants')
+            else:
+                segments.append(resolve(base,line))
+                duration += pending
+                if len(segments)>MAX_SEGMENTS or duration>MAX_SECONDS:
+                    raise Problem('HLS track exceeds segment or duration limit')
+            pending = None
+        elif pending is not None:
+            raise Problem('Missing HLS resource')
+        elif tag=='#EXT-X-STREAM-INF':
+            pending = attributes(value,{'BANDWIDTH','AVERAGE-BANDWIDTH','RESOLUTION','CODECS',
+                                        'FRAME-RATE','AUDIO','CLOSED-CAPTIONS','VIDEO-RANGE','HDCP-LEVEL'})
+            if (not re.fullmatch('[1-9][0-9]{0,14}',pending.get('BANDWIDTH','')) or
+                    pending.get('HDCP-LEVEL','NONE')!='NONE' or pending.get('CLOSED-CAPTIONS','NONE')!='NONE'):
+                raise Problem('Unsupported HLS variant')
+        elif tag=='#EXT-X-MEDIA':
+            attrs = attributes(value,{'TYPE','GROUP-ID','NAME','LANGUAGE','DEFAULT','AUTOSELECT','CHANNELS','URI'})
+            group, name = attrs.get('GROUP-ID'), attrs.get('NAME')
+            if (attrs.get('TYPE')!='AUDIO' or not group or not name or len(name)>100 or
+                    (group,name) in audio or len(audio)>=MAX_VARIANTS):
+                raise Problem('Unsupported or ambiguous HLS rendition')
+            audio[group,name] = resolve(base,attrs['URI'],playlist=True) if 'URI' in attrs else None
+        elif tag=='#EXT-X-MAP':
+            if init or segments:
+                raise Problem('Changing HLS initialization map')
+            init = resolve(base,attributes(value,{'URI'}).get('URI',''))
+        elif tag=='#EXTINF':
+            seconds, comma, _ = value.partition(',')
+            if not comma or not re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,12})?',seconds) or float(seconds)<=0:
+                raise Problem('Invalid HLS segment duration')
+            pending = float(seconds)
+        elif line=='#EXT-X-ENDLIST':
+            end = True
+        elif line in ('#EXT-X-INDEPENDENT-SEGMENTS','#EXT-X-PLAYLIST-TYPE:VOD') or re.fullmatch(
+                r'#EXT-X-(?:(?:VERSION|TARGETDURATION):[1-9][0-9]{0,9}|MEDIA-SEQUENCE:[0-9]{1,20})',line):
+            if tag in seen:
+                raise Problem('Duplicate HLS declaration')
+            seen.add(tag)
+        else:
+            raise Problem('Unsupported HLS playlist feature')
+    if pending is not None:
+        raise Problem('Incomplete HLS playlist')
+    if not streams and not audio:
+        if not end or not segments or '#EXT-X-TARGETDURATION' not in seen:
+            raise Problem('Expected a complete on-demand HLS playlist')
+        if len(set(segments))!=len(segments) or init in segments:
+            raise Problem('Repeated HLS resource')
+        return Track(init,tuple(segments),duration)
+    if init or segments or end or seen-{'#EXT-X-INDEPENDENT-SEGMENTS','#EXT-X-VERSION'}:
+        raise Problem('Mixed master and media playlists')
+    variants = []
+    for attrs, url in streams:
+        size = re.fullmatch(r'[1-9][0-9]{0,4}x([1-9][0-9]{0,3})',attrs.get('RESOLUTION',''))
+        codecs = attrs.get('CODECS','').lower().split(',')
+        if not size or int(size[1])>8640 or ('CODECS' in attrs and
+                any(not c.strip().startswith(('avc1','avc3','mp4a')) for c in codecs)):
+            continue
+        group = attrs.get('AUDIO')
+        choices = [(name,src) for (key,name),src in audio.items() if key==group] if group else [('Included',None)]
+        if not choices or (len(choices)>1 and any(src is None for _,src in choices)):
+            raise Problem('Missing or ambiguous HLS audio')
+        for name, src in choices:
+            if src==url or len(variants)>=MAX_VARIANTS:
+                raise Problem('Invalid audio or too many HLS choices')
+            variants.append(Variant(int(size[1]),name,(url,src) if src else (url,)))
+    if not variants:
+        raise Problem('No supported HLS variant with a declared height')
+    return sorted(variants,key=lambda item:-item.height)
+
+
+@dataclass(frozen=True)
+class Choice:
+    video_id: str
+    variant: Variant
+    manifests: tuple
+    hosts: tuple
+    segments: int = 0
+
+    def display(self, token):
+        return dict(choice=token, height=self.variant.height, audio=self.variant.audio,
+                    hosts=list(self.hosts), segments=self.segments)
+
+
+def hosts(urls):
+    names = set()
+    for url in urls:
+        names.add(urlsplit(url).hostname)
+        if len(names)>MAX_HOSTS:
+            raise Problem('Too many HLS media hosts')
+    return tuple(sorted(names))
+
+
+class Client:
+    """All requests use the same address-pinned TLS connection as direct files."""
+    def __init__(self, connection, version, *, gate=lambda:None, seconds=40):
+        self.connection = connection
+        self.version = version
+        self.gate = gate
+        self.deadline = time.monotonic()+seconds
+
+    def check(self):
+        self.gate()
+        if time.monotonic()>=self.deadline:
+            raise Problem('HLS request timed out')
+
+    def get(self, value, *, playlist=False, consume=None):
+        url = public_url(value,playlist=playlist)
+        self.check()
+        client = self.connection(url.hostname,timeout=10 if playlist else 30)
+        try:
+            target = (url.path or '/') + ('?'+url.query if url.query else '')
+            client.request('GET',target,headers={'User-Agent':'TubePocket/'+self.version,'Accept-Encoding':'identity'})
+            response = client.getresponse()
+            if response.status in (401,403,429):
+                raise Denied(f'HTTP {response.status}. HLS request denied')
+            if (response.status!=200 or response.getheader('Content-Range') or
+                    response.getheader('Content-Encoding','identity').lower()!='identity'):
+                raise Problem('Expected a complete HLS response without redirects or compression')
+            size = response.getheader('Content-Length')
+            if size is not None:
+                if not re.fullmatch('[0-9]{1,12}',size) or response.getheader('Transfer-Encoding') or int(size)<=0:
+                    raise Problem('Invalid HLS response length')
+                size = int(size)
+            if not playlist:
+                if not size:
+                    raise Problem('No reliable HLS segment length')
+                return consume(response,size)
+            if size and size>MAX_PLAYLIST:
+                raise Problem('HLS playlist too large')
+            raw = bytearray()
+            while len(raw)<=MAX_PLAYLIST and (not size or len(raw)<size):
+                self.check()
+                block = response.read1(min(65536,MAX_PLAYLIST+1-len(raw)))
+                if not block:
+                    break
+                raw.extend(block)
+            self.check()
+            if size and len(raw)!=size:
+                raise Problem('Incomplete HLS playlist')
+            return parse(raw,value), (value,hashlib.sha256(raw).digest())
+        finally:
+            client.close()
+
+    def review(self, video_id, url, height):
+        result, ref = self.get(url,playlist=True)
+        if isinstance(result,Track):
+            if type(height) is not int or not 1<=height<=8640:
+                raise Problem('This HLS media playlist has no associated height')
+            variant = Variant(height,'Included',(url,))
+            return [confirmed(video_id,variant,(ref,),[result])]
+        return [Choice(video_id,v,(ref,),hosts(v.urls)) for v in result]
+
+    def confirm(self, choice):
+        refs = list(choice.manifests)
+        tracks = []
+        for url in choice.variant.urls:
+            track, ref = self.get(url,playlist=True)
+            if not isinstance(track,Track):
+                raise Problem('Nested HLS masters are unsupported')
+            refs.append(ref)
+            tracks.append(track)
+        return confirmed(choice.video_id,choice.variant,tuple(refs),tracks)
+
+    def recheck(self, choice):
+        tracks = []
+        for expected in choice.manifests:
+            result, ref = self.get(expected[0],playlist=True)
+            if ref!=expected:
+                raise Problem('HLS playlist changed. Review HLS again')
+            if isinstance(result,Track):
+                tracks.append(result)
+        return tracks
+
+
+def confirmed(video_id, variant, refs, tracks):
+    if len(tracks)==2 and abs(tracks[0].duration-tracks[1].duration)>.25:
+        raise Problem('HLS audio and video lengths differ')
+    resources = [url for track in tracks for url in (track.init,*track.segments) if url]
+    if set(resources).intersection(url for url,_ in refs):
+        raise Problem('Recursive HLS resource')
+    return Choice(video_id,variant,refs,hosts(resources),sum(len(t.segments) for t in tracks))
+
+
+def capacity(path, required):
+    disk = os.statvfs(path.parent)
+    if required>disk.f_bavail*disk.f_frsize:
+        raise ReservationError('HLS needs space for the source tracks and assembled MP4')
+
+
+def transfer(client, job, stage, pacer):
+    job.update(received=0,segmentsDone=0)
+    tracks = client.recheck(job['hls'])
+    job['state'] = 'Downloading'
+    job['meter'].begin()
+
+    def consume(response, size):
+        if job['received']+size>MAX_MEDIA:
+            raise Problem('HLS download exceeds the media size limit')
+        capacity(stage,job['received']+2*size)
+        while size:
+            client.check()
+            count, delay = pacer.reserve(size)
+            if job['cancel'].wait(delay):
+                raise Problem('Cancelled')
+            client.check()
+            part = response.read1(count)
+            if not part or len(part)>size or output.write(part)!=len(part):
+                raise Problem('Incomplete HLS segment')
+            size -= len(part)
+            job['received'] += len(part)
+            job['meter'].record(job['received'])
+
+    inputs = []
+    for index, track in enumerate(tracks):
+        path = stage.with_name('track'+str(index))
+        fmt = 'mov' if track.init else 'mpegts'
+        with path.open('xb') as output:
+            if track.init:
+                client.get(track.init,consume=consume)
+            for segment in track.segments:
+                client.get(segment,consume=consume)
+                job['segmentsDone'] += 1
+        inputs.extend(['-protocol_whitelist','file','-format_whitelist',fmt,'-f',fmt,'-i',path])
+    client.check()
+    if not tracks or job['segmentsDone']!=job['hls'].segments:
+        raise Problem('Incomplete HLS tracks')
+    capacity(stage,job['received'])
+    job['state'] = 'Assembling HLS'
+    try:
+        # Shift both tracks together. Resetting each input's start would mask
+        # a missing lead-in on one track and move the audio out of sync.
+        subprocess.run(['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror','-n','-copyts',
+                        *inputs,'-map','0:V','-map',f'{len(tracks)-1}:a','-c','copy',
+                        '-avoid_negative_ts','make_zero','-map_metadata','-1','-map_chapters','-1','-f','mp4',stage],
+                       timeout=600,stderr=subprocess.DEVNULL,check=True)
+    except (OSError,subprocess.SubprocessError):
+        raise Problem('Could not assemble HLS video and audio with FFmpeg') from None
+    return tracks[0].duration
+
+
+def verify(path, height, duration):
+    # MP4 sample durations can absorb a missing interior segment. Check every
+    # packet as well as both stream timelines, without buffering a packet dump.
+    args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist','mov','-f','mov']
+    try:
+        data = subprocess.check_output([*args,'-show_entries','stream=codec_name,height,duration,start_time',
+                                        '-of','json',path],timeout=40,stderr=subprocess.DEVNULL)
+        video, audio = json.loads(data)['streams']
+        if video['codec_name']!='h264' or video['height']!=height or audio['codec_name']!='aac':
+            raise Problem('HLS output does not match selected H.264 height and AAC audio')
+        for stream in (video,audio):
+            if not (abs(float(stream['duration'])-duration)<=.25 and abs(float(stream['start_time']))<=.25):
+                raise Problem('Incomplete or misaligned HLS timeline')
+        with subprocess.Popen([*args,'-show_entries','packet=stream_index,dts_time,duration_time',
+                               '-of','csv=p=0',path],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
+            last = [None,None]
+            timer = threading.Timer(120,proc.kill)
+            timer.start()
+            try:
+                for line in proc.stdout:
+                    if not line.strip():
+                        continue
+                    index, dts, length, *_ = line.split(b',')
+                    n, start, span = int(index), float(dts), float(length)
+                    if (n not in (0,1) or not math.isfinite(start) or not 0<span<=.25 or
+                            (last[n] is not None and abs(start-last[n])>.01)):
+                        raise Problem('Gap or overlap in HLS timeline')
+                    last[n] = start+span
+                if proc.wait(timeout=10) or None in last:
+                    raise Problem('Incomplete HLS timeline')
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+    except (OSError,subprocess.SubprocessError,ValueError,KeyError,IndexError):
+        raise Problem('Could not verify HLS video and audio') from None
