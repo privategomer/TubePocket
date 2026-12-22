@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -545,7 +546,9 @@ def prior_saves(library):
 
 
 class Queue:
-    def __init__(self, library=None, fetch=transfer, prefs=None, clock=time.time, browser=firefox_running):
+    def __init__(self, library=None, fetch=transfer, prefs=None, clock=time.time, browser=firefox_running,
+                 on_demand=False):
+        self.on_demand = on_demand
         self.library = library
         self.default_folder = None
         self.refresh_at = 0
@@ -704,7 +707,10 @@ class Queue:
             # verification, tag operation or publication must finish on its own.
             running = any(not self.pausable(j) or j['ready'].is_set() for j in self.active.values())
             unfinished = bool(self.active or self.waiting or self.failed)
-            if running or ((unfinished or not self.serial) and self.browser() is not False):
+            # A layout lookup can activate an empty helper. Let it sleep again,
+            # but never lose a manual pause before the user submits work.
+            keep_session = not self.serial and (not self.on_demand or self.paused)
+            if running or ((unfinished or keep_session) and self.browser() is not False):
                 self.idle_since = None
                 return
             if self.idle_since is None:
@@ -745,6 +751,8 @@ class Queue:
         held = sum(self.pausable(j) and not j['ready'].is_set() for j in self.active.values())
         result = dict(active=active-held,waiting=waiting,paused=self.paused or bool(self.browser_hold),
                       saved=saved,percent=percent)
+        if self.on_demand:
+            result['onDemand'] = True
         if held:
             result['held']=held
         return result
@@ -955,7 +963,7 @@ class Queue:
                 location = self.folder(self.config)
             except Problem as exc:
                 location = dict(error=str(exc))
-            return dict(settings=self.config, note=note, events=list(self.events), destination=location, watch=signals,
+            return dict(settings=self.config, onDemand=self.on_demand, note=note, events=list(self.events), destination=location, watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
                         jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
@@ -1189,15 +1197,20 @@ def render_script(key):
     return source.replace('__VERSION__',VERSION).replace('__LOCAL_KEY__',key).replace(marker,json.dumps(icons))
 
 
+def pairing_key():
+    key = (PRIVATE/'key').read_text()
+    if not re.fullmatch('[a-f0-9]{64}',key):
+        raise Problem('Invalid private key file')
+    return key
+
+
 def prepare():
     PRIVATE.mkdir(mode=0o700, exist_ok=True)
     keypath = PRIVATE/'key'
     if not keypath.exists():
         with keypath.open('x') as f:
             f.write(secrets.token_hex(32))
-    key = keypath.read_text()
-    if not re.fullmatch('[a-f0-9]{64}',key):
-        raise Problem('Invalid private key file')
+    key = pairing_key()
     generated = PRIVATE/'TubePocket.user.js'
     rendered = render_script(key)
     if not generated.exists() or generated.read_text() != rendered:
@@ -1205,6 +1218,79 @@ def prepare():
             f.write(rendered)
         os.replace(f.name,generated)
     return key
+
+
+def enable_on_demand():
+    if not os.access('/usr/bin/systemctl',os.X_OK):
+        raise Problem('No systemd user manager. Use /usr/bin/python3 pocket.py start')
+    if not os.access('/usr/bin/ffprobe',os.X_OK):
+        raise Problem('Install FFprobe before enabling automatic startup')
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')
+    if not config.is_absolute():
+        raise Problem(f'XDG_CONFIG_HOME received {str(config)!r}. Use an absolute path or leave unset')
+    units = config/'systemd'/'user'
+    script = str(ROOT/'pocket.py')
+    if not script.isprintable():
+        raise Problem('Use an installation folder without control characters')
+    # Quote the whole path, escape systemd specifiers and disable $ expansion.
+    quoted = json.dumps(script,ensure_ascii=False).replace('%','%%')
+    files = {
+        units/'tubepocket.service': f"""[Unit]
+Description=TubePocket helper
+
+[Service]
+ExecStart=:/usr/bin/python3 {quoted} activated
+UMask=0077
+""",
+        units/'tubepocket.socket': f"""[Unit]
+Description=TubePocket local listener
+
+[Socket]
+ListenStream={HOST}
+Accept=no
+
+[Install]
+WantedBy=sockets.target
+"""
+    }
+    units.mkdir(mode=0o700,parents=True,exist_ok=True)
+    for path,content in files.items():
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.read_text()!=content)):
+            raise Problem(f'Conflicting unit {path}. Review and move it aside before enabling TubePocket')
+    prepare()
+    for path,content in files.items():
+        if not path.exists():
+            with path.open('x') as f:
+                f.write(content)
+    result = subprocess.run(['/usr/bin/systemctl','--user','enable','--now','tubepocket.socket'])
+    if result.returncode:
+        raise Problem(f'Check your systemd user session and whether {HOST} is in use. '
+                      'After manual downloads finish, stop the manual helper and retry enable')
+    print(f'TubePocket {VERSION} enabled on demand at {HOST}. Install private/TubePocket.user.js')
+
+
+def activated_server():
+    # With Accept=no the manager keeps the listener across idle exits.
+    for name,expected in [('LISTEN_PID',str(os.getpid())),('LISTEN_FDS','1')]:
+        value = os.environ.get(name)
+        if value!=expected:
+            raise Problem(f'{name} received {value!r}. Expected {expected} from tubepocket.socket')
+    try:
+        listener = socket.socket(fileno=3)
+    except OSError:
+        raise Problem(f'Expected a listening TCP socket on {HOST} at descriptor 3') from None
+    try:
+        listener.set_inheritable(False)
+        if (listener.family!=socket.AF_INET or listener.type!=socket.SOCK_STREAM or
+                listener.getsockname()!=ADDRESS or not listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)):
+            raise Problem(f'Expected a listening TCP socket on {HOST} at descriptor 3')
+        server = ThreadingHTTPServer(ADDRESS,LocalHandler,bind_and_activate=False)
+        server.socket.close()
+        server.socket = listener
+        return server
+    except Exception:
+        listener.close()
+        raise
 
 
 def client(key, op):
@@ -1232,17 +1318,20 @@ def serve(server):
 
 def main(cmd):
     os.umask(0o077)
-    if cmd not in ('start','stop','status','prepare','serve'):
-        raise Problem(f'Command {cmd!r} must be start, stop, status, prepare or serve')
-    key = (PRIVATE/'key').read_text() if cmd in ('status','stop') and (PRIVATE/'key').exists() else prepare()
+    if cmd not in ('start','stop','status','prepare','serve','activated','enable'):
+        raise Problem(f'Command {cmd!r} must be start, stop, status, prepare, serve, activated or enable')
+    if cmd == 'enable':
+        return enable_on_demand()
+    if cmd in ('serve','activated'):
+        automatic = cmd=='activated'
+        with (activated_server() if automatic else ThreadingHTTPServer(ADDRESS,LocalHandler)) as server:
+            server.key = pairing_key() if automatic else prepare()
+            server.queue = Queue(prefs=PRIVATE/'limits.json',on_demand=automatic)
+            serve(server)
+        return
+    key = pairing_key() if cmd in ('status','stop') and (PRIVATE/'key').exists() else prepare()
     if cmd == 'prepare':
         print(f'TubePocket {VERSION} ready in private/TubePocket.user.js')
-        return
-    if cmd == 'serve':
-        with ThreadingHTTPServer(ADDRESS, LocalHandler) as server:
-            server.key = key
-            server.queue = Queue(prefs=PRIVATE/'limits.json')
-            serve(server)
         return
     try:
         reply = client(key,'stop' if cmd=='stop' else 'status')

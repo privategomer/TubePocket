@@ -28,7 +28,7 @@ const allowed = u => u.protocol==="https:" && !u.port && /(^|\.)(spankbang\.com|
 
 function send(data) {
   return new Promise((resolve,reject)=>{
-    const fail = () => reject(new Error("Run python3 pocket.py start in the TubePocket folder."));
+    const fail = () => reject(new Error("Check tubepocket.socket or run /usr/bin/python3 pocket.py start in the TubePocket folder."));
     GM_xmlhttpRequest({
       method:"POST", url:"http://127.0.0.1:38647/queue", anonymous:true, timeout:7000,
       headers:{"Content-Type":"application/json","X-Pocket-Key":key},
@@ -37,7 +37,12 @@ function send(data) {
         try {
           const msg = JSON.parse(r.responseText);
           if (r.status!==200) reject(new Error(msg.error || "Helper refused the request."));
-          else resolve(msg);
+          else {
+            resolve(msg);
+            // Wake idle panels without putting queue data in shared storage.
+            if(msg.onDemand && msg.jobs && data.op!=="status" && canSignal)
+              GM_setValue("queueChanged",newPageToken());
+          }
         } catch { fail(); }
       }
     });
@@ -1182,8 +1187,9 @@ function jobs(reply) {
   selection();
   autoReview();
 }
+let statusPending=false;
 async function status() {
-  if(polling) return;
+  if(polling){statusPending=true;return;}
   polling=true;
   const seq=sequence;
   try {
@@ -1195,7 +1201,21 @@ async function status() {
     $("online").title=$("online").textContent="Offline · "+err.message;
     panelState();
     selection();
-  } finally {polling=false;}
+  } finally {
+    polling=false;
+    if(statusPending){
+      statusPending=false;
+      if(!panel.hidden) status();
+    }
+  }
+}
+function startPolling(){
+  clearInterval(timer);
+  status();
+  timer=setInterval(()=>{
+    // An idle poll would start a new Python process after every idle exit.
+    if(!online || !snapshot?.onDemand || snapshot.jobs.length || busy) status();
+  },1000);
 }
 function show(){
   if(!panel.hidden) return;
@@ -1205,7 +1225,7 @@ function show(){
   panelState();selection();
   $("toggle").hidden=true;
   inspectSingle();
-  status();timer=setInterval(status,1000);
+  startPolling();
   previewPoster();
 }
 click($("toggle"),show);
@@ -1297,6 +1317,11 @@ function notifyAccepted(reply){
   if(autoClose()) signalTabs("watch",reply.watch);
 }
 if(canSignal){
+  GM_addValueChangeListener("queueChanged",(_key,_before,_value,remote)=>{
+    if(!remote) return;
+    if(panel.hidden) refreshBadge();
+    else status();
+  });
   GM_addValueChangeListener("tabSignal",(_key,_before,msg,remote)=>{
     if(remote) handleSignal(msg).catch(()=>{});
   });
@@ -1502,7 +1527,7 @@ window.addEventListener("pagehide",()=>{
 });
 window.addEventListener("pageshow",evt=>{
   if(evt.persisted && panel.hidden) refreshBadge();
-  if(evt.persisted && !panel.hidden){placePanel();status();timer=setInterval(status,1000);}
+  if(evt.persisted && !panel.hidden){placePanel();startPolling();}
 });
 window.addEventListener("pageshow",refreshSoon);
 // Minimized pages only need counts. Background tabs do not poll for the badge.
@@ -1531,6 +1556,7 @@ async function refreshBadge(){
     if(total) parts.push(b.percent==null?b.saved+"/"+total+" saved":b.percent+"%");
     badge.textContent=parts.join(" · ");
     badge.title="Queue progress by file, including partial transfers";
+    if(b.onDemand && !total) return;
     if(b.active || b.held) delay=2000;
   }catch{
     if(seq!==badgeSequence) return;

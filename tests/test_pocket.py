@@ -1,8 +1,10 @@
 import http.client
 import base64
 import json
+import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -165,6 +167,113 @@ class Checks(unittest.TestCase):
                              (app.ROOT/'VERSION').read_text().strip())
             self.assertNotIn('__VERSION__',script)
             self.assertEqual(app.PRIVATE.stat().st_mode & 0o077,0)
+
+    def test_enable_on_demand(self):
+        units=self.base/'systemd'/'user'
+        private=self.base/'private'
+        with patch.dict(os.environ,XDG_CONFIG_HOME=str(self.base)),patch.object(app,'PRIVATE',private), \
+             patch.object(subprocess,'run',return_value=Mock(returncode=0)) as run,patch('builtins.print'):
+            app.enable_on_demand()
+            files={p:p.read_bytes() for p in [*units.iterdir(),*private.iterdir()]}
+            app.enable_on_demand()
+            self.assertEqual(files,{p:p.read_bytes() for p in [*units.iterdir(),*private.iterdir()]})
+            self.assertEqual(run.call_count,2)
+            run.assert_called_with(['/usr/bin/systemctl','--user','enable','--now','tubepocket.socket'])
+            run.return_value.returncode=1
+            with self.assertRaisesRegex(app.Problem,'systemd user session'):
+                app.enable_on_demand()
+            service=units/'tubepocket.service'
+            listener=units/'tubepocket.socket'
+            self.assertIn('ListenStream='+app.HOST,listener.read_text().splitlines())
+            self.assertIn(f'ExecStart=:/usr/bin/python3 "{app.ROOT}/pocket.py" activated',service.read_text().splitlines())
+            for path in (service,listener):
+                path.write_text("owner unit")
+                with self.assertRaisesRegex(app.Problem,'Conflicting unit'):
+                    app.enable_on_demand()
+                self.assertEqual(path.read_text(),"owner unit")
+                path.write_bytes(files[path])
+            self.assertEqual(run.call_count,3)
+        if shutil.which('systemd-analyze'):
+            subprocess.run(['systemd-analyze','verify','--man=no',service,listener],check=True)
+
+    def test_activation_metadata(self):
+        for pid,count,field in [('0','1','LISTEN_PID'),(str(os.getpid()),'2','LISTEN_FDS')]:
+            with patch.dict(os.environ,LISTEN_PID=pid,LISTEN_FDS=count),self.assertRaisesRegex(app.Problem,field):
+                app.activated_server()
+
+    def test_activation_requires_listener(self):
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0))
+            with patch.dict(os.environ,LISTEN_PID=str(os.getpid()),LISTEN_FDS='1'), \
+                 patch.object(app,'ADDRESS',sock.getsockname()),patch.object(socket,'socket',return_value=sock), \
+                 self.assertRaisesRegex(app.Problem,'listening TCP socket'):
+                app.activated_server()
+
+    def test_activated_helper(self):
+        # Model systemd keeping one listening socket open while workers exit.
+        # Queue the HTTP request before each worker exists.
+        code = """
+import os,sys,pocket
+os.dup2(int(sys.argv[1]),3)
+os.environ.update(LISTEN_PID=str(os.getpid()),LISTEN_FDS='1')
+pocket.ADDRESS=('127.0.0.1',int(sys.argv[2]))
+pocket.HOST='%s:%d'%pocket.ADDRESS
+pocket.PRIVATE=pocket.Path.home()/'private'
+pocket.IDLE_SECONDS=1
+pocket.main('activated')
+"""
+        private=self.base/'private'
+        private.mkdir()
+        key='a'*64
+        (private/'key').write_text(key)
+        (private/'pending.json').write_text('{"x":720,"y":1080}')
+        with socket.create_server(('127.0.0.1',0)) as listener:
+            addr=listener.getsockname()
+            fd=listener.fileno()
+            def worker(port):
+                return subprocess.run(['/usr/bin/python3','-B','-c',code,str(fd),str(port)],
+                    cwd=app.ROOT,pass_fds=(fd,),timeout=8,env={'HOME':str(self.base)},capture_output=True)
+            other=worker(0)
+            self.assertNotEqual(other.returncode,0)
+            self.assertIn(b'Expected a listening TCP socket',other.stderr)
+            for supplied in (key,'incorrect',key):
+                conn=http.client.HTTPConnection(*addr,timeout=5)
+                self.addCleanup(conn.close)
+                conn.request('POST','/queue','{"op":"status"}',{'X-Pocket-Key':supplied})
+                result=worker(addr[1])
+                self.assertEqual(result.returncode,0,result.stderr)
+                response=conn.getresponse()
+                data=json.load(response)
+                if supplied==key:
+                    self.assertEqual(response.status,200)
+                    self.assertTrue(data['onDemand'])
+                    self.assertEqual(data['pending'],[dict(id='x',height=720),dict(id='y',height=1080)])
+                    self.assertEqual(data['jobs'],[])
+                else:
+                    self.assertEqual(response.status,403)
+                    self.assertNotIn('pending',data)
+
+    def test_on_demand_idle(self):
+        q=app.Queue(self.lib,Mock(),browser=lambda:True,on_demand=True)
+        q.tick(0)
+        self.assertTrue(q.action(dict(op='badge'))['onDemand'])
+        q.action(dict(op='status'))
+        q.tick(59)
+        self.assertFalse(q.stopping)
+        q.tick(60)
+        self.assertTrue(q.stopping)
+        q=app.Queue(self.lib,Mock(),browser=lambda:True,on_demand=True)
+        q.action(dict(op='pause',paused=True))
+        q.tick(0)
+        q.tick(60)
+        self.assertFalse(q.stopping)
+        q.action(batch('a'))
+        q.fetch.assert_not_called()
+        self.assertEqual(len(q.waiting),1)
+        q.action(dict(op='clearQueue',tickets=[q.waiting[0]['ticket']]))
+        q.tick(61)
+        q.tick(121)
+        self.assertTrue(q.stopping)
 
     def test_server(self):
         with app.ThreadingHTTPServer(('127.0.0.1',0),app.LocalHandler) as srv:

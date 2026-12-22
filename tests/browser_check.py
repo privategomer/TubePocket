@@ -97,10 +97,26 @@ class Fixture(pocket.LocalHandler):
                   c:{tubePocket:{...row,token:'f'.repeat(32),page:location.origin+'/g/video/title',info:{...row.info,id:'g',title:'Fresh'}}},d:{}});
             }
             function GM_registerMenuCommand(){}
+            if(location.hash==='#idle'){
+                window.statusCalls=0;
+                window.badgeReplies=0;
+                window.badgeTimers=0;
+                const schedule=setTimeout;
+                window.setTimeout=(fn,ms,...args)=>{
+                    if(ms===6000) window.badgeTimers++;
+                    return schedule(fn,ms,...args);
+                };
+                window.setInterval=fn=>{window.pollNow=fn;return 0};
+            }
             function GM_xmlhttpRequest(opts) {
-                if(JSON.parse(opts.data).op==='poster') window.posterCalls++;
+                const op=JSON.parse(opts.data).op;
+                if(op==='poster') window.posterCalls++;
+                if(location.hash==='#idle' && op==='status') window.statusCalls++;
                 fetch('/queue',{method:'POST',headers:opts.headers,body:opts.data})
-                  .then(async r=>opts.onload({status:r.status,responseText:await r.text()}))
+                  .then(async r=>{
+                    opts.onload({status:r.status,responseText:await r.text()});
+                    if(location.hash==='#idle' && op==='badge') window.badgeReplies++;
+                  })
                   .catch(opts.onerror);
             }
             """ + pocket.render_script('__LOCAL_KEY__').replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
@@ -297,6 +313,35 @@ def run(tmp):
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
+            # Idle polling must not reactivate the helper. Another tab changing
+            # the queue must still wake an open panel without a polling timer.
+            web.queue.on_demand=True
+            request('/url',{'url':url+'/other/video/title#idle'})
+            until(lambda:js("return window.badgeReplies>0"))
+            assert js("return window.badgeTimers===0")
+            click('toggle')
+            until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+            assert js("window.pollNow(); return window.statusCalls===1")
+            remote=request('/window/new',{'type':'tab'})['handle']
+            request('/window',{'handle':remote})
+            request('/url',{'url':url+'/other/video/title#idle'})
+            click('toggle')
+            until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+            click('work')
+            click('pause')
+            until(lambda:web.queue.paused)
+            request('/window',{'handle':first})
+            until(lambda:js("return $('online').textContent.includes('Queue paused')"))
+            assert js("return window.statusCalls===2")
+            click('work')
+            click('pause')
+            until(lambda:not web.queue.paused)
+            request('/window',{'handle':remote})
+            until(lambda:js("return $('pause').textContent==='Pause queue'"))
+            request('/url',{'url':url+'/blank'})
+            request('/window',method='DELETE')
+            request('/window',{'handle':first})
+            web.queue.on_demand=False
             request('/url',{'url':url+'/p/playlist/list'})
             click('toggle')
             until(lambda:js("return $('online').textContent.startsWith('Connected')"))
@@ -440,6 +485,7 @@ def run(tmp):
             click('videos')
             choose720()
             js("const n=$('pattern'); n.value='{title}'; n.dispatchEvent(new Event('input'));")
+            web.queue.on_demand=True
             click('work')
             click('pause')
             until(lambda:web.queue.paused)
@@ -464,6 +510,7 @@ def run(tmp):
             session=''
             assert web.queue.paused and len(web.queue.waiting)==2 and not calls
             until(lambda:not pocket.firefox_running(OnlyFixtureProcess()))
+            web.queue.on_demand=False
             resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
             session='/session/'+resp['sessionId']
             first=request('/window',method='GET')
