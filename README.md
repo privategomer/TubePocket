@@ -10,23 +10,27 @@ TubePocket is a Tampermonkey userscript with a local Linux helper. Review videos
 
 You need Firefox with [Tampermonkey](https://addons.mozilla.org/firefox/addon/tampermonkey/), Linux, Python 3.10 or newer at `/usr/bin/python3` and FFprobe at `/usr/bin/ffprobe`. Optional tag embedding uses `/usr/bin/ffmpeg`. The destination filesystem must support hard links.
 
-1. Extract the whole project into a private, writable folder. Open a terminal there and run the following command to start a session
+1. Extract the whole project into a private, writable folder you intend to keep. For **automatic startup** on Linux with a systemd user session, open a terminal there and run this once as your regular user
 
    ```sh
-   /usr/bin/python3 pocket.py start
+   /usr/bin/python3 pocket.py enable
    ```
+
+   For **manual startup** instead, run `/usr/bin/python3 pocket.py start` each session. Both commands prepare the paired script
 
 2. Open the generated **`private/TubePocket.user.js`** in a text editor. The source file `pocket.js` is an unpaired template
 3. In Tampermonkey choose **Create a new script**, replace the template with the entire generated file and save with **Ctrl+S**. Review the grants for the local connection, tab information, preferences and tab closure
 4. Reload the relevant tabs. Open **TubePocket** from the corner of the page or from the Tampermonkey menu. Check that the panel says **Connected** and shows your intended destination
 
-**Keep the entire `private/` folder and installed script private.** Each installation generates its own key. Do not sync the paired script, upload it or paste it into an issue. The helper listens only on `127.0.0.1:38647`. No account or startup service is required.
+**Keep the entire `private/` folder and installed script private.** Each installation generates its own key. Do not sync the paired script, upload it or paste it into an issue. The helper listens only on `127.0.0.1:38647`.
+
+Automatic startup enables a [systemd user socket](https://man7.org/linux/man-pages/man5/systemd.socket.5.html) at login. The first connection starts Python, including a layout or badge check when a supported page loads. A local connection can wake the helper, but queue access still requires your pairing key. Empty panels and badges stop polling in automatic mode. Opening the panel reconnects. Downloads still require approval.
 
 ### Restarting a session
 
 The helper exits 60 seconds after the last job leaves the queue. With Firefox closed it also exits after 60 seconds if nothing is running, even when paused. Active transfers under **Keep running**, verification and saving can finish first. Paused jobs and retries stay available while Firefox is open.
 
-1. Run `/usr/bin/python3 pocket.py start` from the project folder again. The existing Tampermonkey script reconnects
+1. With automatic startup, open TubePocket. With manual startup, first run `/usr/bin/python3 pocket.py start` from the project folder
 2. Open **Queue → Review saved queue**. TubePocket looks up fresh links in groups of up to 250. It keeps the requested resolution when available and prompts for a new choice otherwise
 3. Check the choices and the current folder, then click **Download**. Unsubmitted choices stay available. **Forget list** clears the saved choices and leaves running downloads alone
 
@@ -34,7 +38,11 @@ The private restart list in `private/pending.json` holds only video IDs and chos
 
 ### Updating and troubleshooting
 
-Run `/usr/bin/python3 pocket.py status` to check the helper. If offline, run the start command again. For an upgrade, finish downloads and wanted retries, run `/usr/bin/python3 pocket.py stop`, update the source files in place and preserve `private/`. Start the helper, replace the existing Tampermonkey script with the regenerated copy and reload. Keep one enabled copy. The panel version should match [VERSION](VERSION). To uninstall, stop the helper and remove the script from Tampermonkey.
+**Upgrading from 0.6.0** Finish downloads and wanted retries. Close supported tabs, run `/usr/bin/python3 pocket.py stop` in the installed folder and update the source files in place. Preserve `private/`. Run **enable** or **start** as above, then replace the existing Tampermonkey script with the regenerated copy. Keep one enabled copy. The updated script adds **Refresh open tabs** and avoids waking an idle helper by polling. The panel version should match [VERSION](VERSION).
+
+- Check automatic startup with `systemctl --user status tubepocket.socket tubepocket.service`. A listening socket with an inactive service is normal while idle. `/usr/bin/python3 pocket.py status` makes a connection and can wake Python
+- To return to manual startup or update an automatic installation, finish transfers and retries, close supported tabs and run `systemctl --user disable --now tubepocket.socket`, then `/usr/bin/python3 pocket.py stop`. Stopping Python alone leaves automatic startup enabled
+- The generated `tubepocket.service` points to this installation. Before moving or removing it, disable automatic startup as above. Move the generated `tubepocket.socket` and `tubepocket.service` out of `~/.config/systemd/user/` (or `$XDG_CONFIG_HOME/systemd/user/`) and run `systemctl --user daemon-reload`. For a move, run **enable** from the new folder. For uninstall, remove the script from Tampermonkey
 
 To reload a whole window, [right-click a Firefox tab](https://support.mozilla.org/en-US/kb/tab-context-menu), choose **Select All Tabs**, then right-click a selected tab and choose **Reload Tabs**. Save work first. This can wake unloaded tabs and breaks pending auto-close links. **Paste group links** usually avoids the need to reload.
 
@@ -42,6 +50,7 @@ To reload a whole window, [right-click a Firefox tab](https://support.mozilla.or
 
 - **Videos** picks the highest labeled file meeting your minimum. On a playlist, opening Videos after acknowledgement checks links already on the page. Scroll to load more and choose **Review again**. No automatic pagination. Each review handles up to 250 unique items
 - **Collect loaded tabs** combines [Tampermonkey snapshots](https://www.tampermonkey.net/documentation.php?locale=en&q=GM_tabs) by video ID. For unloaded tabs, right-click a Firefox group, copy its links and choose **Paste group links**. Paste only intended links. The clipboard may retain them. Containers may limit visible tabs
+- **Refresh open tabs** updates a loaded-tab review after you open or close tabs. It keeps the order, checks and quality choices for remaining videos, removes absent ones and adds each new video once, unchecked. If a chosen quality disappears, choose again. Refresh leaves downloads alone. **Back to page** ends this review
 - Playlist and pasted-link reviews request missing pages individually on the current origin without cookies. **Saved items** appear first and unchecked. Their page requests are skipped. Select **Load details** if needed, then check an item to save another copy. **Dismiss** hides it for this review
 - Check the selection and click **Download** to submit. The helper checks file length and verifies minimum height and positive duration with FFprobe before saving. It keeps existing files and numbers collisions
 - Supported sources are direct HTTPS MP4, WebM and M4V files on SpankBang and sb-cd.com hosts. Unknown heights, encrypted streams, HLS, DASH, redirects, required logins and missing lengths are unsupported. An incomplete review can miss items. Respect denials and rate limits

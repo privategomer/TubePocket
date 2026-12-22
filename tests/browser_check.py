@@ -97,10 +97,26 @@ class Fixture(pocket.LocalHandler):
                   c:{tubePocket:{...row,token:'f'.repeat(32),page:location.origin+'/g/video/title',info:{...row.info,id:'g',title:'Fresh'}}},d:{}});
             }
             function GM_registerMenuCommand(){}
+            if(location.hash==='#idle'){
+                window.statusCalls=0;
+                window.badgeReplies=0;
+                window.badgeTimers=0;
+                const schedule=setTimeout;
+                window.setTimeout=(fn,ms,...args)=>{
+                    if(ms===6000) window.badgeTimers++;
+                    return schedule(fn,ms,...args);
+                };
+                window.setInterval=fn=>{window.pollNow=fn;return 0};
+            }
             function GM_xmlhttpRequest(opts) {
-                if(JSON.parse(opts.data).op==='poster') window.posterCalls++;
+                const op=JSON.parse(opts.data).op;
+                if(op==='poster') window.posterCalls++;
+                if(location.hash==='#idle' && op==='status') window.statusCalls++;
                 fetch('/queue',{method:'POST',headers:opts.headers,body:opts.data})
-                  .then(async r=>opts.onload({status:r.status,responseText:await r.text()}))
+                  .then(async r=>{
+                    opts.onload({status:r.status,responseText:await r.text()});
+                    if(location.hash==='#idle' && op==='badge') window.badgeReplies++;
+                  })
                   .catch(opts.onerror);
             }
             """ + pocket.render_script('__LOCAL_KEY__').replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
@@ -119,6 +135,56 @@ def until(fn, seconds=15):
             return
         time.sleep(.1)
     raise AssertionError('Timed out waiting for browser or queue')
+
+def check_tab_refresh(js, click, clickNode):
+    js("""
+      window.testTabIds=['one','two','skip'];
+      for (const [key,id] of [['one','a'],['two','b'],['skip','d'],['three','c'],['copy','c']]) {
+        const best={height:1080,ext:'mp4',url:'https://video.sb-cd.com/high.mp4'};
+        const alternates=id==='a'?[{...best,height:720,url:'https://video.sb-cd.com/alt.mp4'}]:[];
+        GM_setValue('mockTab-'+key,{tubePocket:{
+          token:(key==='copy'?'f':id).repeat(32),page:location.origin+'/'+id+'/video/title',
+          info:{id,title:id},best,alternates
+        }});
+      }
+    """)
+    def cards():
+        return js("""return Array.from($('results').children, card=>[
+          card.querySelector('label span').firstChild.data,card.querySelector('input').checked,
+          card.querySelector('select')?.value || ''
+        ])""")
+    click('collect')
+    clickNode('.quality option[value="720"]')
+    clickNode('#results article:last-child input')
+    assert cards()==[['a',True,'720'],['b',True,''],['d',False,'']],cards()
+    js("window.testTabIds=['three','skip','one','copy']")
+    expected=[['a',True,'720'],['d',False,''],['c',False,'']]
+    for _ in range(2):
+        click('refreshTabs')
+        assert cards()==expected,cards()
+        assert js("return $('save').textContent==='Download 1'")
+    js("""
+      const tab=GM_getValue('mockTab-one');
+      tab.tubePocket.alternates=[];
+      GM_setValue('mockTab-one',tab);
+    """)
+    click('refreshTabs')
+    assert js("return $('save').disabled && $('results').textContent.includes('Quality unavailable')")
+    clickNode('.quality option[value=""]')
+    assert js("return $('save').textContent==='Download 1'")
+    js("""
+      window.testTabIds=Array.from({length:251},(_,i)=>'many'+i);
+      for(const id of testTabIds) GM_setValue('mockTab-'+id,{tubePocket:{info:{id}}});
+    """)
+    before=cards()
+    click('refreshTabs')
+    assert cards()==before and js("return $('note').textContent.includes('250')")
+    js("window.testTabIds=[]")
+    click('refreshTabs')
+    assert not cards() and js("return $('save').disabled")
+    click('collect')
+    assert js("return $('refreshTabs').hidden")
+    js("delete window.testTabIds")
 
 def run(tmp):
     source=tmp/'test.mp4'
@@ -247,6 +313,35 @@ def run(tmp):
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
+            # Idle polling must not reactivate the helper. Another tab changing
+            # the queue must still wake an open panel without a polling timer.
+            web.queue.on_demand=True
+            request('/url',{'url':url+'/other/video/title#idle'})
+            until(lambda:js("return window.badgeReplies>0"))
+            assert js("return window.badgeTimers===0")
+            click('toggle')
+            until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+            assert js("window.pollNow(); return window.statusCalls===1")
+            remote=request('/window/new',{'type':'tab'})['handle']
+            request('/window',{'handle':remote})
+            request('/url',{'url':url+'/other/video/title#idle'})
+            click('toggle')
+            until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+            click('work')
+            click('pause')
+            until(lambda:web.queue.paused)
+            request('/window',{'handle':first})
+            until(lambda:js("return $('online').textContent.includes('Queue paused')"))
+            assert js("return window.statusCalls===2")
+            click('work')
+            click('pause')
+            until(lambda:not web.queue.paused)
+            request('/window',{'handle':remote})
+            until(lambda:js("return $('pause').textContent==='Pause queue'"))
+            request('/url',{'url':url+'/blank'})
+            request('/window',method='DELETE')
+            request('/window',{'handle':first})
+            web.queue.on_demand=False
             request('/url',{'url':url+'/p/playlist/list'})
             click('toggle')
             until(lambda:js("return $('online').textContent.startsWith('Connected')"))
@@ -390,6 +485,7 @@ def run(tmp):
             click('videos')
             choose720()
             js("const n=$('pattern'); n.value='{title}'; n.dispatchEvent(new Event('input'));")
+            web.queue.on_demand=True
             click('work')
             click('pause')
             until(lambda:web.queue.paused)
@@ -414,6 +510,7 @@ def run(tmp):
             session=''
             assert web.queue.paused and len(web.queue.waiting)==2 and not calls
             until(lambda:not pocket.firefox_running(OnlyFixtureProcess()))
+            web.queue.on_demand=False
             resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
             session='/session/'+resp['sessionId']
             first=request('/window',method='GET')
@@ -507,6 +604,7 @@ def run(tmp):
             assert js("return $('cleanup').hidden")
             clickNode('.saved input')
             clickNode('.prior button')
+            click('refreshTabs')
             assert js("return $('results').children.length===1 && $('results').textContent.includes('Fresh')")
             click('collect')
             assert js("return $('results').children.length===1 && $('save').disabled")
@@ -521,6 +619,7 @@ def run(tmp):
             until(lambda:js("return $('note').textContent.startsWith('Reviewed')"))
             summary=js("return $('note').textContent")
             assert summary=='Reviewed 2 of 2 group links · 1 reused · 1 duplicate · 2 ignored',summary
+            assert js("return $('refreshTabs').hidden")
             assert js("return $('results').children.length===2 && $('save').textContent==='Download 1'")
             assert js("return $('results').textContent.includes('Unloaded video') && !$('results').textContent.includes('Fresh')")
             assert js("return !$('results').querySelector('.saved input').checked")
@@ -649,6 +748,11 @@ def run(tmp):
             click('settings')
             click('closeSaved')
             click('closeSaved')
+            click('videos')
+            active=web.queue.active['hold']['ticket']
+            prior=web.queue.serial
+            check_tab_refresh(js,click,clickNode)
+            assert web.queue.serial==prior and web.queue.active['hold']['ticket']==active
             release.set()
             until(lambda:'hold' in web.queue.records)
             # Test the message route between actual Firefox tabs. The final close call is a spy.
@@ -672,6 +776,9 @@ def run(tmp):
             request('/window',{'handle':handles['unknown']})
             assert js("return window.closeCalls===0")
             request('/window',{'handle':owner})
+            js("window.testTabIds=['unknown','live','leave']")
+            click('refreshTabs')
+            assert js("return $('results').children.length===3 && $('cleanup').hidden")
             release.clear()
             click('save')
             until(lambda:'live' in calls and 'leave' in calls)
@@ -740,6 +847,7 @@ def run(tmp):
             click('reviewPending')
             until(lambda:js("return $('results').children.length===2 && !$('save').disabled"))
             assert js("return $('results').textContent.includes('Quality unavailable') && $('save').textContent==='Download 1'")
+            assert js("return $('refreshTabs').hidden")
             assert len(calls)==prior
             click('save')
             until(lambda:'recovered' not in web.queue.pending)
