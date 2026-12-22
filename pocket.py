@@ -5,8 +5,10 @@ import base64
 import configparser
 import datetime
 import errno
+import gzip
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import math
 import os
@@ -14,6 +16,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -42,6 +45,10 @@ class Problem(Exception):
 
 class Denied(Problem):
     pass
+
+
+class ReservationError(Problem):
+    """No payload consumed. Keep this ticket available for explicit resume."""
 
 
 TOKENS = ('title','id','author','published','date','quality','height','playlist','site',
@@ -95,7 +102,7 @@ def settings(data):
         limits[key] = value
     if type(data.get('metadata')) is not bool:
         raise Problem('metadata must be true or false')
-    for field in ('diagnostics','embedTags','rights','wide'):
+    for field in ('diagnostics','embedTags','rights','wide','preallocate'):
         value = data.get(field, False)
         if type(value) is not bool:
             raise Problem(f'{field} received {str(value)[:30]}. Use true or false')
@@ -254,17 +261,28 @@ def staging_folder(library):
         raise Problem('Cannot create temporary folder. Choose a writable download folder in Settings') from None
 
 
-def media_url(value):
-    if not isinstance(value, str) or not value.isascii() or len(value) > 8192 or re.search(r'[\s\\#]', value):
+WEB_ID = re.compile(r'web[0-9a-f]{61}')
+DOMAIN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}')
+
+
+def media_url(value, *, direct=False):
+    if (not isinstance(value,str) or not value.isascii() or not value.isprintable()
+            or len(value)>8192 or re.search(r'[\s\\#]',value)):
         raise Problem('Invalid media address')
     url = urlsplit(value)
+    if direct:
+        if (url.scheme!='https' or len(url.netloc)>253 or not DOMAIN.fullmatch(url.netloc)
+                or url.netloc.endswith(('.local','.localhost','.internal','.home.arpa'))
+                or url.path.lower().endswith(('.m3u8','.mpd'))):
+            raise Problem('Expected a public HTTPS video address on the standard port')
+        return url
     if url.scheme != 'https' or not re.fullmatch(
             r'(?:[a-z0-9-]+\.)*(?:spankbang\.com|sb-cd\.com)', url.netloc):
         raise Problem('Unapproved media host or protocol')
     return url
 
 
-def validate(item, config):
+def validate(item, config, *, reviewed=False):
     if not isinstance(item, dict) or not isinstance(item.get('info'), dict) or not isinstance(item.get('best'), dict):
         raise Problem('Expected reviewed video details')
     info, best = item['info'], item['best']
@@ -278,7 +296,7 @@ def validate(item, config):
         raise Problem(f"Height {height} must be at least {config['minimum']}p and at most 8640p")
     if best.get('ext') not in ('mp4', 'webm', 'm4v'):
         raise Problem('Expected an MP4, M4V or WebM file')
-    media_url(best.get('url'))
+    media_url(best.get('url'),direct=reviewed)
     tags = info.get('tags', [])
     if not isinstance(tags, list) or len(tags)>100 or any(
             not isinstance(tag, str) or len(tag)>100 or '\x00' in tag for tag in tags):
@@ -411,9 +429,67 @@ def wait_for_transfer(job):
         raise Problem('Cancelled')
 
 
+def public_address(value):
+    ip = ipaddress.ip_address(value)
+    if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local:
+        return False
+    if ip.version==6:
+        return (ip in ipaddress.ip_network('2000::/3') and not ip.is_site_local
+                and not ip.sixtofour and not ip.teredo and ip not in ipaddress.ip_network('3fff::/20'))
+    return ip not in ipaddress.ip_network('192.0.0.0/24')
+
+
+class DirectConnection(http.client.HTTPSConnection):
+    def __init__(self, host, *, timeout):
+        context = ssl.create_default_context()
+        # System defaults vary. Keep a stricter configured minimum if present.
+        if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+        super().__init__(host,timeout=timeout,context=context)
+        self.tls = context
+
+    def connect(self):
+        # Validate every answer, then connect to the numeric address without
+        # resolving the name again. TLS must still authenticate the requested host.
+        answers = socket.getaddrinfo(self.host,443,type=socket.SOCK_STREAM)
+        if not answers or not all(public_address(addr[0]) for *_,addr in answers):
+            raise Problem('Media host must resolve only to public addresses')
+        for index,(family,kind,proto,_,addr) in enumerate(answers):
+            raw = socket.socket(family,kind,proto)
+            try:
+                raw.settimeout(self.timeout)
+                raw.connect(addr)
+            except OSError:
+                raw.close()
+                if index==len(answers)-1:
+                    raise
+                continue
+            with raw:
+                self.sock = self.tls.wrap_socket(raw,server_hostname=self.host)
+            return
+
+
+SPACE_ERRORS = {errno.ENOSPC:'Not enough disk space',errno.EDQUOT:'Disk quota exceeded'}
+
+
+def reserve_video(dest, offset, total):
+    try:
+        os.posix_fallocate(dest.fileno(),offset,total-offset)
+    except OSError as exc:
+        if exc.errno in SPACE_ERRORS:
+            message = SPACE_ERRORS[exc.errno]
+        elif exc.errno in (errno.EOPNOTSUPP,errno.ENOSYS,errno.EINVAL):
+            message = 'Storage does not support preallocation. Turn it off in Settings'
+        else:
+            message = 'Cannot reserve space · '+errno.errorcode.get(exc.errno,'storage error')
+        raise ReservationError(message) from None
+    except (AttributeError,OverflowError):
+        raise ReservationError('Cannot reserve this file. Check the size or disable preallocation') from None
+
+
 def transfer(job, path, pacer):
-    url = media_url(job['url'])
-    client = http.client.HTTPSConnection(url.hostname, timeout=30)
+    url = media_url(job['url'],direct=True)
+    client = DirectConnection(url.hostname, timeout=30)
     try:
         target = url.path or '/'
         if url.query:
@@ -452,7 +528,8 @@ def transfer(job, path, pacer):
                     int(length) != total-offset or tag != job['etag']):
                 job.pop('etag', None)
                 raise Problem('Range mismatch. Retry from the beginning')
-            mode = 'ab'
+            # Append mode would write beyond the reserved tail on a range retry.
+            mode = 'r+b'
             job['state'] = 'Resuming'
         else:
             if response.getheader('Content-Range'):
@@ -462,27 +539,36 @@ def transfer(job, path, pacer):
             total = int(length)
         disk = os.statvfs(path.parent)
         if total-offset > disk.f_bavail * disk.f_frsize:
-            raise Problem('Not enough disk space')
-        with path.open(mode) as dest:
+            raise ReservationError(SPACE_ERRORS[errno.ENOSPC])
+        with path.open(mode,buffering=0) as dest:
             if response.status == 200:
                 job['received'] = 0
                 job['total'] = total
                 job['etag'] = tag if re.fullmatch(r'"[!#-~]*"', tag) else None
-            job['meter'].begin(job['received'])
-            while job['received'] < total:
-                wait_for_transfer(job)
-                size, delay = pacer.reserve(total - job['received'])
-                if job['cancel'].wait(delay):
-                    raise Problem('Cancelled')
-                wait_for_transfer(job)
-                part = response.read(size)
-                if not part:
-                    raise Problem('Transfer ended early')
-                dest.write(part)
-                job['received'] += len(part)
-                job['meter'].record(job['received'])
-            dest.flush()
-            os.fsync(dest.fileno())
+            try:
+                if job.get('preallocate'):
+                    reserve_video(dest,job['received'],total)
+                dest.seek(job['received'])
+                job['meter'].begin(job['received'])
+                while job['received'] < total:
+                    wait_for_transfer(job)
+                    size, delay = pacer.reserve(total - job['received'])
+                    if job['cancel'].wait(delay):
+                        raise Problem('Cancelled')
+                    wait_for_transfer(job)
+                    part = response.read(size)
+                    if not part:
+                        raise Problem('Transfer ended early')
+                    if dest.write(part)!=len(part):
+                        raise Problem('Incomplete disk write')
+                    job['received'] += len(part)
+                    job['meter'].record(job['received'])
+                os.fsync(dest.fileno())
+            finally:
+                # A retry trusts the actual file length. Never retain unwritten
+                # reservation bytes after a cancellation, timeout or failed read.
+                if job['received']<total:
+                    dest.truncate(job['received'])
     finally:
         client.close()
 
@@ -513,7 +599,8 @@ def save_json(path, data):
 
 def save_history(path, records):
     # A stable page reference, independent of titles, playlist routes and temporary CDN tokens.
-    save_json(path, {key:{'url':f'https://spankbang.com/{key}/video/', 'saved':times}
+    save_json(path, {key:({'saved':times} if WEB_ID.fullmatch(key) else
+                          {'url':f'https://spankbang.com/{key}/video/', 'saved':times})
                      for key,times in records.items()})
 
 
@@ -728,6 +815,15 @@ class Queue:
                 job['discard'] = True
                 job['cancel'].set()
 
+    def pause_queue(self, paused, *, force=False):
+        if self.paused==paused and not force:
+            return
+        self.paused = paused
+        for active in self.active.values():
+            active['run_paused'] = False
+            self.event(active,'Queue paused' if paused else 'Queue resumed')
+        self.sync_holds()
+
     def sync_holds(self):
         for job in self.active.values():
             hold = (self.browser_hold=='pause' or job.get('manual_hold')
@@ -819,7 +915,7 @@ class Queue:
                     raise Problem('Download folder changed. Review the new location before submitting.')
                 if data.get('version') == 2 and not self.library and not cfg['folder']:
                     location = destination(LIBRARY, 'Previous script')
-                jobs = [dict(validate(row, cfg), location=location) for row in rows]
+                jobs = [dict(validate(row,cfg,reviewed=data.get('version')==3),location=location) for row in rows]
                 seen = set(self.active) | {j['id'] for j in self.waiting}
                 fresh = []
                 for job, row in zip(jobs, rows):
@@ -850,12 +946,7 @@ class Queue:
                 paused = data.get('paused')
                 if type(paused) is not bool:
                     raise Problem(f'paused received {str(paused)[:30]}. Use true or false')
-                if self.paused!=paused:
-                    self.paused = paused
-                    for active in self.active.values():
-                        active['run_paused'] = False
-                        self.event(active,'Queue paused' if paused else 'Queue resumed')
-                    self.sync_holds()
+                self.pause_queue(paused)
                 note = 'Queue paused. Active transfers stop at the next read.' if paused else 'Queue resumed.'
             elif op == 'hold':
                 job = self.active.get(data.get('id'))
@@ -864,19 +955,42 @@ class Queue:
                     raise Problem(f'paused received {str(hold)[:30]}. Use true or false')
                 if not job or job['ticket']!=data.get('ticket') or not self.pausable(job):
                     note = 'This attempt is no longer transferring'
+                elif not hold and (self.browser_hold=='pause' or (self.solo and self.solo!=job['ticket'])):
+                    note = 'Still paused by the browser or priority download'
                 else:
-                    if bool(job.get('manual_hold'))!=hold:
+                    run_paused = self.paused and not hold
+                    if bool(job.get('manual_hold'))!=hold or job['run_paused']!=run_paused:
                         job['manual_hold'] = hold
+                        job['run_paused'] = run_paused
                         self.sync_holds()
-                        self.event(job,'Paused by user' if hold else 'Individual pause removed')
+                        self.event(job,'Paused by user' if hold else 'Resumed by user')
                     note = 'Pausing at the next read' if hold else (
-                        'Transfer resumed' if job['ready'].is_set() else 'Still paused by queue or browser')
-            elif op in ('next','now','solo'):
+                        'Only this transfer resumed. Queue stays paused.' if run_paused else 'Transfer resumed')
+            elif op in ('next','move','now','solo'):
                 # A stale button must never reorder a replacement with the same video ID.
                 job = next((j for j in self.waiting if j['id'] == data.get('id')
                             and j['ticket'] == data.get('ticket')), None)
                 if not job:
                     note = 'This attempt is no longer waiting'
+                elif op=='move':
+                    # Positions change while the user drags. Both ends must
+                    # still refer to the same waiting attempts under the lock.
+                    before = data.get('before','')
+                    if before is not None and (not isinstance(before,str) or not re.fullmatch('[a-f0-9]{16}',before)):
+                        raise Problem(f'before received {str(before)[:24]!r}. Use a waiting ticket or null for the end')
+                    dest = len(self.waiting) if before is None else next(
+                        (i for i,j in enumerate(self.waiting) if j['ticket']==before),None)
+                    if dest is None:
+                        note = 'Target is no longer waiting'
+                    else:
+                        start = self.waiting.index(job)
+                        if start < dest:
+                            dest -= 1
+                        if start != dest:
+                            self.waiting.remove(job)
+                            self.waiting.insert(dest,job)
+                            self.event(job,f'Moved from waiting position {start+1} to {dest+1}')
+                        note = f"#{job['number']} is waiting at position {dest+1}"
                 elif op!='next':
                     if self.stopping or self.browser_hold:
                         raise Problem('Firefox must be running and the helper available to start this item')
@@ -907,7 +1021,7 @@ class Queue:
                 elif self.stopping or len(self.waiting) >= 500:
                     raise Problem('Queue is unavailable or full')
                 else:
-                    job = validate({'info':prior['info'], 'best':prior}, self.config)
+                    job = validate({'info':prior['info'], 'best':prior},self.config,reviewed=True)
                     job['location'] = prior['location']
                     if prior.get('tab') and data.get('closeSaved') is True:
                         job['tab'] = prior['tab']
@@ -980,6 +1094,8 @@ class Queue:
     @staticmethod
     def summary(job):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
+        if job.get('spaceError'):
+            data['spaceError'] = job['spaceError']
         speed, idle = job['meter'].read(data['received'])
         if Queue.pausable(job):
             data['pausable'] = True
@@ -1010,6 +1126,7 @@ class Queue:
 
     def start_job(self, job, immediate=False):
         self.waiting.remove(job)
+        job.pop('spaceError',None)
         job['state'] = 'Preparing'
         job['immediate'] = immediate
         job['run_paused'] = immediate and self.paused
@@ -1080,6 +1197,7 @@ class Queue:
 
     def run(self, job):
         state = 'Transfer failed'
+        reservation_failed = False
         try:
             location = job['location']
             library = Path(location['path'])
@@ -1095,6 +1213,7 @@ class Queue:
                 raise Problem('Cancelled')
             with self.guard:
                 job['state'] = 'Connecting'
+                job['preallocate'] = self.config['preallocate']
                 self.event(job, 'Connecting')
             wait_for_transfer(job)
             self.fetch(job, stage, self.pacer)
@@ -1120,6 +1239,9 @@ class Queue:
                 state = self.publish(job, stage, measured) + tag_note
                 if self.history_error:
                     state += ' · history not saved'
+        except ReservationError as exc:
+            state = str(exc)
+            reservation_failed = True
         except Denied as exc:
             job.pop('etag', None)
             state = str(exc)
@@ -1134,14 +1256,28 @@ class Queue:
             state = 'Network timeout'
         except (OSError, http.client.HTTPException, ValueError) as exc:
             state = f"{job['state']} failed · {type(exc).__name__}"
-            if isinstance(exc, OSError) and exc.errno:
+            if isinstance(exc,OSError) and exc.errno in SPACE_ERRORS:
+                # Even creating the staging file can exhaust the last free block.
+                state = SPACE_ERRORS[exc.errno]
+                if not job['received']:
+                    reservation_failed = True
+                else:
+                    with self.guard:
+                        self.pause_queue(True,force=True)
+            elif isinstance(exc, OSError) and exc.errno:
                 state += ' · ' + errno.errorcode.get(exc.errno, str(exc.errno))
         finally:
             with self.guard:
                 if not (job.get('etag') and 0 < job['received'] < job['total']):
                     self.discard_partial(job)
-                self.finish(job, state)
                 self.active.pop(job['id'])
+                if reservation_failed and not job['cancel'].is_set() and not job.get('discard'):
+                    self.pause_queue(True,force=True)
+                    job.update(state='Queued',spaceError=state)
+                    self.waiting.appendleft(job)
+                    self.event(job,state+' · Queue paused')
+                else:
+                    self.finish(job, state)
                 if self.solo==job['ticket']:
                     self.solo=None
                     self.sync_holds()
@@ -1189,12 +1325,28 @@ class LocalHandler(BaseHTTPRequestHandler):
 
 
 def render_script(key):
-    source = (ROOT/'pocket.js').read_text()
+    source = (ROOT/'pocket.template.js').read_text()
     marker = '/*__ART_ICONS__*/{}'
     if source.count('__LOCAL_KEY__') != 1 or source.count(marker)!=1 or source.count('__VERSION__')!=2:
         raise Problem('Incomplete script template')
+    # Compress only static interface markup. Keep the installed code readable.
+    source = source.replace('__VERSION__',VERSION)
+    start = '/*__PANEL__*/`'
+    prefix, sep, rest = source.partition(start)
+    markup, end, suffix = rest.partition('`/*__END_PANEL__*/')
+    if not sep or not end or not markup.startswith('\n<style>') or '${' in markup:
+        raise Problem('Incomplete panel template')
+    packed = base64.b64encode(gzip.compress(markup.encode(),mtime=0)).decode()
+    source = prefix + json.dumps(packed) + suffix
+    # Keep readable code and the complete metadata header within the script
+    # budget. Only change line indentation and standalone developer comments.
+    header, header_end, body = source.partition('// ==/UserScript==')
+    if not header_end or '`' in body or '\\\n' in body:
+        raise Problem('Check userscript header and multiline literals before formatting')
+    body = re.sub(r'(?m)^[ \t]*// .*\n', '', body)
+    source = header + header_end + re.sub(r'(?m)^(?:  )+',lambda m:'\t'*(len(m[0])//2),body)
     icons = {name:artwork(name) for name in ARTWORK}
-    return source.replace('__VERSION__',VERSION).replace('__LOCAL_KEY__',key).replace(marker,json.dumps(icons))
+    return source.replace('__LOCAL_KEY__',key).replace(marker,json.dumps(icons))
 
 
 def pairing_key():

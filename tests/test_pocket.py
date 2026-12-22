@@ -1,5 +1,6 @@
 import http.client
 import base64
+import errno
 import json
 import os
 from pathlib import Path
@@ -55,6 +56,124 @@ class Checks(unittest.TestCase):
                 app.media_url('https://'+host+'/video.mp4')
         self.assertEqual(app.media_url(row()['best']['url']).hostname,'media.sb-cd.com')
 
+    def test_reviewed_public_files(self):
+        q=app.Queue(self.lib,Mock())
+        q.action(dict(op='pause',paused=True))
+        url='https://cdn.example.org/video.mp4?token=synthetic'
+        item=row('web'+'a'*61)
+        item['best']['url']=url
+        submit=dict(op='submit',version=3,approved=True,rows=[item],destination=str(self.lib))
+        with self.assertRaisesRegex(app.Problem,'permission'):
+            q.action(submit)
+        q.action(dict(op='settings',rights=True))
+        for value in ['http://cdn.example.org/x.mp4','https://localhost/x','https://127.0.0.1/x',
+                      'https://user@cdn.example.org/x','https://cdn.example.org:444/x','https://[::1]/x',
+                      'https://media.local/x','https://cdn.example.org/a.m3u8?x','https://cdn.example.org/a.MPD']:
+            item['best']['url']=value
+            with self.subTest(value=value),self.assertRaises(app.Problem):
+                q.action(submit)
+        item['best']['url']=url
+        with self.assertRaisesRegex(app.Problem,'approval'):
+            q.action(dict(submit,approved=False))
+        for _ in range(2):
+            q.action(submit)
+        self.assertEqual([j['url'] for j in q.waiting],[url])
+        q.fetch.assert_not_called()
+
+    def test_direct_connection_rejects_nonpublic_answers(self):
+        client=app.DirectConnection('cdn.example.org',timeout=30)
+        public=(socket.AF_INET,socket.SOCK_STREAM,6,'',('8.8.8.8',443))
+        for address in ['0.0.0.0','127.0.0.1','169.254.169.254','192.168.1.2','10.0.0.2',
+                        '172.16.0.1','100.64.0.1','224.0.0.1','::1','::ffff:127.0.0.1',
+                        'fd00::123','fe80::1','2002:7f00:1::','ff02::1']:
+            bad=(socket.AF_INET6 if ':' in address else socket.AF_INET,socket.SOCK_STREAM,6,'',(address,443))
+            with self.subTest(address=address),patch.object(socket,'getaddrinfo',return_value=[public,bad]), \
+                 patch.object(socket,'socket') as connect,patch.object(client.tls,'wrap_socket'):
+                with self.assertRaisesRegex(app.Problem,'public addresses'):
+                    client.connect()
+                connect.assert_not_called()
+
+    def test_direct_connection_pins_address_and_tls_name(self):
+        addr=('8.8.8.8',443)
+        answers=[(socket.AF_INET,socket.SOCK_STREAM,6,'',addr)]
+        with patch.object(socket,'getaddrinfo',return_value=answers) as resolve, \
+             patch.object(socket,'socket') as raw,patch.object(app.ssl,'create_default_context') as tls:
+            tls.return_value.minimum_version=app.ssl.TLSVersion.MINIMUM_SUPPORTED
+            client=app.DirectConnection('cdn.example.org',timeout=30)
+            client.connect()
+            resolve.assert_called_once_with('cdn.example.org',443,type=socket.SOCK_STREAM)
+            raw.return_value.connect.assert_called_once_with(addr)
+            self.assertEqual(tls.return_value.minimum_version,app.ssl.TLSVersion.TLSv1_2)
+            tls.return_value.wrap_socket.assert_called_once_with(raw.return_value,server_hostname='cdn.example.org')
+            self.assertIs(client.sock,tls.return_value.wrap_socket.return_value)
+
+    def test_direct_connection_retains_tls_verification(self):
+        addr=(socket.AF_INET,socket.SOCK_STREAM,6,'',('8.8.8.8',443))
+        with patch.object(socket,'getaddrinfo',return_value=[addr]),patch.object(socket,'socket'), \
+             patch.object(app.ssl.SSLContext,'wrap_socket',autospec=True) as wrap:
+            app.DirectConnection('cdn.example.org',timeout=30).connect()
+            context=wrap.call_args.args[0]
+            self.assertGreaterEqual(context.minimum_version,app.ssl.TLSVersion.TLSv1_2)
+            self.assertTrue(context.check_hostname)
+            self.assertEqual(context.verify_mode,app.ssl.CERT_REQUIRED)
+
+    def test_direct_connection_keeps_stricter_tls_policy(self):
+        with patch.object(app.ssl,'create_default_context') as tls:
+            tls.return_value.minimum_version=app.ssl.TLSVersion.TLSv1_3
+            client=app.DirectConnection('cdn.example.org',timeout=30)
+            self.assertEqual(client.tls.minimum_version,app.ssl.TLSVersion.TLSv1_3)
+
+    def test_direct_transfer_and_history(self):
+        identity='web'+'b'*61
+        item=row(identity)
+        item['info']['site']='page.example.org'
+        item['best']['url']='https://cdn.example.org/movie.mp4?token=synthetic'
+        job=app.validate(item,app.settings(batch()),reviewed=True)
+        with patch.object(app,'DirectConnection') as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=302
+            with self.assertRaisesRegex(app.Problem,'No redirects'):
+                app.transfer(job,self.base/'out',app.Pacer())
+            connection.assert_called_once_with('cdn.example.org',timeout=30)
+            request=connection.return_value.request
+            self.assertEqual(request.call_count,1)
+            self.assertEqual(request.call_args.args,('GET','/movie.mp4?token=synthetic'))
+            self.assertEqual(set(request.call_args.kwargs['headers']),{'User-Agent','Accept-Encoding'})
+        path=self.base/'history.json'
+        app.save_history(path,{identity:[123.],'old':[124.]})
+        self.assertEqual(json.loads(path.read_text())[identity],{'saved':[123.]})
+        q=app.Queue(self.lib,Mock(),self.base/'limits.json')
+        self.assertEqual(q.records,{identity:[123.],'old':[124.]})
+
+    def test_reviewed_video_verified_and_saved_once(self):
+        clip(self.base/'fixture.mp4')
+        data=(self.base/'fixture.mp4').read_bytes()
+        finished=threading.Event()
+        q=app.Queue(self.lib,prefs=self.base/'limits.json')
+        finish=q.finish
+        def signal(job,state):
+            finish(job,state)
+            finished.set()
+        q.finish=signal
+        q.action(dict(op='settings',rights=True))
+        item=row('web'+'d'*61)
+        item['info'].update(site='page.example.org',author='Test author')
+        item['best']['url']='https://media.example.net/720.mp4?token=synthetic'
+        submit=dict(op='submit',version=3,approved=True,destination=str(self.lib),rows=[item])
+        with patch.object(app,'DirectConnection') as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.headers.get_content_type.return_value='video/mp4'
+            response.getheader.side_effect={'Content-Length':str(len(data))}.get
+            response.read.side_effect=[data]
+            q.action(submit)
+            self.assertTrue(finished.wait(8))
+            self.assertEqual(q.action(submit)['added'],[])
+            self.assertEqual(connection.call_count,1)
+        self.assertEqual(next(self.lib.glob('*.mp4')).read_bytes(),data)
+        self.assertEqual(json.loads(next(self.lib.glob('*.json')).read_text())['measured']['height'],720)
+        self.assertNotIn('synthetic',(self.base/'history.json').read_text())
+
     def test_titles(self):
         self.assertEqual(app.safe_title(' ../Same: title? '),'_Same_ title_')
         self.assertEqual(app.safe_title('a'*80+' [1080p]'),'a'*80+' [1080p]')
@@ -79,7 +198,7 @@ class Checks(unittest.TestCase):
 
     def test_response(self):
         job=app.validate(row(),app.settings(batch()))
-        with patch.object(http.client,'HTTPSConnection') as ctor:
+        with patch.object(app,'DirectConnection') as ctor:
             client=ctor.return_value
             r=client.getresponse.return_value
             r.status=200
@@ -160,13 +279,30 @@ class Checks(unittest.TestCase):
     def test_pairing(self):
         with patch.object(app,'PRIVATE', self.base/'private'):
             one=app.prepare()
-            self.assertEqual(one,app.prepare())
             script=(app.PRIVATE/'TubePocket.user.js').read_text()
+            self.assertEqual(one,app.prepare())
+            self.assertEqual(script,(app.PRIVATE/'TubePocket.user.js').read_text())
+            header=(app.ROOT/'pocket.template.js').read_text().split('// ==/UserScript==')[0]
+            self.assertTrue(script.startswith(header.replace('__VERSION__',app.VERSION)+'// ==/UserScript=='))
+            self.assertLess(len(script.encode()),110000)
             self.assertIn(one,script)
             self.assertEqual(next(line.split()[-1] for line in script.splitlines() if '@version' in line),
                              (app.ROOT/'VERSION').read_text().strip())
             self.assertNotIn('__VERSION__',script)
+            self.assertNotIn('__LOCAL_KEY__',script)
+            self.assertEqual([s.split()[-1] for s in script.splitlines() if s.startswith('// @match')],['https://*/*'])
             self.assertEqual(app.PRIVATE.stat().st_mode & 0o077,0)
+
+    def test_script_formatting_guards(self):
+        source=(app.ROOT/'pocket.template.js').read_text()
+        with patch.object(Path,'read_text',return_value=source.replace('/*__END_PANEL__*/','')):
+            with self.assertRaisesRegex(app.Problem,'Incomplete panel template'):
+                app.render_script('a'*64)
+        for unsafe in [source.replace('// ==/UserScript==',''),source+'\n`first\n  second`',
+                       source+"\n'first\\\n  second'"]:
+            with patch.object(Path,'read_text',return_value=unsafe):
+                with self.assertRaisesRegex(app.Problem,'header and multiline literals'):
+                    app.render_script('a'*64)
 
     def test_enable_on_demand(self):
         units=self.base/'systemd'/'user'
@@ -516,6 +652,111 @@ pocket.main('activated')
         self.assertFalse(q.action(dict(op='status'))['jobs'])
         self.assertFalse(self.lib.exists())
 
+    def test_preallocate_setting(self):
+        prefs=self.base/'limits.json'
+        q=app.Queue(self.lib,Mock(),prefs)
+        self.assertFalse(q.config['preallocate'])
+        with self.assertRaisesRegex(app.Problem,'preallocate received 1. Use true or false'):
+            q.action(dict(op='settings',preallocate=1))
+        q.action(dict(op='settings',preallocate=True))
+        self.assertTrue(app.Queue(self.lib,Mock(),prefs).config['preallocate'])
+
+    def test_preallocate_before_read_and_resume(self):
+        path=self.base/'stage'
+        job=app.validate(row(),app.settings(batch()))
+        job['preallocate']=True
+        headers={'Content-Length':'8','ETag':'"v1"'}
+        calls=[]
+        def reserve(fd,start,length):
+            calls.append((start,length))
+            os.ftruncate(fd,start+length)
+        def read(size):
+            self.assertEqual(path.stat().st_size,8)
+            if job['received']==0:
+                return b'abc'
+            if r.status==200:
+                raise TimeoutError
+            return b'defgh'
+        with patch.object(app,'DirectConnection') as ctor,patch.object(os,'posix_fallocate',reserve):
+            r=ctor.return_value.getresponse.return_value
+            r.headers.get_content_type.return_value='video/mp4'
+            r.getheader.side_effect=headers.get
+            r.status=200
+            r.read.side_effect=read
+            with self.assertRaises(TimeoutError):
+                app.transfer(job,path,app.Pacer())
+            self.assertEqual(path.read_bytes(),b'abc')
+            self.assertEqual(job['received'],3)
+            r.status=206
+            headers.update({'Content-Range':'bytes 3-7/8','Content-Length':'5'})
+            app.transfer(job,path,app.Pacer())
+            self.assertEqual(path.read_bytes(),b'abcdefgh')
+            self.assertEqual(calls,[(0,8),(3,5)])
+
+    def test_preallocate_pauses_without_losing_ticket(self):
+        for error,message in [(errno.ENOSPC,'space'),(errno.EDQUOT,'quota'),(errno.EOPNOTSUPP,'support')]:
+            with self.subTest(error=error),patch.object(threading.Thread,'start'), \
+                 patch.object(app,'DirectConnection') as ctor, \
+                 patch.object(os,'posix_fallocate',side_effect=OSError(error,'simulated')) as reserve:
+                q=app.Queue(self.lib)
+                r=ctor.return_value.getresponse.return_value
+                r.headers.get_content_type.return_value='video/mp4'
+                r.getheader.side_effect={'Content-Length':'8'}.get
+                r.status=200
+                a,b,c=q.action(batch('a','b','c',preallocate=True))['jobs']
+                q.run(q.active['a'])
+                state=q.action(dict(op='status'))
+                self.assertTrue(state['paused'])
+                self.assertFalse(q.active['b']['ready'].is_set())
+                self.assertEqual([j['ticket'] for j in q.waiting],[a['ticket'],c['ticket']])
+                self.assertIn(message,state['jobs'][1]['spaceError'])
+                self.assertNotIn('partial',q.waiting[0])
+                r.read.assert_not_called()
+                self.assertFalse(q.records or q.failed or q.receipts)
+                q.action(dict(op='settings',preallocate=False))
+                q.action(dict(op='pause',paused=False))
+                self.assertEqual(q.active['a']['ticket'],a['ticket'])
+                self.assertNotIn('spaceError',q.active['a'])
+                r.read.side_effect=[b'abcdefgh']
+                with patch.object(app,'verify',return_value={'height':720}):
+                    q.run(q.active['a'])
+                self.assertIn('a',q.records)
+                reserve.assert_called_once()
+
+    def test_preallocate_full_before_staging(self):
+        q=app.Queue(self.lib,Mock())
+        with patch.object(threading.Thread,'start'), \
+             patch.object(app,'staging_folder',side_effect=OSError(errno.ENOSPC,'full')):
+            q.action(batch('a','b',parallel=1,preallocate=True))
+            q.run(q.active['a'])
+            self.assertTrue(q.paused)
+            self.assertEqual([j['id'] for j in q.waiting],['a','b'])
+            self.assertIn('space',q.waiting[0]['spaceError'])
+            q.fetch.assert_not_called()
+
+    def test_preallocate_refused_range_preserves_file(self):
+        path=self.base/'stage'
+        path.write_bytes(b'abc')
+        job=app.validate(row(),app.settings(batch()))
+        job.update(received=3,total=8,etag='"v1"',preallocate=True)
+        with patch.object(app,'DirectConnection') as ctor,patch.object(os,'posix_fallocate') as reserve:
+            r=ctor.return_value.getresponse.return_value
+            r.headers.get_content_type.return_value='video/mp4'
+            r.status=206
+            headers={'Content-Length':'5','ETag':'"v1"','Content-Range':'bytes 4-7/8'}
+            r.getheader.side_effect=headers.get
+            with self.assertRaisesRegex(app.Problem,'Range mismatch'):
+                app.transfer(job,path,app.Pacer())
+            reserve.assert_not_called()
+            job['etag']='"v1"'
+            headers['Content-Range']='bytes 3-7/8'
+            reserve.side_effect=OSError(errno.ENOSPC,'simulated')
+            with self.assertRaisesRegex(app.ReservationError,'space'):
+                app.transfer(job,path,app.Pacer())
+            r.read.assert_not_called()
+            self.assertEqual(job['received'],3)
+            self.assertEqual(path.read_bytes(),b'abc')
+
     def test_interrupted_file_resume(self):
         path=self.base/'source.mp4'
         clip(path)
@@ -528,7 +769,7 @@ pocket.main('activated')
             finish(j,state)
             done.set()
         q.finish=signal
-        with patch.object(http.client,'HTTPSConnection') as ctor:
+        with patch.object(app,'DirectConnection') as ctor:
             client=ctor.return_value
             r=client.getresponse.return_value
             r.status=200
@@ -559,7 +800,7 @@ pocket.main('activated')
             self.assertFalse(list(self.base.glob('.tube-stage-*')))
 
     def test_resume_validation(self):
-        with patch.object(http.client,'HTTPSConnection') as ctor:
+        with patch.object(app,'DirectConnection') as ctor:
             r=ctor.return_value.getresponse.return_value
             r.headers.get_content_type.return_value='video/mp4'
             for tag,span,length in [('"new"','bytes 4-7/8','4'),('"old"','bytes 3-6/8','4'),
@@ -587,7 +828,7 @@ pocket.main('activated')
             self.assertIn('Restarting',job['state'])
 
     def test_weak_tag_and_clear(self):
-        with patch.object(http.client,'HTTPSConnection') as ctor:
+        with patch.object(app,'DirectConnection') as ctor:
             r=ctor.return_value.getresponse.return_value
             r.status=200
             r.headers.get_content_type.return_value='video/mp4'
@@ -784,6 +1025,49 @@ pocket.main('activated')
         self.assertEqual([j['id'] for j in q.waiting],['b','c'])
         self.assertEqual(q.action(badge)['percent'],0)
 
+    def test_move_waiting_by_attempt(self):
+        q=app.Queue(self.lib,Mock())
+        q.action(dict(op='pause',paused=True))
+        state=q.action(batch('a','b','c','d',diagnostics=True))
+        a,b,c,d=[j['ticket'] for j in state['jobs']]
+        first=q.active['a']=q.waiting.popleft()
+        def order():
+            return ''.join(job['id'] for job in q.waiting)
+        move=dict(op='move',id='d',ticket=d,before=c)
+        for _ in range(2):
+            reply=q.action(move)
+            self.assertEqual(order(),'bdc')
+        self.assertEqual(sum('Moved' in line for line in reply['events']),1)
+        for changes in [dict(ticket=b),dict(id='a',ticket=a),dict(before=a),
+                        dict(before=d),dict(before='0'*16)]:
+            q.action(dict(move,**changes))
+            self.assertEqual(order(),'bdc')
+        with self.assertRaisesRegex(app.Problem,'before'):
+            q.action(dict(op='move',id='b',ticket=b))
+        q.action(dict(op='next',id='d',ticket=d))
+        self.assertEqual(order(),'dbc')
+        q.action(dict(move,before=None))
+        self.assertEqual(order(),'bcd')
+        q.action(dict(op='move',id='b',ticket=b,before=d))
+        self.assertEqual(order(),'cbd')
+        self.assertIs(q.active.pop('a'),first)
+        self.assertTrue(q.paused)
+        q.fetch.assert_not_called()
+        q.browser=lambda:False
+        q.tick(100)
+        q.tick(100+app.IDLE_SECONDS)
+        self.assertEqual(list(q.pending),list('cbd'))
+
+    def test_move_rejects_replaced_ticket_and_anchor(self):
+        q=app.Queue(self.lib,Mock())
+        q.action(dict(op='pause',paused=True))
+        a,b,c=[j['ticket'] for j in q.action(batch('a','b','c'))['jobs']]
+        q.action(dict(op='clearQueue',tickets=[a]))
+        q.action(batch('a'))
+        for request in [dict(id='a',ticket=a,before=b),dict(id='b',ticket=b,before=a)]:
+            q.action(dict(op='move',**request))
+            self.assertEqual([j['id'] for j in q.waiting],list('bca'))
+
     def test_now_bypasses_slots_once(self):
         q=app.Queue(self.lib,Mock())
         with patch.object(threading.Thread,'start') as starts:
@@ -917,13 +1201,42 @@ pocket.main('activated')
         self.assertEqual(calls,['a','b'])
         self.assertEqual([j['state'] for j in q.history],['Saved','Saved'])
 
+    def test_resume_one_during_queue_pause(self):
+        q=app.Queue(self.lib,Mock())
+        with patch.object(threading.Thread,'start'):
+            a,b,c=q.action(batch('a','b','c'))['jobs']
+            pause=dict(op='pause',paused=True)
+            q.action(pause)
+            resume=dict(op='hold',id='a',ticket=a['ticket'],paused=False)
+            q.action(dict(resume,ticket=b['ticket']))
+            self.assertFalse(q.active['a']['ready'].is_set())
+            for _ in range(2):
+                result=q.action(resume)
+                self.assertTrue(result['paused'])
+                self.assertEqual([j['state'] for j in result['jobs']],['Preparing','Paused','Queued'])
+                self.assertEqual([j['ticket'] for j in q.waiting],[c['ticket']])
+            q.action(dict(resume,paused=True))
+            self.assertFalse(q.active['a']['ready'].is_set())
+            q.action(resume)
+            q.action(dict(pause,paused=False))
+            q.action(pause)
+            self.assertFalse(q.active['a']['ready'].is_set())
+            for attr,value in [('solo',b['ticket']),('browser_hold','pause')]:
+                setattr(q,attr,value)
+                q.action(resume)
+                setattr(q,attr,None)
+                q.sync_holds()
+                self.assertFalse(q.active['a']['ready'].is_set())
+            q.action(dict(pause,paused=False))
+            self.assertTrue(all(job['ready'].is_set() for job in q.active.values()))
+
     def test_hold_before_read(self):
         for cancel in (True,False):
             job=app.validate(row(),app.settings(batch()))
             ready=job['ready']=threading.Event()
             ready.set()
             path=self.base/str(cancel)
-            with patch.object(http.client,'HTTPSConnection') as ctor:
+            with patch.object(app,'DirectConnection') as ctor:
                 reply=ctor.return_value.getresponse.return_value
                 reply.status=200
                 reply.headers.get_content_type.return_value='video/mp4'

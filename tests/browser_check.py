@@ -1,5 +1,6 @@
 """Real Firefox with a loopback fixture and a test-only GM transport bridge."""
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -16,6 +17,55 @@ import pocket
 from test_pocket import clip, row
 
 def fixture(path):
+    if path=='/web/mixed':
+        return """<title>Field study</title>
+        <meta property="og:video" content="https://media.example.org/clip.mp4?private=1">
+        <meta property="og:video:height" content="360">
+        <video></video><video></video>
+        <script type="application/json">{"sources":[
+          {"type":"application/x-mpegURL","src":"https://media.example.org/list.m3u8"},
+          {"remote":true,"src":"https://media.example.org/files.mp4"}
+        ]}</script>
+        <script defer src="/bridge.js"></script>"""
+    if path=='/web/passive':
+        return """<title>Private example</title>
+        <video preload="none" data-setup='{"sources":[
+          {"type":"application/x-mpegURL","quality":[720,1440,1080,480,360],"src":"https://media.example.org/master.m3u8?private=1"}
+        ]}'></video>
+        <a href="https://media.example.org/sample-480p.demo.mp4?private=2">Separate file</a>
+        <script defer src="/bridge.js"></script>"""
+    if path=='/web/qualities':
+        return r"""<title>Playback options</title>
+        <meta property="og:video" content="https://cdn.example.org/previews/360p.mp4">
+        <video src="blob:https://example.org/test"></video>
+        <aside><button data-quality="4320">8K</button></aside>
+        <button data-quality="240">240p</button>
+        <script type="application/json">{"sources":[bad]}</script>
+        <script type="application/json">{"mediaDefinitions":[
+          {"format":"hls","quality":[720,1080],"videoUrl":"https:\/\/cdn.example.org\/list.m3u8"},
+          {"format":"dash","quality":"480","videoUrl":"https://cdn.example.org/list.mpd"},
+          {"format":"mp4","quality":"","videoUrl":"https://cdn.example.org/lookup?key=private"}
+        ]}</script>
+        <script defer src="/bridge.js"></script>"""
+    if path=='/web/players':
+        return """<title>Two players</title>
+        <a href="https://cdn.example.org/first.mp4?token=test">720p</a>
+        <video><source label="1080p" src="https://cdn.example.org/high.mp4">
+        <source label="720p" src="https://cdn.example.org/first.mp4?token=test"></video>
+        <video src="https://media.example.org/second.webm" data-height="720"></video>
+        <video src="https://cdn.example.org/manifest.m3u8"></video>
+        <video src="http://cdn.example.org/plain.mp4"></video>
+        <script defer src="/bridge.js"></script>"""
+    if path=='/web/links':
+        return """<title>Downloads</title><meta name="author" content="First">
+        <a download href="https://cdn.example.org/a.mp4">Part A 720p</a>
+        <a download href="https://cdn.example.org/b.mp4">Part B 1080p</a>
+        <script defer src="/bridge.js"></script>"""
+    if path=='/web/stream':
+        return """<title>Stream</title><video src="https://cdn.example.org/stream.mpd"></video>
+        <script defer src="/bridge.js"></script>"""
+    if path=='/template':
+        return '<title>Unpaired</title><script defer src="/template.js"></script>'
     if path == '/p/playlist/list':
         return """<!doctype html><title>Sample collection</title>
         <style>body{margin:0;width:100vw}header{position:fixed;inset:0 auto auto 0;width:100vw}
@@ -64,16 +114,27 @@ class Fixture(pocket.LocalHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
         content = fixture(self.path)
-        if self.path=='/bridge.js':
+        if self.path in ('/template.js','/bridge.js'):
+            script = ((pocket.ROOT/'pocket.template.js').read_text() if self.path=='/template.js'
+                      else pocket.render_script(self.server.key))
+            # Only the synthetic provider paths simulate the original host.
+            script=script.replace('.test(location.hostname)', '''.test(location.pathname.startsWith('/web/')?
+                location.hostname:'spankbang.com')''')
             content = """
+            window.helperCalls=0;
             function GM_getValue(k,def){return JSON.parse(localStorage.getItem(k))??def}
             function GM_setValue(k,v){localStorage.setItem(k,JSON.stringify(v))}
             function GM_addValueChangeListener(k,cb){
                 window.addEventListener('storage',e=>{
+                    if(window.skipWatch && k==='tabSignal' && e.key===k && JSON.parse(e.newValue).action==='watch'){
+                        window.missedWatch=true;
+                        return;
+                    }
                     if(e.key===k) cb(k,JSON.parse(e.oldValue),JSON.parse(e.newValue),true);
                 });
             }
             window.closeCalls=0;
+            window.receiptChecks=0;
             window.posterCalls=0;
             window.cardsBuilt=0;
             const makeElement=document.createElement.bind(document);
@@ -88,6 +149,7 @@ class Fixture(pocket.LocalHandler):
                 if(tab.tubePocket) localStorage.setItem('mockTab-'+tab.tubePocket.info.id,JSON.stringify(tab));
             }
             function GM_getTabs(cb){
+              if(location.pathname.startsWith('/web/')) return cb({one:tabData,two:tabData});
               if(window.testTabIds){
                 cb(Object.fromEntries(window.testTabIds.map(id=>[id,GM_getValue('mockTab-'+id,{})])));
                 return;
@@ -96,7 +158,9 @@ class Fixture(pocket.LocalHandler):
               cb({a:{tubePocket:{...row,best:{...row.best,height:480}}},b:tabData,
                   c:{tubePocket:{...row,token:'f'.repeat(32),page:location.origin+'/g/video/title',info:{...row.info,id:'g',title:'Fresh'}}},d:{}});
             }
-            function GM_registerMenuCommand(){}
+            function GM_registerMenuCommand(name,fn){
+                if(name==='Open TubePocket') window.openPocket=fn;
+            }
             if(location.hash==='#idle'){
                 window.statusCalls=0;
                 window.badgeReplies=0;
@@ -109,20 +173,29 @@ class Fixture(pocket.LocalHandler):
                 window.setInterval=fn=>{window.pollNow=fn;return 0};
             }
             function GM_xmlhttpRequest(opts) {
+                window.helperCalls++;
                 const op=JSON.parse(opts.data).op;
+                if(op==='tabState' && JSON.parse(opts.data).ticket){
+                    if(++window.receiptChecks<=window.failReads) return opts.onerror();
+                }
                 if(op==='poster') window.posterCalls++;
                 if(location.hash==='#idle' && op==='status') window.statusCalls++;
                 fetch('/queue',{method:'POST',headers:opts.headers,body:opts.data})
                   .then(async r=>{
-                    opts.onload({status:r.status,responseText:await r.text()});
+                    const reply={status:r.status,responseText:await r.text()};
+                    if(op==='submit' && window.deferSubmit){
+                        window.finishSubmit=()=>opts.onload(reply);
+                        return;
+                    }
+                    opts.onload(reply);
                     if(location.hash==='#idle' && op==='badge') window.badgeReplies++;
                   })
                   .catch(opts.onerror);
             }
-            """ + pocket.render_script('__LOCAL_KEY__').replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
+            """ + script.replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
         raw=content.encode()
         self.send_response(200)
-        self.send_header('Content-Type','text/javascript; charset=utf-8' if self.path=='/bridge.js' else 'text/html; charset=utf-8')
+        self.send_header('Content-Type','text/javascript; charset=utf-8' if self.path.endswith('.js') else 'text/html; charset=utf-8')
         self.send_header('Content-Security-Policy',"default-src 'self'; style-src 'unsafe-inline'; media-src 'none'")
         self.send_header('Content-Length',str(len(raw)))
         self.end_headers()
@@ -135,6 +208,168 @@ def until(fn, seconds=15):
             return
         time.sleep(.1)
     raise AssertionError('Timed out waiting for browser or queue')
+
+def check_mixed_sources(js, click):
+    js("""window.heightNow=0;
+        const active=document.querySelectorAll('video')[1];
+        Object.defineProperties(active,{currentSrc:{value:'blob:https://example.org/private'},
+          videoHeight:{get:()=>window.heightNow}})""")
+    click('toggle')
+    until(lambda:js("return $('online').textContent.startsWith('Connected') && $('results').children.length===1"))
+    assert js("return !$('player').hidden && $('player').textContent.includes('HLS listed') && !$('player').textContent.includes('decoded')")
+    js("window.heightNow=1080")
+    click('redetect')
+    until(lambda:js("return $('report').textContent.includes('1080p decoded')"))
+    summary,report=js("return [$('player').innerText,$('report').textContent]")
+    assert js("return $('results').textContent.includes('360p · MP4 · below minimum') && $('save').disabled")
+    js("""const tabs=window.GM_getTabs;
+        window.GM_getTabs=cb=>tabs(({one})=>cb({
+            idle:{tubePocket:{...one.tubePocket,playerMax:0,token:'d'.repeat(32)}},one
+        }))""")
+    click('collect')
+    assert js("return $('cleanup').hidden"),(summary,report,'high playback offered for cleanup')
+    assert '1080p decoded' in summary and 'Highest direct file · 360p' in summary,summary
+    assert 'Player 1 · no current source' in report and 'Player 2 · blob · 1080p decoded' in report,report
+    assert 'HLS' in report and 'Remote list not loaded' in report and 'Open Graph · 360p (label)' in report,report
+    assert not any(s in report.lower() for s in ['example','clip','private','field study']),report
+    assert js("let row;GM_getTabs(t=>row=t.one.tubePocket);return row.info.heights")==[360]
+    assert js("return $('save').disabled && !root.querySelector('.quality select')")
+    click('collect')
+    until(lambda:js("return !$('player').hidden && $('results').children.length===1"))
+    # The same page is eligible for low-quality cleanup only below the minimum.
+    for height in (720,480):
+        js(f"window.heightNow={height};document.querySelectorAll('video')[1].dispatchEvent(new Event('resize'))")
+        until(lambda:js(f"return $('player').textContent.includes('{height}p decoded')"))
+        assert js("return $('results').textContent.includes('360p · MP4') && $('save').disabled")
+        click('collect')
+        assert js("return $('cleanup').hidden")==(height==720)
+        if height==720:
+            click('collect')
+            until(lambda:js("return $('results').children.length===1"))
+    # Playback improves after collection. The receiving tab must check again.
+    js("""window.confirm=()=>true;
+        window.heightNow=1080;
+        const send=window.GM_xmlhttpRequest;
+        window.GM_xmlhttpRequest=opts=>{
+            const done=opts.onload;
+            if(JSON.parse(opts.data).op==='tabState'){
+                opts.onload=reply=>{done(reply);window.checkedTab=true};
+            }
+            send(opts);
+        }""")
+    click('prune')
+    until(lambda:js("return window.checkedTab"))
+    assert js("return !window.closeCalls")
+    print('PASS · per-player decoded heights, metadata files and low-quality cleanup')
+
+def check_redetect(js, click, clickNode):
+    js("""window.mediaCalls=0;
+        for(const name of ['play','load']) HTMLMediaElement.prototype[name]=()=>{window.mediaCalls++};
+        const original=window.fetch;
+        window.fetch=(url,opts)=>{
+          if(url==='/queue') return original(url,opts);
+          window.mediaCalls++;
+          throw Error('Unexpected page lookup');
+        }""")
+    click('toggle')
+    until(lambda:js("return $('online').textContent.startsWith('Connected') && $('results').children.length===1"))
+    assert js("return $('player').textContent.includes('1440p, 1080p, 720p, 480p, 360p')"),'deferred player labels'
+    assert js("return $('save').disabled && $('results').textContent.includes('480p · MP4 · below minimum')")
+    click('redetect')
+    until(lambda:js("return $('detection').open"))
+    report=js("return $('report').textContent")
+    assert 'HLS' in report and 'Link' in report and '480p' in report and 'filename' in report,report
+    assert not any(s in report.lower() for s in ['private','example','https','sample','demo','?','/']),report
+    # A lazy player declares variants without assigning src or playing anything.
+    js("""document.querySelector('a').remove();
+        const v=document.querySelector('video');
+        v.dataset.setup='{}';
+        v.setAttribute('data-sources', JSON.stringify([
+          {src:'https://media.example.org/high.mp4',height:1080},
+          {src:'https://media.example.org/middle.mp4',height:720}
+        ]))""")
+    until(lambda:js("return !!root.querySelector('.quality select') && !$('save').disabled"))
+    clickNode('.quality option[value="720"]')
+    clickNode('#results article input')
+    js("""const v=document.querySelector('video');
+        v.dataset.sources=v.dataset.sources.replace('middle','updated')""")
+    until(lambda:js("return $('results').textContent.includes('updated.mp4')"))
+    # Browser properties can change without an attribute change or media event.
+    js("""const v=document.querySelector('video');
+        window.testHeight=1080;
+        window.testSrc='blob:https://example.org/private';
+        Object.defineProperties(v,{currentSrc:{get:()=>window.testSrc},
+          videoHeight:{get:()=>window.testHeight}})""")
+    click('redetect')
+    until(lambda:js("return $('report').textContent.includes('blob') && $('report').textContent.includes('1080p decoded')"))
+    assert js("return !$('report').textContent.includes('example') && !$('report').textContent.includes('HLS')")
+    click('redetect')
+    until(lambda:js("return $('note').textContent.includes('No change')"))
+    assert js("return root.querySelector('.quality select').value==='720' && !root.querySelector('#results input').checked")
+    js("window.testHeight=1440;document.querySelector('video').dispatchEvent(new Event('resize'))")
+    until(lambda:js("return $('report').textContent.includes('1440p decoded')"))
+    js("window.testSrc='https://media.example.org/current.mp4'")
+    click('redetect')
+    until(lambda:js("return $('note').textContent.includes('Updated sources')"))
+    assert js("return root.querySelector('.quality select').value==='720' && !root.querySelector('#results input').checked")
+    assert js("return $('save').disabled && !window.mediaCalls && document.querySelector('video').paused")
+    click('collect')
+    assert js("return $('redetect').hidden && $('detection').hidden && !$('refreshTabs').hidden")
+    assert js("return $('results').children.length===1 && $('results').textContent.includes('current.mp4')")
+    assert js("return $('results').textContent.includes('1440p · MP4')")
+    print('PASS · pre-playback discovery, passive redetection, labels and fresh tab data')
+
+def check_player_qualities(js, click, clickNode):
+    click('toggle')
+    until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+    summary=js("return [$('note').textContent,$('results').textContent]")
+    assert not summary[1] and 'No direct video' in summary[0],summary
+    assert js("return $('save').disabled && sessionStorage.registered==='empty'")
+    assert js("return $('player').textContent.includes('1080p, 720p, 480p, 240p') && !$('player').hidden")
+    assert js("return !$('player').textContent.includes('4320') && !root.textContent.includes('key=private')")
+    click('redetect')
+    until(lambda:js("return $('note').textContent.includes('No change')"))
+    assert js("return $('report').textContent.includes('Quality controls') && $('save').disabled")
+    # A separate genuine small file does not make the whole tab low quality.
+    js("""const v=document.querySelector('video');
+        v.src='https://cdn.example.org/360p.mp4';
+        v.textContent='Fallback 1080p'""")
+    until(lambda:js("return $('results').textContent.includes('360p · MP4 · below minimum')"))
+    click('collect')
+    assert js("return $('results').children.length===1 && $('cleanup').hidden")
+    click('collect')
+    until(lambda:js("return !$('player').hidden && $('results').children.length===1"))
+    # The decoded frame height is stronger evidence than the filename.
+    js("""const v=document.querySelector('video');
+        Object.defineProperties(v,{videoHeight:{value:720},currentSrc:{value:v.src}});
+        v.dispatchEvent(new Event('loadedmetadata'))""")
+    until(lambda:js("return $('results').textContent.includes('720p · MP4') && !$('save').disabled"))
+    js("""const tag=document.createElement('script');
+        tag.type='application/json';
+        tag.textContent=JSON.stringify({sources:[
+          {quality:1080,videoUrl:'https://cdn.example.org/full.mp4?key=private'},
+          {label:'360p',file:'https://cdn.example.org/360p.mp4'},
+          {height:480,src:'https://cdn.example.org/small.webm'},
+          {quality:2160,format:'hls',videoUrl:'https://cdn.example.org/stream.mp4'},
+          {quality:1440,remote:true,videoUrl:'https://cdn.example.org/lookup.mp4'},
+          {quality:4320,src:'http://cdn.example.org/plain.mp4'}
+        ]});
+        document.body.append(tag)""")
+    until(lambda:js("return $('results').textContent.includes('full.mp4')"))
+    assert js("return $('results').children.length===1 && !$('save').disabled && !root.textContent.includes('key=private')")
+    assert js("return $('results').textContent.includes('Player list · ')")
+    assert js("let row;GM_getTabs(t=>row=t.one.tubePocket); return row.info.heights")==[1080,720,480]
+    assert js("return [...root.querySelector('.quality select').options].map(o=>o.value)")==['','720']
+    clickNode('.quality option[value="720"]')
+    assert js("return $('results').textContent.includes('Player · ') && $('results').textContent.includes('720p · MP4')")
+    js("document.querySelector('button[data-quality=\"240\"]').dataset.quality='144'")
+    until(lambda:js("return $('player').textContent.includes('144p') && !$('player').textContent.includes('240p')"))
+    js("""document.body.insertAdjacentHTML('beforeend','<ul class="quality-options"><li>540p</li></ul>')""")
+    until(lambda:js("return $('player').textContent.includes('540p')"))
+    assert js("return root.querySelector('.quality select').value==='720'")
+    click('collect')
+    assert js("return $('results').children.length===1 && $('player').hidden && $('cleanup').hidden")
+    print('PASS · playback labels, preview exclusion and direct player sources')
 
 def check_tab_refresh(js, click, clickNode):
     js("""
@@ -232,6 +467,9 @@ def run(tmp):
     def js(body):
         return request('/execute/sync',dict(script="const root=document.documentElement.lastElementChild.shadowRoot;const $=id=>root.getElementById(id);"+body,args=[]))
     def click(key):
+        if key=='toggle' and js("return !root"):
+            js("return window.openPocket()")
+            return
         target=js("return $('jobs').querySelector('.queueActions button:last-child')" if key=='jobAction' else "return $('"+key+"');")
         request('/element/'+next(iter(target.values()))+'/click',{})
     def clickNode(selector):
@@ -284,6 +522,21 @@ def run(tmp):
             {'type':'pointerMove','x':x+dx,'y':y+dy,'duration':130},
             {'type':'pointerUp','button':0}]}]})
         request('/actions',method='DELETE')
+    def queue_mouse(selector,edge=None):
+        x,y=js("const n=root.querySelector("+json.dumps(selector)+");n.scrollIntoView({block:'nearest'});"
+               "const r=n.getBoundingClientRect();return [Math.round(r.x+r.width/2),Math.round(r.y+r.height/2)]")
+        button=2 if edge is None else 0
+        actions=[dict(type='pointerMove',x=x,y=y,duration=0),dict(type='pointerDown',button=button)]
+        if edge is not None:
+            end=js("return Math.round($('entries')."+("lastChild.getBoundingClientRect().bottom-10" if edge=='end'
+                                                        else "firstChild.getBoundingClientRect().top+10")+")")
+            actions.append(dict(type='pointerMove',x=x,y=end,duration=160))
+        actions.append(dict(type='pointerUp',button=button))
+        request('/actions',{'actions':[dict(type='pointer',id='mouse',parameters=dict(pointerType='mouse'),actions=actions)]})
+        request('/actions',method='DELETE')
+        if edge is None:
+            until(lambda:js("return $('rowMenu').matches(':popover-open')"))
+            assert js("const r=$('rowMenu').getBoundingClientRect();return r.x>=0 && r.y>=0 && r.right<=innerWidth && r.bottom<=innerHeight")
     def capture(name,selector="section"):
         if not os.getenv('POCKET_PREVIEW'):
             return
@@ -292,7 +545,7 @@ def run(tmp):
         Path(os.environ['POCKET_PREVIEW'],name+'.png').write_bytes(base64.b64decode(encoded))
     with pocket.ThreadingHTTPServer(('127.0.0.1',0),Fixture) as web:
         web.requests=[]
-        web.key='__LOCAL_KEY__'
+        web.key='a'*64
         web.queue=pocket.Queue(tmp/'library',local)
         pocket.HOST='%s:%d'%web.server_address
         url='http://'+pocket.HOST
@@ -313,12 +566,15 @@ def run(tmp):
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
+            request('/url',{'url':url+'/template'})
+            js("window.openPocket()")
+            assert js("return window.helperCalls") == 0
+            assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
             # Idle polling must not reactivate the helper. Another tab changing
             # the queue must still wake an open panel without a polling timer.
             web.queue.on_demand=True
             request('/url',{'url':url+'/other/video/title#idle'})
-            until(lambda:js("return window.badgeReplies>0"))
-            assert js("return window.badgeTimers===0")
+            assert js("return !root && !window.helperCalls && !sessionStorage.getItem('registered')")
             click('toggle')
             until(lambda:js("return $('online').textContent.startsWith('Connected')"))
             assert js("window.pollNow(); return window.statusCalls===1")
@@ -333,15 +589,179 @@ def run(tmp):
             request('/window',{'handle':first})
             until(lambda:js("return $('online').textContent.includes('Queue paused')"))
             assert js("return window.statusCalls===2")
+            click('close')
+            until(lambda:js("return window.badgeReplies>0"))
+            assert js("return window.badgeTimers===0")
+            click('toggle')
+            until(lambda:js("return $('online').textContent.includes('Queue paused')"))
             click('work')
             click('pause')
             until(lambda:not web.queue.paused)
             request('/window',{'handle':remote})
             until(lambda:js("return $('pause').textContent==='Pause queue'"))
+            # Sticky mode spans already activated tabs, new pages and minimization.
+            click('settings')
+            assert js("return !$('sticky').checked && $('dismissHere').hidden")
+            click('sticky')
+            assert js("return !$('dismissHere').hidden && $('close').title==='Minimize across windows'")
+            click('work')
+            drag('resizeX',45)
+            width=js("return root.querySelector('section').offsetWidth")
+            request('/window',{'handle':first})
+            until(lambda:js("return $('sticky').checked && !$('queue').hidden && root.querySelector('section').offsetWidth")==width)
+            # Dismiss the current document only, even when both tabs share a URL.
+            pref=js("return localStorage.stickyPanel")
+            clickNode('button[data-dock="left"]')
+            until(lambda:web.queue.config['dock']=='left')
+            assert js("return document.documentElement.getBoundingClientRect().x>0")
+            until(lambda:js("return sessionStorage.registered==='video'"))
+            click('dismissHere')
+            assert js("return !root && sessionStorage.registered==='empty' && localStorage.stickyPanel")==pref
+            assert js("return document.documentElement.getBoundingClientRect().x===0")
+            calls_before=js("return window.helperCalls")
+            rect=request('/window/rect',method='GET')
+            request('/window/minimize',{})
+            request('/window/rect',rect)
+            js("""window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));
+                window.dispatchEvent(new PopStateEvent('popstate'))""")
+            assert js("return !root && sessionStorage.registered==='empty' && window.helperCalls")==calls_before
+            # Players can record a position on visibility changes without navigating.
+            js("""document.addEventListener('visibilitychange',()=>{
+                if(document.hidden) history.replaceState(null,'','?position=12#idle');
+            },{once:true})""")
+            request('/window',{'handle':remote})
+            assert js("return !$('queue').hidden && $('toggle').hidden")
+            click('settings')
+            request('/window',{'handle':first})
+            assert js("return location.search==='?position=12'")
+            assert js("return !root && sessionStorage.registered==='empty' && window.helperCalls")==calls_before
+            click('toggle')
+            until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            assert js("return $('dismissHere').textContent")=='Dismiss for this page'
+            clickNode('button[data-dock="float"]')
+            until(lambda:web.queue.config['dock']=='float')
+            assert js("return root.querySelector('section').offsetWidth")==width
+            click('dismissHere')
+            js("history.pushState(null,'','?position=24#idle')")
+            until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            click('dismissHere')
+            js("history.replaceState(null,'','/live/video/title#idle')")
+            until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            click('dismissHere')
+            js("location.hash='another-page'")
+            until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            click('dismissHere')
+            request('/refresh',{})
+            until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            click('work')
+            print('PASS · sticky dismissal, window restore, tab switch, player position, menu, navigation and reload')
+            click('close')
+            request('/window',{'handle':remote})
+            until(lambda:js("return !$('toggle').hidden"))
+            click('toggle')
+            request('/window',{'handle':first})
+            until(lambda:js("return $('toggle').hidden && !$('queue').hidden"))
+            click('videos')
+            web.queue.action(dict(op='settings',rights=True))
+            request('/window',{'handle':remote})
+            before=len(web.requests)
+            request('/url',{'url':url+'/p/playlist/list'})
+            until(lambda:js("return root && $('sticky').checked && $('toggle').hidden && !$('scan').hidden"))
+            assert js("return $('scan').textContent==='Review playlist' && root.querySelector('section').offsetWidth")==width
+            assert js("return $('redetect').hidden && $('detection').hidden")
+            assert not any(p.startswith('/p-') for p in web.requests[before:])
+            request('/window',{'handle':first})
+            click('settings')
+            click('sticky')
+            request('/window',{'handle':remote})
+            until(lambda:js("return !root"))
+            web.queue.action(dict(op='settings',rights=False))
+            js("localStorage.removeItem('panelPixels')")
             request('/url',{'url':url+'/blank'})
             request('/window',method='DELETE')
             request('/window',{'handle':first})
             web.queue.on_demand=False
+            request('/url',{'url':url+'/web/players'})
+            assert js("return !root && !window.helperCalls && !window.cardsBuilt")
+            click('toggle')
+            until(lambda:js("return $('results').children.length===2 && !$('rights').disabled"))
+            assert js("window.openPocket();return document.documentElement.lastChild.shadowRoot===root")
+            assert js("return $('save').disabled && !$('rights').checked")
+            assert js("return !$('results').textContent.includes('token=test')")
+            click('rights')
+            until(lambda:js("return $('save').textContent==='Download 2' && !$('save').disabled"))
+            click('collect')
+            assert js("return $('results').children.length===2")
+            click('settings')
+            click('qualityPicker')
+            click('videos')
+            clickNode('.quality option[value="720"]')
+            clickNode('#results article:last-child input')
+            assert js("return $('save').textContent==='Download 1' && $('results').textContent.includes('first.mp4')")
+            assert js("return !$('results').textContent.includes('token=test')")
+            click('work')
+            click('pause')
+            until(lambda:web.queue.paused)
+            click('videos')
+            assert not calls and not web.queue.waiting
+            js("window.deferSubmit=true")
+            click('save')
+            until(lambda:len(web.queue.waiting)==1)
+            until(lambda:js("return !!window.finishSubmit"))
+            click('settings')
+            js("window.finishSubmit()")
+            until(lambda:js("return !$('results').children.length"))
+            assert js("return !$('preferences').hidden")
+            click('work')
+            job=web.queue.waiting[0]
+            identity=url+'/web/players\nhttps://cdn.example.org/high.mp4'
+            assert job['id']=='web'+hashlib.sha256(identity.encode()).hexdigest()[:61]
+            assert job['url']=='https://cdn.example.org/first.mp4?token=test' and job['height']==720
+            assert not job['tab'] and not calls
+            web.queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
+            with web.queue.guard:
+                web.queue.replace_pending({job['id']:720,'missing':1080})
+            before=len(web.requests)
+            until(lambda:js("return !$('pendingLine').hidden"))
+            click('reviewPending')
+            until(lambda:js("return $('results').children.length===2 && !$('save').disabled"))
+            assert js("return $('results').textContent.includes('first.mp4') && $('save').textContent==='Download 1'")
+            assert js("return !$('results').textContent.includes('token=test')")
+            assert not web.requests[before:] and not calls
+            request('/url',{'url':url+'/web/mixed'})
+            check_mixed_sources(js,click)
+            assert not calls and not web.queue.waiting
+            request('/url',{'url':url+'/web/passive'})
+            check_redetect(js,click,clickNode)
+            assert not calls and not web.queue.waiting
+            request('/url',{'url':url+'/web/qualities'})
+            check_player_qualities(js,click,clickNode)
+            assert not calls and not web.queue.waiting
+            click('settings')
+            click('qualityPicker')
+            request('/url',{'url':url+'/web/links'})
+            click('toggle')
+            until(lambda:js("return $('results').children.length===2 && !$('save').disabled"))
+            def link_info():
+                return js("let rows; window.GM_getTabs(t=>rows=t.one.directVideos.map(v=>v.info));return rows")
+            ids=[item['id'] for item in link_info()]
+            assert len(set(ids))==2
+            clickNode('#results article:first-child input')
+            js("""document.querySelector('meta[name=author]').content='Second'""")
+            until(lambda:all(item['author']=='Second' for item in link_info()))
+            assert [item['id'] for item in link_info()]==ids
+            assert js("return $('save').textContent==='Download 1' && !$('results').querySelector('input').checked")
+            request('/url',{'url':url+'/web/stream'})
+            click('toggle')
+            until(lambda:js("return $('note').textContent.includes('No direct video')"))
+            assert js("return $('save').disabled && $('report').textContent.includes('DASH')")
+            js("""const v=document.querySelector('video');
+                v.dataset.src='https://media.example.org/deferred.mp4';
+                v.dataset.resolution='720p'""")
+            until(lambda:js("return $('results').textContent.includes('720p · MP4') && !$('save').disabled"))
+            assert js("return $('report').textContent.includes('720p (label)')")
+            request('/url',{'url':url+'/blank'})
+            web.queue=pocket.Queue(tmp/'library',local)
             request('/url',{'url':url+'/p/playlist/list'})
             click('toggle')
             until(lambda:js("return $('online').textContent.startsWith('Connected')"))
@@ -498,6 +918,21 @@ def run(tmp):
             until(lambda:js("return root.querySelectorAll('.queuePick').length===2"))
             assert js("return root.querySelector('.nextUp').textContent.includes('Next up')")
             assert js("return root.querySelector('.queuePick').options[1].disabled && !root.querySelector('.queuePick').options[2].disabled")
+            queue_mouse('#entries .handle','end')
+            until(lambda:web.queue.waiting[0]['id']=='c')
+            until(lambda:js("return $('entries').firstChild.dataset.ticket")==web.queue.waiting[0]['ticket'])
+            queue_mouse('#entries .item:last-child .queueTitle')
+            assert js("return [...$('rowMenu').children].map(n=>n.textContent)")==['Move to top','Move to bottom','Remove from queue']
+            clickNode('#rowMenu button:first-child')
+            until(lambda:web.queue.waiting[0]['id']=='a')
+            until(lambda:js("return $('entries').firstChild.dataset.ticket")==web.queue.waiting[0]['ticket'])
+            queue_mouse('#entries .item:first-child .handle')
+            clickNode('#rowMenu button:nth-child(2)')
+            until(lambda:web.queue.waiting[0]['id']=='c')
+            until(lambda:js("return $('entries').firstChild.dataset.ticket")==web.queue.waiting[0]['ticket'])
+            queue_mouse('#entries .item:last-child .handle','start')
+            until(lambda:web.queue.waiting[0]['id']=='a')
+            until(lambda:js("return $('entries').firstChild.dataset.ticket")==web.queue.waiting[0]['ticket'])
             clickNode('#entries .item:last-child option[value=next]')
             until(lambda:web.queue.waiting[0]['id']=='c')
             assert web.queue.paused and not calls
@@ -619,7 +1054,7 @@ def run(tmp):
             until(lambda:js("return $('note').textContent.startsWith('Reviewed')"))
             summary=js("return $('note').textContent")
             assert summary=='Reviewed 2 of 2 group links · 1 reused · 1 duplicate · 2 ignored',summary
-            assert js("return $('refreshTabs').hidden")
+            assert js("return $('refreshTabs').hidden && $('redetect').hidden && $('detection').hidden")
             assert js("return $('results').children.length===2 && $('save').textContent==='Download 1'")
             assert js("return $('results').textContent.includes('Unloaded video') && !$('results').textContent.includes('Fresh')")
             assert js("return !$('results').querySelector('.saved input').checked")
@@ -762,7 +1197,10 @@ def run(tmp):
                 handles[vid]=request('/window/new',{'type':'tab'})['handle']
                 request('/window',{'handle':handles[vid]})
                 request('/url',{'url':url+'/'+vid+'/video/title'})
+                click('toggle')
                 until(lambda:js("return sessionStorage.getItem('registered')==='video'"))
+                if vid=='live':
+                    js("window.skipWatch=true;window.failReads=1;Math.random=()=>0.1")
             request('/window',{'handle':owner})
             js("window.testTabIds=['low','unknown','live','leave'];window.confirm=()=>true")
             click('videos')
@@ -789,6 +1227,9 @@ def run(tmp):
             assert js("return window.closeCalls===0")
             release.set()
             until(lambda:js("return window.closeCalls===1"))
+            assert js("return window.missedWatch && window.receiptChecks>=2")
+            until(lambda:js("return $('note').textContent.includes('Tab stayed open')"))
+            assert js("return window.closeCalls===1")
             until(lambda:'leave' in web.queue.records)
             request('/window',{'handle':handles['leave']})
             assert js("return window.closeCalls===0")
@@ -816,16 +1257,36 @@ def run(tmp):
             assert js("return $('jobs').scrollTop>100 && root.querySelector('#entries .item:last-child.recent')!==null")
             capture('last-added')
             js("$('jobs').scrollTop=0")
+            queue_mouse('#entries .item:first-child .queueTitle')
+            click('work')
+            assert js("return !$('rowMenu').matches(':popover-open')")
+            queue_mouse('#entries .item:first-child .queueTitle')
+            js("window.confirm=()=>false")
+            clickNode('#rowMenu button:last-child')
+            assert len(web.queue.waiting)==75
+            queue_mouse('#entries .item:first-child .queueTitle')
+            js("window.confirm=()=>true")
+            clickNode('#rowMenu button:last-child')
+            until(lambda:len(web.queue.waiting)==74)
+            assert web.queue.waiting[0]['id']=='q1' and not web.queue.failed
+            queue_mouse('#entries .item:first-child .queueTitle')
+            clickNode('#rowMenu button:nth-child(2)')
+            until(lambda:web.queue.waiting[-1]['id']=='q1')
+            until(lambda:js("return $('jobs').scrollTop>100"))
             click('jumpRecent')
             assert js("return $('jobs').scrollTop>100")
-            clickNode('#entries .item:last-child option[value=now]')
+            clickNode('#entries .item.recent option[value=now]')
             until(lambda:'other' in web.queue.active)
-            assert web.queue.paused and len(web.queue.waiting)==74
+            assert web.queue.paused and len(web.queue.waiting)==73
             until(lambda:js("return !!root.querySelector('.hold')"))
-            clickNode('.hold')
+            queue_mouse('#entries .hold')
+            assert js("return $('rowMenu').firstChild.textContent==='Pause'")
+            clickNode('#rowMenu button:first-child')
             until(lambda:js("return root.querySelector('.hold').textContent==='Resume'"))
             assert not web.queue.active['other']['ready'].is_set()
-            clickNode('.hold')
+            queue_mouse('#entries .hold')
+            assert js("return $('rowMenu').firstChild.textContent==='Resume'")
+            clickNode('#rowMenu button:first-child')
             until(lambda:web.queue.active['other']['ready'].is_set())
             clickNode('#entries .item:nth-child(2) option[value=solo]')
             until(lambda:js("return !$('resumeOthers').hidden"))
@@ -854,6 +1315,53 @@ def run(tmp):
             assert web.queue.pending=={'missing':1080}
             assert web.queue.waiting[-1]['height']==720 and web.queue.waiting[-1]['url'].endswith('/alt.mp4')
             assert len(calls)==prior
+            request('/url',{'url':url+'/blank'})
+            web.queue=pocket.Queue(tmp/'library',local)
+            release.clear()
+            web.queue.action(dict(op='submit',approved=True,rows=[row('onlyA'),row('onlyB'),row('later')]))
+            until(lambda:'onlyB' in calls and 'onlyA' in calls)
+            web.queue.action(dict(op='pause',paused=True))
+            request('/url',{'url':url+'/live/video/title'})
+            click('toggle')
+            click('work')
+            until(lambda:js("return root.querySelectorAll('.hold').length===2"))
+            assert js("return [...root.querySelectorAll('.hold')].every(b=>b.textContent==='Resume')")
+            clickNode('#entries .hold')
+            until(lambda:web.queue.active['onlyA']['ready'].is_set())
+            assert web.queue.paused and not web.queue.active['onlyB']['ready'].is_set() and 'later' not in calls
+            until(lambda:js("return root.querySelector('.hold').textContent==='Pause'"))
+            clickNode('#entries .hold')
+            until(lambda:not web.queue.active['onlyA']['ready'].is_set())
+            web.queue.action(dict(op='clearQueue',tickets=[j['ticket'] for j in web.queue.action(dict(op='status'))['jobs']]))
+            release.set()
+            until(lambda:not web.queue.active)
+            assert sorted(calls[prior:])==['onlyA','onlyB']
+            request('/url',{'url':url+'/blank'})
+            def disk_limit(job,path,rate):
+                if job['preallocate']:
+                    raise pocket.ReservationError('Not enough disk space')
+                local(job,path,rate)
+            web.queue=pocket.Queue(tmp/'library',disk_limit)
+            web.queue.action(dict(op='settings',rights=True))
+            request('/url',{'url':url+'/other/video/title'})
+            click('toggle')
+            until(lambda:js("return !$('save').disabled"))
+            click('settings')
+            assert js("return !$('preallocate').checked")
+            click('preallocate')
+            until(lambda:web.queue.config['preallocate'])
+            click('videos')
+            click('save')
+            until(lambda:js("return !$('spaceError').hidden && $('pause').textContent==='Resume queue'"))
+            assert js("return $('spaceError').textContent.includes('Not enough disk space')")
+            assert web.queue.paused and len(web.queue.waiting)==1 and not web.queue.records
+            click('settings')
+            click('preallocate')
+            until(lambda:not web.queue.config['preallocate'])
+            click('work')
+            click('pause')
+            until(lambda:'other' in web.queue.records)
+            until(lambda:js("return $('spaceError').hidden && $('done').textContent==='Completed (1)'"))
             print('PASS · saved queue recovery, long queue jump, hold, solo, now, browser policy, fixed detail modes, pinned presets, picker and submitted URL, incremental cards, saved lookup on demand, badge, priority, poster fit, cross-tab success and navigation, low/unknown quality, artwork choices, close after save, ineligible cleanup, group links, unloaded tabs, page reflow, real pointer drags, restored width, version badge, visible pin buttons, steady frame at two viewport sizes, left and right dock, Firefox restart, explicit repeat, auto-review, saved permission, tabs, long names, history, pause, ETA, panels, retry, cancel, clear, permission gate, dedup, 720p floor, highest, unknown, batch, navigation, JSON, single, replay, two tabs, progress, auto-save, completed, clear')
         finally:
             release.set()
