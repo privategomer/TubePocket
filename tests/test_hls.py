@@ -1,4 +1,5 @@
 """No remote connections. All manifests, segment bytes and transports are synthetic."""
+import gzip
 import io
 import json
 import re
@@ -187,6 +188,63 @@ class Reviews(unittest.TestCase):
             self.queue.action(self.source)
         self.assertFalse(self.queue.choices)
 
+    def test_identify_feature_without_echoing_the_playlist(self):
+        for tag,expected in [(b'#EXT-X-BYTERANGE','EXT-X-BYTERANGE'),(b'#EXT-X-SECRET','unknown')]:
+            self.net.files[ROOT]=TRACK.replace(b'#EXTINF',tag+b':private=1\n#EXTINF')
+            with self.assertRaisesRegex(pocket.Problem,'line 4') as failure:
+                self.queue.action(self.source)
+            self.assertEqual(failure.exception.issue,dict(reason='unsupported_tag',tag=expected,line=4))
+            self.assertIn(expected,str(failure.exception))
+            self.assertNotIn('private',str(failure.exception))
+            self.assertNotIn('SECRET',str(failure.exception))
+        self.assertEqual(self.net.requests,[ROOT,ROOT])
+
+    def test_response_diagnostics(self):
+        for status,headers,reason in [
+                (302,{'Location':'https://private.example.org/'},'redirect'),
+                (403,{},'denied'),(404,{},'http_error'),(206,{},'partial'),
+                (200,{'Content-Range':'bytes 0-9/20'},'partial'),
+                (200,{'Content-Encoding':'private-value'},'encoding')]:
+            self.net.files[ROOT]=lambda:Response(MASTER,status,**headers)
+            with self.assertRaises(pocket.Problem) as failure:
+                self.queue.action(self.source)
+            self.assertEqual(failure.exception.issue['reason'],reason)
+            self.assertEqual(failure.exception.issue['status'],status)
+            self.assertNotIn('private',str(failure.exception)+str(failure.exception.issue))
+            if status!=200:
+                self.assertIn(str(status),str(failure.exception))
+        self.assertEqual(self.net.requests,[ROOT]*6)
+
+    def test_bounded_gzip_review_and_recheck(self):
+        def compressed(raw):
+            return lambda:Response(gzip.compress(raw,mtime=0),**{'Content-Encoding':'GZip'})
+        for url,data in [(ROOT,MASTER),(self.mid,TRACK),(self.audio,TRACK)]:
+            self.net.files[url]=compressed(data)
+        option=self.select()
+        self.assertEqual(option['height'],720)
+        self.queue.action(self.submit(option))
+        reviewed=self.queue.waiting[0]['hls']
+        self.net.files[ROOT]=MASTER
+        self.assertEqual(len(hls.Client(self.net,'test').recheck(reviewed)),2)
+        self.net.files[ROOT]=compressed(MASTER+b'# change\n')
+        with self.assertRaisesRegex(pocket.Problem,'changed'):
+            hls.Client(self.net,'test').recheck(reviewed)
+        exact=MASTER+b'#'+b'x'*(hls.MAX_PLAYLIST-len(MASTER)-1)
+        self.net.files[ROOT]=compressed(exact)
+        self.assertEqual(len(self.queue.action(self.source)['options']),4)
+        self.net.files[ROOT]=compressed(exact+b'x')
+        with self.assertRaisesRegex(pocket.Problem,'too large'):
+            self.queue.action(self.source)
+        zipped=gzip.compress(MASTER,mtime=0)
+        for data in [zipped[:-1],zipped+zipped,zipped+b'x',b'bad']:
+            self.net.files[ROOT]=lambda:Response(data,**{'Content-Encoding':'gzip'})
+            with self.assertRaises(pocket.Problem):
+                self.queue.action(self.source)
+        media=ROOT.replace('root.m3u8','piece.ts')
+        self.net.files[media]=compressed(TRACK)
+        with self.assertRaises(pocket.Problem):
+            hls.Client(self.net,'test').get(media,consume=lambda *args:self.fail())
+
     def test_timeout_nested_and_unsafe_playlists(self):
         with patch.object(hls.time,'monotonic',return_value=0) as clock:
             client=hls.Client(self.net,'test')
@@ -347,6 +405,9 @@ class Reviews(unittest.TestCase):
 
     def test_assembly(self):
         self.fixtures()
+        high=self.mid.replace('mid.m3u8','hi.m3u8')
+        packed=gzip.compress(self.net.files[high],mtime=0)
+        self.net.files[high]=lambda:Response(packed,**{'Content-Encoding':'gzip'})
         self.queue.action(dict(op='settings',embedTags=True))
         for index,height,segments in [(1,720,9),(0,1080,4),(0,720,4)]:
             if len(self.queue.history)==2:

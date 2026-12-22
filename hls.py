@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 from urllib.parse import urljoin, urlsplit
+import zlib
 
 MAX_PLAYLIST = 2 * 1024 * 1024
 MAX_VARIANTS = 64
@@ -20,8 +21,20 @@ REVIEW_SECONDS = 600
 DOMAIN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}')
 
 
+# Never echo arbitrary tag names, parameters or resource lines into a report.
+REPORT_TAGS = frozenset(('EXT-X-'+name) for name in (
+    'ALLOW-CACHE','BITRATE','BYTERANGE','CONTENT-STEERING','CUE-IN','CUE-OUT','DATERANGE',
+    'DEFINE','DISCONTINUITY','DISCONTINUITY-SEQUENCE','ENDLIST','GAP','I-FRAME-STREAM-INF',
+    'I-FRAMES-ONLY','INDEPENDENT-SEGMENTS','KEY','MAP','MEDIA','MEDIA-SEQUENCE','PART',
+    'PART-INF','PLAYLIST-TYPE','PRELOAD-HINT','PROGRAM-DATE-TIME','RENDITION-REPORT',
+    'SERVER-CONTROL','SESSION-DATA','SESSION-KEY','SKIP','START','STREAM-INF','TARGETDURATION',
+    'VERSION')) | {'EXTINF','EXTM3U','unknown'}
+
+
 class Problem(Exception):
-    pass
+    def __init__(self, message, **issue):
+        super().__init__(message)
+        self.issue = issue
 
 
 class Denied(Problem):
@@ -107,7 +120,7 @@ def parse(raw, base):
     pending = None
     end = False
     seen = set()
-    for line in lines[1:]:
+    for number,line in enumerate(lines[1:],2):
         if not line or (line.startswith('#') and not line.startswith('#EXT')):
             continue
         if not line.isprintable() or line.strip()!=line or end:
@@ -117,7 +130,7 @@ def parse(raw, base):
             if line=='#EXT-X-KEY:METHOD=NONE' and pending is None:
                 seen.add(tag)
                 continue
-            raise Problem('Encrypted or keyed HLS is unsupported')
+            raise Problem('Encrypted or keyed HLS is unsupported',reason='encrypted',tag=tag[1:],line=number)
         if not line.startswith('#'):
             if pending is None:
                 raise Problem('Unrecognized HLS resource')
@@ -163,12 +176,14 @@ def parse(raw, base):
                 raise Problem('Duplicate HLS declaration')
             seen.add(tag)
         else:
-            raise Problem('Unsupported HLS playlist feature')
+            name = tag[1:] if tag[1:] in REPORT_TAGS else 'unknown'
+            raise Problem(f'Unsupported HLS playlist feature · {name} on line {number}',
+                          reason='unsupported_tag',tag=name,line=number)
     if pending is not None:
         raise Problem('Incomplete HLS playlist')
     if not streams and not audio:
         if not end or not segments or '#EXT-X-TARGETDURATION' not in seen:
-            raise Problem('Expected a complete on-demand HLS playlist')
+            raise Problem('Expected a complete on-demand HLS playlist',reason='incomplete_vod')
         if len(set(segments))!=len(segments) or init in segments:
             raise Problem('Repeated HLS resource')
         return Track(init,tuple(segments),duration)
@@ -190,7 +205,7 @@ def parse(raw, base):
                 raise Problem('Invalid audio or too many HLS choices')
             variants.append(Variant(int(size[1]),name,(url,src) if src else (url,)))
     if not variants:
-        raise Problem('No supported HLS variant with a declared height')
+        raise Problem('No supported HLS variant with a declared height',reason='no_variant')
     return sorted(variants,key=lambda item:-item.height)
 
 
@@ -216,6 +231,21 @@ def hosts(urls):
     return tuple(sorted(names))
 
 
+def decode_gzip(raw):
+    # Cap output during inflation. A second member or trailing data could
+    # otherwise escape both the size check and the reviewed fingerprint.
+    decoder = zlib.decompressobj(16+zlib.MAX_WBITS)
+    try:
+        text = decoder.decompress(raw,MAX_PLAYLIST+1)
+    except zlib.error:
+        raise Problem('Invalid gzip playlist',reason='invalid_gzip') from None
+    if len(text)>MAX_PLAYLIST:
+        raise Problem('HLS playlist too large after decompression',reason='size_limit')
+    if not decoder.eof or decoder.unused_data:
+        raise Problem('Incomplete gzip playlist or extra data',reason='invalid_gzip')
+    return text
+
+
 class Client:
     """All requests use the same address-pinned TLS connection as direct files."""
     def __init__(self, connection, version, *, gate=lambda:None, seconds=40):
@@ -235,13 +265,22 @@ class Client:
         client = self.connection(url.hostname,timeout=10 if playlist else 30)
         try:
             target = (url.path or '/') + ('?'+url.query if url.query else '')
-            client.request('GET',target,headers={'User-Agent':'TubePocket/'+self.version,'Accept-Encoding':'identity'})
+            client.request('GET',target,headers={'User-Agent':'TubePocket/'+self.version,
+                           'Accept-Encoding':'gzip, identity' if playlist else 'identity'})
             response = client.getresponse()
-            if response.status in (401,403,429):
-                raise Denied(f'HTTP {response.status}. HLS request denied')
-            if (response.status!=200 or response.getheader('Content-Range') or
-                    response.getheader('Content-Encoding','identity').lower()!='identity'):
-                raise Problem('Expected a complete HLS response without redirects or compression')
+            status = response.status
+            if status in (401,403,429):
+                raise Denied(f'HTTP {status}. HLS request denied',reason='denied',status=status)
+            if 300<=status<400:
+                raise Problem(f'HTTP {status}. HLS redirects are unsupported',reason='redirect',status=status)
+            if status==206 or response.getheader('Content-Range') is not None:
+                raise Problem(f'HTTP {status}. Expected a complete HLS response',reason='partial',status=status)
+            if status!=200:
+                raise Problem(f'HTTP {status}. HLS request failed',reason='http_error',status=status)
+            encoding = response.getheader('Content-Encoding','identity').lower()
+            if encoding!='identity' and not (playlist and encoding=='gzip'):
+                kind = encoding if encoding in ('br','deflate','zstd','gzip') else 'unknown'
+                raise Problem(f'Unsupported HLS compression · {kind}',reason='encoding',encoding=kind,status=status)
             size = response.getheader('Content-Length')
             if size is not None:
                 if not re.fullmatch('[0-9]{1,12}',size) or response.getheader('Transfer-Encoding') or int(size)<=0:
@@ -263,6 +302,8 @@ class Client:
             self.check()
             if size and len(raw)!=size:
                 raise Problem('Incomplete HLS playlist')
+            if encoding=='gzip':
+                raw = decode_gzip(raw)
             return parse(raw,value), (value,hashlib.sha256(raw).digest())
         finally:
             client.close()
@@ -271,7 +312,7 @@ class Client:
         result, ref = self.get(url,playlist=True)
         if isinstance(result,Track):
             if type(height) is not int or not 1<=height<=8640:
-                raise Problem('This HLS media playlist has no associated height')
+                raise Problem('This stream has no declared height. Try another source.',reason='no_height')
             variant = Variant(height,'Included',(url,))
             return [confirmed(video_id,variant,(ref,),[result])]
         return [Choice(video_id,v,(ref,),hosts(v.urls)) for v in result]

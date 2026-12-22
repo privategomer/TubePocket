@@ -81,7 +81,7 @@ function send(data) {
       onload:r=>{
         try {
           const msg = JSON.parse(r.responseText);
-          if (r.status!==200) reject(new Error(msg.error || "Helper refused the request."));
+          if (r.status!==200) reject(Object.assign(new Error(msg.error || "Helper refused the request."),{issue:msg.issue}));
           else {
             resolve(msg);
             // Wake idle panels without putting queue data in shared storage.
@@ -380,9 +380,9 @@ section:not(.wide) .queueTitle{display:-webkit-box;-webkit-line-clamp:2;-webkit-
 #entries [data-drop]{position:relative}
 #entries [data-drop]::after{content:"";position:absolute;inset:0 0 auto;height:3px;background:var(--accent)}
 #entries [data-drop=end]::after{top:auto;bottom:0}
-#rowMenu{margin:0;inset:auto;padding:5px;border:1px solid #52627b;border-radius:10px;background:#141922;box-shadow:0 6px 20px #0009}
-#rowMenu button{display:block;text-align:left;width:100%;background:transparent;font-size:13px}
-#rowMenu button:hover,#rowMenu button:focus-visible{background:#30394a}
+#rowMenu,#dismissActions{margin:0;inset:auto;padding:5px;border:1px solid #52627b;border-radius:10px;background:#141922;box-shadow:0 6px 20px #0009}
+:is(#rowMenu,#dismissActions) button{display:block;text-align:left;width:100%;background:transparent;font-size:13px}
+:is(#rowMenu,#dismissActions) button:is(:hover,:focus-visible){background:#30394a}
 #rowMenu button:last-child{color:#ffb4bf}
 #entries .hold{color:var(--accent)}
 #jobs .item .queueActions{flex:none}
@@ -460,8 +460,12 @@ header{flex-wrap:wrap;gap:4px}
 #preferences{flex:1 1 auto;min-height:80px;overflow:auto;scrollbar-gutter:stable;padding-right:4px}
 header .item{gap:5px;margin:0;color:#d3deef}
 #tagline{font-style:italic;color:#c3cfe4}
-#dismissActions{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
-#dismissActions button{font-size:12px;color:var(--accent);padding:4px 8px;max-width:100%;overflow-wrap:anywhere}
+#subtitle{display:flex;align-items:center;gap:6px;justify-content:space-between}
+#dismiss{font-size:12px;color:var(--accent);padding:4px 8px;white-space:nowrap}
+#dismissActions{max-width:min(310px,96vw);max-height:45vh;overflow:auto}
+#dismissActions button{overflow-wrap:anywhere}
+#debugActive{color:var(--fill);font-size:12px}
+#debugStatus{margin:6px 0}
 #online{margin:0;max-width:78%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #wide{position:absolute;opacity:0;width:1px;height:1px}
 #sizing{font-size:12px;background:#30394a;padding:5px 10px;border-radius:8px}
@@ -520,11 +524,13 @@ section>*{flex:none}
 <button data-dock="left">Pin left</button><button data-dock="float">Float</button><button data-dock="right">Pin right</button>
 </div><label class="item"><input id="wide" type="checkbox" aria-label="Expand all details"><span id="sizing">Expand</span></label>
 <button id="close" aria-label="Minimize" title="Minimize">×</button></div></header>
-<small id="tagline">is that a tube in your pocket, or ...?</small>
-<div id="dismissActions" hidden>
+<div id="subtitle"><small id="tagline">is that a tube in your pocket, or ...?</small>
+<button id="dismiss" popovertarget="dismissActions" hidden>Dismiss ▾</button></div>
+<div id="dismissActions" popover role="group" aria-label="Panel visibility">
 <button id="dismissHere" hidden title="Hide until you navigate, reload or reopen from Tampermonkey">Dismiss for this page</button>
 <button id="dismissDomain" hidden></button></div>
 <div class="line"><small id="online">Connecting to local queue…</small><small id="saved" aria-live="polite">Auto-save</small></div>
+<button id="debugActive" hidden>Logging this page · Stop</button>
 <nav aria-label="TubePocket panels">
 <button id="videos">Videos</button><button id="work">Queue</button><button id="done">Completed</button><button id="settings">Settings</button>
 </nav>
@@ -598,6 +604,12 @@ section>*{flex:none}
 <small>Writes Keywords without re-encoding. Tags travel with the file and can be visible to anyone you share it with.</small>
 <hr>
 <label class="item"><input type="checkbox" id="diagnostics">Show private event log in Queue</label>
+<hr>
+<label class="item"><input type="checkbox" id="debug" disabled>Save troubleshooting log for this page</label>
+<small>Records detection, stream checks and queue submissions in TubePocket-debug.log beside pocket.py. No uploads, URLs or titles. Stops on navigation. Logs stay on disk until cleared.</small>
+<small id="debugUpgrade" hidden>Update the helper after the queue drains to enable logging.</small>
+<small id="debugStatus" role="status"></small>
+<button id="clearDebug" disabled>Clear troubleshooting log</button>
 </div>
 <div id="queue" hidden>
 <div class="line"><button id="pause">Pause queue</button><button id="clear" disabled>Clear queue</button></div>
@@ -642,6 +654,62 @@ function click(node,fn) {
     try { await fn(); } catch(error){ note(error.message); }
   });
 }
+// Consent belongs to one page. Never sync it with settings, sticky tabs or
+// queue submissions. Ignore delayed replies from an earlier recording.
+let debugSession,debugSnapshot={},debugWrites=Promise.resolve(),clearingDebug=false;
+function debugControls(){
+  const available=online && snapshot?.troubleshooting===true;
+  $("debug").disabled=clearingDebug || (!available && !debugSession);
+  $("debug").checked=!!debugSession;
+  $("clearDebug").disabled=clearingDebug || !available;
+  $("debugActive").hidden=!debugSession;
+  $("debugUpgrade").hidden=!online || available;
+}
+function stopDebug(message=""){
+  debugSession=null;
+  $("debugStatus").textContent=message;
+  debugControls();
+}
+function recordDebug(session,event,fields={}){
+  if(!session || session!==debugSession || session.href!==location.href) return;
+  const data={op:"troubleshoot",approved:true,event,...debugSnapshot,...fields};
+  debugWrites=debugWrites.then(async()=>{
+    if(session!==debugSession || session.href!==location.href) return;
+    await send(data);
+    if(session===debugSession) $("debugStatus").textContent="Saved locally · 64 KiB limit";
+  }).catch(error=>{
+    if(session!==debugSession) return;
+    const message="Logging stopped. "+error.message;
+    stopDebug(message);
+    note(message);
+  });
+}
+function debugFailure(error){
+  const {reason,status,encoding,tag,line}=error.issue||{};
+  return {result:"failed",reason:reason || (error.offline?"offline":"refused"),status,encoding,tag,line};
+}
+click($("debug"),()=>{
+  if(!$("debug").checked) return stopDebug("Logging stopped.");
+  if(!online || snapshot?.troubleshooting!==true || current!==location.href) return stopDebug();
+  debugSession={href:current};
+  debugControls();
+  recordDebug(debugSession,"start");
+  $("clearDebug").scrollIntoView({block:"nearest"});
+});
+click($("debugActive"),()=>stopDebug("Logging stopped."));
+click($("clearDebug"),async()=>{
+  if(!confirm("Clear TubePocket-debug.log for all tabs? This stops logging on this page.")) return;
+  clearingDebug=true;
+  stopDebug();
+  try{
+    await debugWrites;
+    await send({op:"clearTroubleshooting",approved:true});
+    $("debugStatus").textContent="Troubleshooting log cleared.";
+  }finally{
+    clearingDebug=false;
+    debugControls();
+  }
+});
 const icons=/*__ART_ICONS__*/{};
 const artColors={professional:"#81edce",oohlala:"#ffacc2",lololol:"#ffda70"};
 const artLabels={professional:"Professional",oohlala:"Ooh la la",lololol:"LOL"};
@@ -863,6 +931,7 @@ function panelState() {
   $("sizing").textContent=expanded?"Compact":"Expand";
   $("permission").hidden=page!=="settings" && ($("rights").checked || page!=="videos");
   $("rights").disabled=!online;
+  debugControls();
   $("pause").disabled=!online;
   $("closePolicy").disabled=!online || !snapshot?.canStartNow;
   if(!online){$("clear").disabled=true;$("forget").disabled=true;}
@@ -1126,15 +1195,20 @@ click($("hlsSettings"),()=>{
 async function reviewHls(variant){
   const source=hlsSource(),href=location.href;
   if(hlsRequest || !source || href!==current || busy || !$("rights").checked || !snapshot?.hls) return;
-  const choice=hlsOptions[$("hlsVariant").selectedIndex]?.choice;
+  const selected=hlsOptions[$("hlsVariant").selectedIndex];
+  const session=debugSession,event=variant?"check_quality":"check_source";
+  const context={source:$("hlsSource").selectedIndex+1,height:(variant?selected.height:source.height)||null,
+    playback:!!source.observed,reserveDisk:$("preallocate").checked};
   if(!variant) clearHls();
   hlsError="";
   const request=hlsRequest={op:"reviewHls",version:3,approved:true,id:source.info.id,
-    ...(variant?{choice}:{url:source.url,height:source.height})};
+    ...(variant?{choice:selected.choice}:{url:source.url,height:source.height})};
   pageControls();
   try{
     const {options}=await send(request);
     if(hlsRequest!==request || location.href!==href || suspended || !$("rights").checked) return;
+    recordDebug(session,event,{...context,result:options[0].segments?"ready":"qualities",
+      heights:[...new Set(options.map(o=>o.height))],segments:options[0].segments||undefined});
     if(options[0].segments) hlsReady=options[0];
     else{
       hlsOptions=options.sort(bestFirst);
@@ -1142,7 +1216,10 @@ async function reviewHls(variant){
     }
     await inspectSingle();
   }catch(error){
-    if(hlsRequest===request && href===location.href) hlsError=error.message;
+    if(hlsRequest===request && href===location.href){
+      hlsError=error.message;
+      recordDebug(session,event,{...context,...debugFailure(error)});
+    }
   }finally{
     if(hlsRequest===request) hlsRequest=null;
     pageControls();
@@ -1760,10 +1837,18 @@ function show(){
   previewPoster();
 }
 let suspended=false,dismissed="",hostVisit="";
+$("dismissActions").onbeforetoggle=e=>{
+  if(e.newState!=="open") return;
+  const rect=$("dismiss").getBoundingClientRect(),style=$("dismissActions").style;
+  style.right=Math.max(4,Math.min(innerWidth-rect.right,innerWidth-314))+"px";
+  style.top=Math.min(rect.bottom+3,innerHeight*.54)+"px";
+};
 function stickyControls(enabled){
   const blocked=hostDismissed();
   $("sticky").checked=enabled;
-  for(const id of ["dismissActions","dismissHere","dismissDomain"]) $(id).hidden=!enabled && !blocked;
+  for(const id of ["dismiss","dismissHere","dismissDomain"]) $(id).hidden=!enabled && !blocked;
+  if($("dismiss").hidden) $("dismissActions").hidePopover();
+  $("dismiss").textContent=blocked?"Restore ▾":"Dismiss ▾";
   $("dismissDomain").textContent=(blocked?"Restore on ":"Dismiss for ")+panelHost;
   $("dismissDomain").title=blocked?"Allow sticky mode on this hostname again":
     "Hide across tabs and reloads. Reopen from Tampermonkey to restore.";
@@ -1777,6 +1862,7 @@ function sharePanel(enabling=false){
 click($("toggle"),()=>{show();sharePanel();});
 function minimize(){
   menu.hidePopover();
+  $("dismissActions").hidePopover();
   panel.hidden=true;$("toggle").hidden=false;clearInterval(timer);placePanel();
   refreshBadge();
   scanning?.abort();
@@ -1788,6 +1874,7 @@ click($("close"),async()=>{
 });
 function suspendPanel(){
   suspended=true;
+  stopDebug();
   playback=[];
   setSources([]);
   ++inspection;
@@ -1804,6 +1891,7 @@ click($("dismissHere"),async()=>{
 });
 click($("dismissDomain"),async()=>{
   if(!$("sticky").checked && !hostVisit) return;
+  $("dismissActions").hidePopover();
   // Apply the action shown, even if a second tab made the same choice.
   GM_setValue(hostKey,!hostVisit);
   await activate();
@@ -2013,6 +2101,8 @@ click($("redetect"),()=>{
 async function inspectSingle(force=false){
   if(suspended) return;
   if(current!==location.href){
+    stopDebug();
+    debugSnapshot={};
     scanning?.abort();
     if(busy) return;
     setSources([]);
@@ -2023,7 +2113,7 @@ async function inspectSingle(force=false){
     mode="page";autoStarted=false;submitted="";singleId="";
     rows=[];draw();registerTab(null);
   }
-  const seq=++inspection,href=current;
+  const seq=++inspection,href=current,session=debugSession;
   let videos,player,facts,decoded,sources;
   try{
     ({videos,player,facts,decoded,sources}=inspectPage(document,href,()=>{
@@ -2046,6 +2136,8 @@ async function inspectSingle(force=false){
   }
   if(seq!==inspection || href!==location.href) return;
   const best=Math.max(0,...videos.map(row=>row.best?.height||0));
+  debugSnapshot={decoded:decoded||null,direct:best||null,sources:sources.length,playback:sources.some(s=>s.observed)};
+  if(force) recordDebug(session,"redetect");
   const streams=["HLS","DASH"].filter(type=>facts.has(type)).join(", ");
   const labels=[
     decoded && "Player · "+decoded+"p decoded.",
@@ -2203,6 +2295,7 @@ function refreshSoon(){
   scanTimer=setTimeout(()=>{scanTimer=null;inspectSingle();},350);
 }
 window.addEventListener("pagehide",evt=>{
+  stopDebug();
   if(evt.isTrusted) dismissed=hostVisit="";
   ++inspection;
   clearTimeout(scanTimer);scanTimer=null;
@@ -2441,6 +2534,8 @@ async function submit(stream){
   }));
   const selected=selectedFiles();
   if(!selected.length) return;
+  const session=debugSession,event=stream?"submit_hls":"submit_direct";
+  const context=stream?{height:selected[0].best.height,source:$("hlsSource").selectedIndex+1}:{};
   const started=navigation;
   busy=true; $("scan").disabled=true; selection();
   try {
@@ -2453,6 +2548,7 @@ async function submit(stream){
       return note("Selection or settings changed. Review again.");
     }
     const reply=await send({op:"submit",version:3,approved:true,destination,...reviewed,rows:selected});
+    recordDebug(session,event,{...context,result:reply.added?.length?"queued":"skipped",added:reply.added?.length||0});
     ++sequence;
     if(!stream) submitted=current;
     notifyAccepted(reply);
@@ -2463,6 +2559,7 @@ async function submit(stream){
     note(reply.note+(Object.keys(reply.watch||{}).length?" · Linked tabs close after saving.":" · You can close this tab."),"jobs");
     if(reply.added?.length) reveal(reply.added[0]);
   } catch(error) {
+    recordDebug(session,event,{...context,...debugFailure(error)});
     if(stream && location.href===current && selected[0].best.choice===hlsReady?.choice) hlsError=error.message;
     throw error;
   } finally {

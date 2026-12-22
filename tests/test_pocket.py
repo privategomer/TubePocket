@@ -38,6 +38,72 @@ class Checks(unittest.TestCase):
         self.base = Path(tmp.name)
         self.lib = self.base/'library'
 
+    def test_troubleshooting_is_separate_and_bounded(self):
+        path=self.base/'TubePocket-debug.log'
+        q=app.Queue(self.lib,clock=lambda:100,debug_path=path)
+        self.assertTrue(q.action(dict(op='status'))['troubleshooting'])
+        q.action(dict(op='settings',diagnostics=True))
+        q.action(dict(op='pause',paused=True))
+        q.action(batch('a',diagnostics=True))
+        self.assertTrue(q.events)
+        self.assertFalse(path.exists())
+        event=dict(op='troubleshoot',approved=True,event='check_source',result='failed',
+                   sources=2,source=2,decoded=720,direct=480,height=None,playback=True,
+                   reason='unsupported_tag',tag='EXT-X-BYTERANGE',line=4)
+        for change in [dict(approved=1),dict(approved=False),dict(tag='EXT-X-PERSONAL'),
+                       dict(url='secret'),dict(reason='secret'),dict(encoding='secret'),
+                       dict(event=[]),dict(decoded=True),dict(height=0),dict(line=-1),
+                       dict(heights=[720,'secret']),dict(playback=1),dict(result='secret')]:
+            with self.assertRaises(app.Problem):
+                q.action(dict(event,**change))
+        self.assertFalse(path.exists())
+        q.action(event)
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        record=json.loads(path.read_text())
+        self.assertEqual(record,dict(log='TubePocket',version=app.VERSION,timeUTC='1970-01-01T00:01:40+00:00',
+                                    **{k:v for k,v in event.items() if k not in ('op','approved')}))
+        with patch.object(app,'MAX_LOG_BYTES',len(path.read_bytes())*2):
+            q.action(dict(event,source=1))
+        self.assertEqual([json.loads(line)['source'] for line in path.read_text().splitlines()],[2,1])
+        saved=path.read_bytes()
+        with patch.object(app,'MAX_LOG_BYTES',len(saved)):
+            with self.assertRaisesRegex(app.Problem,'full'):
+                q.action(event)
+        self.assertEqual(path.read_bytes(),saved)
+        with self.assertRaises(app.Problem):
+            q.action(dict(op='clearTroubleshooting'))
+        self.assertEqual(path.read_bytes(),saved)
+        for _ in range(2):
+            q.action(dict(op='clearTroubleshooting',approved=True))
+            self.assertFalse(path.exists())
+        self.assertFalse(app.Queue(self.lib).action(dict(op='status'))['troubleshooting'])
+
+    def test_troubleshooting_preserves_other_files(self):
+        target=self.base/'keep'
+        original='{"log":"TubePocket","other":true}\n'
+        target.write_text(original)
+        target.chmod(0o600)
+        path=self.base/'TubePocket-debug.log'
+        q=app.Queue(self.lib,debug_path=path)
+        for kind in ('symlink','hardlink','unrelated','empty','readable'):
+            if kind=='symlink':
+                path.symlink_to(target)
+            elif kind=='hardlink':
+                path.hardlink_to(target)
+            elif kind in ('unrelated','empty'):
+                path.write_text('another application' if kind=='unrelated' else '')
+                path.chmod(0o600)
+            else:
+                q.action(dict(op='troubleshoot',event='start',approved=True))
+                path.chmod(0o644)
+            saved=path.read_bytes()
+            for op in ('troubleshoot','clearTroubleshooting'):
+                with self.assertRaises(app.Problem):
+                    q.action(dict(op=op,event='start',approved=True))
+                self.assertEqual(path.read_bytes(),saved)
+                self.assertEqual(target.read_text(),original)
+            path.unlink()
+
     def test_limits(self):
         for field,value in [('minimum',0),('parallel',7),('kib',-1),('kib',None),('kib',True)]:
             with self.assertRaisesRegex(app.Problem,field):

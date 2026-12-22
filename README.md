@@ -28,10 +28,10 @@ The script matches all HTTPS sites. By default it registers the menu command and
 
 **Settings → Sticky panel across windows** opens TubePocket automatically as you visit HTTPS tabs. Use this only if you want those pages scanned and available for tab collection. It can wake Python. Open or minimize the panel, drag a grip or choose a section to update other tabs using the same userscript storage. Each window fits the shared dimensions to the available space. Video selections remain local to each review. Turning sticky mode off removes panels opened only by that setting and restores menu activation for new pages.
 
-With sticky mode on, you can hide the panel and launcher in two ways.
+With sticky mode on, open **Dismiss** beside the tagline to hide the panel and launcher.
 
 - **Dismiss for this page** lasts until you navigate, reload or choose **Tampermonkey → Open TubePocket**. Switching tabs, restoring the window or updating playback position keeps the page hidden
-- **Dismiss for example.org** applies across tabs and reloads on the exact hostname shown. Other hosts, including subdomains, keep their own settings. Choose **Tampermonkey → Open TubePocket** to open it just for the current page. Choose **Restore on example.org** to allow sticky mode there again
+- **Dismiss for example.org** applies across tabs and reloads on the exact hostname shown. Other hosts, including subdomains, keep their own settings. Choose **Tampermonkey → Open TubePocket** to open it just for the current page. Choose **Restore → Restore on example.org** to allow sticky mode there again
 
 Dismissal stops scanning, removes affected tabs from future collections and breaks their auto-close links. Queued work continues. Tampermonkey keeps a true or false preference for each hostname you dismiss or restore. This preference contains no page paths or queries. **×** still minimizes across windows except on a manually opened dismissed host, where it minimizes only that tab.
 
@@ -51,7 +51,7 @@ The private restart list in `private/pending.json` holds only video IDs and chos
 
 **Upgrading to 0.9.0** Finish transfers and wanted retries, close activated tabs and stop the helper before updating the entire project in place, including `hls.py`. Preserve `private/`. With the socket already enabled, run `/usr/bin/python3 pocket.py prepare` to regenerate the script. Manual users can run **start**. Replace the existing Tampermonkey entry with the generated copy. Keep one enabled copy. The panel version should match [VERSION](VERSION). From 0.7.0, review the expanded HTTPS access and use **Open TubePocket** to activate the panel.
 
-Since 0.8.0, you can dismiss sticky mode for a whole hostname. **Expand** opens the details and shows the playback summary. TubePocket filters linked preview cards and lets you check skipped direct files individually. You can check and download supported unencrypted video under **HLS stream**. No new userscript permissions are required. Before returning to 0.8.0, finish or forget pending HLS and unknown-height choices, then restore the matching helper and script while idle.
+Since 0.8.0, you can dismiss sticky mode for a whole hostname. **Expand** opens the details and shows the playback summary. TubePocket filters linked preview cards and lets you check skipped direct files individually. You can check and download supported unencrypted video under **HLS stream**. An optional troubleshooting log stays on your computer and starts off. No new userscript permissions are required. Before returning to 0.8.0, finish or forget pending HLS and unknown-height choices, then restore the matching helper and script while idle.
 
 An in-place upgrade keeps the pairing, settings, duplicate history and any saved queue choices. To keep partial progress, let the current helper finish those downloads before upgrading. If you prefer to restart them later, pause the queue and let the helper exit normally after closing Firefox. Use **Review saved queue** after upgrading. Each transfer starts over. The recent Completed list clears on helper exit.
 
@@ -60,6 +60,15 @@ An in-place upgrade keeps the pairing, settings, duplicate history and any saved
 - The generated `tubepocket.service` points to this installation. Before moving or removing it, disable automatic startup as above. Move the generated `tubepocket.socket` and `tubepocket.service` out of `~/.config/systemd/user/` (or `$XDG_CONFIG_HOME/systemd/user/`) and run `systemctl --user daemon-reload`. For a move, run **enable** from the new folder. For uninstall, remove the script from Tampermonkey
 
 To reload a whole window, [right-click a Firefox tab](https://support.mozilla.org/en-US/kb/tab-context-menu), choose **Select All Tabs**, then right-click a selected tab and choose **Reload Tabs**. Save work first. This can wake unloaded tabs and breaks pending auto-close links. **Paste group links** usually avoids the need to reload.
+
+### Record a problem locally
+
+1. In the affected tab, turn on **Settings → Save troubleshooting log for this page**. It starts off on every page. Check that Settings says **Saved locally**. If the control is unavailable, check the helper connection and update the helper and userscript together while idle
+2. Return to **Videos**. Use **Redetect** and repeat the failing check on material you have permission to access. Recording never requests a stream by itself
+3. Choose **Logging this page · Stop** when done. Dismissing the panel, navigating or reloading also stops recording. Minimizing keeps the page active. The setting stays local to the tab
+4. Read `TubePocket-debug.log` next to `pocket.py`. It contains one JSON record per line. For example, `tail -n 10 TubePocket-debug.log` shows the most recent ten entries. **Clear troubleshooting log** deletes this shared local file after confirmation. Stop any other recording tabs first
+
+The helper saves UTC times, version, detection counts, resolutions, source numbers, whether a source came from playback, disk reservation state, check outcomes and queue submission counts. A refusal can include an HTTP status, compression type, recognized HLS tag and line number. The log omits URLs, hostnames, names, video IDs, raw headers, playlist contents and credentials. Nothing is uploaded. Keep the log private because timestamps can reveal activity. Only your user account has file permissions. At 64 KiB recording stops until you clear the file and turn it back on.
 
 ## Review and save
 
@@ -87,7 +96,7 @@ The helper rechecks the playlists before fetching media. One queue entry covers 
 
 This trial accepts complete H.264/AAC video on demand with included or separate audio in MPEG-TS or fragmented MP4 with one fixed initialization map per track. FFmpeg copies local tracks into an MP4. The helper checks the chosen height, audio, timing and packet continuity before saving. Live, keyed, partial, discontinuous, byte-range and nested master playlists are unsupported. Highly variable frame timing may fail verification.
 
-Limits include 2 MiB per playlist, 8192 characters per address, 64 choices, 16 media hosts, 10000 segments and 12 hours per track, and 32 GiB of downloaded media. Review has a 40-second budget and transfer has a 24-hour budget, checked between reads. The queue also applies the shared speed limit.
+Limits include 2 MiB per playlist both before and after gzip decompression, 8192 characters per address, 64 choices, 16 media hosts, 10000 segments and 12 hours per track, and 32 GiB of downloaded media. Only playlists can use gzip. Review has a 40-second budget and transfer has a 24-hour budget, checked between reads. The queue also applies the shared speed limit.
 
 ## Settings
 
@@ -105,7 +114,8 @@ Settings save automatically. Reset the acknowledgement in Settings to stop futur
 | Placement | Drag the inner edge when pinned. Drag the left or top edge when floating. Double-click a grip to reset. Expand and Compact change detail visibility without resizing the panel |
 | When Firefox closes | Keep running (default), pause immediately or finish active downloads then pause. Reopening Firefox before helper exit removes the automatic hold only. Detection looks for Firefox processes owned by your Linux account, across windows and profiles |
 | Close video tabs after a verified save | Off by default. Turn it on before submitting. Only a linked, loaded single-video tab can close after its own verified save. Turning it off cancels existing links. Multi-video pages, failures, cancellations, skipped duplicates and pages you left stay open |
-| Show private event log | Off by default. Shows the last 100 events in Queue. Turning it off clears them |
+| Show private event log | Off by default. Shows the last 100 events in Queue. Turning it off clears them. This setting never enables disk logging |
+| Save troubleshooting log for this page | Off by default. [Record a problem locally](#record-a-problem-locally) to diagnose detection and download checks |
 
 **Videos → Filename pattern** defaults to `{title}`. Try `{date} - {author} - {title} [{quality}]`. Click a field in Metadata to insert it. Missing values become Unknown. Expand Filename to see the whole preview. Filesystem maximum reserves bytes for extensions and collision numbers. Optional shorter limits are 64, 128 or 220 UTF-8 bytes. The measured resolution determines the final quality label.
 

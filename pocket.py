@@ -17,6 +17,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ LIBRARY = Path.home() / 'Downloads' / 'TubeArr'
 ADDRESS = ('127.0.0.1', 38647)
 HOST = '%s:%d' % ADDRESS
 MAX_BODY = 4_000_000
+MAX_LOG_BYTES = 64 * 1024
 IDLE_SECONDS = 60
 try:
     VERSION = (ROOT/'VERSION').read_text().strip()
@@ -634,10 +636,87 @@ def prior_saves(library):
     return records
 
 
+LOG_CHOICES = {
+    'event': ('start','redetect','check_source','check_quality','submit_hls','submit_direct'),
+    'result': ('failed','ready','qualities','queued','skipped'),
+    'reason': ('denied','redirect','http_error','partial','encoding','invalid_gzip','size_limit',
+               'encrypted','unsupported_tag','incomplete_vod','no_variant','no_height',
+               'request_failed','offline','refused'),
+    'tag': hls.REPORT_TAGS,
+    'encoding': ('br','deflate','zstd','gzip','unknown')
+}
+LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
+              'status':(100,599),'segments':(1,2*hls.MAX_SEGMENTS),'added':(0,250)}
+
+
+def log_entry(data, now):
+    # Never serialize a request, a playlist line or exception text. Validate
+    # again here because the paired client is outside the helper process.
+    def height(value):
+        return type(value) is int and 1<=value<=8640
+    if 'event' not in data:
+        raise Problem('Missing troubleshooting event')
+    fields = {}
+    for key,value in data.items():
+        if key in ('op','approved'):
+            continue
+        if key in LOG_CHOICES:
+            valid = isinstance(value,str) and value in LOG_CHOICES[key]
+        elif key in LOG_RANGES:
+            low,high = LOG_RANGES[key]
+            valid = type(value) is int and low<=value<=high
+        elif key in ('decoded','direct','height'):
+            valid = value is None or height(value)
+        elif key=='heights':
+            valid = isinstance(value,list) and len(value)<=hls.MAX_VARIANTS and all(map(height,value))
+        elif key in ('playback','reserveDisk'):
+            valid = type(value) is bool
+        else:
+            raise Problem('Unknown troubleshooting field')
+        if not valid:
+            raise Problem(f'Invalid troubleshooting field {key}')
+        fields[key] = value
+    stamp = datetime.datetime.fromtimestamp(now,datetime.timezone.utc).isoformat(timespec='seconds')
+    record = dict(log='TubePocket',version=VERSION,timeUTC=stamp,**fields)
+    return (json.dumps(record,separators=(',',':'))+'\n').encode()
+
+
+def write_report(path, entry):
+    # Never follow links or append to an unrelated file in the install folder.
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_APPEND | os.O_NONBLOCK
+    try:
+        created = False
+        try:
+            fd = os.open(path,flags)
+        except FileNotFoundError:
+            if entry is None:
+                return
+            fd = os.open(path,flags | os.O_CREAT | os.O_EXCL,0o600)
+            created = True
+        with os.fdopen(fd,'r+b',buffering=0) as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or
+                    info.st_nlink!=1 or stat.S_IMODE(info.st_mode)!=0o600):
+                raise Problem('Check ownership and permissions of TubePocket-debug.log')
+            prefix = b'{"log":"TubePocket",'
+            if not created and stream.read(len(prefix))!=prefix:
+                raise Problem('Unrecognized TubePocket-debug.log. Move it aside first')
+            if entry is None:
+                path.unlink()
+            elif info.st_size+len(entry)>MAX_LOG_BYTES:
+                raise Problem('Troubleshooting log full. Clear it in Settings to continue')
+            elif stream.write(entry)!=len(entry):
+                raise Problem('Incomplete troubleshooting log entry. Check disk space')
+    except OSError:
+        raise Problem('Cannot access TubePocket-debug.log. Check the installation folder') from None
+
+
 class Queue:
     def __init__(self, library=None, fetch=transfer, prefs=None, clock=time.time, browser=firefox_running,
-                 on_demand=False):
+                 on_demand=False, debug_path=None):
         self.on_demand = on_demand
+        self.debug_path = debug_path
+        self.log_guard = threading.Lock()
         self.library = library
         self.default_folder = None
         self.refresh_at = 0
@@ -926,7 +1005,7 @@ class Queue:
                     display.append(option.display(token))
                 return dict(options=display)
         except (OSError,http.client.HTTPException,ValueError):
-            raise Problem('HLS playlist request failed') from None
+            raise Problem('HLS playlist request failed',reason='request_failed') from None
         finally:
             with self.guard:
                 self.reviewing -= 1
@@ -935,6 +1014,13 @@ class Queue:
         if not isinstance(data, dict):
             raise Problem('Expected a command')
         op = data.get('op')
+        if op in ('troubleshoot','clearTroubleshooting'):
+            if not self.debug_path or data.get('approved') is not True:
+                raise Problem('Troubleshooting requires explicit approval')
+            entry = log_entry(data,self.clock()) if op=='troubleshoot' else None
+            with self.log_guard:
+                write_report(self.debug_path,entry)
+            return dict(ok=True)
         if op=='reviewHls':
             return self.review_hls(data)
         if op == 'poster':
@@ -1164,6 +1250,7 @@ class Queue:
                         pending=self.review_list(), pendingError=self.pending_error,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True,
+                        troubleshooting=self.debug_path is not None,
                         jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
                              [self.summary(j) for j in reversed(self.failed.values())],
@@ -1416,7 +1503,7 @@ class LocalHandler(BaseHTTPRequestHandler):
                 return
             self.send_json(200, self.server.queue.action(data))
         except Problem as exc:
-            self.send_json(400,dict(error=str(exc)))
+            self.send_json(400,dict(error=str(exc),issue=exc.issue))
         except (ValueError, TypeError, RecursionError):
             self.send_json(400,dict(error='Invalid request'))
 
@@ -1575,7 +1662,8 @@ def main(cmd):
         automatic = cmd=='activated'
         with (activated_server() if automatic else ThreadingHTTPServer(ADDRESS,LocalHandler)) as server:
             server.key = pairing_key() if automatic else prepare()
-            server.queue = Queue(prefs=PRIVATE/'limits.json',on_demand=automatic)
+            server.queue = Queue(prefs=PRIVATE/'limits.json',on_demand=automatic,
+                                 debug_path=ROOT/'TubePocket-debug.log')
             serve(server)
         return
     key = pairing_key() if cmd in ('status','stop') and (PRIVATE/'key').exists() else prepare()

@@ -1,5 +1,6 @@
 """Real Firefox with a loopback fixture and a test-only GM transport bridge."""
 import base64
+import gzip
 import hashlib
 import http.client
 import json
@@ -15,7 +16,7 @@ import time
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import pocket
 from test_pocket import clip, row
-from test_hls import FakeHTTPS, MASTER, TRACK
+from test_hls import FakeHTTPS, MASTER, TRACK, Response
 
 def fixture(path):
     if path=='/web/cards':
@@ -244,6 +245,7 @@ def check_domain_dismissal(js,click,request,url,first,remote):
     assert js("return $('dismissDomain')?.textContent==='Dismiss for example.org'"),'Missing hostname action'
     js("localStorage.removeItem('hiddenUnregistered');$('dismissDomain').click()")
     assert js("return !!root && !GM_getValue('dismissedHost:example.org',false)")
+    click('dismiss')
     click('dismissDomain')
     assert js("return !root && sessionStorage.registered==='empty' && localStorage.stickyPanel")==pref
     # Check the background tab before switching to it can trigger a visibility refresh.
@@ -277,8 +279,10 @@ def check_domain_dismissal(js,click,request,url,first,remote):
     assert js("return !GM_getValue('stickyPanel') && !$('dismissDomain').hidden")
     click('sticky')
     assert js("return GM_getValue('stickyPanel').open && GM_getValue('dismissedHost:example.org')")
+    click('dismiss')
     click('dismissDomain')
     until(lambda:js("return $('dismissDomain').textContent==='Dismiss for example.org'"))
+    assert js("return !$('dismissActions').matches(':popover-open')")
     assert js("return GM_getValue('dismissedHost:example.org')===false")
     request('/window',{'handle':first})
     until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
@@ -430,6 +434,101 @@ def check_playback_sources(js,click,clickNode,net):
     assert js("return window.timingReads===2")
     assert len(net.requests)==start+2
     print('PASS · nested stream settings, explicit playback lookup and stale URL exclusion')
+
+def check_troubleshooting(js,click,clickNode,queue,net):
+    path=queue.debug_path
+    def entries():
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    def logged(count):
+        until(lambda:len(entries())==count)
+        return entries()[-1]
+    start=len(net.requests)
+    high='https://cdn.example.org/high.m3u8'
+    second='https://cdn.example.org/middle.m3u8'
+    old=net.files.copy()
+    net.files[high]=lambda:Response(MASTER,302,Location='https://elsewhere.example.org/private')
+    net.files[second]=TRACK.replace(b'#EXTINF',b'#EXT-X-BYTERANGE:50@0\n#EXTINF')
+    js("""const v=document.querySelector('video');
+        Object.defineProperties(v,{currentSrc:{value:'blob:https://example.org/private'},videoHeight:{value:720}})""")
+    click('toggle')
+    until(lambda:js("return !$('reviewHls').disabled && $('report').textContent.includes('720p decoded')"))
+    assert js("return !$('debug').checked && $('debugActive').hidden")
+    assert js("$('debug').click();return $('debugActive').hidden")
+    click('reviewHls')
+    until(lambda:js("return $('hlsInfo').textContent.includes('302')"))
+    assert not path.exists() and net.requests[start:]==[high]
+    click('settings')
+    click('debug')
+    assert logged(1)['event']=='start'
+    assert js("return !$('diagnostics').checked && !$('debugActive').hidden")
+    click('videos')
+    click('redetect')
+    log=logged(2)
+    assert log['event']=='redetect' and log['decoded']==720 and log['direct']==480 and log['sources']==4
+    assert net.requests[start:]==[high]
+    click('reviewHls')
+    log=logged(3)
+    assert log['status']==302 and log['reason']=='redirect' and log['height']==1080
+    clickNode('#hlsSource option[value="1"]')
+    click('reviewHls')
+    log=logged(4)
+    assert log['tag']=='EXT-X-BYTERANGE' and log['line']==4 and log['source']==2
+    assert js("return $('downloadHls').hidden && $('hlsInfo').textContent.includes('EXT-X-BYTERANGE')")
+    assert not any(s in path.read_text() for s in ['https:','example','private','Alternate sources','m3u8','50@0'])
+    net.files[high]=lambda:Response(gzip.compress(TRACK,mtime=0),**{'Content-Encoding':'gzip'})
+    clickNode('#hlsSource option[value="0"]')
+    click('reviewHls')
+    log=logged(5)
+    assert log['result']=='ready' and log['heights']==[1080] and log['segments']==1
+    click('downloadHls')
+    log=logged(6)
+    assert log['event']=='submit_hls' and log['added']==1 and log['height']==1080
+    job,=queue.waiting
+    assert job['height']==1080 and job['hls'] and not job['url']
+    queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
+    assert net.requests[start:]==[high,high,second,high]
+    click('debugActive')
+    assert js("return !$('debug').checked && $('debugActive').hidden")
+    click('videos')
+    click('reviewHls')
+    until(lambda:js("return !$('downloadHls').hidden"))
+    assert len(entries())==6
+    js("""document.querySelector('script[type="application/json"]').remove();
+        performance.getEntriesByType=()=>['high','middle'].map(file=>({
+          name:'https://cdn.example.org/'+file+'.m3u8',initiatorType:'fetch',startTime:1}))""")
+    until(lambda:js("return $('hls').hidden"))
+    click('settings')
+    click('debug')
+    logged(7)
+    click('videos')
+    click('redetect')
+    assert logged(8)['sources']==2
+    clickNode('#hlsSource option[value="1"]')
+    click('reviewHls')
+    log=logged(9)
+    assert log['playback'] and log['source']==2 and log['height'] is None and log['decoded']==720
+    assert log['direct']==480 and log['tag']=='EXT-X-BYTERANGE' and log['line']==4
+    click('settings')
+    js("history.pushState(null,'','/web/later')")
+    until(lambda:js("return !$('debug').checked && $('debugActive').hidden"))
+    js("window.confirm=()=>true")
+    click('clearDebug')
+    until(lambda:not path.exists())
+    path.write_text('other file')
+    click('debug')
+    until(lambda:js("return !$('debug').checked && $('debugStatus').textContent.includes('Logging stopped')"))
+    assert path.read_text()=='other file'
+    click('videos')
+    js("document.querySelector('video').dataset.hlsUrl='https://cdn.example.org/high.m3u8';document.querySelector('video').dataset.height='1080'")
+    until(lambda:js("return !$('hls').hidden && $('reviewHls').textContent==='Check 1080p'"))
+    click('reviewHls')
+    until(lambda:js("return !$('downloadHls').hidden"))
+    queue.debug_path=None
+    click('settings')
+    until(lambda:js("return $('debug').disabled && $('clearDebug').disabled && !$('debugUpgrade').hidden"))
+    queue.debug_path=path
+    net.files.update(old)
+    print('PASS · local opt-in troubleshooting, response details, gzip 1080p, stop, navigation, clear and write failure')
 
 def check_cards(js,click,clickNode,queue):
     click('toggle')
@@ -809,7 +908,7 @@ def run(tmp):
         pocket.DirectConnection=net
         web.requests=[]
         web.key='a'*64
-        web.queue=pocket.Queue(tmp/'library',local)
+        web.queue=pocket.Queue(tmp/'library',local,debug_path=tmp/'TubePocket-debug.log')
         pocket.HOST='%s:%d'%web.server_address
         url='http://'+pocket.HOST
         threading.Thread(target=web.serve_forever,daemon=True).start()
@@ -864,10 +963,16 @@ def run(tmp):
             until(lambda:js("return $('pause').textContent==='Pause queue'"))
             # Sticky mode spans already activated tabs, new pages and minimization.
             click('settings')
-            assert js("return !$('sticky').checked && $('dismissHere').hidden && $('dismissDomain').hidden")
+            assert js("return !$('sticky').checked && $('dismiss').hidden && $('dismissHere').hidden && $('dismissDomain').hidden")
             click('sticky')
             assert js("return !$('dismissHere').hidden && $('close').title==='Minimize across windows'")
+            assert js("return !$('dismiss').hidden && !$('dismissHere').getClientRects().length && !$('dismissDomain').getClientRects().length")
+            before=frame()
+            click('dismiss')
+            assert js("return $('dismissActions').matches(':popover-open') && $('dismissHere').offsetWidth && $('dismissDomain').offsetWidth")
+            assert frame()==before
             click('work')
+            assert js("return !$('dismissActions').matches(':popover-open')")
             drag('resizeX',45)
             width=js("return root.querySelector('section').offsetWidth")
             request('/window',{'handle':first})
@@ -878,6 +983,7 @@ def run(tmp):
             until(lambda:web.queue.config['dock']=='left')
             assert js("return document.documentElement.getBoundingClientRect().x>0")
             until(lambda:js("return sessionStorage.registered==='video'"))
+            click('dismiss')
             click('dismissHere')
             assert js("return !root && sessionStorage.registered==='empty' && localStorage.stickyPanel")==pref
             assert js("return document.documentElement.getBoundingClientRect().x===0")
@@ -904,15 +1010,19 @@ def run(tmp):
             clickNode('button[data-dock="float"]')
             until(lambda:web.queue.config['dock']=='float')
             assert js("return root.querySelector('section').offsetWidth")==width
+            click('dismiss')
             click('dismissHere')
             js("history.pushState(null,'','?position=24#idle')")
             until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            click('dismiss')
             click('dismissHere')
             js("history.replaceState(null,'','/live/video/title#idle')")
             until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            click('dismiss')
             click('dismissHere')
             js("location.hash='another-page'")
             until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            click('dismiss')
             click('dismissHere')
             request('/refresh',{})
             until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
@@ -1001,6 +1111,8 @@ def run(tmp):
             check_streams(js,click,clickNode,web.queue,net)
             request('/url',{'url':url+'/web/streams'})
             check_playback_sources(js,click,clickNode,net)
+            request('/url',{'url':url+'/web/streams'})
+            check_troubleshooting(js,click,clickNode,web.queue,net)
             request('/url',{'url':url+'/web/mixed'})
             check_mixed_sources(js,click)
             assert not calls and not web.queue.waiting
