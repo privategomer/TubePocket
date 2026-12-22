@@ -107,7 +107,8 @@ def fixture(path):
         <a download href="https://video.sb-cd.com/480p.mp4">480p</a>
         <a download href="https://video.sb-cd.com/720p.mp4">720p</a>"""
     if path.startswith('/p-b/'):
-        return """<title>Second</title><video><source label="480p" src="https://video.sb-cd.com/one.mp4"></video>"""
+        return """<title>Second</title><base href="https://files.example.org/dir/">
+        <video><source label="480p" src="one.mp4"></video>"""
     if path.startswith('/p-c/'):
         return """<title>Third</title>
         <a download href="https://video.sb-cd.com/alt.mp4">720p</a>
@@ -207,7 +208,7 @@ class Fixture(pocket.LocalHandler):
                 }
                 if(op==='poster') window.posterCalls++;
                 if(location.hash==='#idle' && op==='status') window.statusCalls++;
-                fetch('/queue',{method:'POST',headers:opts.headers,body:opts.data})
+                fetch(location.origin+'/queue',{method:'POST',headers:opts.headers,body:opts.data})
                   .then(async r=>{
                     const reply={status:r.status,responseText:await r.text()};
                     if(op==='submit' && window.deferSubmit){
@@ -528,6 +529,53 @@ def check_playback_sources(js,click,clickNode,net):
     assert net.requests==before
     print('PASS · nested stream settings, preload links, 412, explicit playback lookup, duplicate and stale URL exclusion')
 
+def check_player_lists(js,click,clickNode,net):
+    before=net.requests.copy()
+    js("""document.querySelector('a').remove();
+        const node=document.querySelector('script[type="application/json"]');
+        const preview={sources:[{url:'https://other.example.org/item.mp4',height:240},
+            {url:'https://other.example.org/item.m3u8',height:240}]};
+        node.textContent=JSON.stringify({related:[preview],recommendations:[preview],
+          ads:{mediaDefinitions:preview.sources},other:{remote:true,...preview},
+          player:{sources:[{url:'https://cdn.example.org/main.mp4',height:720}]}})""")
+    click('toggle')
+    until(lambda:js("return $('results').textContent.includes('main.mp4') && !$('rights').disabled"))
+    assert js("return $('results').children.length===1 && $('hls').hidden && !$('report').textContent.includes('240p')")
+    js("""const base=document.createElement('base');
+        base.href='https://media.example.org/dir/';
+        document.head.append(base);
+        document.querySelector('script[type="application/json"]').textContent=JSON.stringify({
+          files:{progressive:[{url:'video.mp4',height:720}],hls:{cdns:{
+            one:{url:'../list.m3u8'},two:{url:'https://mirror.example.org/alt.m3u8'}}}},
+          sources:{standard:{h264:[{url:'main.m3u8',height:1080},{url:'../list.m3u8'},
+            {url:'remote.m3u8',remote:true}],av1:[{url:'skip.m3u8'}]}}
+        });
+        const link=document.createElement('link');
+        Object.assign(link,{media:'not all',rel:'preload',as:'fetch',type:'application/vnd.apple.mpegurl',
+            href:'https://hint.example.org/playlist'});
+        document.head.append(link)""")
+    until(lambda:js("return $('results').textContent.includes('video.mp4') && !$('reviewHls').disabled"))
+    assert js("""let row;GM_getTabs(t=>row=t.one.tubePocket);
+        return row.best.url==='https://media.example.org/dir/video.mp4' && row.info.site===location.hostname""")
+    assert js("""const choices=$('hlsSource');
+        return choices.options.length===4 && choices.options[0].text.startsWith('1080p') &&
+          choices.textContent.includes('mirror.example.org') && choices.textContent.includes('hint.example.org')""")
+    clickNode('#hlsSource option[value="3"]')
+    assert js("return $('hlsInfo').textContent.includes('unconfirmed')")
+    clickNode('#hlsSource option[value="0"]')
+    assert before==net.requests
+    selected='https://media.example.org/dir/main.m3u8'
+    net.files[selected]=TRACK
+    click('reviewHls')
+    until(lambda:js("return !$('downloadHls').hidden"))
+    assert net.requests==before+[selected]
+    js("""document.querySelector('base').remove();
+        document.querySelector('link[rel=preload]').remove();
+        document.querySelector('script[type="application/json"]').textContent=
+          'const sources = [{"url":"https://cdn.example.org/assigned.mp4","height":720}];'""")
+    until(lambda:js("return $('results').textContent.includes('assigned.mp4') && $('hls').hidden"))
+    print('PASS · related JSON exclusion, relative media, file lists, codec maps, mirrors and typed preload')
+
 def check_troubleshooting(js,click,clickNode,queue,net):
     path=queue.debug_path
     def entries():
@@ -718,7 +766,7 @@ def check_redetect(js, click, clickNode):
         for(const name of ['play','load']) HTMLMediaElement.prototype[name]=()=>{window.mediaCalls++};
         const original=window.fetch;
         window.fetch=(url,opts)=>{
-          if(url==='/queue') return original(url,opts);
+          if(url===location.origin+'/queue') return original(url,opts);
           window.mediaCalls++;
           throw Error('Unexpected page lookup');
         }""")
@@ -1217,6 +1265,8 @@ def run(tmp):
             request('/url',{'url':url+'/web/streams'})
             check_playback_sources(js,click,clickNode,net)
             request('/url',{'url':url+'/web/streams'})
+            check_player_lists(js,click,clickNode,net)
+            request('/url',{'url':url+'/web/streams'})
             check_troubleshooting(js,click,clickNode,web.queue,net)
             request('/url',{'url':url+'/web/mixed'})
             check_mixed_sources(js,click)
@@ -1603,6 +1653,7 @@ def run(tmp):
             assert js("return $('save').textContent==='Download 1'")
             capture('duplicates')
             assert [p for p in web.requests[before:] if p.startswith('/p-')]==['/p-g/playlist/five','/p-b/playlist/two','/p-d/playlist/four']
+            assert js("return $('results').textContent.includes('files.example.org') && $('results').textContent.includes('one.mp4')")
             assert js("return root.querySelectorAll('.saved .loadDetails').length===2")
             for left in (1,0):
                 clickNode('.saved .loadDetails')

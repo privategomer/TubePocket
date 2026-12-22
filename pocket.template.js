@@ -110,24 +110,44 @@ function videoId(path) {
 const controls='[data-quality],[data-resolution],[role=menuitemradio],[class*="quality" i] :is(li,button,[data-value])';
 const configs="[data-sources],[data-setup],[data-media-definitions],[data-hls],[data-hls-url]";
 const preloads='link[rel~="preload" i][href]';
+const playlistType=/^(?:application|audio)\/(?:vnd\.apple\.|x-)?mpegurl(?:\s*;|$)/i;
 const streamAddress=/^(?:(?:https:)?\/\/|\.{0,2}\/|[^\s?#"']+\.m3u8(?:[?#]|$))/i;
 function bestFirst(a,b){
   return (b.height||0)-(a.height||0);
 }
-// Some players put a codec map under sources.hls instead of a sources array.
-// Parse literal JSON only, including a single assignment. Never run page code.
-function nestedStreams(text,add){
-  if(!text || text.length>2000000 || !/["']hls(?:Url|Src)?["']/i.test(text)) return;
-  const literal=text.trim().replace(/^(?:(?:var|let|const)\s+)?[\w$.]+\s*=\s*/,"").replace(/;$/,"");
+// Keep each list in its parent context. Scanning a parsed object again for
+// arrays would turn recommendations and ads into additional main videos.
+function playerSettings(text,add,addFiles,facts){
+  if(!text || text.length>2000000 || !/\b(?:sources|mediaDefinitions|progressive|hls(?:Url|Src)?)\b/i.test(text)) return;
+  const literal=text.trim().replace(/;$/,"");
+  const assignment=literal.match(/^(?:(?:var|let|const)\s+)?([\w$.]+)\s*=\s*/);
   let root;
-  try{root=JSON.parse(literal);}catch{return;}
+  try{root=JSON.parse(assignment?literal.slice(assignment[0].length):literal);}
+  catch{
+    // In mixed scripts read only literal arrays. Never run player code.
+    for(const match of text.matchAll(/\b(?:mediaDefinitions|sources)["']?\s*[:=]\s*(\[(?:[^\[\]]|\[[^\[\]]*\])*\])/g)){
+      let files;
+      try{files=JSON.parse(match[1]);}catch{facts.add("Unreadable source list");continue;}
+      addFiles(files);
+    }
+    return;
+  }
+  const field=assignment?.[1].split(".").pop();
+  if(field==="sources" || field==="mediaDefinitions") root={[field]:root};
   let remaining=3000;
-  function visit(node,depth,stream=false,hint){
+  function visit(node,depth,stream=false,hint,parent){
     if(depth>12 || !node || typeof node!=="object" || node.remote) return;
     const height=node.height||node.quality||node.label||hint;
     for(const [key,value] of Object.entries(node)){
       if(--remaining<0) break;
-      if(/^(ads?|related|recommendations|previews?|thumbs?|thumbnails?|fallbackUrls|mediaDefinitions|av1|hevc|h265)$/i.test(key)) continue;
+      if(/^(ads?|related|recommendations|previews?|thumbs?|thumbnails?|fallbackUrls|av1|hevc|h265)$/i.test(key)) continue;
+      const fileList=key==="sources" || key==="mediaDefinitions" || (parent==="files" && key==="progressive");
+      if(fileList && Array.isArray(value)) addFiles(value);
+      if(key==="mediaDefinitions") continue;
+      if(key==="sources" && !value?.remote && !value?.standard?.remote){
+        const entries=value?.standard?.h264;
+        if(entries && typeof entries==="object") addFiles([].concat(entries));
+      }
       const hlsKey=/^hls(?:Url|Src)?$/i.test(key);
       const keyHeight=Array.isArray(node)?0:heightOf(key);
       if(typeof value==="string"){
@@ -137,7 +157,7 @@ function nestedStreams(text,add){
         else if(stream && key==="fallback" && /^[^?#]+\.m3u8(?:[?#]|$)/i.test(value))
           add(value,0,"hls",node,"Player settings");
       }else if(value && typeof value==="object"){
-        visit(value,depth+1,stream||hlsKey,stream?keyHeight||hint:undefined);
+        visit(value,depth+1,stream||hlsKey,stream?keyHeight||hint:undefined,key);
       }
     }
   }
@@ -146,6 +166,13 @@ function nestedStreams(text,add){
 function inspectPage(doc, href, playback){
   const player=new Set(),facts=new Set();
   const base = new URL(href);
+  // Detached playlist pages have no browsing context of their own.
+  let mediaBase=base;
+  if(doc===document) mediaBase=doc.baseURI;
+  else {
+    const declared=doc.querySelector("base[href]");
+    if(declared) try{mediaBase=new URL(declared.getAttribute("href"),base);}catch{}
+  }
   const meta = key => tidy(doc.querySelector('meta[property="'+key+'"],meta[name="'+key+'"]')?.content,4000);
   const nodes = [];
   for (const tag of doc.querySelectorAll('script[type="application/ld+json"]')) {
@@ -186,8 +213,8 @@ function inspectPage(doc, href, playback){
     const link=el.closest("a[href]") || card?.querySelector("a[href]");
     if(!link || link.hasAttribute("download") || (!card && !link.querySelector("video"))) return false;
     try{
-      const target=new URL(link.getAttribute("href"),base);
-      return target.pathname!==base.pathname && !/\.(mp4|m4v|webm|m3u8)$/i.test(target.pathname) &&
+      const target=new URL(link.getAttribute("href"),mediaBase);
+      return (target.origin!==base.origin || target.pathname!==base.pathname) && !/\.(mp4|m4v|webm|m3u8)$/i.test(target.pathname) &&
         (!!videoId(target.pathname) || !!link.querySelector("video:not([controls])"));
     }catch{return false;}
   }
@@ -202,7 +229,7 @@ function inspectPage(doc, href, playback){
   function add(src,hint,type,group,via,measured=false) {
     if (!src || typeof src!=="string") return;
     let url;
-    try { url = new URL(src,base); } catch { return; }
+    try { url = new URL(src,mediaBase); } catch { return; }
     if(url.protocol!=="https:" || url.port || url.username || url.password ||
        !url.hostname.includes(".") || /(?:\.local|\.localhost|\.\d+)$/.test(url.hostname)) return;
     const ext = url.pathname.match(/\.(mp4|webm|m4v)$/i)?.[1].toLowerCase()
@@ -269,14 +296,7 @@ function inspectPage(doc, href, playback){
     const explicit=data.hlsUrl||data.hls;
     if(explicit && streamAddress.test(explicit))
       add(explicit,data.height||data.quality,"hls",el,"Player settings");
-    if(el.localName==="script") nestedStreams(el.textContent,add);
-    for(const config of [data.setup,data.sources]) nestedStreams(config,add);
-    const text=[el.localName==="script"?el.textContent:"",data.setup,
-      data.sources && "sources:"+data.sources,data.mediaDefinitions && "mediaDefinitions:"+data.mediaDefinitions].join("\n");
-    // Read literal JSON arrays only. Player code and lookup endpoints stay untouched.
-    for(const m of text.matchAll(/\b(?:mediaDefinitions|sources)["']?\s*[:=]\s*(\[(?:[^\[\]]|\[[^\[\]]*\])*\])/g)){
-      let files;
-      try{files=JSON.parse(m[1]);}catch{facts.add("Unreadable source list");continue;}
+    function addFiles(files){
       const owners=new Set(),list={owner:el.closest("video")};
       for(const f of files){
         if(!f || typeof f!=="object") continue;
@@ -299,6 +319,12 @@ function inspectPage(doc, href, playback){
       }
       if(owners.size===1) list.owner=[...owners][0];
     }
+    for(const config of [data.setup,data.sources && "sources="+data.sources,
+                         data.mediaDefinitions && "mediaDefinitions="+data.mediaDefinitions])
+      playerSettings(config,add,addFiles,facts);
+    if(el.localName!=="script") continue;
+    const text=el.textContent;
+    playerSettings(text,add,addFiles,facts);
     for (const m of text.matchAll(/\bstream_url_(\d{3,4}p?|4k|8k)\s*=\s*['"]([^'"]+)['"]/gi))
       add(m[2].replace(/\\\//g,"/"),m[1],"",null,"Page script");
   }
@@ -308,7 +334,7 @@ function inspectPage(doc, href, playback){
   if(playback){
     for(const link of doc.querySelectorAll(preloads)){
       if(!previewCard(link) && ["","fetch","video"].includes(link.as))
-        add(link.getAttribute("href"),0,"",null,"Preload");
+        add(link.getAttribute("href"),0,playlistType.test(link.type)?"hls":"",null,"Preload");
     }
     if(playlists.size>listed) facts.add("HLS preload link · player unconfirmed");
   }
@@ -2425,14 +2451,14 @@ function navigate(evt){
 window.addEventListener("popstate",navigate);
 window.addEventListener("hashchange",navigate);
 window.navigation?.addEventListener("currententrychange",navigate);
-const mediaNodes="video,source,script,meta,a[href],"+controls+","+configs+","+preloads;
+const mediaNodes="video,source,script,meta,base[href],a[href],"+controls+","+configs+","+preloads;
 new MutationObserver(changes=>{
   if(suspended) return;
   if(current!==location.href || changes.some(m=>
       m.type==="attributes" || m.target.matches("title,script,"+controls) ||
       [...m.addedNodes,...m.removedNodes].some(n=>n.nodeType===1 && (n.matches(mediaNodes)||n.querySelector(mediaNodes))))) refreshSoon();
 }).observe(document.documentElement,{childList:true,subtree:true,attributes:true,
-  attributeFilter:["src","data-src","data-sources","data-setup","data-media-definitions","data-hls","data-hls-url","href","rel","as","data-quality","data-resolution","data-res","res","label","content","data-height"]});
+  attributeFilter:["src","data-src","data-sources","data-setup","data-media-definitions","data-hls","data-hls-url","href","rel","as","type","data-quality","data-resolution","data-res","res","label","content","data-height"]});
 function members(doc, href) {
   const base = new URL(href);
   const id = base.pathname.match(/^\/([a-z0-9]+)\/playlist(?:\/|$)/i)?.[1];
