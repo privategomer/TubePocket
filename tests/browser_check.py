@@ -120,6 +120,56 @@ def until(fn, seconds=15):
         time.sleep(.1)
     raise AssertionError('Timed out waiting for browser or queue')
 
+def check_tab_refresh(js, click, clickNode):
+    js("""
+      window.testTabIds=['one','two','skip'];
+      for (const [key,id] of [['one','a'],['two','b'],['skip','d'],['three','c'],['copy','c']]) {
+        const best={height:1080,ext:'mp4',url:'https://video.sb-cd.com/high.mp4'};
+        const alternates=id==='a'?[{...best,height:720,url:'https://video.sb-cd.com/alt.mp4'}]:[];
+        GM_setValue('mockTab-'+key,{tubePocket:{
+          token:(key==='copy'?'f':id).repeat(32),page:location.origin+'/'+id+'/video/title',
+          info:{id,title:id},best,alternates
+        }});
+      }
+    """)
+    def cards():
+        return js("""return Array.from($('results').children, card=>[
+          card.querySelector('label span').firstChild.data,card.querySelector('input').checked,
+          card.querySelector('select')?.value || ''
+        ])""")
+    click('collect')
+    clickNode('.quality option[value="720"]')
+    clickNode('#results article:last-child input')
+    assert cards()==[['a',True,'720'],['b',True,''],['d',False,'']],cards()
+    js("window.testTabIds=['three','skip','one','copy']")
+    expected=[['a',True,'720'],['d',False,''],['c',False,'']]
+    for _ in range(2):
+        click('refreshTabs')
+        assert cards()==expected,cards()
+        assert js("return $('save').textContent==='Download 1'")
+    js("""
+      const tab=GM_getValue('mockTab-one');
+      tab.tubePocket.alternates=[];
+      GM_setValue('mockTab-one',tab);
+    """)
+    click('refreshTabs')
+    assert js("return $('save').disabled && $('results').textContent.includes('Quality unavailable')")
+    clickNode('.quality option[value=""]')
+    assert js("return $('save').textContent==='Download 1'")
+    js("""
+      window.testTabIds=Array.from({length:251},(_,i)=>'many'+i);
+      for(const id of testTabIds) GM_setValue('mockTab-'+id,{tubePocket:{info:{id}}});
+    """)
+    before=cards()
+    click('refreshTabs')
+    assert cards()==before and js("return $('note').textContent.includes('250')")
+    js("window.testTabIds=[]")
+    click('refreshTabs')
+    assert not cards() and js("return $('save').disabled")
+    click('collect')
+    assert js("return $('refreshTabs').hidden")
+    js("delete window.testTabIds")
+
 def run(tmp):
     source=tmp/'test.mp4'
     clip(source)
@@ -507,6 +557,7 @@ def run(tmp):
             assert js("return $('cleanup').hidden")
             clickNode('.saved input')
             clickNode('.prior button')
+            click('refreshTabs')
             assert js("return $('results').children.length===1 && $('results').textContent.includes('Fresh')")
             click('collect')
             assert js("return $('results').children.length===1 && $('save').disabled")
@@ -521,6 +572,7 @@ def run(tmp):
             until(lambda:js("return $('note').textContent.startsWith('Reviewed')"))
             summary=js("return $('note').textContent")
             assert summary=='Reviewed 2 of 2 group links · 1 reused · 1 duplicate · 2 ignored',summary
+            assert js("return $('refreshTabs').hidden")
             assert js("return $('results').children.length===2 && $('save').textContent==='Download 1'")
             assert js("return $('results').textContent.includes('Unloaded video') && !$('results').textContent.includes('Fresh')")
             assert js("return !$('results').querySelector('.saved input').checked")
@@ -649,6 +701,11 @@ def run(tmp):
             click('settings')
             click('closeSaved')
             click('closeSaved')
+            click('videos')
+            active=web.queue.active['hold']['ticket']
+            prior=web.queue.serial
+            check_tab_refresh(js,click,clickNode)
+            assert web.queue.serial==prior and web.queue.active['hold']['ticket']==active
             release.set()
             until(lambda:'hold' in web.queue.records)
             # Test the message route between actual Firefox tabs. The final close call is a spy.
@@ -672,6 +729,9 @@ def run(tmp):
             request('/window',{'handle':handles['unknown']})
             assert js("return window.closeCalls===0")
             request('/window',{'handle':owner})
+            js("window.testTabIds=['unknown','live','leave']")
+            click('refreshTabs')
+            assert js("return $('results').children.length===3 && $('cleanup').hidden")
             release.clear()
             click('save')
             until(lambda:'live' in calls and 'leave' in calls)
@@ -740,6 +800,7 @@ def run(tmp):
             click('reviewPending')
             until(lambda:js("return $('results').children.length===2 && !$('save').disabled"))
             assert js("return $('results').textContent.includes('Quality unavailable') && $('save').textContent==='Download 1'")
+            assert js("return $('refreshTabs').hidden")
             assert len(calls)==prior
             click('save')
             until(lambda:'recovered' not in web.queue.pending)

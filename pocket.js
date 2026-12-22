@@ -308,7 +308,7 @@ section>*{flex:none}
 <div id="note" role="status">Open a video or a playlist to start.</div>
 <label class="item" id="permission"><input type="checkbox" id="rights" disabled><span>I have permission for automated access and saving the files I choose.<small>Remember on this helper. Reset in Settings.</small></span></label>
 <div id="reviewPanel">
-<div class="line"><button id="collect">Collect loaded tabs</button><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste group links</button><button id="scan" hidden>Review again</button></div>
+<div class="line"><button id="collect">Collect loaded tabs</button><button id="refreshTabs" hidden>Refresh open tabs</button><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste group links</button><button id="scan" hidden>Review again</button></div>
 <details id="reloadHelp" hidden><summary>How to reload tabs in Firefox</summary><small>Save any work first. Right-click a tab, choose Select All Tabs, then right-click a selected tab and choose Reload Tabs. This affects the whole window and can wake unloaded tabs. Reloading breaks auto-close links.</small></details>
 <details id="options"><summary>Filename pattern</summary>
 <label><input type="text" aria-label="Filename pattern" id="pattern" value="{title}" maxlength="180"></label>
@@ -479,6 +479,7 @@ const inputs=["closePolicy","minimum","parallel","kib","metadata","pattern","dia
 let rows=[], current="", busy=false, timer, scanning, online=false, polling=false;
 let dirty=new Set(), writing=null, saveTimer, page="videos", snapshot, sequence=0;
 let mode="page", autoStarted=false, submitted="", scanTimer;
+const dismissedTabs=new Set();
 // A page stylesheet is reversible even if the site changes its own inline styles.
 const pageSpace=document.createElement("style");
 const bars=new Set();
@@ -769,9 +770,11 @@ function selection() {
   $("save").textContent=chosen.length?"Download "+chosen.length:"Download selected";
   $("save").disabled=!online || !snapshot?.destination?.path || busy || !chosen.length || !$("rights").checked || !snapshot?.settings.rights;
   $("collect").disabled=busy;
-  $("collect").hidden=!tabSupport && mode!=="tabs";
-  $("collect").textContent=mode==="tabs"?"Back to page":"Collect loaded tabs";
-  $("reloadHelp").hidden=mode!=="tabs";
+  $("collect").hidden=!tabSupport && mode==="page";
+  $("collect").textContent=mode==="page"?"Collect loaded tabs":"Back to page";
+  $("refreshTabs").hidden=mode!=="tabs";
+  $("refreshTabs").disabled=busy;
+  $("reloadHelp").hidden=mode==="page";
   $("pasteGroup").disabled=busy;
   $("reviewPending").disabled=busy || !online || !$("rights").checked || !snapshot?.settings.rights;
   $("clearPending").disabled=busy || !online;
@@ -896,6 +899,7 @@ function videoCard(row){
     const dismiss=el("button","Dismiss");
     click(dismiss,()=>{
       if(mode==="page" && videoId(location.pathname)) submitted=current;
+      if(mode==="tabs") dismissedTabs.add(row.info.id);
       rows=rows.filter(r=>r!==row);draw();
     });
     prior.append(dismiss);card.append(prior);
@@ -1020,7 +1024,7 @@ click($("reviewPending"),async()=>{
     id,height,url:location.origin+"/"+id+"/video/",title:"Saved item "+(start+i+1)
   }));
   if(!list.length) return;
-  mode="tabs";
+  mode="group";
   switchPanel("videos");
   await review(list,{loaded:new Map(),recovered:true});
 });
@@ -1325,7 +1329,7 @@ function cleanupList(){
   return {targets,unavailable};
 }
 function showCleanup(){
-  $("cleanup").hidden=mode!=="tabs" || busy || !canSignal;
+  $("cleanup").hidden=mode==="page" || busy || !canSignal;
   if($("cleanup").hidden) return;
   const {targets,unavailable}=cleanupList();
   const count=Object.keys(targets).length;
@@ -1335,7 +1339,7 @@ function showCleanup(){
   $("unreachable").textContent=unavailable?unavailable+" skipped videos have no linked tab.":"Already saved or below minimum";
 }
 click($("prune"),async()=>{
-  if(mode!=="tabs" || busy || !online) return;
+  if(mode==="page" || busy || !online) return;
   await flush();
   await command({op:"status"});
   const {targets}=cleanupList();
@@ -1374,7 +1378,7 @@ function inspectSingle(){
   const fresh=id?inspectPage(document,current):null;
   if(fresh && !pageToken) pageToken=newPageToken();
   if(fresh || lastTab!=="null") registerTab(fresh);
-  if(mode==="tabs" || busy) return;
+  if(mode!=="page" || busy) return;
   $("scan").hidden=!!id || !autoStarted;
   if(!id){
     if(!autoStarted && !panel.hidden && submitted!==current) autoReview();
@@ -1406,22 +1410,49 @@ async function loadedVideos(){
   }
   return list;
 }
-click($("collect"),async()=>{
+async function collectTabs(refresh){
+  const previous=rows;
+  const list=await loadedVideos();
+  if(busy || panel.hidden || current!==location.href || rows!==previous) return;
+  if(list.size>250) return note("More than 250 videos. Paste a smaller group.","videos");
+  if(!refresh){
+    if(!list.size){
+      $("reloadHelp").hidden=false;
+      return note("No loaded videos found. Use Paste group links or reload the tabs in Firefox.","videos");
+    }
+    dismissedTabs.clear();
+    rows=[...list.values()];
+  }else{
+    // Keep review decisions in order, but never reuse stale file URLs or tab tokens.
+    rows=[];
+    for(const old of previous){
+      const fresh=list.get(old.info.id);
+      if(!fresh) continue;
+      list.delete(old.info.id);
+      const {checked,quality,saved,queued,expanded,showName}=old;
+      rows.push({...fresh,checked,quality,saved,queued,expanded,showName});
+    }
+    for(const fresh of list.values()){
+      if(!dismissedTabs.has(fresh.info.id)) rows.push({...fresh,checked:false});
+    }
+  }
+  mode="tabs";
+  $("scan").hidden=true;
+  draw();
+  note(refresh?"Refreshed open tabs · "+rows.length+" videos. New videos are unchecked.":
+    "Found "+rows.length+" unique loaded videos. Use Paste group links to include unloaded tabs.","videos");
+}
+click($("refreshTabs"),()=>{
+  if(!busy && mode==="tabs") return collectTabs(true);
+});
+click($("collect"),()=>{
   if(busy) return;
-  if(mode==="tabs"){
+  if(mode!=="page"){
     mode="page";rows=[];submitted="";autoStarted=false;
     draw();inspectSingle();
     return;
   }
-  const list=await loadedVideos();
-  if(busy || current!==location.href) return;
-  if(!list.size){
-    $("reloadHelp").hidden=false;
-    return note("No loaded videos found. Use Paste group links or reload the tabs in Firefox.");
-  }
-  if(list.size>250) return note("More than 250 videos. Paste a smaller group.");
-  mode="tabs";rows=[...list.values()];$("scan").hidden=true;draw();
-  note("Found "+list.size+" unique loaded videos. Use Paste group links to include unloaded tabs.");
+  return collectTabs(false);
 });
 
 // Parse only the links explicitly pasted into the browser dialog. Discard queries,
@@ -1454,7 +1485,7 @@ click($("pasteGroup"),async()=>{
   if(!group.list.length) return note("No video links for this site. Open TubePocket on the same site as the group.");
   const loaded=await loadedVideos();
   if(busy || panel.hidden || current!==location.href || !$("rights").checked) return;
-  mode="tabs";
+  mode="group";
   await review(group.list,{...group,loaded});
 });
 function refreshSoon(){
@@ -1588,14 +1619,14 @@ async function loadDetails(row){
   try{
     const fresh=await readOne(row.deferred,AbortSignal.any([scanning.signal,AbortSignal.timeout(20000)]));
     if(scanning.signal.aborted || location.href!==current || !$("rights").checked || !rows.includes(row)) return;
-    if(mode!=="tabs") fresh.info.playlist=tidy(document.title);
+    if(mode==="page") fresh.info.playlist=tidy(document.title);
     Object.assign(row,fresh,{checked:false,deferred:null});
     note("Details loaded. Check the video to select it.","videos");
   }catch{
     note(scanning.signal.aborted?"Stopped.":"Could not load details. Left unselected.","videos");
   }finally{
     busy=false;scanning=null;
-    $("scan").hidden=mode==="tabs";
+    $("scan").hidden=mode!=="page";
     $("scan").textContent="Review again";
     if(location.href!==current) inspectSingle();
     else draw();

@@ -1,0 +1,25 @@
+name: Offline checks
+on:
+  push:
+    branches: ['sub/**', 'sync/**']
+  pull_request:
+    branches: ['worktree-*', main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install media tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Check helper and userscript with synthetic fixtures
+        run: |
+          node --check pocket.js
+          /usr/bin/python3 -B -m unittest discover -s tests
+          /usr/bin/python3 -B tests/browser_check.py
