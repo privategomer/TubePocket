@@ -45,7 +45,21 @@ jobs:
               sudo install -m 644 "restored/$deb" "/var/cache/apt/archives/$deb"
             fi
           done < media.sha256
-          sudo apt-get -y --no-install-recommends --download-only install ffmpeg
+          # A trickling mirror never trips APT's inactivity timeout.
+          download=(apt-get -y --no-install-recommends --download-only install ffmpeg)
+          mirrors=/etc/apt/apt-mirrors.txt
+          if grep -qsE '^https?://azure\.archive\.ubuntu\.com/' "$mirrors" &&
+             grep -qE '^https?://archive\.ubuntu\.com/' "$mirrors"; then
+            sudo timeout -k 10s 90s "${download[@]}" || {
+              status=$?
+              if [[ $status != 124 ]]; then exit "$status"; fi
+              echo "Media download timed out. Retrying with the fallback Ubuntu mirror."
+              sudo sed -i '\|^https\?://azure\.archive\.ubuntu\.com/|d' "$mirrors"
+              sudo "${download[@]}"
+            }
+          else
+            sudo "${download[@]}"
+          fi
           while read -r _ deb; do
             cp "/var/cache/apt/archives/$deb" ffmpeg-debs/
           done < media.sha256
