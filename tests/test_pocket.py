@@ -55,6 +55,106 @@ class Checks(unittest.TestCase):
                 app.media_url('https://'+host+'/video.mp4')
         self.assertEqual(app.media_url(row()['best']['url']).hostname,'media.sb-cd.com')
 
+    def test_reviewed_public_files(self):
+        q=app.Queue(self.lib,Mock())
+        q.action(dict(op='pause',paused=True))
+        url='https://cdn.example.org/video.mp4?token=synthetic'
+        item=row('web'+'a'*61)
+        item['best']['url']=url
+        submit=dict(op='submit',version=3,approved=True,rows=[item],destination=str(self.lib))
+        with self.assertRaisesRegex(app.Problem,'permission'):
+            q.action(submit)
+        q.action(dict(op='settings',rights=True))
+        for value in ['http://cdn.example.org/x.mp4','https://localhost/x','https://127.0.0.1/x',
+                      'https://user@cdn.example.org/x','https://cdn.example.org:444/x','https://[::1]/x',
+                      'https://media.local/x','https://cdn.example.org/a.m3u8?x','https://cdn.example.org/a.MPD']:
+            item['best']['url']=value
+            with self.subTest(value=value),self.assertRaises(app.Problem):
+                q.action(submit)
+        item['best']['url']=url
+        with self.assertRaisesRegex(app.Problem,'approval'):
+            q.action(dict(submit,approved=False))
+        for _ in range(2):
+            q.action(submit)
+        self.assertEqual([j['url'] for j in q.waiting],[url])
+        q.fetch.assert_not_called()
+
+    def test_direct_connection_rejects_nonpublic_answers(self):
+        client=app.DirectConnection('cdn.example.org',timeout=30)
+        public=(socket.AF_INET,socket.SOCK_STREAM,6,'',('8.8.8.8',443))
+        for address in ['0.0.0.0','127.0.0.1','169.254.169.254','192.168.1.2','10.0.0.2',
+                        '172.16.0.1','100.64.0.1','224.0.0.1','::1','::ffff:127.0.0.1',
+                        'fd00::123','fe80::1','2002:7f00:1::','ff02::1']:
+            bad=(socket.AF_INET6 if ':' in address else socket.AF_INET,socket.SOCK_STREAM,6,'',(address,443))
+            with self.subTest(address=address),patch.object(socket,'getaddrinfo',return_value=[public,bad]), \
+                 patch.object(socket,'socket') as connect,patch.object(app.ssl,'create_default_context'):
+                with self.assertRaisesRegex(app.Problem,'public addresses'):
+                    client.connect()
+                connect.assert_not_called()
+
+    def test_direct_connection_pins_address_and_tls_name(self):
+        client=app.DirectConnection('cdn.example.org',timeout=30)
+        addr=('8.8.8.8',443)
+        answers=[(socket.AF_INET,socket.SOCK_STREAM,6,'',addr)]
+        with patch.object(socket,'getaddrinfo',return_value=answers) as resolve, \
+             patch.object(socket,'socket') as raw,patch.object(app.ssl,'create_default_context') as tls:
+            client.connect()
+            resolve.assert_called_once_with('cdn.example.org',443,type=socket.SOCK_STREAM)
+            raw.return_value.connect.assert_called_once_with(addr)
+            tls.return_value.wrap_socket.assert_called_once_with(raw.return_value,server_hostname='cdn.example.org')
+            self.assertIs(client.sock,tls.return_value.wrap_socket.return_value)
+
+    def test_direct_transfer_and_history(self):
+        identity='web'+'b'*61
+        item=row(identity)
+        item['info']['site']='page.example.org'
+        item['best']['url']='https://cdn.example.org/movie.mp4?token=synthetic'
+        job=app.validate(item,app.settings(batch()),reviewed=True)
+        with patch.object(app,'DirectConnection') as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=302
+            with self.assertRaisesRegex(app.Problem,'No redirects'):
+                app.transfer(job,self.base/'out',app.Pacer())
+            connection.assert_called_once_with('cdn.example.org',timeout=30)
+            request=connection.return_value.request
+            self.assertEqual(request.call_count,1)
+            self.assertEqual(request.call_args.args,('GET','/movie.mp4?token=synthetic'))
+            self.assertEqual(set(request.call_args.kwargs['headers']),{'User-Agent','Accept-Encoding'})
+        path=self.base/'history.json'
+        app.save_history(path,{identity:[123.],'old':[124.]})
+        self.assertEqual(json.loads(path.read_text())[identity],{'saved':[123.]})
+        q=app.Queue(self.lib,Mock(),self.base/'limits.json')
+        self.assertEqual(q.records,{identity:[123.],'old':[124.]})
+
+    def test_reviewed_video_verified_and_saved_once(self):
+        clip(self.base/'fixture.mp4')
+        data=(self.base/'fixture.mp4').read_bytes()
+        finished=threading.Event()
+        q=app.Queue(self.lib,prefs=self.base/'limits.json')
+        finish=q.finish
+        def signal(job,state):
+            finish(job,state)
+            finished.set()
+        q.finish=signal
+        q.action(dict(op='settings',rights=True))
+        item=row('web'+'d'*61)
+        item['info'].update(site='page.example.org',author='Test author')
+        item['best']['url']='https://media.example.net/720.mp4?token=synthetic'
+        submit=dict(op='submit',version=3,approved=True,destination=str(self.lib),rows=[item])
+        with patch.object(app,'DirectConnection') as connection:
+            response=connection.return_value.getresponse.return_value
+            response.status=200
+            response.headers.get_content_type.return_value='video/mp4'
+            response.getheader.side_effect={'Content-Length':str(len(data))}.get
+            response.read.side_effect=[data]
+            q.action(submit)
+            self.assertTrue(finished.wait(8))
+            self.assertEqual(q.action(submit)['added'],[])
+            self.assertEqual(connection.call_count,1)
+        self.assertEqual(next(self.lib.glob('*.mp4')).read_bytes(),data)
+        self.assertEqual(json.loads(next(self.lib.glob('*.json')).read_text())['measured']['height'],720)
+        self.assertNotIn('synthetic',(self.base/'history.json').read_text())
+
     def test_titles(self):
         self.assertEqual(app.safe_title(' ../Same: title? '),'_Same_ title_')
         self.assertEqual(app.safe_title('a'*80+' [1080p]'),'a'*80+' [1080p]')
@@ -79,7 +179,7 @@ class Checks(unittest.TestCase):
 
     def test_response(self):
         job=app.validate(row(),app.settings(batch()))
-        with patch.object(http.client,'HTTPSConnection') as ctor:
+        with patch.object(app,'DirectConnection') as ctor:
             client=ctor.return_value
             r=client.getresponse.return_value
             r.status=200
@@ -166,6 +266,8 @@ class Checks(unittest.TestCase):
             self.assertEqual(next(line.split()[-1] for line in script.splitlines() if '@version' in line),
                              (app.ROOT/'VERSION').read_text().strip())
             self.assertNotIn('__VERSION__',script)
+            self.assertNotIn('__LOCAL_KEY__',script)
+            self.assertEqual([s.split()[-1] for s in script.splitlines() if s.startswith('// @match')],['https://*/*'])
             self.assertEqual(app.PRIVATE.stat().st_mode & 0o077,0)
 
     def test_enable_on_demand(self):
@@ -528,7 +630,7 @@ pocket.main('activated')
             finish(j,state)
             done.set()
         q.finish=signal
-        with patch.object(http.client,'HTTPSConnection') as ctor:
+        with patch.object(app,'DirectConnection') as ctor:
             client=ctor.return_value
             r=client.getresponse.return_value
             r.status=200
@@ -559,7 +661,7 @@ pocket.main('activated')
             self.assertFalse(list(self.base.glob('.tube-stage-*')))
 
     def test_resume_validation(self):
-        with patch.object(http.client,'HTTPSConnection') as ctor:
+        with patch.object(app,'DirectConnection') as ctor:
             r=ctor.return_value.getresponse.return_value
             r.headers.get_content_type.return_value='video/mp4'
             for tag,span,length in [('"new"','bytes 4-7/8','4'),('"old"','bytes 3-6/8','4'),
@@ -587,7 +689,7 @@ pocket.main('activated')
             self.assertIn('Restarting',job['state'])
 
     def test_weak_tag_and_clear(self):
-        with patch.object(http.client,'HTTPSConnection') as ctor:
+        with patch.object(app,'DirectConnection') as ctor:
             r=ctor.return_value.getresponse.return_value
             r.status=200
             r.headers.get_content_type.return_value='video/mp4'
@@ -923,7 +1025,7 @@ pocket.main('activated')
             ready=job['ready']=threading.Event()
             ready.set()
             path=self.base/str(cancel)
-            with patch.object(http.client,'HTTPSConnection') as ctor:
+            with patch.object(app,'DirectConnection') as ctor:
                 reply=ctor.return_value.getresponse.return_value
                 reply.status=200
                 reply.headers.get_content_type.return_value='video/mp4'

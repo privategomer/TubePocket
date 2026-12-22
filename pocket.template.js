@@ -2,9 +2,8 @@
 // @name         TubePocket
 // @namespace    local.tubearr.pocket
 // @version      __VERSION__
-// @description  Review authorized direct video files and send a selected batch to your private local helper.
-// @match        https://spankbang.com/*
-// @match        https://*.spankbang.com/*
+// @description  Choose Open TubePocket in Tampermonkey to review authorized direct videos on this page.
+// @match        https://*/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
 // @grant        GM_saveTab
@@ -23,6 +22,14 @@
 
 (() => {
 "use strict";
+let openPanel;
+GM_registerMenuCommand("Open TubePocket",()=>{
+  openPanel ??= initialize();
+  openPanel?.();
+});
+
+// No page reads, tab registration, UI or local connections before the menu command.
+function initialize(){
 const key = "__LOCAL_KEY__";
 if(!/^[a-f0-9]{64}$/.test(key)){
   const notice=document.createElement("button");
@@ -33,7 +40,18 @@ if(!/^[a-f0-9]{64}$/.test(key)){
   document.body.append(notice);
   return;
 }
-const allowed = u => u.protocol==="https:" && !u.port && /(^|\.)(spankbang\.com|sb-cd\.com)$/.test(u.hostname);
+// Only the 0.7 history and saved queue use short provider IDs.
+const legacyHost = /(^|\.)spankbang\.com$/.test(location.hostname);
+const webId=id=>/^web[a-f0-9]{61}$/.test(id);
+async function pageId(href,file=""){
+  const url=new URL(href);
+  const old=videoId(url.pathname);
+  if(!file && legacyHost && old) return old;
+  url.hash="";
+  const bytes=new TextEncoder().encode(url.href+"\n"+file);
+  const hash=new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
+  return "web"+Array.from(hash,b=>b.toString(16).padStart(2,"0")).join("").slice(0,61);
+}
 
 function send(data) {
   return new Promise((resolve,reject)=>{
@@ -81,7 +99,7 @@ function inspectPage(doc, href) {
     } catch {}
   }
   const ld = nodes.find(x => [].concat(x?.["@type"]).includes("VideoObject")) || {};
-  const title = tidy(doc.title) || meta("og:title") || tidy(ld.name) || tidy(doc.querySelector("h1")?.textContent);
+  const title = tidy(doc.title) || meta("og:title") || tidy(ld.name) || tidy(doc.querySelector("h1")?.textContent) || base.hostname;
   const author = ld.author || ld.creator || ld.publisher;
   const keywords = ld.keywords || meta("keywords");
   const stats = [].concat(ld.interactionStatistic || []);
@@ -106,26 +124,30 @@ function inspectPage(doc, href) {
     categories:Array.from(doc.querySelectorAll('a[href*="/category/"]'), a=>tidy(a.textContent,100)).filter(Boolean).slice(0,20)
   };
   const variants = new Map();
-  function add(src, hint, type="") {
+  function add(src, hint, type="",group=null) {
     if (!src) return;
     let url;
     try { url = new URL(src,base); } catch { return; }
-    if (!allowed(url) || url.username || url.password) return;
+    if(url.protocol!=="https:" || url.port || url.username || url.password ||
+       !url.hostname.includes(".") || /(?:\.local|\.localhost|\.\d+)$/.test(url.hostname)) return;
     const ext = url.pathname.match(/\.(mp4|webm|m4v)$/i)?.[1].toLowerCase()
       || (type==="video/mp4" ? "mp4" : type==="video/webm" ? "webm" : "");
     if (!ext || /\.(m3u8|mpd)$/i.test(url.pathname)) return;
     url.hash="";
     const height = heightOf(hint) || heightOf(url.pathname);
     const old = variants.get(url.href);
-    if (!old || !old.height) variants.set(url.href,{url:url.href, height, ext});
+    if (!old || !old.height) variants.set(url.href,{url:url.href,height,ext,group:old?.group||group});
+    if(variants.size>250) throw new Error("More than 250 direct files. Open a single video.");
   }
-  for (const el of doc.querySelectorAll('video source[src],video[src],a[download][href],a[href*=".mp4"],a[href*=".webm"]')) {
+  // A link can precede the player that owns its file.
+  for (const el of [...doc.querySelectorAll('video source[src],video[src]'),...doc.querySelectorAll('a[href]')]) {
     const hint = ["data-height","data-quality","data-res","res","label","size","title","aria-label"]
       .map(k=>el.getAttribute(k)).find(v=>heightOf(v)) || tidy(el.textContent);
     if (el.closest('aside, [data-ad], .advertisement, .related-videos, .recommendations')) continue;
-    add(el.getAttribute('src') || el.getAttribute('href'),hint,el.getAttribute("type"));
+    const quality=el.hasAttribute("download") && /^(?:\d{3,4}p?|[48]k)$/i.test(tidy(el.textContent));
+    add(el.getAttribute('src') || el.getAttribute('href'),hint,el.getAttribute("type"),el.closest("video") || (quality?null:el));
   }
-  for (const v of doc.querySelectorAll('video')) if (v.currentSrc && !v.closest('aside, [data-ad], .advertisement, .related-videos, .recommendations')) add(v.currentSrc,v.videoHeight);
+  for (const v of doc.querySelectorAll('video')) if (v.currentSrc && !v.closest('aside, [data-ad], .advertisement, .related-videos, .recommendations')) add(v.currentSrc,v.videoHeight,"",v);
   add(ld.contentUrl,ld.height?.value || ld.height,ld.encodingFormat);
   for(const enc of [].concat(ld.encoding||[])) add(enc?.contentUrl,enc?.height?.value || enc?.height,enc?.encodingFormat);
   add(meta("og:video:url")||meta("og:video"),meta("og:video:height"),meta("og:video:type"));
@@ -133,12 +155,20 @@ function inspectPage(doc, href) {
     for (const m of el.textContent.matchAll(/\bstream_url_(\d{3,4}p?|4k|8k)\s*=\s*['"]([^'"]+)['"]/gi))
       add(m[2].replace(/\\\//g,"/"),m[1]);
   }
-  // Keep the first recognized file per resolution, in the same order as automatic selection.
-  const byHeight=new Map();
-  for(const file of variants.values()) if(file.height && !byHeight.has(file.height)) byHeight.set(file.height,file);
-  const heights=[...byHeight.keys()].sort((a,b)=>b-a);
-  const files=heights.map(h=>byHeight.get(h));
-  return {info:{...info,heights},best:files[0]||variants.values().next().value,alternates:files.slice(1)};
+  // Group sources from one player. Separate players and distinct links at
+  // the same height must never disappear into a quality picker.
+  const groups=new Map();
+  for(const {group,...file} of variants.values()){
+    const files=groups.get(group)||[];
+    if(!group && files.some(v=>v.height===file.height)) groups.set(file.url,[file]);
+    else {files.push(file); groups.set(group,files);}
+  }
+  if(!groups.size && info.id) groups.set(null,[]);
+  return [...groups.values()].map(files=>{
+    files.sort((a,b)=>(b.height||0)-(a.height||0));
+    const heights=[...new Set(files.map(f=>f.height).filter(Boolean))];
+    return {info:{...info,heights},best:files[0],alternates:heights.slice(1).map(h=>files.find(f=>f.height===h))};
+  });
 }
 const box = document.createElement("div");
 box.style.cssText = "all:initial!important;position:fixed!important;right:18px!important;bottom:20px!important;z-index:2147483646!important";
@@ -176,9 +206,6 @@ header,.line,.buttons,.item{display:flex;align-items:center;gap:9px}header,.line
 #resumeOthers{margin:0 0 6px}
 .quality{margin:7px 0 0 25px;display:flex;align-items:center;gap:9px;font-size:12px;color:#c5d1e3}
 .quality select{min-width:0;max-width:100%;font:600 12px system-ui;background:#202835;color:#f5f9ff;border:1px solid #52627b;padding:4px 6px;border-radius:6px}
-#reloadHelp{margin:0 0 5px;font-size:12px}
-#reloadHelp summary{font-size:12px;color:var(--accent)}
-#reloadHelp small{margin-top:5px}
 section.wide #online{white-space:normal;overflow-wrap:anywhere;text-overflow:clip}
 section:not(.wide) .queueTitle{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .queueActions{display:flex;flex-direction:column;gap:6px}
@@ -323,7 +350,7 @@ section>*{flex:none}
 <label class="item" id="permission"><input type="checkbox" id="rights" disabled><span>I have permission for automated access and saving the files I choose.<small>Remember on this helper. Reset in Settings.</small></span></label>
 <div id="reviewPanel">
 <div class="line"><button id="collect">Collect loaded tabs</button><button id="refreshTabs" hidden>Refresh open tabs</button><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste group links</button><button id="scan" hidden>Review again</button></div>
-<details id="reloadHelp" hidden><summary>How to reload tabs in Firefox</summary><small>Save any work first. Right-click a tab, choose Select All Tabs, then right-click a selected tab and choose Reload Tabs. This affects the whole window and can wake unloaded tabs. Reloading breaks auto-close links.</small></details>
+<small id="tabHelp" hidden>Choose Open TubePocket from Tampermonkey in each tab you want to collect.</small>
 <details id="options"><summary>Filename pattern</summary>
 <label><input type="text" aria-label="Filename pattern" id="pattern" value="{title}" maxlength="180"></label>
 <label id="limitLabel">Filename length<select id="nameLimit">
@@ -788,7 +815,7 @@ function selection() {
   $("collect").textContent=mode==="page"?"Collect loaded tabs":"Back to page";
   $("refreshTabs").hidden=mode!=="tabs";
   $("refreshTabs").disabled=busy;
-  $("reloadHelp").hidden=mode==="page";
+  $("tabHelp").hidden=mode==="page";
   $("pasteGroup").disabled=busy;
   $("reviewPending").disabled=busy || !online || !$("rights").checked || !snapshot?.settings.rights;
   $("clearPending").disabled=busy || !online;
@@ -912,7 +939,7 @@ function videoCard(row){
     prior.className="prior";
     const dismiss=el("button","Dismiss");
     click(dismiss,()=>{
-      if(mode==="page" && videoId(location.pathname)) submitted=current;
+      if(mode==="page" && singleId) submitted=current;
       if(mode==="tabs") dismissedTabs.add(row.info.id);
       rows=rows.filter(r=>r!==row);draw();
     });
@@ -923,6 +950,10 @@ function videoCard(row){
   row.output.ontoggle=()=>{row.showName=row.output.open;};
   row.output.className="preview";
   card.append(line);
+  if(file){
+    const media=new URL(file.url);
+    card.append(el("small",media.hostname+" · "+media.pathname.split("/").pop()));
+  }
   if(row.deferred){
     const load=el("button","Load details");
     load.className="loadDetails";
@@ -1035,12 +1066,14 @@ click($("reviewPending"),async()=>{
   if(busy || !online || !$("rights").checked || !snapshot?.settings.rights) return;
   const start=Number($("pendingPage").value)||0;
   const list=snapshot.pending.slice(start,start+250).map(({id,height},i)=>({
-    id,height,url:location.origin+"/"+id+"/video/",title:"Saved item "+(start+i+1)
+    id,height,url:legacyHost && !webId(id)?location.origin+"/"+id+"/video/":null,title:"Saved item "+(start+i+1)
   }));
   if(!list.length) return;
+  const loaded=list.some(item=>webId(item.id))?await loadedVideos():new Map();
+  if(busy || panel.hidden || current!==location.href || !$("rights").checked) return;
   mode="group";
   switchPanel("videos");
-  await review(list,{loaded:new Map(),recovered:true});
+  await review(list,{loaded,recovered:true});
 });
 function renderQueue(){
   if(!snapshot) return;
@@ -1238,8 +1271,6 @@ function show(){
   previewPoster();
 }
 click($("toggle"),show);
-GM_registerMenuCommand("Open TubePocket",show);
-GM_registerMenuCommand("How to reload this Firefox window",()=>alert($("reloadHelp").querySelector("small").textContent));
 click($("close"),async()=>{
   panel.hidden=true;$("toggle").hidden=false;clearInterval(timer);placePanel();
   refreshBadge();
@@ -1270,7 +1301,7 @@ function autoClose(){
   return canSignal && GM_getValue("closeSaved",false)===true;
 }
 function samePage(token){
-  return !!token && token===pageToken && !closing && location.href===current && !!videoId(location.pathname);
+  return !!token && token===pageToken && !closing && location.href===current && !!singleId;
 }
 function closePage(token){
   if(!samePage(token)) return;
@@ -1286,7 +1317,7 @@ async function watchSave(token,ticket){
   if(!samePage(token) || !autoClose() || watchTicket!==ticket) return;
   let result;
   try{
-    result=await send({op:"tabState",id:videoId(location.pathname),tab:token,ticket});
+    result=await send({op:"tabState",id:singleId,tab:token,ticket});
   }catch{return;}
   if(!samePage(token) || !autoClose() || watchTicket!==ticket) return;
   if(result.state==="saved"){
@@ -1306,12 +1337,14 @@ async function handleSignal(msg){
     await watchSave(token,request);
   }
   if(msg.action!=="cleanup" || !["saved","low"].includes(request)) return;
-  const state=await send({op:"tabState",id:videoId(location.pathname)});
+  const state=await send({op:"tabState",id:singleId});
   if(!samePage(token) || state.queued!==false) return;
   // Recheck at the receiving page. A better stream might have appeared since review.
   if(request==="saved" && state.saved===true) closePage(token);
   if(request==="low"){
-    const height=inspectPage(document,current).best?.height;
+    const fresh=inspectPage(document,current);
+    if(fresh.length!==1) return;
+    const height=fresh[0].best?.height;
     if(height>0 && height<state.minimum) closePage(token);
   }
 }
@@ -1395,43 +1428,67 @@ function registerTab(fresh){
   const signature=JSON.stringify(fresh||null);
   if(signature===lastTab) return;
   lastTab=signature;
-  GM_saveTab(fresh?{tubePocket:{...fresh,token:pageToken,page:location.origin+location.pathname}}:{});
+  if(Array.isArray(fresh)) GM_saveTab({directVideos:fresh});
+  else GM_saveTab(fresh?{tubePocket:{...fresh,token:pageToken,page:location.origin+location.pathname}}:{});
 }
-function inspectSingle(){
+let inspection=0,singleId="";
+async function inspectSingle(){
   if(current!==location.href){
     scanning?.abort();
     if(busy) return;
     resetTab();pageToken=newPageToken();lastTab=undefined;
     current=location.href;
-    mode="page";
-    autoStarted=false;
-    submitted="";
-    rows=[];draw();
+    mode="page";autoStarted=false;submitted="";singleId="";
+    rows=[];draw();registerTab(null);
   }
-  const id=videoId(location.pathname);
-  const fresh=id?inspectPage(document,current):null;
-  if(fresh && !pageToken) pageToken=newPageToken();
-  if(fresh || lastTab!=="null") registerTab(fresh);
-  if(mode!=="page" || busy) return;
-  $("scan").hidden=!!id || !autoStarted;
-  if(!id){
-    if(!autoStarted && !panel.hidden && submitted!==current) autoReview();
+  const seq=++inspection,href=current;
+  let videos;
+  try{
+    videos=inspectPage(document,href);
+    await Promise.all(videos.map(async row=>{
+      row.info.id=await pageId(href,videos.length>1?row.best.url:"");
+    }));
+  }catch(error){
+    if(seq===inspection){
+      singleId="";registerTab(null);
+      if(mode==="page"){rows=[];draw();note(error.message,"videos");}
+    }
     return;
   }
-  if(submitted===current) return;
-  const prior=rows[0];
-  if(prior && prior.sourceTab===pageToken && prior.best?.url===fresh.best?.url && prior.best?.height===fresh.best?.height &&
-     JSON.stringify(prior.alternates)===JSON.stringify(fresh.alternates) &&
-     JSON.stringify(prior.info)===JSON.stringify(fresh.info)) return;
-  rows=[{...prior,...fresh,sourceTab:pageToken,checked:prior?.checked??true}];
-  draw();
-  note("Best direct file on this page. Check the selection before downloading.","videos");
+  if(seq!==inspection || href!==location.href) return;
+  const id=videos.length===1?videos[0].info.id:"";
+  if(singleId && singleId!==id){resetTab();lastTab=undefined;}
+  singleId=id;
+  if(singleId && !pageToken) pageToken=newPageToken();
+  registerTab(singleId?videos[0]:videos.length?videos:null);
+  if(mode!=="page" || busy || submitted===current) return;
+  $("scan").hidden=!!videos.length || !autoStarted;
+  if(!videos.length){
+    if(rows.length && !autoStarted){rows=[];draw();}
+    if(!autoStarted && !panel.hidden){
+      if(!members(document,href)) note("No direct video found. Try loading the player. Protected streams and streaming playlists are unsupported.","videos");
+      autoReview();
+    }
+    return;
+  }
+  const prior=new Map(rows.map(row=>[row.info.id,row]));
+  const next=videos.map(fresh=>{
+    const old=prior.get(fresh.info.id);
+    return {...old,...fresh,sourceTab:singleId?pageToken:undefined,checked:old?.checked??true};
+  });
+  const signature=row=>JSON.stringify([row.info,row.best,row.alternates,row.sourceTab]);
+  if(next.length===rows.length && next.every((row,i)=>signature(row)===signature(rows[i]))) return;
+  rows=next;draw();
+  note("Review the selected videos and their sources before downloading.","videos");
 }
 async function loadedVideos(){
   if(!tabSupport) return new Map();
   const tabs=await new Promise(resolve=>GM_getTabs(resolve));
   const list=new Map();
   for(const tab of Object.values(tabs)){
+    for(const direct of tab?.directVideos||[]){
+      if(webId(direct.info.id)) list.set(direct.info.id,{...direct,checked:true,sources:[]});
+    }
     const row=tab?.tubePocket;
     const id=row?.info?.id;
     if(!id) continue;
@@ -1451,8 +1508,7 @@ async function collectTabs(refresh){
   if(list.size>250) return note("More than 250 videos. Paste a smaller group.","videos");
   if(!refresh){
     if(!list.size){
-      $("reloadHelp").hidden=false;
-      return note("No loaded videos found. Use Paste group links or reload the tabs in Firefox.","videos");
+      return note("No videos found. Choose Open TubePocket in the Tampermonkey menu on each tab first.","videos");
     }
     dismissedTabs.clear();
     rows=[...list.values()];
@@ -1474,7 +1530,7 @@ async function collectTabs(refresh){
   $("scan").hidden=true;
   draw();
   note(refresh?"Refreshed open tabs · "+rows.length+" videos. New videos are unchecked.":
-    "Found "+rows.length+" unique loaded videos. Use Paste group links to include unloaded tabs.","videos");
+    "Found "+rows.length+" unique videos in activated tabs.","videos");
 }
 click($("refreshTabs"),()=>{
   if(!busy && mode==="tabs") return collectTabs(true);
@@ -1527,6 +1583,8 @@ function refreshSoon(){
   scanTimer=setTimeout(()=>{scanTimer=null;inspectSingle();},350);
 }
 window.addEventListener("pagehide",()=>{
+  ++inspection;
+  clearTimeout(scanTimer);scanTimer=null;
   resetTab();
   stopBadge();
   if(lastTab && lastTab!=="null") registerTab(null);
@@ -1577,22 +1635,15 @@ async function refreshBadge(){
 document.addEventListener("visibilitychange",()=>document.hidden?stopBadge():refreshBadge());
 new ResizeObserver(previewPoster).observe($("queueArt"));
 panelState();
-refreshBadge();
-// Restore only layout before opening. No queue details or provider review on load.
-send({op:"layout"}).then(layout=>{
-  if(!panel.hidden || snapshot || dirty.size) return;
-  syncSettings(layout);panelState();
-}).catch(()=>{});
-inspectSingle();
 document.addEventListener("loadedmetadata",refreshSoon,true);
 window.addEventListener("popstate",refreshSoon);
 new MutationObserver(changes=>{
   if(current!==location.href || changes.some(m=>
       m.type==="attributes" || m.target.nodeName==="TITLE" ||
-      [...m.addedNodes].some(n=>n.nodeType===1 && (n.matches("video,source,script,meta,a[href]")||
+      [...m.addedNodes,...m.removedNodes].some(n=>n.nodeType===1 && (n.matches("video,source,script,meta,a[href]")||
         n.querySelector("video,source,script,meta,a[href]"))))) refreshSoon();
 }).observe(document.documentElement,{childList:true,subtree:true,attributes:true,
-  attributeFilter:["src","data-quality","label","content","data-height"]});
+  attributeFilter:["src","href","data-quality","label","content","data-height"]});
 function members(doc, href) {
   const base = new URL(href);
   const id = base.pathname.match(/^\/([a-z0-9]+)\/playlist(?:\/|$)/i)?.[1];
@@ -1617,7 +1668,10 @@ async function readOne(item,signal) {
   if(html.length>8000000) throw new Error("Oversized page");
   const doc=document.implementation.createHTMLDocument("");
   doc.documentElement.innerHTML=html;
-  const row=inspectPage(doc,item.url);
+  const videos=inspectPage(doc,item.url);
+  if(videos.length!==1) throw new Error("Open the page to review its videos");
+  const row=videos[0];
+  row.info.id=await pageId(item.url);
   if(row.info.id!==item.id) throw new Error("Item changed");
   if(item.height){
     row.recovered=true;
@@ -1627,7 +1681,7 @@ async function readOne(item,signal) {
 }
 function autoReview(){
   if(panel.hidden || page!=="videos" || mode!=="page" || autoStarted || busy ||
-     current!==location.href || videoId(location.pathname) || submitted===current ||
+     current!==location.href || singleId || submitted===current ||
      !online || !$("rights").checked || !snapshot?.settings.rights) return;
   const list=members(document,current);
   if(!list) return;
@@ -1680,7 +1734,18 @@ async function review(list,group=null){
     for(const item of list){
       if(scanning.signal.aborted || !$("rights").checked || location.href!==current) break;
       note("Reviewing "+(reviewed+1)+" of "+list.length+" videos…","videos");
+      if(!group?.recovered) item.id=await pageId(item.url);
       const cached=group?.loaded.get(item.id);
+      if(group?.recovered && !item.url){
+        if(webId(item.id) && cached){
+          appendReview({...cached,recovered:true,quality:item.height,checked:true});
+        }else{
+          appendReview({info:item,checked:false,error:webId(item.id)?
+            "Open TubePocket on the original video tab and review the saved queue again.":
+            "Review this item from its original site."});
+        }
+        reviewed++;continue;
+      }
       // Pasted links lack Firefox tab/group IDs. Only link an unambiguous exact page.
       const matches=cached?.sources.filter(s=>s.page===item.url)||[];
       const sources=matches.length===1?matches:[];
@@ -1748,4 +1813,6 @@ click($("save"),async()=>{
     if(location.href!==current) inspectSingle();
   }
 });
+return show;
+}
 })();

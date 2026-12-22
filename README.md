@@ -20,40 +20,42 @@ You need Firefox with [Tampermonkey](https://addons.mozilla.org/firefox/addon/ta
 
 2. Open the generated **`private/TubePocket.user.js`** in a text editor. Leave `pocket.template.js` in the project folder. It has no pairing key
 3. In Tampermonkey choose **Create a new script**, replace the template with the entire generated file and save with **Ctrl+S**. Review the grants for the local connection, tab information, preferences and tab closure
-4. Reload the relevant tabs. Open **TubePocket** from the corner of the page or from the Tampermonkey menu. Check that the panel says **Connected** and shows your intended destination
+4. Reload the relevant tabs. On an HTTPS page where you have permission, choose **Tampermonkey → Open TubePocket**. Check that the panel says **Connected** and shows your intended destination
 
 **Keep the entire `private/` folder and installed script private.** Each installation generates its own key. Do not sync the paired script, upload it or paste it into an issue. The helper listens only on `127.0.0.1:38647`.
 
-Automatic startup enables a [systemd user socket](https://man7.org/linux/man-pages/man5/systemd.socket.5.html) at login. The first connection starts Python, including a layout or badge check when a supported page loads. A local connection can wake the helper, but queue access still requires your pairing key. Empty panels and badges stop polling in automatic mode. Opening the panel reconnects. Downloads still require approval.
+The script matches all HTTPS sites. Before you choose **Open TubePocket**, it only registers the menu command. It does not scan the page, add a launcher, share tab details or contact Python. Once opened, TubePocket follows changes in that document and shows a launcher when minimized. A reload or new document requires the menu again.
+
+Automatic startup enables a [systemd user socket](https://man7.org/linux/man-pages/man5/systemd.socket.5.html) at login. Opening TubePocket connects to the socket and starts Python as needed. A local connection can wake the helper, but queue access still requires your pairing key. Empty panels and badges stop polling in automatic mode. Downloads still require approval.
 
 ### Restarting a session
 
 The helper exits 60 seconds after the last job leaves the queue. With Firefox closed it also exits after 60 seconds if nothing is running, even when paused. Active transfers under **Keep running**, verification and saving can finish first. Paused jobs and retries stay available while Firefox is open.
 
 1. With automatic startup, open TubePocket. With manual startup, first run `/usr/bin/python3 pocket.py start` from the project folder
-2. Open **Queue → Review saved queue**. TubePocket looks up fresh links in groups of up to 250. It keeps the requested resolution when available and prompts for a new choice otherwise
+2. Open TubePocket on the original video tabs, then choose **Queue → Review saved queue**. TubePocket matches up to 250 saved choices to activated tabs and can look up older video IDs from their original site. It keeps the requested resolution when available and prompts for a new choice otherwise
 3. Check the choices and the current folder, then click **Download**. Unsubmitted choices stay available. **Forget list** clears the saved choices and leaves running downloads alone
 
 The private restart list in `private/pending.json` holds only video IDs and chosen heights. Temporary download links, partial files, tab links and the recent results display expire on helper exit. Restored transfers start from the beginning. If a page needs a different link, open it manually to review it again. Keep the folder private. A crash or forced shutdown can lose current jobs.
 
 ### Updating and troubleshooting
 
-**Upgrading from 0.6.0** Finish downloads and wanted retries. Close supported tabs, run `/usr/bin/python3 pocket.py stop` in the installed folder and update the source files in place. Preserve `private/`. Run **enable** or **start** as above, then replace the existing Tampermonkey script with the regenerated copy. Keep one enabled copy. The updated script adds **Refresh open tabs** and avoids waking an idle helper by polling. The panel version should match [VERSION](VERSION).
+**Upgrading from 0.7.0** Finish transfers and wanted retries, close activated tabs and stop the helper before updating in place. Preserve `private/`. With the socket already enabled, run `/usr/bin/python3 pocket.py prepare` to regenerate the script. Manual users can run **start**. Replace the existing Tampermonkey script with the generated copy and review its expanded HTTPS access. Keep one enabled copy. The panel version should match [VERSION](VERSION). The menu now starts review on every site, including sites that previously showed the launcher immediately.
 
 - Check automatic startup with `systemctl --user status tubepocket.socket tubepocket.service`. A listening socket with an inactive service is normal while idle. `/usr/bin/python3 pocket.py status` makes a connection and can wake Python
-- To return to manual startup or update an automatic installation, finish transfers and retries, close supported tabs and run `systemctl --user disable --now tubepocket.socket`, then `/usr/bin/python3 pocket.py stop`. Stopping Python alone leaves automatic startup enabled
+- To return to manual startup, finish transfers and retries, close activated tabs and run `systemctl --user disable --now tubepocket.socket`, then `/usr/bin/python3 pocket.py stop`. Stopping Python alone leaves automatic startup enabled
 - The generated `tubepocket.service` points to this installation. Before moving or removing it, disable automatic startup as above. Move the generated `tubepocket.socket` and `tubepocket.service` out of `~/.config/systemd/user/` (or `$XDG_CONFIG_HOME/systemd/user/`) and run `systemctl --user daemon-reload`. For a move, run **enable** from the new folder. For uninstall, remove the script from Tampermonkey
 
 To reload a whole window, [right-click a Firefox tab](https://support.mozilla.org/en-US/kb/tab-context-menu), choose **Select All Tabs**, then right-click a selected tab and choose **Reload Tabs**. Save work first. This can wake unloaded tabs and breaks pending auto-close links. **Paste group links** usually avoids the need to reload.
 
 ## Review and save
 
-- **Videos** picks the highest labeled file meeting your minimum. On a playlist, opening Videos after acknowledgement checks links already on the page. Scroll to load more and choose **Review again**. No automatic pagination. Each review handles up to 250 unique items
-- **Collect loaded tabs** combines [Tampermonkey snapshots](https://www.tampermonkey.net/documentation.php?locale=en&q=GM_tabs) by video ID. For unloaded tabs, right-click a Firefox group, copy its links and choose **Paste group links**. Paste only intended links. The clipboard may retain them. Containers may limit visible tabs
+- **Videos** picks the highest labeled file meeting your minimum for each player. Review the selected rows and media hosts. Different players can share a page title. On a recognized playlist, opening Videos after acknowledgement checks links already on the page. Scroll to load more and choose **Review again**. No automatic pagination. Each review handles up to 250 items
+- **Collect loaded tabs** combines [Tampermonkey snapshots](https://www.tampermonkey.net/documentation.php?locale=en&q=GM_tabs) by video ID. Open TubePocket in each tab first. Containers may limit visible tabs. **Paste group links** handles recognized video links from the current site. Paste only intended links. The clipboard may retain them
 - **Refresh open tabs** updates a loaded-tab review after you open or close tabs. It keeps the order, checks and quality choices for remaining videos, removes absent ones and adds each new video once, unchecked. If a chosen quality disappears, choose again. Refresh leaves downloads alone. **Back to page** ends this review
 - Playlist and pasted-link reviews request missing pages individually on the current origin without cookies. **Saved items** appear first and unchecked. Their page requests are skipped. Select **Load details** if needed, then check an item to save another copy. **Dismiss** hides it for this review
 - Check the selection and click **Download** to submit. The helper checks file length and verifies minimum height and positive duration with FFprobe before saving. It keeps existing files and numbers collisions
-- Supported sources are direct HTTPS MP4, WebM and M4V files on SpankBang and sb-cd.com hosts. Unknown heights, encrypted streams, HLS, DASH, redirects, required logins and missing lengths are unsupported. An incomplete review can miss items. Respect denials and rate limits
+- TubePocket looks for direct MP4, WebM and M4V files in the top page’s video elements, links and metadata. The helper requires an HTTPS hostname on port 443 with public addresses. Private networks, embedded frames, unknown heights, blob URLs, encrypted streams, HLS, DASH, redirects, required logins and missing lengths are unsupported. Respect denials and rate limits
 
 ## Settings
 
@@ -69,7 +71,7 @@ Settings save automatically. Reset the acknowledgement in Settings to stop futur
 | Artwork | Choose Professional, Ooh la la or LOL. Click the header icon to preview the poster. It also fills spare space below short Queue and Completed lists |
 | Placement | Drag the inner edge when pinned. Drag the left or top edge when floating. Double-click a grip to reset. Expand and Compact change detail visibility without resizing the panel |
 | When Firefox closes | Keep running (default), pause immediately or finish active downloads then pause. Reopening Firefox before helper exit removes the automatic hold only. Detection looks for Firefox processes owned by your Linux account, across windows and profiles |
-| Close video tabs after a verified save | Off by default. Closes a linked, loaded video after its own successful save. Failures, cancellations, skipped duplicates and pages you left stay open |
+| Close video tabs after a verified save | Off by default. Closes a linked single-video tab after its own successful save. Multi-video pages, failures, cancellations, skipped duplicates and pages you left stay open |
 | Show private event log | Off by default. Shows the last 100 events in Queue. Turning it off clears them |
 
 **Videos → Filename pattern** defaults to `{title}`. Try `{date} - {author} - {title} [{quality}]`. Click a field in Metadata to insert it. Missing values become Unknown. Expand Filename to see the whole preview. Filesystem maximum reserves bytes for extensions and collision numbers. Optional shorter limits are 64, 128 or 220 UTF-8 bytes. The measured resolution determines the final quality label.
@@ -83,7 +85,7 @@ Settings save automatically. Reset the acknowledgement in Settings to stop futur
 - **Pause** holds one transfer. **Pause queue** also holds current transfers and prevents regular starts. Queue resume leaves individual holds in place. A pause takes effect at the next network read. Verification and saving can finish. Long pauses can cause the server to disconnect
 - The helper checks for Firefox about once per second when needed for a close policy or idle exit. Closing a tab or minimizing Firefox does not count as exiting. If detection is unavailable, the selected hold applies. The minimized badge counts active, held and waiting transfers. Each file contributes equally to overall progress
 - **Resume** uses a matching file validator and range where possible. **Retry** starts fresh. Expired links need a new review. **Cancel** drops partial data. The queue, pause state and retry data survive Firefox restarts while the helper runs. After automatic exit use **Review saved queue**
-- **Clear completed** clears the recent display. **Clear history** forgets saves from the last hour, last 24 hours or all time. Older saves still count. Neither deletes files. The private history records video IDs, canonical page links and save times, so moving or renaming a file does not affect duplicate detection
+- **Clear completed** clears the recent display. **Clear history** forgets saves from the last hour, last 24 hours or all time. Older saves still count. Neither deletes files. History keeps save times and IDs. Existing short IDs retain their canonical links. Other IDs use a fingerprint of the page address, plus the primary media address on multi-video pages. Changed query strings can produce new IDs. Review unmatched items manually and resolve their pending entries before downgrading
 
 ## Help and changes
 

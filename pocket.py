@@ -7,6 +7,7 @@ import datetime
 import errno
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import math
 import os
@@ -14,6 +15,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -254,17 +256,28 @@ def staging_folder(library):
         raise Problem('Cannot create temporary folder. Choose a writable download folder in Settings') from None
 
 
-def media_url(value):
-    if not isinstance(value, str) or not value.isascii() or len(value) > 8192 or re.search(r'[\s\\#]', value):
+WEB_ID = re.compile(r'web[0-9a-f]{61}')
+DOMAIN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}')
+
+
+def media_url(value, *, direct=False):
+    if (not isinstance(value,str) or not value.isascii() or not value.isprintable()
+            or len(value)>8192 or re.search(r'[\s\\#]',value)):
         raise Problem('Invalid media address')
     url = urlsplit(value)
+    if direct:
+        if (url.scheme!='https' or len(url.netloc)>253 or not DOMAIN.fullmatch(url.netloc)
+                or url.netloc.endswith(('.local','.localhost','.internal','.home.arpa'))
+                or url.path.lower().endswith(('.m3u8','.mpd'))):
+            raise Problem('Expected a public HTTPS video address on the standard port')
+        return url
     if url.scheme != 'https' or not re.fullmatch(
             r'(?:[a-z0-9-]+\.)*(?:spankbang\.com|sb-cd\.com)', url.netloc):
         raise Problem('Unapproved media host or protocol')
     return url
 
 
-def validate(item, config):
+def validate(item, config, *, reviewed=False):
     if not isinstance(item, dict) or not isinstance(item.get('info'), dict) or not isinstance(item.get('best'), dict):
         raise Problem('Expected reviewed video details')
     info, best = item['info'], item['best']
@@ -278,7 +291,7 @@ def validate(item, config):
         raise Problem(f"Height {height} must be at least {config['minimum']}p and at most 8640p")
     if best.get('ext') not in ('mp4', 'webm', 'm4v'):
         raise Problem('Expected an MP4, M4V or WebM file')
-    media_url(best.get('url'))
+    media_url(best.get('url'),direct=reviewed)
     tags = info.get('tags', [])
     if not isinstance(tags, list) or len(tags)>100 or any(
             not isinstance(tag, str) or len(tag)>100 or '\x00' in tag for tag in tags):
@@ -411,9 +424,41 @@ def wait_for_transfer(job):
         raise Problem('Cancelled')
 
 
+def public_address(value):
+    ip = ipaddress.ip_address(value)
+    if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local:
+        return False
+    if ip.version==6:
+        return (ip in ipaddress.ip_network('2000::/3') and not ip.is_site_local
+                and not ip.sixtofour and not ip.teredo and ip not in ipaddress.ip_network('3fff::/20'))
+    return ip not in ipaddress.ip_network('192.0.0.0/24')
+
+
+class DirectConnection(http.client.HTTPSConnection):
+    def connect(self):
+        # Validate every answer, then connect to the numeric address without
+        # resolving the name again. TLS must still authenticate the requested host.
+        answers = socket.getaddrinfo(self.host,443,type=socket.SOCK_STREAM)
+        if not answers or not all(public_address(addr[0]) for *_,addr in answers):
+            raise Problem('Media host must resolve only to public addresses')
+        for index,(family,kind,proto,_,addr) in enumerate(answers):
+            raw = socket.socket(family,kind,proto)
+            try:
+                raw.settimeout(self.timeout)
+                raw.connect(addr)
+            except OSError:
+                raw.close()
+                if index==len(answers)-1:
+                    raise
+                continue
+            with raw:
+                self.sock = ssl.create_default_context().wrap_socket(raw,server_hostname=self.host)
+            return
+
+
 def transfer(job, path, pacer):
-    url = media_url(job['url'])
-    client = http.client.HTTPSConnection(url.hostname, timeout=30)
+    url = media_url(job['url'],direct=True)
+    client = DirectConnection(url.hostname, timeout=30)
     try:
         target = url.path or '/'
         if url.query:
@@ -513,7 +558,8 @@ def save_json(path, data):
 
 def save_history(path, records):
     # A stable page reference, independent of titles, playlist routes and temporary CDN tokens.
-    save_json(path, {key:{'url':f'https://spankbang.com/{key}/video/', 'saved':times}
+    save_json(path, {key:({'saved':times} if WEB_ID.fullmatch(key) else
+                          {'url':f'https://spankbang.com/{key}/video/', 'saved':times})
                      for key,times in records.items()})
 
 
@@ -819,7 +865,7 @@ class Queue:
                     raise Problem('Download folder changed. Review the new location before submitting.')
                 if data.get('version') == 2 and not self.library and not cfg['folder']:
                     location = destination(LIBRARY, 'Previous script')
-                jobs = [dict(validate(row, cfg), location=location) for row in rows]
+                jobs = [dict(validate(row,cfg,reviewed=data.get('version')==3),location=location) for row in rows]
                 seen = set(self.active) | {j['id'] for j in self.waiting}
                 fresh = []
                 for job, row in zip(jobs, rows):
@@ -907,7 +953,7 @@ class Queue:
                 elif self.stopping or len(self.waiting) >= 500:
                     raise Problem('Queue is unavailable or full')
                 else:
-                    job = validate({'info':prior['info'], 'best':prior}, self.config)
+                    job = validate({'info':prior['info'], 'best':prior},self.config,reviewed=True)
                     job['location'] = prior['location']
                     if prior.get('tab') and data.get('closeSaved') is True:
                         job['tab'] = prior['tab']

@@ -1,5 +1,6 @@
 """Real Firefox with a loopback fixture and a test-only GM transport bridge."""
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -16,6 +17,23 @@ import pocket
 from test_pocket import clip, row
 
 def fixture(path):
+    if path=='/web/players':
+        return """<title>Two players</title>
+        <a href="https://cdn.example.org/first.mp4?token=test">720p</a>
+        <video><source label="1080p" src="https://cdn.example.org/high.mp4">
+        <source label="720p" src="https://cdn.example.org/first.mp4?token=test"></video>
+        <video src="https://media.example.org/second.webm" data-height="720"></video>
+        <video src="https://cdn.example.org/manifest.m3u8"></video>
+        <video src="http://cdn.example.org/plain.mp4"></video>
+        <script defer src="/bridge.js"></script>"""
+    if path=='/web/links':
+        return """<title>Downloads</title><meta name="author" content="First">
+        <a download href="https://cdn.example.org/a.mp4">Part A 720p</a>
+        <a download href="https://cdn.example.org/b.mp4">Part B 1080p</a>
+        <script defer src="/bridge.js"></script>"""
+    if path=='/web/stream':
+        return """<title>Stream</title><video src="https://cdn.example.org/stream.mpd"></video>
+        <script defer src="/bridge.js"></script>"""
     if path=='/template':
         return '<title>Unpaired</title><script defer src="/template.js"></script>'
     if path == '/p/playlist/list':
@@ -69,6 +87,9 @@ class Fixture(pocket.LocalHandler):
         if self.path in ('/template.js','/bridge.js'):
             script = ((pocket.ROOT/'pocket.template.js').read_text() if self.path=='/template.js'
                       else pocket.render_script(self.server.key))
+            # Only the synthetic provider paths simulate the original host.
+            script=script.replace('.test(location.hostname)', '''.test(location.pathname.startsWith('/web/')?
+                location.hostname:'spankbang.com')''')
             content = """
             window.helperCalls=0;
             function GM_getValue(k,def){return JSON.parse(localStorage.getItem(k))??def}
@@ -93,6 +114,7 @@ class Fixture(pocket.LocalHandler):
                 if(tab.tubePocket) localStorage.setItem('mockTab-'+tab.tubePocket.info.id,JSON.stringify(tab));
             }
             function GM_getTabs(cb){
+              if(location.pathname.startsWith('/web/')) return cb({one:tabData,two:tabData});
               if(window.testTabIds){
                 cb(Object.fromEntries(window.testTabIds.map(id=>[id,GM_getValue('mockTab-'+id,{})])));
                 return;
@@ -101,7 +123,9 @@ class Fixture(pocket.LocalHandler):
               cb({a:{tubePocket:{...row,best:{...row.best,height:480}}},b:tabData,
                   c:{tubePocket:{...row,token:'f'.repeat(32),page:location.origin+'/g/video/title',info:{...row.info,id:'g',title:'Fresh'}}},d:{}});
             }
-            function GM_registerMenuCommand(){}
+            function GM_registerMenuCommand(name,fn){
+                if(name==='Open TubePocket') window.openPocket=fn;
+            }
             if(location.hash==='#idle'){
                 window.statusCalls=0;
                 window.badgeReplies=0;
@@ -238,6 +262,9 @@ def run(tmp):
     def js(body):
         return request('/execute/sync',dict(script="const root=document.documentElement.lastElementChild.shadowRoot;const $=id=>root.getElementById(id);"+body,args=[]))
     def click(key):
+        if key=='toggle' and js("return !root"):
+            js("window.openPocket()")
+            return
         target=js("return $('jobs').querySelector('.queueActions button:last-child')" if key=='jobAction' else "return $('"+key+"');")
         request('/element/'+next(iter(target.values()))+'/click',{})
     def clickNode(selector):
@@ -320,14 +347,14 @@ def run(tmp):
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
             request('/url',{'url':url+'/template'})
+            js("window.openPocket()")
             assert js("return window.helperCalls") == 0
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
             # Idle polling must not reactivate the helper. Another tab changing
             # the queue must still wake an open panel without a polling timer.
             web.queue.on_demand=True
             request('/url',{'url':url+'/other/video/title#idle'})
-            until(lambda:js("return window.badgeReplies>0"))
-            assert js("return window.badgeTimers===0")
+            assert js("return !root && !window.helperCalls && !sessionStorage.getItem('registered')")
             click('toggle')
             until(lambda:js("return $('online').textContent.startsWith('Connected')"))
             assert js("window.pollNow(); return window.statusCalls===1")
@@ -342,6 +369,11 @@ def run(tmp):
             request('/window',{'handle':first})
             until(lambda:js("return $('online').textContent.includes('Queue paused')"))
             assert js("return window.statusCalls===2")
+            click('close')
+            until(lambda:js("return window.badgeReplies>0"))
+            assert js("return window.badgeTimers===0")
+            click('toggle')
+            until(lambda:js("return $('online').textContent.includes('Queue paused')"))
             click('work')
             click('pause')
             until(lambda:not web.queue.paused)
@@ -351,6 +383,66 @@ def run(tmp):
             request('/window',method='DELETE')
             request('/window',{'handle':first})
             web.queue.on_demand=False
+            request('/url',{'url':url+'/web/players'})
+            assert js("return !root && !window.helperCalls && !window.cardsBuilt")
+            click('toggle')
+            until(lambda:js("return $('results').children.length===2 && !$('rights').disabled"))
+            assert js("window.openPocket();return document.documentElement.lastChild.shadowRoot===root")
+            assert js("return $('save').disabled && !$('rights').checked")
+            assert js("return !$('results').textContent.includes('token=test')")
+            click('rights')
+            until(lambda:js("return $('save').textContent==='Download 2' && !$('save').disabled"))
+            click('collect')
+            assert js("return $('results').children.length===2")
+            click('settings')
+            click('qualityPicker')
+            click('videos')
+            clickNode('.quality option[value="720"]')
+            clickNode('#results article:last-child input')
+            assert js("return $('save').textContent==='Download 1' && $('results').textContent.includes('first.mp4')")
+            assert js("return !$('results').textContent.includes('token=test')")
+            click('work')
+            click('pause')
+            until(lambda:web.queue.paused)
+            click('videos')
+            assert not calls and not web.queue.waiting
+            click('save')
+            until(lambda:len(web.queue.waiting)==1)
+            job=web.queue.waiting[0]
+            identity=url+'/web/players\nhttps://cdn.example.org/high.mp4'
+            assert job['id']=='web'+hashlib.sha256(identity.encode()).hexdigest()[:61]
+            assert job['url']=='https://cdn.example.org/first.mp4?token=test' and job['height']==720
+            assert not job['tab'] and not calls
+            web.queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
+            with web.queue.guard:
+                web.queue.replace_pending({job['id']:720,'missing':1080})
+            before=len(web.requests)
+            until(lambda:js("return !$('pendingLine').hidden"))
+            click('reviewPending')
+            until(lambda:js("return $('results').children.length===2 && !$('save').disabled"))
+            assert js("return $('results').textContent.includes('first.mp4') && $('save').textContent==='Download 1'")
+            assert js("return !$('results').textContent.includes('token=test')")
+            assert not web.requests[before:] and not calls
+            click('settings')
+            click('qualityPicker')
+            request('/url',{'url':url+'/web/links'})
+            click('toggle')
+            until(lambda:js("return $('results').children.length===2 && !$('save').disabled"))
+            def link_info():
+                return js("let rows; window.GM_getTabs(t=>rows=t.one.directVideos.map(v=>v.info));return rows")
+            ids=[item['id'] for item in link_info()]
+            assert len(set(ids))==2
+            clickNode('#results article:first-child input')
+            js("""document.querySelector('meta[name=author]').content='Second'""")
+            until(lambda:all(item['author']=='Second' for item in link_info()))
+            assert [item['id'] for item in link_info()]==ids
+            assert js("return $('save').textContent==='Download 1' && !$('results').querySelector('input').checked")
+            request('/url',{'url':url+'/web/stream'})
+            click('toggle')
+            until(lambda:js("return $('note').textContent.includes('No direct video')"))
+            assert js("return $('save').disabled")
+            request('/url',{'url':url+'/blank'})
+            web.queue=pocket.Queue(tmp/'library',local)
             request('/url',{'url':url+'/p/playlist/list'})
             click('toggle')
             until(lambda:js("return $('online').textContent.startsWith('Connected')"))
@@ -771,6 +863,7 @@ def run(tmp):
                 handles[vid]=request('/window/new',{'type':'tab'})['handle']
                 request('/window',{'handle':handles[vid]})
                 request('/url',{'url':url+'/'+vid+'/video/title'})
+                click('toggle')
                 until(lambda:js("return sessionStorage.getItem('registered')==='video'"))
             request('/window',{'handle':owner})
             js("window.testTabIds=['low','unknown','live','leave'];window.confirm=()=>true")
