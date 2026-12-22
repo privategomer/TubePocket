@@ -17,6 +17,19 @@ import pocket
 from test_pocket import clip, row
 
 def fixture(path):
+    if path=='/web/qualities':
+        return r"""<title>Playback options</title>
+        <meta property="og:video" content="https://cdn.example.org/previews/360p.mp4">
+        <video src="blob:https://example.org/test"></video>
+        <aside><button data-quality="4320">8K</button></aside>
+        <button data-quality="240">240p</button>
+        <script type="application/json">{"sources":[bad]}</script>
+        <script type="application/json">{"mediaDefinitions":[
+          {"format":"hls","quality":[720,1080],"videoUrl":"https:\/\/cdn.example.org\/list.m3u8"},
+          {"format":"dash","quality":"480","videoUrl":"https://cdn.example.org/list.mpd"},
+          {"format":"mp4","quality":"","videoUrl":"https://cdn.example.org/lookup?key=private"}
+        ]}</script>
+        <script defer src="/bridge.js"></script>"""
     if path=='/web/players':
         return """<title>Two players</title>
         <a href="https://cdn.example.org/first.mp4?token=test">720p</a>
@@ -178,6 +191,55 @@ def until(fn, seconds=15):
             return
         time.sleep(.1)
     raise AssertionError('Timed out waiting for browser or queue')
+
+def check_player_qualities(js, click, clickNode):
+    click('toggle')
+    until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+    summary=js("return [$('note').textContent,$('results').textContent]")
+    assert not summary[1] and 'No direct video' in summary[0],summary
+    assert js("return $('save').disabled && sessionStorage.registered==='empty'")
+    assert js("return $('player').textContent.includes('1080p, 720p, 480p, 240p') && !$('player').hidden")
+    assert js("return !$('player').textContent.includes('4320') && !root.textContent.includes('key=private')")
+    # A separate genuine small file does not make the whole tab low quality.
+    js("""const v=document.querySelector('video');
+        v.src='https://cdn.example.org/360p.mp4';
+        v.textContent='Fallback 1080p'""")
+    until(lambda:js("return $('results').textContent.includes('360p · MP4 · below minimum')"))
+    click('collect')
+    assert js("return $('results').children.length===1 && $('cleanup').hidden")
+    click('collect')
+    until(lambda:js("return !$('player').hidden && $('results').children.length===1"))
+    # The decoded frame height is stronger evidence than the filename.
+    js("""const v=document.querySelector('video');
+        Object.defineProperties(v,{videoHeight:{value:720},currentSrc:{value:v.src}});
+        v.dispatchEvent(new Event('loadedmetadata'))""")
+    until(lambda:js("return $('results').textContent.includes('720p · MP4') && !$('save').disabled"))
+    js("""const tag=document.createElement('script');
+        tag.type='application/json';
+        tag.textContent=JSON.stringify({sources:[
+          {quality:1080,videoUrl:'https://cdn.example.org/full.mp4?key=private'},
+          {label:'360p',file:'https://cdn.example.org/360p.mp4'},
+          {height:480,src:'https://cdn.example.org/small.webm'},
+          {quality:2160,format:'hls',videoUrl:'https://cdn.example.org/stream.mp4'},
+          {quality:1440,remote:true,videoUrl:'https://cdn.example.org/lookup.mp4'},
+          {quality:4320,src:'http://cdn.example.org/plain.mp4'}
+        ]});
+        document.body.append(tag)""")
+    until(lambda:js("return $('results').textContent.includes('full.mp4')"))
+    assert js("return $('results').children.length===1 && !$('save').disabled && !root.textContent.includes('key=private')")
+    assert js("return $('results').textContent.includes('Player list · ')")
+    assert js("let row;GM_getTabs(t=>row=t.one.tubePocket); return row.info.heights")==[1080,720,480]
+    assert js("return [...root.querySelector('.quality select').options].map(o=>o.value)")==['','720']
+    clickNode('.quality option[value="720"]')
+    assert js("return $('results').textContent.includes('Player · ') && $('results').textContent.includes('720p · MP4')")
+    js("document.querySelector('button[data-quality=\"240\"]').dataset.quality='144'")
+    until(lambda:js("return $('player').textContent.includes('144p') && !$('player').textContent.includes('240p')"))
+    js("""document.body.insertAdjacentHTML('beforeend','<ul class="quality-options"><li>540p</li></ul>')""")
+    until(lambda:js("return $('player').textContent.includes('540p')"))
+    assert js("return root.querySelector('.quality select').value==='720'")
+    click('collect')
+    assert js("return $('results').children.length===1 && $('player').hidden && $('cleanup').hidden")
+    print('PASS · playback labels, preview exclusion and direct player sources')
 
 def check_tab_refresh(js, click, clickNode):
     js("""
@@ -488,6 +550,9 @@ def run(tmp):
             assert js("return $('results').textContent.includes('first.mp4') && $('save').textContent==='Download 1'")
             assert js("return !$('results').textContent.includes('token=test')")
             assert not web.requests[before:] and not calls
+            request('/url',{'url':url+'/web/qualities'})
+            check_player_qualities(js,click,clickNode)
+            assert not calls and not web.queue.waiting
             click('settings')
             click('qualityPicker')
             request('/url',{'url':url+'/web/links'})

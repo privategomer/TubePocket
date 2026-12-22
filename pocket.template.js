@@ -93,7 +93,7 @@ function send(data) {
 const tidy = (s, n = 500) => typeof s === "string" ? Array.from(s.replace(/\s+/g, " ").trim()).slice(0,n).join("") : "";
 function heightOf(label) {
   const labelText = String(label || "").trim();
-  const pixels = labelText.match(/(?:^|\D)(?:\d{3,5}[x×])?(\d{3,4})p(?:\d{2})?(?!\d)/i)
+  const pixels = labelText.match(/(?:^|\D)(?:\d{3,5}[x×])?(\d{3,4})p(?:\d{2})?(?![a-z\d])/i)
     || labelText.match(/^(?:\d{3,5}[x×])?(\d{3,4})$/i);
   if (pixels) return +pixels[1];
   return /\b4K\b/i.test(labelText) ? 2160 : /\b8K\b/i.test(labelText) ? 4320 : 0;
@@ -103,7 +103,8 @@ function videoId(path) {
     || path.match(/^\/[a-z0-9]+-([a-z0-9]+)\/playlist\//i);
   return m?.[1] || "";
 }
-function inspectPage(doc, href) {
+const controls='[data-quality],[data-resolution],[role=menuitemradio],[class*="quality" i] :is(li,button,[data-value])';
+function inspectPage(doc, href, player=new Set()) {
   const base = new URL(href);
   const meta = key => tidy(doc.querySelector('meta[property="'+key+'"],meta[name="'+key+'"]')?.content,4000);
   const nodes = [];
@@ -138,41 +139,73 @@ function inspectPage(doc, href) {
     categories:Array.from(doc.querySelectorAll('a[href*="/category/"]'), a=>tidy(a.textContent,100)).filter(Boolean).slice(0,20)
   };
   const variants = new Map();
+  const skip='aside,[data-ad],.advertisement,.related-videos,.recommendations,[data-preview],.video-preview';
+  function option(label){
+    const h=heightOf(label);
+    if(h && h<=8640 && player.size<20) player.add(h);
+  }
+  for(const el of doc.querySelectorAll(controls)){
+    if(!el.closest(skip+",video")) option(el.dataset.quality||el.dataset.resolution||tidy(el.textContent)||el.dataset.value);
+  }
   function add(src, hint, type="",group=null) {
-    if (!src) return;
+    if (!src || typeof src!=="string") return;
     let url;
     try { url = new URL(src,base); } catch { return; }
     if(url.protocol!=="https:" || url.port || url.username || url.password ||
        !url.hostname.includes(".") || /(?:\.local|\.localhost|\.\d+)$/.test(url.hostname)) return;
     const ext = url.pathname.match(/\.(mp4|webm|m4v)$/i)?.[1].toLowerCase()
       || (type==="video/mp4" ? "mp4" : type==="video/webm" ? "webm" : "");
-    if (!ext || /\.(m3u8|mpd)$/i.test(url.pathname)) return;
+    if(/(?:^|[\/_.-])(?:previews?|thumbs?|thumbnails?)(?:[\/_.-]|$)/i.test(url.pathname)) return;
+    if(/\.(m3u8|mpd)$/i.test(url.pathname)) return option(hint);
+    if(!ext) return;
     url.hash="";
     const height = heightOf(hint) || heightOf(url.pathname);
     const old = variants.get(url.href);
-    if (!old || !old.height) variants.set(url.href,{url:url.href,height,ext,group:old?.group||group});
+    const via=group?.localName==="video"?"Player":group?.localName?"Link":group?"Player list":"Page data";
+    if (!old || !old.height) variants.set(url.href,{url:url.href,height,ext,via,group:old?.group||group});
     if(variants.size>250) throw new Error("More than 250 direct files. Open a single video.");
+    return old?.group;
   }
-  // A link can precede the player that owns its file.
+  // Prefer decoded dimensions over a guess from a filename.
+  for(const v of doc.querySelectorAll("video")) if(v.videoHeight && !v.closest(skip)) add(v.currentSrc,v.videoHeight,"",v);
   for (const el of [...doc.querySelectorAll('video source[src],video[src]'),...doc.querySelectorAll('a[href]')]) {
+    if(el.closest(skip)) continue;
     const hint = ["data-height","data-quality","data-res","res","label","size","title","aria-label"]
-      .map(k=>el.getAttribute(k)).find(v=>heightOf(v)) || tidy(el.textContent);
-    if (el.closest('aside, [data-ad], .advertisement, .related-videos, .recommendations')) continue;
+      .map(k=>el.getAttribute(k)).find(v=>heightOf(v)) || (el.matches("a") && tidy(el.textContent));
     const quality=el.hasAttribute("download") && /^(?:\d{3,4}p?|[48]k)$/i.test(tidy(el.textContent));
     add(el.getAttribute('src') || el.getAttribute('href'),hint,el.getAttribute("type"),el.closest("video") || (quality?null:el));
   }
-  for (const v of doc.querySelectorAll('video')) if (v.currentSrc && !v.closest('aside, [data-ad], .advertisement, .related-videos, .recommendations')) add(v.currentSrc,v.videoHeight,"",v);
   add(ld.contentUrl,ld.height?.value || ld.height,ld.encodingFormat);
   for(const enc of [].concat(ld.encoding||[])) add(enc?.contentUrl,enc?.height?.value || enc?.height,enc?.encodingFormat);
   add(meta("og:video:url")||meta("og:video"),meta("og:video:height"),meta("og:video:type"));
   for(const el of doc.querySelectorAll("script:not([src])")) {
+    if(el.closest(skip)) continue;
+    // Read literal JSON arrays only. Player code and lookup endpoints stay untouched.
+    for(const m of el.textContent.matchAll(/\b(?:mediaDefinitions|sources)["']?\s*[:=]\s*(\[(?:[^\[\]]|\[[^\[\]]*\])*\])/g)){
+      let files;
+      try{files=JSON.parse(m[1]);}catch{continue;}
+      const owners=new Set(),list={};
+      for(const f of files){
+        if(!f || typeof f!=="object") continue;
+        const label=f.height||f.quality||f.label;
+        const type=f.format||f.type;
+        if(f.remote || type && !/^(video\/)?(mp4|m4v|webm)$/i.test(type)){
+          for(const q of [].concat(label)) option(q);
+          continue;
+        }
+        const owner=add(f.videoUrl||f.file||f.src||f.url,label,"",list);
+        if(owner && owner!==list) owners.add(owner);
+      }
+      if(owners.size===1) list.owner=[...owners][0];
+    }
     for (const m of el.textContent.matchAll(/\bstream_url_(\d{3,4}p?|4k|8k)\s*=\s*['"]([^'"]+)['"]/gi))
       add(m[2].replace(/\\\//g,"/"),m[1]);
   }
   // Group sources from one player. Separate players and distinct links at
   // the same height must never disappear into a quality picker.
   const groups=new Map();
-  for(const {group,...file} of variants.values()){
+  for(const {group:source,...file} of variants.values()){
+    const group=source?.owner||source;
     const files=groups.get(group)||[];
     if(!group && files.some(v=>v.height===file.height)) groups.set(file.url,[file]);
     else {files.push(file); groups.set(group,files);}
@@ -181,7 +214,7 @@ function inspectPage(doc, href) {
   return [...groups.values()].map(files=>{
     files.sort((a,b)=>(b.height||0)-(a.height||0));
     const heights=[...new Set(files.map(f=>f.height).filter(Boolean))];
-    return {info:{...info,heights},best:files[0],alternates:heights.slice(1).map(h=>files.find(f=>f.height===h))};
+    return {info:{...info,heights},playerMax:Math.max(0,...player),best:files[0],alternates:heights.slice(1).map(h=>files.find(f=>f.height===h))};
   });
 }
 const box = document.createElement("div");
@@ -374,6 +407,7 @@ section>*{flex:none}
 <div id="note" role="status">Open a video or a playlist to start.</div>
 <label class="item" id="permission"><input type="checkbox" id="rights" disabled><span>I have permission for automated access and saving the files I choose.<small>Remember on this helper. Reset in Settings.</small></span></label>
 <div id="reviewPanel">
+<small id="player" hidden></small>
 <div class="line"><button id="collect">Collect loaded tabs</button><button id="refreshTabs" hidden>Refresh open tabs</button><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste group links</button><button id="scan" hidden>Review again</button></div>
 <small id="tabHelp" hidden>Choose Open TubePocket from Tampermonkey in each tab you want to collect.</small>
 <details id="options"><summary>Filename pattern</summary>
@@ -841,6 +875,7 @@ function eligible(row) {
   return !row.queued && !!row.info?.title && !!row.info?.id && meetsMinimum(chosenFile(row));
 }
 function selection() {
+  $("player").hidden=mode!=="page" || !$("player").textContent;
   const available=rows.filter(eligible);
   const chosen=available.filter(r=>r.checked);
   $("pick").hidden=!rows.length;
@@ -993,7 +1028,7 @@ function videoCard(row){
   card.append(line);
   if(file){
     const media=new URL(file.url);
-    card.append(el("small",media.hostname+" · "+media.pathname.split("/").pop()));
+    card.append(el("small",(file.via||"File")+" · "+media.hostname+" · "+media.pathname.split("/").pop()));
   }
   if(row.deferred){
     const load=el("button","Load details");
@@ -1529,8 +1564,7 @@ async function handleSignal(msg){
   if(request==="low"){
     const fresh=inspectPage(document,current);
     if(fresh.length!==1) return;
-    const height=fresh[0].best?.height;
-    if(height>0 && height<state.minimum) closePage(token);
+    if(below(fresh[0],state.minimum)) closePage(token);
   }
 }
 function signalTabs(action,targets){
@@ -1572,12 +1606,15 @@ $("closeSaved").onchange=evt=>{
   if(!$("closeSaved").checked) unlinkTab();
   GM_setValue("closeSaved",$("closeSaved").checked);
 };
+function below(row,min){
+  return row.best?.height>0 && Math.max(row.best.height,row.playerMax||0)<min;
+}
 function cleanupList(){
   const targets={};
   let unavailable=0;
   for(const row of rows){
     if(row.queued || row.error || row.cleanupSent) continue;
-    const low=row.best?.height>0 && $("minimum").checkValidity() && row.best.height<$("minimum").valueAsNumber;
+    const low=$("minimum").checkValidity() && below(row,$("minimum").valueAsNumber);
     const reason=row.saved!=null && !row.checked?"saved":low?"low":null;
     if(!reason) continue;
     if(!row.sources?.length){unavailable++;continue;}
@@ -1635,7 +1672,10 @@ async function inspectSingle(){
   const seq=++inspection,href=current;
   let videos;
   try{
-    videos=inspectPage(document,href);
+    const player=new Set();
+    videos=inspectPage(document,href,player);
+    $("player").textContent=player.size?"Playback options · "+[...player].sort((a,b)=>b-a).join("p, ")+"p. Only direct video files can be selected.":"";
+    $("player").hidden=mode!=="page" || !player.size;
     await Promise.all(videos.map(async row=>{
       row.info.id=await pageId(href,videos.length>1?row.best.url:"");
     }));
@@ -1688,7 +1728,7 @@ async function loadedVideos(){
     if(/^[a-f0-9]{32}$/.test(row.token) && !sources.some(s=>s.token===row.token))
       sources.push({token:row.token,page:row.page});
     if(!old || (row.best?.height||0)>(old.best?.height||0))
-      list.set(id,{info:row.info,best:row.best,alternates:row.alternates,checked:true,sources,sourceTab:row.token});
+      list.set(id,{info:row.info,best:row.best,alternates:row.alternates,playerMax:row.playerMax,checked:true,sources,sourceTab:row.token});
   }
   return list;
 }
@@ -1832,13 +1872,13 @@ new ResizeObserver(previewPoster).observe($("queueArt"));
 panelState();
 document.addEventListener("loadedmetadata",refreshSoon,true);
 window.addEventListener("popstate",refreshSoon);
+const mediaNodes="video,source,script,meta,a[href],"+controls;
 new MutationObserver(changes=>{
   if(current!==location.href || changes.some(m=>
-      m.type==="attributes" || m.target.nodeName==="TITLE" ||
-      [...m.addedNodes,...m.removedNodes].some(n=>n.nodeType===1 && (n.matches("video,source,script,meta,a[href]")||
-        n.querySelector("video,source,script,meta,a[href]"))))) refreshSoon();
+      m.type==="attributes" || m.target.matches("title,script,"+controls) ||
+      [...m.addedNodes,...m.removedNodes].some(n=>n.nodeType===1 && (n.matches(mediaNodes)||n.querySelector(mediaNodes))))) refreshSoon();
 }).observe(document.documentElement,{childList:true,subtree:true,attributes:true,
-  attributeFilter:["src","href","data-quality","label","content","data-height"]});
+  attributeFilter:["src","href","data-quality","data-resolution","label","content","data-height"]});
 function members(doc, href) {
   const base = new URL(href);
   const id = base.pathname.match(/^\/([a-z0-9]+)\/playlist(?:\/|$)/i)?.[1];
