@@ -269,10 +269,12 @@ function inspectPage(doc, href, playback){
   }
   // An empty player and a playing blob can coexist. Only the current URL
   // can inherit a video's measured height, never a separate metadata file.
-  let decoded=0,playerNumber=0,blob=false;
+  let decoded=0,playerNumber=0,activePlayers=0,blob=false;
   for(const v of doc.querySelectorAll("video")){
     if(previewCard(v)) continue;
     const h=v.videoHeight,src=v.currentSrc;
+    if(src || v.getAttribute("src") || v.dataset.src || v.matches(configs) ||
+       v.querySelector("source[src],source[data-src]")) activePlayers++;
     if(h) decoded=Math.max(decoded,h);
     const kind=/^blob:/i.test(src)?"blob":src?"source set":"no current source";
     if(kind==="blob") blob=true;
@@ -328,8 +330,7 @@ function inspectPage(doc, href, playback){
     for (const m of text.matchAll(/\bstream_url_(\d{3,4}p?|4k|8k)\s*=\s*['"]([^'"]+)['"]/gi))
       add(m[2].replace(/\\\//g,"/"),m[1],"",null,"Page script");
   }
-  // Page hints and timing entries can belong to a different player. Keep
-  // listed heights authoritative and never link a fallback to tab closure.
+  // Hints may belong to another player. Never infer their height from it.
   const listed=playlists.size;
   if(playback){
     for(const link of doc.querySelectorAll(preloads)){
@@ -360,12 +361,25 @@ function inspectPage(doc, href, playback){
     const heights=[...new Set(files.map(f=>f.height).filter(Boolean))];
     return {info:{...info,heights},playerMax,best:files[0],alternates:heights.slice(1).map(h=>files.find(f=>f.height===h))};
   });
-  const sources=[...playlists.values()].sort(bestFirst).map(({url,height,group,observed,preload})=>{
+  // One player can publish several signed playlists. Count independent
+  // owners, not quality labels, empty video placeholders or playback hints.
+  const entries=[...playlists.values()];
+  const owners=new Set(entries.slice(0,listed).map(({group})=>group?.owner||group));
+  const onePlayer=activePlayers===1 || playerNumber===1;
+  const lonePreload=!listed && onePlayer && entries.filter(s=>s.preload).length===1;
+  const fileOwner=groups.keys().next().value;
+  const sources=entries.sort(bestFirst).map(({url,height,group,observed,preload})=>{
     const owner=group?.owner||group;
-    // An extra playback candidate must not change a listed source's history ID.
-    const separate=observed || preload || listed>1 || groups.size>1 ||
-      (groups.size && !groups.has(owner) && (owner?.localName || !groups.has(null)));
-    return {url,height,info:{...info},separate:!!separate,observed,preload};
+    let scope="source";
+    if(!observed && groups.size<=1 && activePlayers<=1){
+      if(preload){
+        if(lonePreload && (!fileOwner || fileOwner.localName==="a")) scope="stream";
+      }else if(owners.size===1){
+        if(!groups.size || groups.has(owner) || (groups.has(null) && owner?.localName!=="a")) scope="page";
+        else if(onePlayer && fileOwner?.localName==="a" && owner?.localName!=="a") scope="stream";
+      }
+    }
+    return {url,height,info:{...info},scope,observed,preload};
   });
   if(facts.has("HLS") && !sources.length) facts.add("No usable HLS playlist address");
   return {videos,player,facts,decoded,sources};
@@ -597,6 +611,7 @@ section>*{flex:none}
 <div id="pick" class="line" hidden><label class="item"><input id="all" type="checkbox"><span id="allLabel">Select new</span></label><small id="count"></small></div>
 <div id="cleanup" hidden><button id="prune">Close ineligible</button><small id="unreachable"></small></div>
 <article id="hls" hidden>
+<small id="hlsPrior" hidden></small>
 <label id="streamPick" class="item"><input type="checkbox" id="selectHls" autocomplete="off" disabled><span><span id="streamName"></span><small id="hlsInfo" role="status"></small></span></label>
 <div class="line"><select id="hlsSource" aria-label="Stream quality and host"></select><button id="reviewHls">Check stream</button></div>
 <div id="hlsVariants" class="line" hidden><select id="hlsVariant" aria-label="HLS quality and audio"></select>
@@ -1174,9 +1189,25 @@ function qualityControl(row){
   label.append(select);
   return label;
 }
+function savedAt(id){
+  const seen=snapshot?.seen||{};
+  if(Object.hasOwn(seen,id)) return seen[id];
+  // Earlier builds used the complete playlist URL. Only an exact old
+  // fingerprint still present on this page can identify one of those saves.
+  let latest=null;
+  for(const source of hlsSources){
+    if(source.info.id!==id || !source.previousId || !Object.hasOwn(seen,source.previousId)) continue;
+    const stamp=seen[source.previousId];
+    if(latest==null || stamp>latest) latest=stamp;
+  }
+  return latest;
+}
+function priorText(stamp,enabled){
+  return "Downloaded before · "+new Date(stamp*1000).toLocaleDateString()+(enabled?" · Check to download again":"");
+}
 function matchHistory(row){
   const id=row.info.id;
-  const stamp=Object.hasOwn(snapshot?.seen||{},id)?snapshot.seen[id]:null;
+  const stamp=savedAt(id);
   const queued=!!snapshot?.jobs.some(job=>job.id===id && !job.retry);
   if(row.saved===stamp && row.queued===queued) return false;
   if(stamp!=null || queued) row.checked=false;
@@ -1248,7 +1279,8 @@ $("selectHls").onchange=evt=>{
   if(!evt.isTrusted || !hlsReady) return;
   directTouched=!$("selectHls").checked;
   if($("selectHls").checked) selectStream();
-  logChoice("select_hls",{selected:$("selectHls").checked,override:!!hlsExceptionFor(hlsSource().info.id).reason});
+  const {repeat,override}=hlsExceptionFor(hlsSource().info.id);
+  logChoice("select_hls",{selected:$("selectHls").checked,override:override || repeat!=null});
   selection();
 };
 function clearOrigin(){
@@ -1324,14 +1356,10 @@ function hlsSelection(){
   if(!streamPicked()) return [];
   const {choice,height}=hlsReady;
   return [{info,best:{kind:"hls",choice,height,ext:"mp4"},override,repeat,
-    tab:autoClose() && !hlsSource().separate && info.id===singleId?pageToken:undefined}];
+    tab:autoClose()?tabFor(info.id):undefined}];
 }
 function hlsExceptionFor(id){
-  const repeat=Object.hasOwn(snapshot.seen,id)?snapshot.seen[id]:null;
-  const override=!meetsMinimum(hlsReady);
-  const reason=[override && (hlsReady.height?"Below minimum":"Unknown resolution"),
-    repeat!=null && "Downloaded before"].filter(Boolean).join(" · ");
-  return {reason,repeat,override};
+  return {repeat:savedAt(id),override:!meetsMinimum(hlsReady)};
 }
 function showHlsDetails(source,height){
   if(hlsRow?.info===source.info && hlsRow.best.height===height) return;
@@ -1379,6 +1407,11 @@ function showHls(local){
     if($("hlsVariant").options[i].text!==label) $("hlsVariant").options[i].text=label;
   }
   $("selectHls").disabled=disabled || !!block || !hlsReady;
+  const {repeat,override}=hlsExceptionFor(source.info.id);
+  stream.classList.toggle("saved",repeat!=null);
+  $("hlsPrior").classList.toggle("prior",repeat!=null);
+  $("hlsPrior").hidden=repeat==null;
+  $("hlsPrior").textContent=repeat==null?"":priorText(repeat,!$("selectHls").disabled);
   $("streamName").textContent=source.info.title || "Untitled";
   const option=selectedOption();
   $("originControl").hidden=!canShareOrigin() || (simple && !sharedPage);
@@ -1398,19 +1431,18 @@ function showHls(local){
   showHlsDetails(source,option?option.height:source.height||null);
   let message="Check availability on "+new URL(source.url).hostname+" without saving video.";
   if(hlsReady){
-    const {reason,repeat}=hlsExceptionFor(source.info.id);
     const key=JSON.stringify([option.choice,repeat,$("minimum").value]);
     if(key!==hlsException){
       const direct=rows.filter(row=>eligible(row) && row.checked);
       const best=!direct.length || (rows.length===1 && option.height>chosenFile(direct[0]).height);
-      $("selectHls").checked=!block && !reason && !directTouched && best;
+      $("selectHls").checked=!block && !override && repeat==null && !directTouched && best;
     }
     hlsException=key;
     if(streamPicked()) selectStream();
     const audio=option.audio==="Included"?"":option.audio+" audio";
     message=[option.height && option.height+"p","HLS","MP4",option.codec,
       option.height?audio:"Resolution and audio checked after download",option.hosts.join(", ")].filter(Boolean).join(" · ");
-    if(reason) message+="\n"+reason+" · Check to allow";
+    if(override) message+="\n"+(option.height?"Below minimum":"Unknown resolution")+" · Check to allow";
     if(!automatic && $("preallocate").checked) message+=" · Reserves space for each segment";
   }else if(option){
     $("checkHls").textContent="Check "+option.height+"p";
@@ -1695,8 +1727,7 @@ function videoCard(row){
   line.append(check,name);
   if(row.saved!=null){
     card.className="saved";
-    const prior=el("small","Downloaded before · "+new Date(row.saved*1000).toLocaleDateString());
-    if(!check.disabled) prior.append(" · Check to download again");
+    const prior=el("small",priorText(row.saved,!check.disabled));
     prior.className="prior";
     const dismiss=el("button","Dismiss");
     click(dismiss,()=>{
@@ -1931,7 +1962,7 @@ async function findStream(item){
   if(href!==location.href || current!==href || suspended || page!=="videos") return;
   if(!hlsSources.length) return note("No stream found. Reload the video page and try again.");
   if(!hlsReady && !hlsRequest){
-    const index=hlsSources.findIndex(source=>source.info.id===item.id);
+    const index=hlsSource()?.info.id===item.id?-1:hlsSources.findIndex(source=>source.info.id===item.id);
     if(index>=0) $("hlsSource").selectedIndex=index;
     hlsError=item.state+". Choose another stream or reload the video page.";
     selection();
@@ -2291,6 +2322,10 @@ function resetTab(){
 function autoClose(){
   return canSignal && GM_getValue("closeSaved",false)===true;
 }
+function tabFor(id){
+  // An independent file link must never receive the stream's tab token.
+  return id===singleId?pageToken:undefined;
+}
 function samePage(token){
   return !!token && token===pageToken && !closing && location.href===current && !!singleId;
 }
@@ -2326,7 +2361,9 @@ async function watchSave(token,ticket,failures=0){
   }
   if(!valid()) return;
   if(result.state==="saved"){
-    closePage(token);
+    // A second player can appear before the debounced page scan runs.
+    if(hlsSources.length) await inspectSingle();
+    if(valid()) closePage(token);
   }else if(result.state==="active" || result.state==="waiting"){
     awaitingSave=true;
     watchTimer=setTimeout(()=>watchSave(token,ticket),result.state==="waiting"?15000:3000);
@@ -2434,11 +2471,12 @@ applyArt(typeof GM_getValue==="function"?GM_getValue("artwork","professional"):"
 
 function registerTab(fresh){
   if(!tabSupport) return;
-  const signature=JSON.stringify(fresh||null);
+  const token=tabFor(fresh?.info?.id);
+  const signature=JSON.stringify(fresh?[fresh,token]:null);
   if(signature===lastTab) return;
   lastTab=signature;
   if(Array.isArray(fresh)) GM_saveTab({directVideos:fresh});
-  else GM_saveTab(fresh?{tubePocket:{...fresh,token:pageToken,page:location.origin+location.pathname}}:{});
+  else GM_saveTab(fresh?{tubePocket:{...fresh,token,page:location.origin+location.pathname}}:{});
 }
 let inspection=0,singleId="",playback=[],pageStart=0;
 function playbackStreams(){
@@ -2484,15 +2522,22 @@ async function inspectSingle(force=false,includePlayback=false){
       return playback;
     }));
     if(!sources.some(source=>source.observed)) playback=[];
+    const page=await pageId(href);
     await Promise.all(videos.map(async row=>{
-      row.info.id=await pageId(href,videos.length>1?row.best.url:"");
+      row.info.id=videos.length>1?await pageId(href,row.best.url):page;
     }));
+    const stream=sources.some(s=>s.scope==="stream")?await pageId(href,"hls"):null;
     await Promise.all(sources.map(async source=>{
-      source.info.id=await pageId(href,source.separate?"hls\n"+source.url:"");
+      const exact=await pageId(href,"hls\n"+source.url);
+      if(source.scope==="source") source.info.id=exact;
+      else{
+        source.info.id=source.scope==="page"?page:stream;
+        source.previousId=exact;
+      }
     }));
   }catch(error){
     if(seq===inspection){
-      singleId="";registerTab(null);setSources([]);
+      resetTab();singleId="";registerTab(null);setSources([]);
       if(mode==="page"){$("player").textContent=$("report").textContent="";rows=[];draw();note(error.message,"videos");}
     }
     return;
@@ -2517,16 +2562,21 @@ async function inspectSingle(force=false,includePlayback=false){
   const foundPlayback=force && sources.some(source=>!source.observed) &&
     sources.some(source=>source.observed && !hlsSources.some(old=>old.url===source.url));
   const playbackNote=foundPlayback?"New stream found. Choose Playback in the HLS menu.":"";
+  const previous=hlsSources;
   const changedSources=setSources(sources);
-  const ambiguous=videos.length>1 || sources.some(source=>source.separate);
-  const id=ambiguous?"":videos[0]?.info.id || sources[0]?.info.id || "";
-  if(pageToken && (ambiguous || (singleId && (singleId!==id || changedSources)))){
+  const primary=sources.find(source=>source.scope!=="source");
+  const id=sources.length?primary?.info.id:videos.length===1?videos[0].info.id:"";
+  // A refreshed signature invalidates review of that URL, but a download
+  // already in flight still belongs to this page. A different player does not.
+  const paths=list=>JSON.stringify(list.filter(s=>s.scope!=="source").map(s=>s.url.split("?")[0]).sort());
+  const replaced=changedSources && paths(previous)!==paths(sources);
+  if(pageToken && (!id || (singleId && (singleId!==id || replaced)))){
     resetTab();
     lastTab=undefined;
   }
-  singleId=id;
+  singleId=id||"";
   if(singleId && !pageToken) pageToken=newPageToken();
-  if(singleId && videos.length) videos[0].playerMax=Math.max(videos[0].playerMax,reviewedHeight());
+  if(tabFor(videos[0]?.info.id)) videos[0].playerMax=Math.max(videos[0].playerMax,reviewedHeight());
   registerTab(videos.length===1?videos[0]:videos.length?videos:null);
   if(mode!=="page" || busy || submitted===current) return;
   $("scan").hidden=!!videos.length || !autoStarted;
@@ -2544,7 +2594,7 @@ async function inspectSingle(force=false,includePlayback=false){
   const prior=new Map(rows.map(row=>[row.info.id,row]));
   const next=videos.map(fresh=>{
     const old=prior.get(fresh.info.id);
-    return {...old,...fresh,sourceTab:singleId?pageToken:undefined,checked:old?.checked??true};
+    return {...old,...fresh,sourceTab:tabFor(fresh.info.id),checked:old?.checked??true};
   });
   const signature=row=>JSON.stringify([row.info,row.best,row.alternates,row.sourceTab]);
   if(next.length===rows.length && next.every((row,i)=>signature(row)===signature(rows[i]))){

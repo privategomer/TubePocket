@@ -220,6 +220,8 @@ class Fixture(pocket.LocalHandler):
                         window.finishReview=()=>opts.onload(reply);
                         return;
                     }
+                    if(op==='tabState' && JSON.parse(opts.data).ticket)
+                        window.receiptState=JSON.parse(reply.responseText).state;
                     opts.onload(reply);
                     if(location.hash==='#idle' && op==='badge') window.badgeReplies++;
                   })
@@ -403,6 +405,153 @@ def check_queued_hls(js,click,clickNode,queue,net,request,url,capture):
     net.files=original
     del net.requests[start:]
     print('PASS · unified rows, post-queue 404, redacted attempts, explicit alternative and recording stopped')
+
+def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
+    original,files,start=web.queue,net.files.copy(),len(net.requests)
+    directory=tmp/'history-check'
+    directory.mkdir()
+    def helper():
+        def direct(job,path,rate):
+            shutil.copyfile(tmp/'test.mp4',path)
+        queue=pocket.Queue(directory/'library',direct,prefs=directory/'settings.json')
+        queue.action(dict(op='settings',rights=True))
+        queue.action(dict(op='pause',paused=True))
+        return queue
+    web.queue=queue=helper()
+    cdn='https://cdn.example.org/'
+    segment=subprocess.check_output(['/usr/bin/ffmpeg','-nostdin','-v','error','-f','lavfi','-i',
+        'color=blue:s=1920x1080:r=12:d=1','-f','lavfi','-i','sine=duration=1','-c:v','libx264',
+        '-threads:v','2','-preset','ultrafast','-bf','0','-c:a','aac','-f','mpegts','-'])
+    net.files[cdn+'part.ts']=segment
+    track=b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\npart.ts\n#EXT-X-ENDLIST\n'
+    for sig in ('a','b'):
+        net.files[cdn+'high.m3u8?sig='+sig]=track
+        net.files[cdn+'list.m3u8?sig='+sig]=(
+            b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=1920x1080\nhigh.m3u8?sig='+sig.encode()+b'\n')
+    def open_page(kind,sig='a'):
+        request('/url',{'url':url+'/web/streams'})
+        js("""const [kind,sig]="""+json.dumps([kind,sig])+""";
+            history.replaceState(null,'','?video='+kind);
+            const script=document.querySelector('script[type="application/json"]');
+            const link=document.querySelector('a');
+            if(kind==='list' || kind==='old'){
+              link.remove();
+              document.head.insertAdjacentHTML('beforeend','<meta property="og:video" content="https://cdn.example.org/file-720p.mp4">');
+              document.body.append(document.createElement('video'));
+              script.textContent=script.textContent.replace('high.m3u8','high.m3u8?sig='+sig);
+            }else{
+              script.remove();
+              if(kind==='preload'){
+                const hint=document.createElement('link');
+                Object.assign(hint,{media:'not all',rel:'preload',as:'fetch',href:'https://cdn.example.org/list.m3u8?sig='+sig});
+                document.head.append(hint);
+              }else link.href='https://cdn.example.org/file-720p.mp4';
+            }
+            if(kind!=='direct') Object.defineProperty(document.querySelector('video'),'currentSrc',{value:'blob:example'});
+            """)
+        click('toggle')
+        until(lambda:js("return !$('selectHls').disabled" if kind!='direct' else
+                        "return $('online').textContent.startsWith('Connected') && $('results').children.length===1"))
+    def submit():
+        click('save')
+        until(lambda:len(queue.waiting)==1)
+        job,=queue.waiting
+        assert job['tab'], 'Single player missing its tab link'
+        until(lambda:js("return window.receiptState==='waiting' && $('work').textContent==='Queue (1)'"))
+        assert js("return window.closeCalls===0")
+        return job
+    def finish(job):
+        queue.action(dict(op='now',id=job['id'],ticket=job['ticket']))
+        until(lambda:job.get('retry') or job.get('filename'))
+        assert job.get('filename'),job['state']
+        until(lambda:js("return $('work').textContent==='Queue (0)'"))
+    def fingerprint(extra='',page=None):
+        page=page or js("return location.href")
+        return 'web'+hashlib.sha256((page+'\n'+extra).encode()).hexdigest()[:61]
+    def saved():
+        assert js("""return $('hls').classList.contains('saved') && !$('hlsPrior').hidden &&
+            $('hlsPrior').textContent.includes('Downloaded before') &&
+            !$('selectHls').checked && $('save').disabled"""), 'Missing stream history or implicit repeat'
+
+    open_page('list')
+    click('settings')
+    click('closeSaved')
+    click('videos')
+    first=submit()
+    assert first['id']==fingerprint() and first['height']==1080
+    click('videos')
+    js("""const tag=document.querySelector('script[type="application/json"]');
+        tag.textContent=tag.textContent.replace('sig=a','sig=b');document.title='Refreshed'""")
+    until(lambda:js("return $('streamName').textContent==='Refreshed'"))
+    finish(first)
+    until(lambda:js("return window.closeCalls===1"))
+    saved()
+    assert js("return root.querySelectorAll('#results .saved').length===2 && $('selectHls').disabled")
+    assert net.requests[start:]==[cdn+'high.m3u8?sig=a']*2+[cdn+'part.ts']
+    open_page('list','b')
+    saved()
+    clickNode('#hlsSource option[value="1"]')
+    until(lambda:js("return !$('selectHls').disabled && $('hlsInfo').textContent.includes('720p')"))
+    saved()
+    until(lambda:js("return window.receiptState==='ended'"))
+    assert js("return window.closeCalls===0"),'Reload inherited a receipt'
+    click('selectHls')
+    repeat=submit()
+    assert repeat['id']==first['id'] and repeat['tab']!=first['tab'] and repeat['height']==720
+    queue.action(dict(op='clearQueue',tickets=[repeat['ticket']]))
+
+    open_page('preload')
+    assert js("""let row;GM_getTabs(t=>row=t.one.tubePocket);
+        return row && !row.token && !JSON.stringify(row).includes('m3u8')""")
+    second=submit()
+    assert second['id']==fingerprint('hls'), 'Unrelated file link borrowed the stream history'
+    finish(second)
+    until(lambda:js("return window.closeCalls===1"))
+    # The ledger survives a helper restart. Recent rows and receipts do not.
+    web.queue=queue=helper()
+    assert set(queue.records)=={first['id'],second['id']} and not queue.history and not queue.receipts
+    assert 'sig=' not in queue.records_path.read_text()
+    open_page('preload','b')
+    saved()
+    assert js("return root.querySelectorAll('#results .saved').length===1 && !window.closeCalls")
+    click('selectHls')
+    third=submit()
+    # The DOM can change between an outstanding receipt request and its answer.
+    js("""const send=window.GM_xmlhttpRequest;
+        window.GM_xmlhttpRequest=opts=>{
+          if(JSON.parse(opts.data).op!=='tabState') return send(opts);
+          send({...opts,onload:reply=>{
+            if(JSON.parse(reply.responseText).state==='saved'){
+              document.body.insertAdjacentHTML('beforeend','<video src="https://media.example.org/other.m3u8"></video>');
+            }
+            opts.onload(reply);
+          }});
+        }""")
+    finish(third)
+    until(lambda:js("return $('hlsSource').options.length===2"))
+    assert js("return !window.closeCalls && !$('hls').classList.contains('saved')")
+
+    open_page('direct')
+    direct=submit()
+    assert not direct['hls'] and direct['id']==fingerprint()
+    finish(direct)
+    until(lambda:js("return window.closeCalls===1"))
+    open_page('direct')
+    assert js("return !!root.querySelector('#results .saved .prior') && $('save').disabled && !window.closeCalls")
+    click('settings')
+    click('closeSaved')
+    # An earlier build stored the full playlist fingerprint. Only an exact match is recoverable.
+    legacy=fingerprint('hls\n'+cdn+'high.m3u8?sig=a',url+'/web/streams?video=old')
+    with queue.guard:
+        queue.records[legacy]=[0]
+    open_page('old')
+    saved()
+    open_page('old','b')
+    assert js("return $('selectHls').checked && !$('save').disabled")
+    assert not queue.waiting
+    web.queue,net.files=original,files
+    del net.requests[start:]
+    print('PASS · verified HLS tab closure, signed links, repeated qualities, restart history, separate players and direct files')
 
 def check_automatic(js,click,clickNode,queue,net,request,url,capture):
     original=net.files.copy()
@@ -1685,6 +1834,7 @@ def run(tmp):
             check_cards(js,click,clickNode,web.queue)
             js("localStorage.removeItem('autoHls');localStorage.removeItem('retryHls')")
             check_queued_hls(js,click,clickNode,web.queue,net,request,url,capture)
+            check_stream_history(js,click,clickNode,web,net,request,url,tmp)
             check_automatic(js,click,clickNode,web.queue,net,request,url,capture)
             request('/url',{'url':url+'/web/mixed'})
             check_hls(js,click,clickNode,web.queue,net)

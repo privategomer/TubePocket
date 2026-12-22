@@ -104,7 +104,9 @@ With automatic checks off, choose the host, click **Find qualities** or **Check*
 
 For an unlabeled download, **Queue** can show the height and audio detected in the first segment. This uses bytes already downloaded. A segment count tells you how much of the playlist is left. Equal counts can describe different resolutions or even separate audio. The first segment is a preview of the file properties. Only the final check determines what gets saved.
 
-**Page link** identifies a playlist the page asks Firefox to preload. If a blob player has no listed stream or a check fails, try **Redetect** during playback. TubePocket checks for additional HTTPS `.m3u8` addresses Firefox recorded on this page. Choose **Playback** from the menu or use **Select Playback #2** when offered. These links can belong to other players. TubePocket marks them **unconfirmed**, keeps them separate and leaves the tab open. Remote player lists stay unloaded.
+**Page link** identifies a playlist the page asks Firefox to preload. When this is the only listed stream and there is one player, TubePocket can remember the stream separately from an independent file link and close the submitting tab after a verified save. The player association remains unconfirmed.
+
+If a blob player has no listed stream or a check fails, try **Redetect** during playback. TubePocket checks for additional HTTPS `.m3u8` addresses Firefox recorded on this page. Choose **Playback** from the menu or use **Select Playback #2** when offered. These links can belong to other players. TubePocket marks them **unconfirmed**, keeps them separate and leaves the tab open. Remote player lists stay unloaded.
 
 #### When a playlist host returns HTTP 412
 
@@ -168,7 +170,9 @@ If a background tab misses the close message, TubePocket checks the queue again 
 - **Pause queue** holds current transfers and prevents regular starts. Click **Resume** on one paused row to run just that transfer while the queue stays paused. Browser and priority holds still apply. **Pause** on a row holds that transfer even after **Resume queue**. Pauses take effect at the next read. Verification and saving can finish. Long pauses can cause the server to disconnect
 - The helper checks for Firefox about once per second when needed for a close policy or idle exit. Closing a tab or minimizing Firefox does not count as exiting. If detection is unavailable, the selected hold applies. The minimized badge counts active, held and waiting transfers. Each file contributes equally to overall progress
 - **Resume** uses a matching file validator and range where possible. **Retry** starts fresh. Expired links need a new review. **Cancel** drops partial data. The queue, pause state and retry data survive Firefox restarts while the helper runs. After automatic exit use **Review saved queue**
-- **Clear completed** clears the recent display. **Clear history** forgets saves from the last hour, last 24 hours or all time. Older saves still count. Neither deletes files. History keeps save times and IDs. Existing short IDs retain their canonical links. Other IDs use a fingerprint of the page address, plus the primary media address on multi-video pages. Changed query strings can produce new IDs. Review unmatched items manually and resolve their pending entries before downgrading
+- **Downloaded before** shows the last save date and leaves the video unchecked. Qualities from one player share history with its matching direct file. Changing a temporary playlist signature on that page keeps the match. Check the row to download another copy
+- **Clear completed** clears the recent display. **Clear history** forgets saves from the last hour, last 24 hours or all time. Older saves still count. Neither deletes files
+- History keeps save times and IDs. Existing short IDs retain their canonical links. Other IDs use a fingerprint of the page address. Changing the page query can identify a different video. Separate players and playback-only links also depend on the media address. Review unmatched items manually and resolve their pending entries before downgrading
 
 ## Help and changes
 
