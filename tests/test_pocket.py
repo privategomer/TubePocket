@@ -279,8 +279,12 @@ class Checks(unittest.TestCase):
     def test_pairing(self):
         with patch.object(app,'PRIVATE', self.base/'private'):
             one=app.prepare()
-            self.assertEqual(one,app.prepare())
             script=(app.PRIVATE/'TubePocket.user.js').read_text()
+            self.assertEqual(one,app.prepare())
+            self.assertEqual(script,(app.PRIVATE/'TubePocket.user.js').read_text())
+            header=(app.ROOT/'pocket.template.js').read_text().split('// ==/UserScript==')[0]
+            self.assertTrue(script.startswith(header.replace('__VERSION__',app.VERSION)+'// ==/UserScript=='))
+            self.assertLess(len(script.encode()),110000)
             self.assertIn(one,script)
             self.assertEqual(next(line.split()[-1] for line in script.splitlines() if '@version' in line),
                              (app.ROOT/'VERSION').read_text().strip())
@@ -288,6 +292,17 @@ class Checks(unittest.TestCase):
             self.assertNotIn('__LOCAL_KEY__',script)
             self.assertEqual([s.split()[-1] for s in script.splitlines() if s.startswith('// @match')],['https://*/*'])
             self.assertEqual(app.PRIVATE.stat().st_mode & 0o077,0)
+
+    def test_script_formatting_guards(self):
+        source=(app.ROOT/'pocket.template.js').read_text()
+        with patch.object(Path,'read_text',return_value=source.replace('/*__END_PANEL__*/','')):
+            with self.assertRaisesRegex(app.Problem,'Incomplete panel template'):
+                app.render_script('a'*64)
+        for unsafe in [source.replace('// ==/UserScript==',''),source+'\n`first\n  second`',
+                       source+"\n'first\\\n  second'"]:
+            with patch.object(Path,'read_text',return_value=unsafe):
+                with self.assertRaisesRegex(app.Problem,'header and multiline literals'):
+                    app.render_script('a'*64)
 
     def test_enable_on_demand(self):
         units=self.base/'systemd'/'user'

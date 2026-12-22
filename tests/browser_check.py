@@ -17,6 +17,13 @@ import pocket
 from test_pocket import clip, row
 
 def fixture(path):
+    if path=='/web/passive':
+        return """<title>Private example</title>
+        <video preload="none" data-setup='{"sources":[
+          {"type":"application/x-mpegURL","quality":[720,1440,1080,480,360],"src":"https://media.example.org/master.m3u8?private=1"}
+        ]}'></video>
+        <a href="https://media.example.org/sample-480p.demo.mp4?private=2">Separate file</a>
+        <script defer src="/bridge.js"></script>"""
     if path=='/web/qualities':
         return r"""<title>Playback options</title>
         <meta property="og:video" content="https://cdn.example.org/previews/360p.mp4">
@@ -192,6 +199,63 @@ def until(fn, seconds=15):
         time.sleep(.1)
     raise AssertionError('Timed out waiting for browser or queue')
 
+def check_redetect(js, click, clickNode):
+    js("""window.mediaCalls=0;
+        for(const name of ['play','load']) HTMLMediaElement.prototype[name]=()=>{window.mediaCalls++};
+        const original=window.fetch;
+        window.fetch=(url,opts)=>{
+          if(url==='/queue') return original(url,opts);
+          window.mediaCalls++;
+          throw Error('Unexpected page lookup');
+        }""")
+    click('toggle')
+    until(lambda:js("return $('online').textContent.startsWith('Connected') && $('results').children.length===1"))
+    assert js("return $('player').textContent.includes('1440p, 1080p, 720p, 480p, 360p')"),'deferred player labels'
+    assert js("return $('save').disabled && $('results').textContent.includes('480p · MP4 · below minimum')")
+    click('redetect')
+    until(lambda:js("return $('detection').open"))
+    report=js("return $('report').textContent")
+    assert 'HLS' in report and 'Link' in report and '480p' in report and 'filename' in report,report
+    assert not any(s in report.lower() for s in ['private','example','https','sample','demo','?','/']),report
+    # A lazy player declares variants without assigning src or playing anything.
+    js("""document.querySelector('a').remove();
+        const v=document.querySelector('video');
+        v.dataset.setup='{}';
+        v.setAttribute('data-sources', JSON.stringify([
+          {src:'https://media.example.org/high.mp4',height:1080},
+          {src:'https://media.example.org/middle.mp4',height:720}
+        ]))""")
+    until(lambda:js("return !!root.querySelector('.quality select') && !$('save').disabled"))
+    clickNode('.quality option[value="720"]')
+    clickNode('#results article input')
+    js("""const v=document.querySelector('video');
+        v.dataset.sources=v.dataset.sources.replace('middle','updated')""")
+    until(lambda:js("return $('results').textContent.includes('updated.mp4')"))
+    # Browser properties can change without an attribute change or media event.
+    js("""const v=document.querySelector('video');
+        window.testHeight=1080;
+        window.testSrc='blob:https://example.org/private';
+        Object.defineProperties(v,{currentSrc:{get:()=>window.testSrc},
+          videoHeight:{get:()=>window.testHeight}})""")
+    click('redetect')
+    until(lambda:js("return $('report').textContent.includes('blob') && $('report').textContent.includes('1080p decoded')"))
+    assert js("return !$('report').textContent.includes('example') && !$('report').textContent.includes('HLS')")
+    click('redetect')
+    until(lambda:js("return $('note').textContent.includes('No change')"))
+    assert js("return root.querySelector('.quality select').value==='720' && !root.querySelector('#results input').checked")
+    js("window.testHeight=1440;document.querySelector('video').dispatchEvent(new Event('resize'))")
+    until(lambda:js("return $('report').textContent.includes('1440p decoded')"))
+    js("window.testSrc='https://media.example.org/current.mp4'")
+    click('redetect')
+    until(lambda:js("return $('note').textContent.includes('Updated sources')"))
+    assert js("return root.querySelector('.quality select').value==='720' && !root.querySelector('#results input').checked")
+    assert js("return $('save').disabled && !window.mediaCalls && document.querySelector('video').paused")
+    click('collect')
+    assert js("return $('redetect').hidden && $('detection').hidden && !$('refreshTabs').hidden")
+    assert js("return $('results').children.length===1 && $('results').textContent.includes('current.mp4')")
+    assert js("return $('results').textContent.includes('1440p · MP4')")
+    print('PASS · pre-playback discovery, passive redetection, labels and fresh tab data')
+
 def check_player_qualities(js, click, clickNode):
     click('toggle')
     until(lambda:js("return $('online').textContent.startsWith('Connected')"))
@@ -200,6 +264,9 @@ def check_player_qualities(js, click, clickNode):
     assert js("return $('save').disabled && sessionStorage.registered==='empty'")
     assert js("return $('player').textContent.includes('1080p, 720p, 480p, 240p') && !$('player').hidden")
     assert js("return !$('player').textContent.includes('4320') && !root.textContent.includes('key=private')")
+    click('redetect')
+    until(lambda:js("return $('note').textContent.includes('No change')"))
+    assert js("return $('report').textContent.includes('Quality controls') && $('save').disabled")
     # A separate genuine small file does not make the whole tab low quality.
     js("""const v=document.querySelector('video');
         v.src='https://cdn.example.org/360p.mp4';
@@ -471,13 +538,36 @@ def run(tmp):
             until(lambda:js("return $('pause').textContent==='Pause queue'"))
             # Sticky mode spans already activated tabs, new pages and minimization.
             click('settings')
-            assert js("return !$('sticky').checked")
+            assert js("return !$('sticky').checked && $('dismissHere').hidden")
             click('sticky')
+            assert js("return !$('dismissHere').hidden && $('close').title==='Minimize across windows'")
             click('work')
             drag('resizeX',45)
             width=js("return root.querySelector('section').offsetWidth")
             request('/window',{'handle':first})
             until(lambda:js("return $('sticky').checked && !$('queue').hidden && root.querySelector('section').offsetWidth")==width)
+            # Dismiss the current document only, even when both tabs share a URL.
+            pref=js("return localStorage.stickyPanel")
+            until(lambda:js("return sessionStorage.registered==='video'"))
+            click('dismissHere')
+            assert js("return !root && sessionStorage.registered==='empty' && localStorage.stickyPanel")==pref
+            calls_before=js("return window.helperCalls")
+            request('/window',{'handle':remote})
+            assert js("return !$('queue').hidden && $('toggle').hidden")
+            click('settings')
+            request('/window',{'handle':first})
+            assert js("return !root && window.helperCalls")==calls_before
+            click('toggle')
+            until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            assert js("return root.querySelector('section').offsetWidth")==width
+            click('dismissHere')
+            js("location.hash='another-page'")
+            until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            click('dismissHere')
+            request('/refresh',{})
+            until(lambda:js("return root && !$('preferences').hidden && sessionStorage.registered==='video'"))
+            click('work')
+            print('PASS · local sticky dismissal, remote section changes, menu, navigation and reload')
             click('close')
             request('/window',{'handle':remote})
             until(lambda:js("return !$('toggle').hidden"))
@@ -491,6 +581,7 @@ def run(tmp):
             request('/url',{'url':url+'/p/playlist/list'})
             until(lambda:js("return root && $('sticky').checked && $('toggle').hidden && !$('scan').hidden"))
             assert js("return $('scan').textContent==='Review playlist' && root.querySelector('section').offsetWidth")==width
+            assert js("return $('redetect').hidden && $('detection').hidden")
             assert not any(p.startswith('/p-') for p in web.requests[before:])
             request('/window',{'handle':first})
             click('settings')
@@ -550,6 +641,9 @@ def run(tmp):
             assert js("return $('results').textContent.includes('first.mp4') && $('save').textContent==='Download 1'")
             assert js("return !$('results').textContent.includes('token=test')")
             assert not web.requests[before:] and not calls
+            request('/url',{'url':url+'/web/passive'})
+            check_redetect(js,click,clickNode)
+            assert not calls and not web.queue.waiting
             request('/url',{'url':url+'/web/qualities'})
             check_player_qualities(js,click,clickNode)
             assert not calls and not web.queue.waiting
@@ -570,7 +664,12 @@ def run(tmp):
             request('/url',{'url':url+'/web/stream'})
             click('toggle')
             until(lambda:js("return $('note').textContent.includes('No direct video')"))
-            assert js("return $('save').disabled")
+            assert js("return $('save').disabled && $('report').textContent.includes('DASH')")
+            js("""const v=document.querySelector('video');
+                v.dataset.src='https://media.example.org/deferred.mp4';
+                v.dataset.resolution='720p'""")
+            until(lambda:js("return $('results').textContent.includes('720p · MP4') && !$('save').disabled"))
+            assert js("return $('report').textContent.includes('720p (label)')")
             request('/url',{'url':url+'/blank'})
             web.queue=pocket.Queue(tmp/'library',local)
             request('/url',{'url':url+'/p/playlist/list'})
@@ -865,7 +964,7 @@ def run(tmp):
             until(lambda:js("return $('note').textContent.startsWith('Reviewed')"))
             summary=js("return $('note').textContent")
             assert summary=='Reviewed 2 of 2 group links · 1 reused · 1 duplicate · 2 ignored',summary
-            assert js("return $('refreshTabs').hidden")
+            assert js("return $('refreshTabs').hidden && $('redetect').hidden && $('detection').hidden")
             assert js("return $('results').children.length===2 && $('save').textContent==='Download 1'")
             assert js("return $('results').textContent.includes('Unloaded video') && !$('results').textContent.includes('Fresh')")
             assert js("return !$('results').querySelector('.saved input').checked")

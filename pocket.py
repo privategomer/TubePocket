@@ -1338,6 +1338,13 @@ def render_script(key):
         raise Problem('Incomplete panel template')
     packed = base64.b64encode(gzip.compress(markup.encode(),mtime=0)).decode()
     source = prefix + json.dumps(packed) + suffix
+    # Keep readable code and the complete metadata header within the script
+    # budget. Only change line indentation and standalone developer comments.
+    header, header_end, body = source.partition('// ==/UserScript==')
+    if not header_end or '`' in body or '\\\n' in body:
+        raise Problem('Check userscript header and multiline literals before formatting')
+    body = re.sub(r'(?m)^[ \t]*// .*\n', '', body)
+    source = header + header_end + re.sub(r'(?m)^(?:  )+',lambda m:'\t'*(len(m[0])//2),body)
     icons = {name:artwork(name) for name in ARTWORK}
     return source.replace('__LOCAL_KEY__',key).replace(marker,json.dumps(icons))
 
