@@ -55,6 +55,8 @@ Since 0.8.0, you can dismiss sticky mode for a whole hostname. **Expand** opens 
 
 **New network behavior in 0.9.0** After permission acknowledgement, a visible Videos panel can check the best HLS playlist automatically, including in sticky mode. If a playlist host returns HTTP 412, the helper can retry once with the name of the site you visited. Both options start on. You can turn either off under **Settings → HLS streams**. See [which hosts receive the site name](#when-a-playlist-host-returns-http-412).
 
+HLS downloads request up to two segments per video at once by default. Set **HLS segments per video** to 1 for sequential requests. The speed limit still covers all downloads together.
+
 An in-place upgrade keeps the pairing, settings, duplicate history and any saved queue choices. To keep partial progress, let the current helper finish those downloads before upgrading. If you prefer to restart them later, pause the queue and let the helper exit normally after closing Firefox. Use **Review saved queue** after upgrading. Each transfer starts over. The recent Completed list clears on helper exit.
 
 - Check automatic startup with `systemctl --user status tubepocket.socket tubepocket.service`. A listening socket with an inactive service is normal while idle. `/usr/bin/python3 pocket.py status` makes a connection and can wake Python
@@ -110,7 +112,11 @@ The panel identifies the receiving hosts. Only hosts that needed the retry get t
 
 The separate manual **Share** checkbox starts off. When available, it sends the site name from the first request to all selected HLS hosts on that page. Changing either setting clears the review. Manual sharing resets on navigation, reload and dismissal. Already queued jobs keep their decision in memory for rechecks, downloads and retries. A restored queue requires a fresh review.
 
-The helper rechecks the playlists before fetching media. One queue entry covers both tracks. With **Reserve disk space before each download** on, the helper reserves space for each initialization file and segment as the server reports its size. Allow additional space for the assembled MP4. Pausing holds the current attempt. Retry starts from the first segment. Recheck the stream after a playlist changes, after the ten-minute choice expires or after helper restart.
+#### Download speed and disk space
+
+The helper rechecks the playlists before fetching media. One queue entry covers both tracks. **Queue** shows the transfer rate, segment progress and the limit in effect. Concurrent requests can reduce time spent waiting for a response. At a shared limit of 2048 KiB/s, two equally fast videos can each use about 1024 KiB/s regardless of segment count.
+
+With **Reserve disk space before each download** on, the helper reserves space for each initialization file and segment as the server reports its size. Allow additional space for the assembled MP4. Pausing holds the current attempt. Retry starts from the first segment. Recheck the stream after a playlist changes, after the ten-minute choice expires or after helper restart.
 
 This trial accepts complete H.264/AAC video on demand with included or separate audio in MPEG-TS or fragmented MP4 with one fixed initialization map per track. FFmpeg copies local tracks into an MP4. The helper checks the chosen height, audio, timing and packet continuity before saving. Live, keyed, partial, discontinuous, byte-range and nested master playlists are unsupported. Highly variable frame timing may fail verification.
 
@@ -126,9 +132,10 @@ Settings save automatically. Reset the acknowledgement in Settings to stop futur
 | Choose quality per video | Off by default. Enable for a picker on videos with multiple direct resolutions. Changes affect this review and update the preview. Turning it off restores Best |
 | Check the best stream automatically | On by default. Turn off to choose each playlist and quality before checking |
 | Retry with the site name after HTTP 412 | On by default. Turn off to prevent automatic site disclosure during playlist checks |
-| Concurrent and Global KiB/s | Two simultaneous transfers by default, adjustable from 1 to 6. Use 0 for unlimited or 5120 for a shared 5 MiB/s payload cap |
+| Concurrent and Global KiB/s | Two simultaneous videos by default, adjustable from 1 to 6. Use 0 for unlimited or 5120 for a shared 5 MiB/s payload cap |
+| HLS segments per video | 2 by default, adjustable from 1 to 10. Set 1 for sequential requests. The helper reads this setting when each transfer starts. Active downloads keep their current limit |
 | Download folder | Blank follows the saved Firefox preference with a labeled Linux fallback. Override with an existing writable absolute path or a path starting with `~/`. Queued jobs keep their destination |
-| Reserve disk space before each download | Off by default. The helper checks this setting when a transfer starts. It reserves the remaining bytes for direct files and one segment at a time for HLS. The rest of the queue takes no space in advance |
+| Reserve disk space before each download | Off by default. The helper checks this setting when a transfer starts. It reserves the remaining bytes for direct files and each incoming segment for HLS. The rest of the queue takes no space in advance |
 | Metadata | Matching JSON is on by default. Tag embedding is optional, needs extra temporary space and retains the verified original on failure. Sharing files can share their tags |
 | Artwork | Choose Professional, Ooh la la or LOL. Click the header icon to preview the poster. It also fills spare space below short Queue and Completed lists |
 | Placement | Drag the inner edge when pinned. Drag the left or top edge when floating. Double-click a grip to reset. Expand and Compact change detail visibility without resizing the panel |

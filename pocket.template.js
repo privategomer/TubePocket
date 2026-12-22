@@ -647,6 +647,8 @@ section>*{flex:none}
 <small>Best stays automatic. Check a lower quality individually to override the minimum.</small>
 <hr>
 <strong>HLS streams</strong>
+<label>HLS segments per video<input id="hlsParallel" type="number" min="1" max="10" value="2" required disabled></label>
+<small>1 to 10 at a time for each video. Changes apply when a transfer starts. All videos share Global KiB/s.</small>
 <label class="item"><input id="autoHls" type="checkbox">Check the best stream automatically</label>
 <small>When Videos is open on a visible page, check the first playlist and its best quality. Downloads still wait for your click.</small>
 <label class="item"><input id="retryHls" type="checkbox">Retry with the site name after HTTP 412</label>
@@ -871,7 +873,7 @@ click($("artShortcut"),()=>{
   $("poster").open=true;
 });
 
-const inputs=["closePolicy","minimum","parallel","kib","metadata","pattern","diagnostics","embedTags","rights","wide","folder","nameLimit","dock","preallocate"];
+const inputs=["closePolicy","minimum","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embedTags","rights","wide","folder","nameLimit","dock","preallocate"];
 let rows=[], current="", busy=false, timer, scanning, online=false, polling=false;
 let dirty=new Set(), writing=null, saveTimer, page="videos", snapshot, sequence=0;
 let mode="page", autoStarted=false, submitted="", scanTimer;
@@ -1048,6 +1050,7 @@ function config(){
   return Object.fromEntries(inputs.map(k=>[k,value(k)]));
 }
 function syncSettings(cfg) {
+  $("hlsParallel").disabled=!Number.isInteger(cfg.hlsParallel);
   let changed=false;
   for(const k of inputs){
     if(dirty.has(k) || !(k in cfg)) continue;
@@ -1736,11 +1739,15 @@ function eta(item) {
   return "ETA "+(h?h+"h "+m+"m":(m?m+"m ":"")+seconds%60+"s");
 }
 function progress(item){
-  if(item.segments) return "HLS · "+item.segmentsDone+"/"+item.segments+" segments · "+units(item.received);
-  if(item.state==="Connecting") return "Waiting for file size…";
-  if(!item.total) return "";
-  const parts=[units(item.received)+" / "+units(item.total)];
+  if(!item.segments && item.state==="Connecting") return "Waiting for file size…";
+  if(!item.segments && !item.total) return "";
+  const parts=item.segments?["HLS",item.segmentsDone+"/"+item.segments+" segments",units(item.received)]:
+    [units(item.received)+" / "+units(item.total)];
   if(item.bps!=null) parts.push(units(item.bps)+"/s"+(item.filename?" avg":""));
+  if(item.segments && item.state==="Downloading"){
+    if(item.hlsParallel) parts.push("Up to "+item.hlsParallel+" at a time");
+    if(item.idle>=5) parts.push("No new data for "+item.idle+"s");
+  }
   if(!item.retry && !item.filename && !["Queued","Paused"].includes(item.state) && item.total>item.received){
     parts.push(eta(item));
     if(item.idle>=5) parts.push("No new data for "+item.idle+"s");

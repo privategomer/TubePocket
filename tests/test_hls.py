@@ -367,7 +367,8 @@ class Reviews(unittest.TestCase):
             hls.Client(self.net,'test').recheck(reviewed)
         self.assertEqual(self.net.requests,[master,master,high])
         job=self.run_next()
-        self.assertEqual(self.net.requests[3:],[master,high,*hls.parse(high_track,high).segments])
+        self.assertEqual(self.net.requests[3:5],[master,high])
+        self.assertCountEqual(self.net.requests[5:],hls.parse(high_track,high).segments)
         target=self.library/job['filename']
         self.assertEqual(pocket.verify(target,1)['height'],1080)
         self.assertNotIn(origin,target.with_suffix('.json').read_text())
@@ -692,6 +693,158 @@ class Reviews(unittest.TestCase):
         self.assertEqual(job['received'],18)
         self.assertEqual([body.tell() for body in bodies[4:]],[4,6,3,5])
 
+    def segment_fixture(self,count):
+        self.source.update(url=self.mid,height=720)
+        self.net.files[self.mid]=(b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n'+
+            b''.join(f'#EXTINF:1,\np{i}.ts\n'.encode() for i in range(count))+b'#EXT-X-ENDLIST\n')
+        return list(hls.parse(self.net.files[self.mid],self.mid).segments)
+
+    def test_parallel_segment_window_and_ordered_reservations(self):
+        for workers in (1,2,10):
+            urls=self.segment_fixture(workers+2)
+            chunks=[bytes([i])*(i+1) for i in range(len(urls))]
+            expected=b''.join(chunks)
+            entered=[]
+            finished=[]
+            allocations=[]
+            lock=threading.Lock()
+            wave=threading.Barrier(workers,timeout=4)
+            released=threading.Event()
+            class Piece(Response):
+                def read1(self,n):
+                    i=self.getvalue()[0]
+                    with lock:
+                        entered.append((i,len(allocations)))
+                    if i<workers:
+                        try:
+                            wave.wait()
+                        except threading.BrokenBarrierError:
+                            raise AssertionError('Too few active readers') from None
+                        if i==0 and workers>1 and not released.wait(4):
+                            raise AssertionError('No overlapping segment')
+                    with lock:
+                        finished.append(i)
+                    if i==workers-1:
+                        released.set()
+                    return super().read1(n)
+            for url,data in zip(urls,chunks):
+                self.net.files[url]=lambda data=data:Piece(data)
+            def inspect(args,**kwargs):
+                self.assertEqual(Path(args[args.index('-i')+1]).read_bytes(),expected)
+                raise OSError('stop after assembled input')
+            with self.subTest(workers=workers):
+                self.queue.action(self.submit(self.select(0)))
+                self.queue.action(dict(op='settings',hlsParallel=workers,preallocate=True))
+                with patch.object(hls.threading,'Thread',wraps=threading.Thread) as threads, \
+                        patch.object(pocket,'reserve_video',lambda f,start,end:allocations.append((start,end))), \
+                        patch.object(hls.subprocess,'run',side_effect=inspect):
+                    job=self.run_next()
+                self.assertEqual(threads.call_count,workers-1)
+                self.assertIn('assemble',job['state'])
+                self.assertEqual(sorted(finished),list(range(len(chunks))))
+                self.assertTrue(all(n>i for i,n in entered))
+                self.assertEqual(sorted(i for i,n in entered[:workers]),list(range(workers)))
+                if workers>1:
+                    self.assertLess(finished.index(workers-1),finished.index(0))
+                self.assertEqual(allocations,[(sum(map(len,chunks[:i])),sum(map(len,chunks[:i+1])))
+                                               for i in range(len(chunks))])
+                self.assertEqual(job['received'],len(expected))
+                self.assertEqual(job['segmentsDone'],len(chunks))
+                self.assertEqual(pocket.Queue.summary(job)['hlsParallel'],workers)
+
+    def test_parallel_pause_and_cancel(self):
+        for cancel in (False,True):
+            urls=self.segment_fixture(4)
+            arrived=threading.Barrier(3,timeout=5)
+            release=threading.Event()
+            held=threading.Event()
+            paused=set()
+            lock=threading.Lock()
+            class Ready(threading.Event):
+                def wait(self,timeout=None):
+                    with lock:
+                        paused.add(threading.get_ident())
+                        if len(paused)==2:
+                            held.set()
+                    return super().wait(timeout)
+            class Piece(Response):
+                def read1(self,n):
+                    if self.tell()==0:
+                        arrived.wait()
+                        release.wait(5)
+                    return super().read1(1)
+            for index,url in enumerate(urls):
+                self.net.files[url]=(lambda:Piece(b'ab')) if index<2 else b'cd'
+            self.queue.action(self.submit(self.select(0)))
+            self.net.requests.clear()
+            job,=self.queue.waiting
+            ready=job['ready']=Ready()
+            ready.set()
+            thread=threading.Thread(target=self.run_next)
+            with self.subTest(cancel=cancel),patch.object(hls.subprocess,'run',side_effect=OSError) as assemble:
+                thread.start()
+                try:
+                    arrived.wait()
+                    ready.clear()
+                    release.set()
+                    self.assertTrue(held.wait(5))
+                    self.assertEqual(job['received'],2)
+                    self.assertEqual(job['segmentsDone'],0)
+                    self.assertCountEqual(self.net.requests,[self.mid,*urls[:2]])
+                    if cancel:
+                        job['cancel'].set()
+                    else:
+                        ready.set()
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive())
+                finally:
+                    release.set()
+                    ready.set()
+                    thread.join(5)
+                self.assertEqual(job['received'],2 if cancel else 8)
+                self.assertEqual(job['segmentsDone'],0 if cancel else 4)
+                self.assertEqual(assemble.called,not cancel)
+                self.assertNotIn('partial',job)
+
+    def test_parallel_space_and_size_limits_include_inflight_segments(self):
+        urls=self.segment_fixture(3)
+        for maximum in (7,8):
+            started=threading.Event()
+            release=threading.Event()
+            class Waiting(Response):
+                def read1(self,n):
+                    started.set()
+                    release.wait(5)
+                    return super().read1(n)
+            second=Response(b'5678')
+            def respond():
+                self.assertTrue(started.wait(5))
+                return second
+            self.net.files.update({urls[0]:lambda:Waiting(b'1234'),urls[1]:respond,urls[2]:b'9'})
+            self.queue.action(self.submit(self.select(0)))
+            # Keep the first read in flight until its sibling has reported failure.
+            class Job(dict):
+                def __setitem__(self,key,value):
+                    super().__setitem__(key,value)
+                    if key=='segmentFailed':
+                        release.set()
+            self.queue.waiting[0]=job=Job(self.queue.waiting[0])
+            def free_space(path,required):
+                if required>15:
+                    raise hls.ReservationError('space for assembly')
+            with self.subTest(maximum=maximum),patch.object(hls,'MAX_MEDIA',maximum), \
+                    patch.object(hls,'capacity',free_space):
+                self.run_next()
+            self.assertTrue(release.is_set())
+            self.assertEqual(second.tell(),0)
+            self.assertNotIn(urls[2],self.net.requests)
+            self.assertNotIn('partial',job)
+            if maximum==7:
+                self.assertIn('size limit',job['state'])
+            else:
+                self.assertIn('space',job['spaceError'])
+                self.assertIs(self.queue.waiting[0],job)
+
     def test_short_reads_spend_each_bandwidth_reservation_once(self):
         # A single TLS read may deliver only a fraction of the allowed slice.
         raw=bytes(range(256))*1024
@@ -803,7 +956,12 @@ class Reviews(unittest.TestCase):
                 self.assertEqual(sample['segmentsDone'],1)
                 self.assertIsNone(sample['height'])
                 self.assertEqual(sample.get('sample'),dict(height=height,audio=audio))
-                self.assertEqual(self.net.requests,[url,url]+([track.init] if track.init else [])+list(track.segments[:2]))
+                prefix=[url,url]+([track.init] if track.init else [])+[track.segments[0]]
+                self.assertEqual(self.net.requests[:len(prefix)],prefix)
+                pending=self.net.requests[len(prefix):]
+                self.assertIn(track.segments[1],pending)
+                self.assertLessEqual(len(pending),2)
+                self.assertTrue(set(pending)<=set(track.segments[1:3]))
                 self.assertFalse(self.queue.history or self.queue.receipts or self.queue.records)
 
     def test_sample_is_bounded_and_optional(self):

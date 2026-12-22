@@ -86,8 +86,9 @@ def settings(data):
     if not isinstance(data, dict):
         raise Problem('Expected an object of download limits')
     limits = {}
-    for key, low, high in [('minimum', 1, 8640), ('parallel', 1, 6), ('kib', 0, 1048576)]:
-        value = data.get(key)
+    for key, low, high in [('minimum', 1, 8640), ('parallel', 1, 6), ('kib', 0, 1048576),
+                           ('hlsParallel', 1, 10)]:
+        value = data.get(key,2 if key=='hlsParallel' else None)
         if type(value) is not int or not low <= value <= high:
             raise Problem(f'{key} received {str(value)[:30]}. Use an integer from {low} to {high}')
         limits[key] = value
@@ -424,10 +425,10 @@ def wait_for_transfer(job):
     # Keep the socket and partial file open. Cancellation must still work while held.
     ready = job.get('ready')
     while ready is not None and not ready.is_set():
-        if job['cancel'].is_set():
+        if job['cancel'].is_set() or job.get('segmentFailed'):
             raise Problem('Cancelled')
         ready.wait(.2)
-    if job['cancel'].is_set():
+    if job['cancel'].is_set() or job.get('segmentFailed'):
         raise Problem('Cancelled')
 
 
@@ -1284,6 +1285,8 @@ class Queue:
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
         if job.get('hls'):
             data.update(segments=job['hls'].segments,segmentsDone=job.get('segmentsDone',0))
+            if 'hlsParallel' in job:
+                data['hlsParallel'] = job['hlsParallel']
             if job.get('sample') and not job.get('filename'):
                 data['sample'] = job['sample']
         if job.get('spaceError'):
@@ -1410,6 +1413,9 @@ class Queue:
             with self.guard:
                 job['state'] = 'Connecting'
                 job['preallocate'] = self.config['preallocate']
+                if job.get('hls'):
+                    job['hlsParallel'] = self.config['hlsParallel']
+                    self.event(job,f"HLS limit · {job['hlsParallel']} segments at a time")
                 self.event(job, 'Connecting')
             wait_for_transfer(job)
             if job.get('hls'):
@@ -1484,6 +1490,7 @@ class Queue:
                 if reservation_failed and not job['cancel'].is_set() and not job.get('discard'):
                     self.pause_queue(True,force=True)
                     job.pop('sample',None)
+                    job.pop('hlsParallel',None)
                     job.update(state='Queued',spaceError=state)
                     self.waiting.appendleft(job)
                     self.event(job,state+' · Queue paused')

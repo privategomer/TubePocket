@@ -470,21 +470,36 @@ def sample_segment(path, fmt):
     return None
 
 
-def transfer(client, job, stage, pacer, *, reserve):
-    job.update(received=0,segmentsDone=0)
-    tracks = client.recheck(job['hls'])
-    job['state'] = 'Downloading'
-    job['meter'].begin()
+def download_track(client, job, stage, pacer, reserve, track, path, fmt):
+    # Only allocating a file range needs playlist order. Each worker writes
+    # its own range, even when later requests finish first.
+    changed = threading.Condition()
+    base = job['received']
+    offset = 0
+    turn = -1 if track.init else 0
+    failure = None
+    pending = iter(enumerate(track.segments))
 
-    def consume(response, size):
+    def consume(index, response, size):
+        nonlocal turn,offset
+        with changed:
+            changed.wait_for(lambda: index==turn or failure is not None)
+            if failure is not None:
+                return
         client.check()
-        if job['received']+size>MAX_MEDIA:
+        start = offset
+        end = start+size
+        planned = base+end
+        if planned>MAX_MEDIA:
             raise Problem('HLS download exceeds the media size limit')
-        capacity(stage,job['received']+2*size)
+        # Include other workers' unfinished ranges and the assembled copy.
+        capacity(stage,2*planned-job['received'])
         if reserve:
-            # Each track starts at byte zero. The job counter spans both tracks.
-            offset = output.tell()
-            reserve(output,offset,offset+size)
+            reserve(output,start,end)
+        with changed:
+            offset = end
+            turn += 1
+            changed.notify_all()
         while size:
             client.check()
             count, delay = pacer.reserve(size)
@@ -494,27 +509,79 @@ def transfer(client, job, stage, pacer, *, reserve):
             while count:
                 client.check()
                 part = response.read1(count)
-                if not part or len(part)>count or output.write(part)!=len(part):
+                if not part or len(part)>count or os.pwrite(output.fileno(),part,start)!=len(part):
                     raise Problem('Incomplete HLS segment')
+                start += len(part)
                 count -= len(part)
                 size -= len(part)
-                job['received'] += len(part)
-                job['meter'].record(job['received'])
+                with changed:
+                    job['received'] += len(part)
+                    job['meter'].record(job['received'])
+        if index>=0:
+            with changed:
+                job['segmentsDone'] += 1
+
+    def fetch(index,url):
+        client.get(url,consume=lambda response,size:consume(index,response,size))
+
+    def stop(exc):
+        nonlocal failure
+        with changed:
+            if failure is None or isinstance(exc,Denied):
+                failure = exc
+            # Wake workers waiting for a header or paused by the owner.
+            # Do not cancel the ticket. Storage errors must remain retryable.
+            job['segmentFailed'] = True
+            changed.notify_all()
+
+    def worker():
+        try:
+            while True:
+                with changed:
+                    task = next(pending,None) if failure is None else None
+                if task is None:
+                    return
+                fetch(*task)
+        except Exception as exc:
+            stop(exc)
+
+    with path.open('xb',buffering=0) as output:
+        if track.init:
+            fetch(-1,track.init)
+        if job['height'] is None and not job['segmentsDone']:
+            fetch(*next(pending))
+            client.check()
+            job['sample'] = sample_segment(path,fmt)
+        # Keep a fixed number of readers, not one queued task per segment.
+        readers = min(job['hlsParallel'],len(track.segments)-turn)
+        threads = []
+        try:
+            for _ in range(readers-1):
+                thread = threading.Thread(target=worker)
+                thread.start()
+                threads.append(thread)
+            worker()
+        except RuntimeError:
+            stop(Problem('Could not start HLS reader. Reduce HLS segments per video in Settings'))
+        finally:
+            for thread in threads:
+                thread.join()
+            job.pop('segmentFailed',None)
+        if failure is not None:
+            raise failure
+
+
+def transfer(client, job, stage, pacer, *, reserve):
+    job.update(received=0,segmentsDone=0)
+    tracks = client.recheck(job['hls'])
+    job['state'] = 'Downloading'
+    job['meter'].begin()
 
     inputs = []
     for index, track in enumerate(tracks):
         path = stage.with_name('track'+str(index))
         fmt = 'mov' if track.init else 'mpegts'
-        with path.open('xb') as output:
-            if track.init:
-                client.get(track.init,consume=consume)
-            for segment in track.segments:
-                client.get(segment,consume=consume)
-                job['segmentsDone'] += 1
-                if job['segmentsDone']==1 and job['height'] is None:
-                    client.check()
-                    output.flush()
-                    job['sample'] = sample_segment(path,fmt)
+        download_track(client,job,stage,pacer,reserve,track,path,fmt)
         inputs.extend(['-protocol_whitelist','file','-format_whitelist',fmt,'-f',fmt,'-i',path])
     client.check()
     if not tracks or job['segmentsDone']!=job['hls'].segments:

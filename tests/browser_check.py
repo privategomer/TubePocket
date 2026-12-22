@@ -332,6 +332,12 @@ def check_automatic(js,click,clickNode,queue,net,request,url,capture):
     click('redetect')
     click('settings')
     assert js("return $('autoHls').checked && $('retryHls').checked")
+    assert js("return !$('hlsParallel').disabled && $('hlsParallel').value==='2'")
+    js("""const input=$('hlsParallel');input.value=11;input.dispatchEvent(new Event('input'))""")
+    until(lambda:js("return $('saved').textContent==='Unsaved' && $('note').textContent.includes('1 to 10')"))
+    assert queue.config['hlsParallel']==2
+    js("""const input=$('hlsParallel');input.value=10;input.dispatchEvent(new Event('input'))""")
+    until(lambda:queue.config['hlsParallel']==10)
     click('debug')
     current=records(1)[0]
     assert current['result']=='ready' and current['preload'] and current['height']==2160 and not current['shareOrigin']
@@ -354,7 +360,10 @@ def check_automatic(js,click,clickNode,queue,net,request,url,capture):
     start=len(net.requests)
     click('toggle')
     ready(2160)
+    assert js("return $('hlsParallel').value==='10'")
     click('settings')
+    js("""const input=$('hlsParallel');input.value=2;input.dispatchEvent(new Event('input'))""")
+    until(lambda:queue.config['hlsParallel']==2)
     click('debug')
     click('videos')
     clickNode('#hlsVariant option[value="4"]')
@@ -951,8 +960,11 @@ def check_troubleshooting(js,click,clickNode,queue,net):
     click('work')
     until(lambda:js("return $('entries').textContent.includes('Unknown height')"))
     with queue.guard:
-        job.update(state='Downloading',segmentsDone=1,sample=dict(height=720,audio=True))
+        job.update(state='Downloading',segmentsDone=1,sample=dict(height=720,audio=True),hlsParallel=2)
+        job['meter'].begin()
+        job['meter'].average=1048576
     until(lambda:js("return $('entries').textContent.includes('First segment · 720p with audio')"))
+    assert js("return $('entries').textContent.includes('1.0 MiB/s') && $('entries').textContent.includes('Up to 2 at a time')")
     with queue.guard:
         job['sample']=dict(height=None,audio=True)
     until(lambda:js("return $('entries').textContent.includes('First segment · audio detected, no video')"))

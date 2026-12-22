@@ -641,6 +641,12 @@ pocket.main('activated')
         prefs.write_text(json.dumps(dict(kib=1727,parallel=2,minimum=720,metadata=True)))
         q=app.Queue(self.lib,prefs=prefs)
         self.assertEqual(q.config['pattern'],'{title}')
+        self.assertEqual(q.config['hlsParallel'],2)
+        for invalid in (0,11,-1,True,None,1.5,'2'):
+            with self.assertRaisesRegex(app.Problem,'hlsParallel received .*1 to 10'):
+                q.action(dict(op='settings',hlsParallel=invalid))
+        self.assertEqual(q.action(dict(op='settings',hlsParallel=1))['settings']['hlsParallel'],1)
+        q.action(dict(op='settings',hlsParallel=10))
         old=q.config.copy()
         q.action(dict(op='settings',pattern='{author} - {title}',metadata=False))
         q.action(dict(op='settings',parallel=3))
@@ -651,6 +657,7 @@ pocket.main('activated')
         self.assertEqual(again.config['pattern'],'{author} - {title}')
         self.assertEqual(again.config['parallel'],3)
         self.assertEqual(again.config['kib'],1727)
+        self.assertEqual(again.config['hlsParallel'],10)
         self.assertFalse(again.config['metadata'])
 
     def test_names(self):
