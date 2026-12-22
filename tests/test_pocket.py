@@ -51,6 +51,7 @@ class Checks(unittest.TestCase):
                    sources=2,source=2,decoded=720,direct=480,height=None,playback=True,
                    reason='unsupported_tag',tag='EXT-X-BYTERANGE',line=4)
         for change in [dict(approved=1),dict(approved=False),dict(tag='EXT-X-PERSONAL'),
+                       dict(attribute='X-PERSONAL'),dict(preload=1),dict(shareOrigin='https://example.org'),
                        dict(url='secret'),dict(reason='secret'),dict(encoding='secret'),
                        dict(event=[]),dict(decoded=True),dict(height=0),dict(line=-1),
                        dict(heights=[720,'secret']),dict(playback=1),dict(result='secret')]:

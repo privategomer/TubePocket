@@ -1,13 +1,16 @@
 """No remote connections. All manifests, segment bytes and transports are synthetic."""
 import errno
 import gzip
+import http.server
 import io
 import json
 import re
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +46,19 @@ class Playlists(unittest.TestCase):
         self.assertEqual(hls.parse(TRACK,ROOT),hls.Track('https://cdn.example.org/watch/start.mp4',
                          ('https://cdn.example.org/segment.m4s',),1.5))
 
+    def test_variant_metadata_keeps_the_declared_video_and_audio(self):
+        legacy = MASTER.replace(b'BANDWIDTH=',b'PROGRAM-ID=1,BANDWIDTH=')
+        self.assertEqual(hls.parse(legacy,ROOT),hls.parse(MASTER,ROOT))
+        decorated = MASTER.replace(b'BANDWIDTH=',b'PROGRAM-ID=1, NAME="Test, 240p", BANDWIDTH = ')
+        decorated = decorated.replace(b'TYPE=AUDIO,',b'TYPE=AUDIO, ASSOC-LANGUAGE="en", CHARACTERISTICS="test", ')
+        self.assertEqual(hls.parse(decorated,ROOT),hls.parse(MASTER,ROOT))
+        for bad in [decorated.replace(b'PROGRAM-ID=1',b'PROGRAM-ID=x'),
+                    decorated.replace(b'RESOLUTION=',b'FRAME-RATE='),
+                    decorated.replace(b'BANDWIDTH = ',b'HDCP-LEVEL=TYPE-0,BANDWIDTH='),
+                    decorated+b'#EXT-X-SESSION-KEY:METHOD=AES-128,URI="key"\n']:
+            with self.subTest(bad=bad),self.assertRaises(hls.Problem):
+                hls.parse(bad,ROOT)
+
     def test_legacy_cache_declaration(self):
         for playlist in (MASTER,TRACK):
             def with_hint(value):
@@ -56,21 +72,33 @@ class Playlists(unittest.TestCase):
                 hls.parse(with_hint(b'YES\n#EXT-X-KEY:METHOD=AES-128,URI="key"'),ROOT)
 
     def test_reject_unsafe_or_incomplete(self):
+        def rejected(raw):
+            with self.assertRaises(hls.Problem) as failure:
+                hls.parse(raw,ROOT)
+            issue=failure.exception.issue
+            self.assertNotIn(issue.get('reason'),(None,'refused'))
+            pocket.log_entry(dict(event='check_source',**issue),0)
+
         for extra in [b'#EXT-X-KEY:METHOD=AES-128,URI="key"',b'#EXT-X-KEY:METHOD=SAMPLE-AES',
                       b'#EXT-X-KEY:METHOD=UNKNOWN',b'#EXT-X-SESSION-KEY:METHOD=NONE',b'#EXT-X-PART:URI="part"',
                       b'#EXT-X-GAP',b'#EXT-X-DISCONTINUITY',b'#EXT-X-MAP:URI="other"',b'#EXT-X-BYTERANGE:32',
                       b'#EXT-X-PLAYLIST-TYPE:EVENT',b'#EXT-X-OTHER:URI="secret"',b'undeclared']:
-            with self.subTest(extra=extra),self.assertRaises(hls.Problem):
-                hls.parse(TRACK.replace(b'#EXTINF',extra+b'\n#EXTINF'),ROOT)
+            with self.subTest(extra=extra):
+                rejected(TRACK.replace(b'#EXTINF',extra+b'\n#EXTINF'))
         for ref in [b'http://cdn.example.org/x',b'//user@cdn.example.org/x',b'//127.0.0.1/x',b'//host.local/x',
                     b'//example.org:443/x',b'back\\slash',b'x\x01y',b'//[',b'root.m3u8?private=1',b'{$var}']:
-            with self.subTest(ref=ref),self.assertRaises(hls.Problem):
-                hls.parse(TRACK.replace(b'../segment.m4s',ref),ROOT)
+            with self.subTest(ref=ref):
+                rejected(TRACK.replace(b'../segment.m4s',ref))
         for bad in [b'',b'\xff',TRACK.split(b'#EXT-X-ENDLIST')[0],TRACK.replace(b'1.5',b'0'),
                     MASTER.replace(b'RESOLUTION=',b'FRAME-RATE='),MASTER.replace(b'AUDIO="a"',b'AUDIO="b"'),
                     MASTER.replace(b'NAME="French"',b'NAME="English"'),MASTER+TRACK[8:]]:
-            with self.subTest(bad=bad),self.assertRaises(hls.Problem):
-                hls.parse(bad,ROOT)
+            with self.subTest(bad=bad):
+                rejected(bad)
+
+    def test_rendition_reason_hides_private_values(self):
+        with self.assertRaises(hls.Problem) as failure:
+            hls.parse(MASTER.replace(b'French',b'English'),ROOT)
+        self.assertEqual(failure.exception.issue,dict(reason='invalid_rendition',tag='EXT-X-MEDIA',line=3))
 
     def test_limits(self):
         for n in [-1,0,1]:
@@ -112,12 +140,17 @@ class FakeHTTPS:
     def __init__(self, files):
         self.files = files
         self.requests = []
+        self.origin = None
 
     def __call__(self, host, timeout):
         fixture = self
         class Connection:
             def request(self, method, target, headers):
-                assert method=='GET' and set(headers)=={'User-Agent','Accept-Encoding'}
+                expected={'User-Agent','Accept-Encoding'}
+                if fixture.origin:
+                    expected.update(('Origin','Referer'))
+                    assert headers.get('Origin')==fixture.origin and headers.get('Referer')==fixture.origin+'/'
+                assert method=='GET' and set(headers)==expected
                 self.url = 'https://'+host+target
                 fixture.requests.append(self.url)
 
@@ -128,6 +161,46 @@ class FakeHTTPS:
             def close(self):
                 pass
         return Connection()
+
+
+class OriginRequests(unittest.TestCase):
+    def test_loopback_request_headers(self):
+        origin='https://watch.example.org'
+        requests=[]
+        class Endpoint(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*args):
+                pass
+
+            def do_GET(self):
+                headers=dict(self.headers)
+                requests.append((self.path,headers))
+                ok=headers.get('Origin')==origin and headers.get('Referer')==origin+'/'
+                self.send_response(200 if ok else 412)
+                self.send_header('Content-Length',str(len(TRACK) if ok else 0))
+                self.end_headers()
+                if ok:
+                    self.wfile.write(TRACK)
+
+        # Exercise HTTP serialization and parsing with no DNS or live TLS.
+        with http.server.HTTPServer(('127.0.0.1',0),Endpoint) as server:
+            class Loopback(pocket.DirectConnection):
+                def connect(self):
+                    self.sock=socket.create_connection(server.server_address,timeout=3)
+
+            worker=threading.Thread(target=server.serve_forever,args=(.01,),daemon=True)
+            worker.start()
+            try:
+                with self.assertRaisesRegex(hls.Problem,'412'):
+                    hls.Client(Loopback,'test').review('example',ROOT,None)
+                selected,=hls.Client(Loopback,'test',origin=origin).review('example',ROOT,None)
+                self.assertEqual(selected.segments,1)
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual([path for path,_ in requests],['/watch/root.m3u8?private=1']*2)
+        plain=dict(Host='cdn.example.org',**{'User-Agent':'TubePocket/test','Accept-Encoding':'gzip, identity'})
+        self.assertEqual(requests[0][1],plain)
+        self.assertEqual(requests[1][1],dict(plain,Origin=origin,Referer=origin+'/'))
 
 
 class Reviews(unittest.TestCase):
@@ -163,6 +236,86 @@ class Reviews(unittest.TestCase):
         best = dict(kind='hls',ext='mp4',height=option['height'],choice=option['choice'])
         item = dict(info=dict(title='Example',id='example',tags=['test']),best=best,tab='a'*32,**kwargs)
         return dict(op='submit',rows=[item],destination=str(self.library),**self.approval)
+
+    def test_origin_is_bound_to_selected_manifests_and_media(self):
+        origin='https://watch.example.org'
+        for invalid in ['http://watch.example.org','https://watch.example.org/',
+                        origin+'?private',origin+'/watch',origin+'#private',origin+':443',
+                        'https://user@watch.example.org','https://127.0.0.1',origin+'\r\nX: private',
+                        'https://test.local',True,12,'']:
+            with self.subTest(invalid=invalid),self.assertRaises(pocket.Problem):
+                self.queue.action(dict(self.source,pageOrigin=invalid))
+        self.assertFalse(self.net.requests)
+        self.net.origin=origin
+        source=dict(self.source,pageOrigin=origin)
+        variant=self.queue.action(source)['options'][1]
+        request=dict(op='reviewHls',id='example',choice=variant['choice'],**self.approval)
+        for change in [{},dict(pageOrigin='https://other.example.org')]:
+            with self.assertRaises(pocket.Problem):
+                self.queue.action(dict(request,**change))
+        self.assertEqual(self.net.requests,[ROOT])
+        selected,=self.queue.action(dict(request,pageOrigin=origin))['options']
+        self.assertEqual(self.net.requests,[ROOT,self.mid,self.audio])
+        self.assertNotIn(origin,json.dumps(selected))
+        reply=self.queue.action(self.submit(selected))
+        self.assertNotIn(origin,json.dumps(reply))
+        self.assertNotIn(origin,self.queue.prefs.read_text())
+        for host in ('cdn','audio'):
+            self.net.files[f'https://{host}.example.org/segment.m4s']=b'segment'
+        self.net.files['https://cdn.example.org/watch/start.mp4']=b'init'
+        self.net.files['https://audio.example.org/start.mp4']=b'init'
+        with patch.object(hls.subprocess,'run',side_effect=subprocess.CalledProcessError(1,'ffmpeg')):
+            job=self.run_next()
+        self.assertIn('assemble',job['state'])
+        self.assertEqual(self.net.requests[3:],[ROOT,self.mid,self.audio,
+                         'https://cdn.example.org/watch/start.mp4','https://cdn.example.org/segment.m4s',
+                         'https://audio.example.org/start.mp4','https://audio.example.org/segment.m4s'])
+        self.net.origin=None
+        self.queue.action(self.source)
+        self.assertEqual(self.net.requests[-1],ROOT)
+        self.browser=False
+        self.queue.tick(1)
+        self.queue.tick(pocket.IDLE_SECONDS+2)
+        self.assertEqual(json.loads(self.queue.pending_path.read_text()),{'example':720})
+
+    def test_review_lists_all_origin_recipients_before_saving(self):
+        self.fixtures()
+        origin='https://watch.example.org'
+        master='https://lists.example.org/start.m3u8'
+        high=self.mid.replace('mid.m3u8','hi.m3u8')
+        self.net.files[master]=lambda:Response(b'private',412)
+        source=dict(self.source,url=master,height=1080)
+        with self.assertRaisesRegex(pocket.Problem,'412'):
+            self.queue.action(source)
+        self.assertEqual(self.net.requests,[master])
+
+        self.net.origin=origin
+        self.net.files[master]=(b'#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=4000000,'
+                                b'RESOLUTION=1920x1080,FRAME-RATE=12\n'+high.encode()+b'\n')
+        high_track=self.net.files[high]
+        for url in hls.parse(high_track,high).segments:
+            target=url.replace('cdn.example.org','pieces.example.org')
+            self.net.files[target]=self.net.files[url]
+            high_track=high_track.replace(url.rsplit('/',1)[1].encode(),target.encode())
+        self.net.files[high]=high_track
+        first,=self.queue.action(dict(source,pageOrigin=origin))['options']
+        self.assertEqual(first['hosts'],['cdn.example.org','lists.example.org'])
+        self.assertEqual(self.net.requests,[master,master])
+        ready,=self.queue.action(dict(op='reviewHls',id='example',choice=first['choice'],
+                                      pageOrigin=origin,**self.approval))['options']
+        self.assertEqual(ready['hosts'],['cdn.example.org','lists.example.org','pieces.example.org'])
+        self.assertEqual(self.net.requests,[master,master,high])
+        self.queue.action(self.submit(ready))
+        reviewed=self.queue.waiting[0]['hls']
+        with self.assertRaisesRegex(pocket.Problem,'sharing changed'):
+            hls.Client(self.net,'test').recheck(reviewed)
+        self.assertEqual(self.net.requests,[master,master,high])
+        job=self.run_next()
+        self.assertEqual(self.net.requests[3:],[master,high,*hls.parse(high_track,high).segments])
+        target=self.library/job['filename']
+        self.assertEqual(pocket.verify(target,1)['height'],1080)
+        self.assertNotIn(origin,target.with_suffix('.json').read_text())
+        self.assertNotIn(origin,json.dumps(list(self.queue.history)))
 
     def test_only_explicit_requests(self):
         for change in [dict(version=2),dict(approved=1),dict(url='http://example.org/root'),dict(id='')]:
@@ -211,6 +364,35 @@ class Reviews(unittest.TestCase):
             self.assertNotIn('private',str(failure.exception))
             self.assertNotIn('SECRET',str(failure.exception))
         self.assertEqual(self.net.requests,[ROOT,ROOT])
+
+    def test_attribute_errors_are_specific_and_private(self):
+        stream='EXT-X-STREAM-INF'
+        for raw,reason,tag,line,attribute in [
+                (MASTER.replace(b'BANDWIDTH=',b'SUBTITLES="private",BANDWIDTH='),
+                 'unsupported_attribute',stream,4,'SUBTITLES'),
+                (MASTER.replace(b'BANDWIDTH=',b'BANDWIDTH=1,BANDWIDTH='),
+                 'duplicate_attribute',stream,4,'BANDWIDTH'),
+                (MASTER.replace(b'NAME="English"',b'NAME="private'),
+                 'malformed_attribute','EXT-X-MEDIA',2,'NAME'),
+                (MASTER.replace(b'BANDWIDTH=',b'X-PERSONAL=private,BANDWIDTH='),
+                 'unsupported_attribute',stream,4,'unknown'),
+                (TRACK.replace(b'URI=',b'BYTERANGE="private",URI='),
+                 'unsupported_attribute','EXT-X-MAP',3,'BYTERANGE'),
+                (TRACK.replace(b'start.mp4"',b'private",'),
+                 'malformed_attribute','EXT-X-MAP',3,'URI')]:
+            with self.subTest(attribute=attribute):
+                self.net.files[ROOT]=raw
+                with self.assertRaises(pocket.Problem) as failure:
+                    self.queue.action(self.source)
+                error=failure.exception
+                self.assertEqual(error.issue,dict(reason=reason,tag=tag,line=line,attribute=attribute))
+                record=pocket.log_entry(dict(event='check_source',preload=True,**error.issue),0)
+                for token in (reason.split('_')[0].capitalize(),tag,'line '+str(line),attribute):
+                    self.assertIn(token,str(error))
+                for token in ('private','PERSONAL','example.org'):
+                    self.assertNotIn(token,str(error)+record.decode())
+        self.assertEqual(self.net.requests,[ROOT]*6)
+        self.assertFalse(self.queue.choices)
 
     def test_response_diagnostics(self):
         for status,headers,reason in [
@@ -491,6 +673,48 @@ class Reviews(unittest.TestCase):
             for file in self.directory.glob(name+'*'):
                 self.net.files[base+file.name] = file.read_bytes()
 
+    def test_first_segment_sample(self):
+        self.fixtures()
+        for name,height,audio in [('hi',1080,True),('mux',720,True),('mid',720,False),('en',None,True)]:
+            with self.subTest(name=name):
+                url=self.audio if name=='en' else self.mid.replace('mid.m3u8',name+'.m3u8')
+                self.source.update(url=url,height=None)
+                self.net.requests.clear()
+                choice=self.select(0)
+                if name!='en':
+                    self.assertEqual(choice['segments'],4)
+                self.queue.action(self.submit(choice,override=True))
+                job,=self.queue.waiting
+                self.assertNotIn('sample',pocket.Queue.summary(job))
+                track=hls.parse(self.net.files[url],url)
+                seen=[]
+                def second_segment():
+                    seen.append(pocket.Queue.summary(job))
+                    raise OSError('stop synthetic transfer')
+                self.net.files[track.segments[1]]=second_segment
+                self.run_next()
+                sample,=seen
+                self.assertEqual(sample['segmentsDone'],1)
+                self.assertIsNone(sample['height'])
+                self.assertEqual(sample.get('sample'),dict(height=height,audio=audio))
+                self.assertEqual(self.net.requests,[url,url]+([track.init] if track.init else [])+list(track.segments[:2]))
+                self.assertFalse(self.queue.history or self.queue.receipts or self.queue.records)
+
+    def test_sample_is_bounded_and_optional(self):
+        path=self.directory/'track0'
+        path.write_bytes(b'x'*(4*1024*1024+1))
+        with patch.object(subprocess,'check_output',side_effect=subprocess.TimeoutExpired('ffprobe',3)) as probe:
+            self.assertIsNone(hls.sample_segment(path,'mpegts'))
+            args=probe.call_args.args[0]
+            self.assertEqual(args[args.index('-protocol_whitelist')+1],'pipe')
+            self.assertEqual(args[-1],'pipe:0')
+            self.assertEqual(len(probe.call_args.kwargs['input']),4*1024*1024)
+            self.assertLessEqual(probe.call_args.kwargs['timeout'],3)
+        with patch.object(subprocess,'check_output',return_value=b'not json'):
+            self.assertIsNone(hls.sample_segment(path,'mpegts'))
+        with patch.object(subprocess,'check_output',return_value=b'{"streams":[{"codec_type":"video","height":0}]}'):
+            self.assertIsNone(hls.sample_segment(path,'mpegts'))
+
     def test_assembly(self):
         self.fixtures()
         high=self.mid.replace('mid.m3u8','hi.m3u8')
@@ -509,6 +733,9 @@ class Reviews(unittest.TestCase):
             self.queue.action(self.submit(choice,repeat=self.now-1,override=height is None))
             job = self.run_next()
             self.assertIn('tags embedded',job['state'])
+            if height is not None:
+                self.assertNotIn('sample',job)
+            self.assertNotIn('sample',self.queue.history[0])
             self.assertEqual(job['segmentsDone'],segments)
             self.assertEqual(self.queue.receipts[-1],('example',job['ticket'],'a'*32))
             target = self.library/job['filename']
@@ -519,6 +746,7 @@ class Reviews(unittest.TestCase):
                 self.assertEqual(self.queue.history[0]['height'],720)
                 data=json.loads(target.with_suffix('.json').read_text())
                 self.assertIsNone(data['selectedHeight'])
+                self.assertNotIn('sample',data)
                 self.assertEqual(data['measured']['height'],720)
                 self.assertEqual(self.queue.config['minimum'],1080)
             # Compare every decoded frame and the encoded AAC including priming.

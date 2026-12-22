@@ -639,8 +639,16 @@ LOG_CHOICES = {
     'result': ('failed','ready','qualities','queued','skipped'),
     'reason': ('denied','redirect','http_error','partial','encoding','invalid_gzip','size_limit',
                'encrypted','unsupported_tag','incomplete_vod','no_variant','no_height',
-               'request_failed','offline','refused'),
+               'malformed_attribute','duplicate_attribute','unsupported_attribute',
+               'invalid_address','unsafe_address','invalid_reference','recursive_reference',
+               'invalid_utf8','invalid_header','malformed_playlist','unexpected_resource',
+               'variant_limit','track_limit','missing_resource','unsupported_variant',
+               'invalid_rendition','changing_map','invalid_duration','duplicate_tag',
+               'incomplete_playlist','repeated_resource','mixed_playlist','missing_audio',
+               'invalid_choices','host_limit','request_timeout','invalid_length','nested_master',
+               'track_mismatch','request_failed','offline','refused'),
     'tag': hls.REPORT_TAGS,
+    'attribute': hls.REPORT_ATTRIBUTES,
     'encoding': ('br','deflate','zstd','gzip','unknown')
 }
 LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
@@ -667,7 +675,7 @@ def log_entry(data, now):
             valid = value is None or height(value)
         elif key=='heights':
             valid = isinstance(value,list) and len(value)<=hls.MAX_VARIANTS and all(map(height,value))
-        elif key in ('playback','reserveDisk'):
+        elif key in ('playback','preload','shareOrigin','reserveDisk'):
             valid = type(value) is bool
         else:
             raise Problem('Unknown troubleshooting field')
@@ -988,7 +996,7 @@ class Queue:
                     raise Problem('HLS review cancelled')
 
         try:
-            client = hls.Client(DirectConnection,VERSION,gate=check)
+            client = hls.Client(DirectConnection,VERSION,gate=check,origin=data.get('pageOrigin'))
             options = ([client.confirm(choice)] if choice else
                        client.review(video_id,data.get('url'),data.get('height')))
             with self.guard:
@@ -1247,7 +1255,7 @@ class Queue:
             return dict(settings=self.config, onDemand=self.on_demand, note=note, events=list(self.events), destination=location, watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
-                        hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True,
+                        hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
                         troubleshooting=self.debug_path is not None,
                         jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
@@ -1265,6 +1273,8 @@ class Queue:
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
         if job.get('hls'):
             data.update(segments=job['hls'].segments,segmentsDone=job.get('segmentsDone',0))
+            if job.get('sample') and not job.get('filename'):
+                data['sample'] = job['sample']
         if job.get('spaceError'):
             data['spaceError'] = job['spaceError']
         speed, idle = job['meter'].read(data['received'])
@@ -1392,7 +1402,8 @@ class Queue:
                 self.event(job, 'Connecting')
             wait_for_transfer(job)
             if job.get('hls'):
-                client = hls.Client(DirectConnection,VERSION,gate=lambda:wait_for_transfer(job),seconds=86400)
+                client = hls.Client(DirectConnection,VERSION,gate=lambda:wait_for_transfer(job),
+                                    seconds=86400,origin=job['hls'].origin)
                 duration = hls.transfer(client,job,stage,self.pacer,
                                         reserve=reserve_video if job['preallocate'] else None)
             else:
@@ -1461,6 +1472,7 @@ class Queue:
                 self.active.pop(job['id'])
                 if reservation_failed and not job['cancel'].is_set() and not job.get('discard'):
                     self.pause_queue(True,force=True)
+                    job.pop('sample',None)
                     job.update(state='Queued',spaceError=state)
                     self.waiting.appendleft(job)
                     self.event(job,state+' · Queue paused')

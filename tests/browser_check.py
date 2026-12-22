@@ -144,6 +144,7 @@ class Fixture(pocket.LocalHandler):
             # Share the mock userscript storage across two synthetic hostnames.
             script=script.replace('const panelHost=location.hostname',
                 "const panelHost=(location.pathname.startsWith('/web/')?'docs.example.org':'example.org')")
+            script=script.replace('const pageOrigin=location.origin;', "const pageOrigin='https://watch.example.org';")
             content = """
             window.helperCalls=0;
             function GM_getValue(k,def){return JSON.parse(localStorage.getItem(k))??def}
@@ -576,6 +577,107 @@ def check_player_lists(js,click,clickNode,net):
     until(lambda:js("return $('results').textContent.includes('assigned.mp4') && $('hls').hidden"))
     print('PASS · related JSON exclusion, relative media, file lists, codec maps, mirrors and typed preload')
 
+def check_origin(js,click,clickNode,queue,net):
+    start=len(net.requests)
+    listed='https://cdn.example.org/high.m3u8'
+    original=net.files.copy()
+    net.files[listed]=lambda:Response(b'private',412)
+    js("""const base=document.createElement('base');
+        base.href='https://other.example.org/media/';
+        document.head.append(base)""")
+    click('toggle')
+    until(lambda:js("return !$('reviewHls').disabled && !$('originControl').hidden"))
+    assert js("$('shareOrigin').click();return !$('shareOrigin').checked")
+    click('reviewHls')
+    until(lambda:js("return $('hlsInfo').textContent.includes('412')"))
+    assert js("return $('hlsInfo').textContent.includes('Share') && $('originControl').textContent.includes('watch.example.org')")
+    click('shareOrigin')
+    assert net.requests[start:]==[listed] and js("return $('shareOrigin').checked && $('hlsInfo').textContent.includes('cdn.example.org')")
+    net.origin='https://watch.example.org'
+    net.files[listed]=MASTER
+    net.files['https://cdn.example.org/mid.m3u8']=TRACK
+    click('reviewHls')
+    until(lambda:js("return !$('hlsVariants').hidden"))
+    clickNode('#hlsVariant option[value="1"]')
+    assert js("return $('hlsInfo').textContent.includes('audio.example.org')")
+    click('checkHls')
+    until(lambda:js("return !$('downloadHls').hidden"))
+    assert js("return $('hlsInfo').textContent.includes('cdn.example.org') && $('hlsInfo').textContent.includes('audio.example.org')")
+    click('shareOrigin')
+    assert js("return $('downloadHls').hidden && $('hlsVariants').hidden")
+    assert net.requests[start:]==[listed,listed,'https://cdn.example.org/mid.m3u8','https://audio.example.org/en.m3u8']
+    click('shareOrigin')
+    js("history.pushState(null,'',location.origin+'/web/new?private=1')")
+    until(lambda:js("return !$('shareOrigin').checked && !$('reviewHls').disabled"))
+    net.origin=None
+    net.files=original
+    click('reviewHls')
+    until(lambda:js("return $('hlsInfo').textContent.includes('Encrypted')"))
+    assert net.requests[start+4:]==[listed]
+    assert 'watch.example.org' not in json.dumps(queue.config)
+    print('PASS · per-page origin opt-in, approved hosts, changed consent and navigation')
+
+def check_preload_log(js,click,queue,net):
+    path=queue.debug_path
+    def logged(count):
+        until(lambda:path.exists() and len(path.read_text().splitlines())==count)
+        return json.loads(path.read_text().splitlines()[-1])
+    start=len(net.requests)
+    preload='https://media.example.org/preloaded.m3u8'
+    played='https://cdn.example.org/first.m3u8'
+    alternative='https://cdn.example.org/alt.m3u8'
+    net.files[preload]=b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3,SUBTITLES="private"\nindex.m3u8\n'
+    net.files[played]=lambda:Response(b'private',412)
+    net.files[alternative]=MASTER.replace(b'BANDWIDTH=',b'PROGRAM-ID=1, NAME="private", BANDWIDTH=')
+    js("""document.querySelector('script[type="application/json"]').remove();
+        const v=document.querySelector('video');
+        Object.defineProperty(v,'currentSrc',{value:'blob:https://example.org/private'});
+        const link=document.createElement('link');
+        Object.assign(link,{media:'not all',rel:'preload',as:'fetch',href:'https://media.example.org/preloaded.m3u8'});
+        document.head.append(link);
+        performance.getEntriesByType=()=>['first','alt'].map(file=>({
+          name:'https://cdn.example.org/'+file+'.m3u8',initiatorType:'fetch',startTime:1}))""")
+    click('toggle')
+    until(lambda:js("return !$('reviewHls').disabled && $('hlsInfo').textContent.includes('preload')"))
+    click('settings')
+    click('debug')
+    assert logged(1)['event']=='start'
+    click('videos')
+    click('reviewHls')
+    log=logged(2)
+    assert log['reason']=='unsupported_attribute' and log['attribute']=='SUBTITLES',log
+    assert log['preload'] and not log['playback'] and log['tag']=='EXT-X-STREAM-INF' and log['line']==2
+    assert not log['shareOrigin']
+    assert js("return $('hlsInfo').textContent.includes('SUBTITLES') && $('hlsInfo').textContent.includes('line 2')")
+    click('redetect')
+    assert logged(3)['sources']==3
+    until(lambda:js("return !$('pickPlayback').hidden && $('hlsSource').selectedIndex===0"))
+    assert js("return $('pickPlayback').textContent.includes('#2')")
+    click('pickPlayback')
+    assert js("return $('hlsSource').selectedIndex===1 && $('downloadHls').hidden && $('hlsInfo').textContent.includes('unconfirmed')")
+    assert net.requests[start:]==[preload]
+    click('reviewHls')
+    log=logged(4)
+    assert log['source']==2 and log['playback'] and not log['preload'] and log['status']==412
+    assert js("return !$('hlsInfo').textContent.includes('Redetect') && $('pickPlayback').textContent.includes('#3')")
+    click('pickPlayback')
+    assert net.requests[start:]==[preload,played]
+    click('shareOrigin')
+    net.origin='https://watch.example.org'
+    click('reviewHls')
+    log=logged(5)
+    net.origin=None
+    assert log['shareOrigin'] and log['source']==3 and log['result']=='qualities' and log['heights']==[1080,720,360]
+    assert js("return $('pickPlayback').hidden && !$('hlsVariants').hidden && $('downloadHls').hidden")
+    assert net.requests[start:]==[preload,played,alternative]
+    assert 'private' not in path.read_text() and 'example.org' not in path.read_text()
+    assert js("return !$('hls').textContent.includes('private')")
+    click('settings')
+    js("window.confirm=()=>true")
+    click('clearDebug')
+    until(lambda:not path.exists())
+    print('PASS · private attribute diagnostics, explicit playback choice and no repeated 412 prompt')
+
 def check_troubleshooting(js,click,clickNode,queue,net):
     path=queue.debug_path
     def entries():
@@ -658,8 +760,18 @@ def check_troubleshooting(js,click,clickNode,queue,net):
     click('downloadHls')
     log=logged(11)
     assert log['event']=='submit_hls' and log['height'] is None and log['added']==1
+    assert log['playback'] and not log['preload']
     job,=queue.waiting
     assert job['hls'] and job['height'] is None and job['override'] and not job['tab']
+    click('work')
+    until(lambda:js("return $('entries').textContent.includes('Unknown height')"))
+    with queue.guard:
+        job.update(state='Downloading',segmentsDone=1,sample=dict(height=720,audio=True))
+    until(lambda:js("return $('entries').textContent.includes('First segment · 720p with audio')"))
+    with queue.guard:
+        job['sample']=dict(height=None,audio=True)
+    until(lambda:js("return $('entries').textContent.includes('First segment · audio detected, no video')"))
+    assert js("return !$('entries').textContent.includes('720p')") and len(entries())==11
     queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
     click('settings')
     js("history.pushState(null,'','/web/later')")
@@ -1266,6 +1378,11 @@ def run(tmp):
             check_playback_sources(js,click,clickNode,net)
             request('/url',{'url':url+'/web/streams'})
             check_player_lists(js,click,clickNode,net)
+            request('/url',{'url':url+'/web/streams'})
+            js("history.replaceState(null,'','/web/streams?private=1#fragment')")
+            check_origin(js,click,clickNode,web.queue,net)
+            request('/url',{'url':url+'/web/streams'})
+            check_preload_log(js,click,web.queue,net)
             request('/url',{'url':url+'/web/streams'})
             check_troubleshooting(js,click,clickNode,web.queue,net)
             request('/url',{'url':url+'/web/mixed'})

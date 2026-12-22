@@ -604,6 +604,9 @@ section>*{flex:none}
 <div id="hlsVariants" class="line" hidden><select id="hlsVariant" aria-label="HLS quality and audio"></select>
 <button id="checkHls">Check quality</button></div>
 <small id="hlsInfo" role="status"></small>
+<button id="pickPlayback" hidden>Select playback source</button>
+<label id="originControl" class="item" hidden><input type="checkbox" id="shareOrigin" autocomplete="off"><span id="originLabel"></span></label>
+<small id="originNote" hidden></small>
 <button id="hlsSettings" hidden>Open Settings</button>
 <div id="hlsDetails"></div>
 <label class="item" id="hlsException" hidden><input id="allowHls" type="checkbox"><span id="hlsReason"></span></label>
@@ -688,6 +691,8 @@ document.documentElement.append(box);
 const $ = id=>shadow.getElementById(id);
 const panel=shadow.querySelector("section");
 let hlsSources=[],hlsOptions=[],hlsReady,hlsRequest,hlsException,hlsError="",hlsRow;
+const pageOrigin=location.origin;
+let sharedPage="";
 const notices={videos:$("note").textContent};
 function note(message,target=page){
   notices[target]=message;
@@ -734,8 +739,13 @@ function recordDebug(session,event,fields={}){
   });
 }
 function debugFailure(error){
-  const {reason,status,encoding,tag,line}=error.issue||{};
-  return {result:"failed",reason:reason || (error.offline?"offline":"refused"),status,encoding,tag,line};
+  const {reason,status,encoding,tag,attribute,line}=error.issue||{};
+  return {result:"failed",reason:reason || (error.offline?"offline":"refused"),status,encoding,tag,attribute,line};
+}
+function debugSource(height){
+  const source=hlsSource();
+  return {source:$("hlsSource").selectedIndex+1,height,playback:source.observed,preload:source.preload,
+    shareOrigin:sharedPage===location.href};
 }
 click($("debug"),()=>{
   if(!$("debug").checked) return stopDebug("Logging stopped.");
@@ -1140,6 +1150,23 @@ function exceptionKey(row){
 function eligible(row) {
   return selectable(row) && (meetsMinimum(chosenFile(row)) || row.override===exceptionKey(row));
 }
+function clearOrigin(){
+  sharedPage="";
+  $("shareOrigin").checked=false;
+  clearHls();
+}
+function canShareOrigin(){
+  return snapshot?.hlsOrigin===true && /^https:\/\/[a-z0-9.-]+\.[a-z][a-z0-9-]*$/.test(pageOrigin);
+}
+$("shareOrigin").addEventListener("click",evt=>{
+  if(!evt.isTrusted || current!==location.href || !canShareOrigin()){
+    evt.preventDefault();
+    return;
+  }
+  sharedPage=$("shareOrigin").checked?current:"";
+  clearHls();
+  pageControls();
+});
 function clearHls(){
   hlsRequest=hlsReady=hlsException=null;
   hlsError="";
@@ -1173,6 +1200,10 @@ function reviewedHeight(){
 }
 function hlsSource(){
   return hlsSources[$("hlsSource").selectedIndex];
+}
+function nextPlayback(){
+  const currentIndex=$("hlsSource").selectedIndex;
+  return hlsSources.findIndex((source,i)=>i>currentIndex && source.observed);
 }
 function hlsBlock(){
   if(!online) return {message:"Connect to the helper."};
@@ -1209,7 +1240,8 @@ function showHlsDetails(source,height){
 }
 function showHls(local){
   const source=hlsSource();
-  if(!$("rights").checked || !snapshot?.settings.rights || !snapshot.hls) clearHls();
+  if(!$("rights").checked || !snapshot?.settings.rights || !snapshot.hls ||
+     (sharedPage && (sharedPage!==location.href || !canShareOrigin()))) clearOrigin();
   $("hls").hidden=!local || !source;
   $("directHeading").hidden=$("hls").hidden || !rows.length;
   if($("hls").hidden){
@@ -1231,6 +1263,16 @@ function showHls(local){
   $("hlsException").hidden=$("downloadHls").hidden=!hlsReady;
   $("downloadHls").disabled=true;
   const option=hlsReady || hlsOptions[$("hlsVariant").selectedIndex];
+  $("originControl").hidden=!canShareOrigin();
+  $("shareOrigin").disabled=disabled || !online || !$("rights").checked || !snapshot?.settings.rights;
+  $("shareOrigin").checked=sharedPage===location.href;
+  $("originLabel").textContent="Share "+new URL(pageOrigin).hostname+" for HLS on this page";
+  $("originNote").hidden=!sharedPage;
+  if(sharedPage){
+    const targets=option?option.hosts:[new URL(source.url).hostname];
+    $("originNote").textContent="Send "+pageOrigin+" to "+targets.join(", ")+
+      " for checks and queued downloads. No page path or cookies.";
+  }
   showHlsDetails(source,option?option.height:source.height||null);
   let message="Check availability on "+new URL(source.url).hostname+" without saving video.";
   if(hlsReady){
@@ -1254,7 +1296,19 @@ function showHls(local){
   else if(block || hlsError) message=(option?message+"\n":"")+(block?.message || hlsError);
   const hint=source.observed?"Seen during playback":source.preload?"Page preload":"";
   $("hlsInfo").textContent=(hint?hint+" · player unconfirmed. ":"")+message;
+  const next=nextPlayback();
+  $("pickPlayback").hidden=disabled || !!block || !!option || next<0 || (source.observed && !hlsError);
+  if(!$("pickPlayback").hidden) $("pickPlayback").textContent="Select Playback #"+(next+1);
 }
+click($("pickPlayback"),()=>{
+  const next=nextPlayback();
+  if($("pickPlayback").hidden || next<0 || location.href!==current) return;
+  // Only change the selection. The owner checks the new host before requesting it.
+  $("hlsSource").selectedIndex=next;
+  clearHls();
+  pageControls();
+  $("reviewHls").focus();
+});
 click($("hlsSettings"),()=>{
   const setting=hlsBlock()?.setting;
   if(!setting) return;
@@ -1267,11 +1321,11 @@ async function reviewHls(variant){
   if(hlsRequest || !source || href!==current || busy || !$("rights").checked || !snapshot?.hls) return;
   const selected=hlsOptions[$("hlsVariant").selectedIndex];
   const session=debugSession,event=variant?"check_quality":"check_source";
-  const context={source:$("hlsSource").selectedIndex+1,height:(variant?selected.height:source.height)||null,
-    playback:!!source.observed,reserveDisk:$("preallocate").checked};
+  const context={...debugSource((variant?selected.height:source.height)||null),reserveDisk:$("preallocate").checked};
   if(!variant) clearHls();
   hlsError="";
   const request=hlsRequest={op:"reviewHls",version:3,approved:true,id:source.info.id,
+    ...(sharedPage===href && canShareOrigin()?{pageOrigin}:{}),
     ...(variant?{choice:selected.choice}:{url:source.url,height:context.height})};
   pageControls();
   try{
@@ -1288,7 +1342,10 @@ async function reviewHls(variant){
   }catch(error){
     if(hlsRequest===request && href===location.href){
       hlsError=error.message;
-      if(error.issue?.status===412) hlsError+=" If the video plays, click Redetect to look for other streams.";
+      if(error.issue?.status===412){
+        if(!sharedPage && canShareOrigin()) hlsError+=" This host may require the page origin. To try it, enable Share below and check again.";
+        if(!hlsSources.some(item=>item.observed)) hlsError+=" Redetect can look for other streams during playback.";
+      }
       recordDebug(session,event,{...context,...debugFailure(error)});
     }
   }finally{
@@ -1772,7 +1829,12 @@ function renderQueue(){
     heading.title=heading.textContent;
     title.append(heading);
     const state=nextUp?"Next up":item.state;
-    const meta=el("small","#"+item.number+" · "+(item.height?item.height+"p":"Unknown height")+" · "+state+(snapshot.solo===item.ticket?" · Running alone":""));
+    let quality=item.height?item.height+"p":"Unknown height";
+    if(!item.height && item.sample){
+      const {height,audio}=item.sample;
+      quality="First segment · "+(height?height+"p"+(audio?" with audio":", no audio detected"):"audio detected, no video");
+    }
+    const meta=el("small","#"+item.number+" · "+quality+" · "+state+(snapshot.solo===item.ticket?" · Running alone":""));
     if(nextUp) meta.className="nextUp";
     title.append(meta);
     if(item.total && !item.filename){
@@ -1953,6 +2015,7 @@ click($("close"),async()=>{
 function suspendPanel(){
   suspended=true;
   stopDebug();
+  clearOrigin();
   playback=[];
   setSources([]);
   ++inspection;
@@ -2180,6 +2243,7 @@ async function inspectSingle(force=false){
   if(suspended) return;
   if(current!==location.href){
     stopDebug();
+    clearOrigin();
     debugSnapshot={};
     scanning?.abort();
     if(busy) return;
@@ -2377,6 +2441,7 @@ function refreshSoon(){
 }
 window.addEventListener("pagehide",evt=>{
   stopDebug();
+  clearOrigin();
   if(evt.isTrusted) dismissed=hostVisit="";
   ++inspection;
   clearTimeout(scanTimer);scanTimer=null;
@@ -2616,7 +2681,7 @@ async function submit(stream){
   const selected=selectedFiles();
   if(!selected.length) return;
   const session=debugSession,event=stream?"submit_hls":"submit_direct";
-  const context=stream?{height:selected[0].best.height,source:$("hlsSource").selectedIndex+1}:{};
+  const context=stream?debugSource(selected[0].best.height):{};
   const started=navigation;
   busy=true; $("scan").disabled=true; selection();
   try {
