@@ -17,6 +17,16 @@ import pocket
 from test_pocket import clip, row
 
 def fixture(path):
+    if path=='/web/mixed':
+        return """<title>Field study</title>
+        <meta property="og:video" content="https://media.example.org/clip.mp4?private=1">
+        <meta property="og:video:height" content="360">
+        <video></video><video></video>
+        <script type="application/json">{"sources":[
+          {"type":"application/x-mpegURL","src":"https://media.example.org/list.m3u8"},
+          {"remote":true,"src":"https://media.example.org/files.mp4"}
+        ]}</script>
+        <script defer src="/bridge.js"></script>"""
     if path=='/web/passive':
         return """<title>Private example</title>
         <video preload="none" data-setup='{"sources":[
@@ -198,6 +208,59 @@ def until(fn, seconds=15):
             return
         time.sleep(.1)
     raise AssertionError('Timed out waiting for browser or queue')
+
+def check_mixed_sources(js, click):
+    js("""window.heightNow=0;
+        const active=document.querySelectorAll('video')[1];
+        Object.defineProperties(active,{currentSrc:{value:'blob:https://example.org/private'},
+          videoHeight:{get:()=>window.heightNow}})""")
+    click('toggle')
+    until(lambda:js("return $('online').textContent.startsWith('Connected') && $('results').children.length===1"))
+    assert js("return !$('player').hidden && $('player').textContent.includes('HLS listed') && !$('player').textContent.includes('decoded')")
+    js("window.heightNow=1080")
+    click('redetect')
+    until(lambda:js("return $('report').textContent.includes('1080p decoded')"))
+    summary,report=js("return [$('player').innerText,$('report').textContent]")
+    assert js("return $('results').textContent.includes('360p · MP4 · below minimum') && $('save').disabled")
+    js("""const tabs=window.GM_getTabs;
+        window.GM_getTabs=cb=>tabs(({one})=>cb({
+            idle:{tubePocket:{...one.tubePocket,playerMax:0,token:'d'.repeat(32)}},one
+        }))""")
+    click('collect')
+    assert js("return $('cleanup').hidden"),(summary,report,'high playback offered for cleanup')
+    assert '1080p decoded' in summary and 'Highest direct file · 360p' in summary,summary
+    assert 'Player 1 · no current source' in report and 'Player 2 · blob · 1080p decoded' in report,report
+    assert 'HLS' in report and 'Remote list not loaded' in report and 'Open Graph · 360p (label)' in report,report
+    assert not any(s in report.lower() for s in ['example','clip','private','field study']),report
+    assert js("let row;GM_getTabs(t=>row=t.one.tubePocket);return row.info.heights")==[360]
+    assert js("return $('save').disabled && !root.querySelector('.quality select')")
+    click('collect')
+    until(lambda:js("return !$('player').hidden && $('results').children.length===1"))
+    # The same page is eligible for low-quality cleanup only below the minimum.
+    for height in (720,480):
+        js(f"window.heightNow={height};document.querySelectorAll('video')[1].dispatchEvent(new Event('resize'))")
+        until(lambda:js(f"return $('player').textContent.includes('{height}p decoded')"))
+        assert js("return $('results').textContent.includes('360p · MP4') && $('save').disabled")
+        click('collect')
+        assert js("return $('cleanup').hidden")==(height==720)
+        if height==720:
+            click('collect')
+            until(lambda:js("return $('results').children.length===1"))
+    # Playback improves after collection. The receiving tab must check again.
+    js("""window.confirm=()=>true;
+        window.heightNow=1080;
+        const send=window.GM_xmlhttpRequest;
+        window.GM_xmlhttpRequest=opts=>{
+            const done=opts.onload;
+            if(JSON.parse(opts.data).op==='tabState'){
+                opts.onload=reply=>{done(reply);window.checkedTab=true};
+            }
+            send(opts);
+        }""")
+    click('prune')
+    until(lambda:js("return window.checkedTab"))
+    assert js("return !window.closeCalls")
+    print('PASS · per-player decoded heights, metadata files and low-quality cleanup')
 
 def check_redetect(js, click, clickNode):
     js("""window.mediaCalls=0;
@@ -641,6 +704,9 @@ def run(tmp):
             assert js("return $('results').textContent.includes('first.mp4') && $('save').textContent==='Download 1'")
             assert js("return !$('results').textContent.includes('token=test')")
             assert not web.requests[before:] and not calls
+            request('/url',{'url':url+'/web/mixed'})
+            check_mixed_sources(js,click)
+            assert not calls and not web.queue.waiting
             request('/url',{'url':url+'/web/passive'})
             check_redetect(js,click,clickNode)
             assert not calls and not web.queue.waiting
