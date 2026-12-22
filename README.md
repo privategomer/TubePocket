@@ -1,2 +1,91 @@
-# TubePocket
-Review selected videos in Firefox and manage a local download queue on Linux.
+# TubePocket for Firefox
+
+*is that a tube in your pocket, or ...?*
+
+TubePocket is a Tampermonkey userscript with a local Linux helper. Review videos from a page, playlist or group of tabs. Choose what to save. The helper queues, verifies and names each file, even if you close Firefox.
+
+**Use only with permission for automated access, downloading and retention.** Provider permission is unverified. Leave review and transfers on hold until you have permission. The acknowledgement is a reminder. This independent project has been tested offline with synthetic pages and generated video.
+
+## Install
+
+You need Firefox with [Tampermonkey](https://addons.mozilla.org/firefox/addon/tampermonkey/), Linux, Python 3.10 or newer at `/usr/bin/python3` and FFprobe at `/usr/bin/ffprobe`. Optional tag embedding uses `/usr/bin/ffmpeg`. The destination filesystem must support hard links.
+
+1. Extract the whole project into a private, writable folder. Open a terminal there and run the following command to start a session
+
+   ```sh
+   /usr/bin/python3 pocket.py start
+   ```
+
+2. Open the generated **`private/TubePocket.user.js`** in a text editor. The source file `pocket.js` is an unpaired template
+3. In Tampermonkey choose **Create a new script**, replace the template with the entire generated file and save with **Ctrl+S**. Review the grants for the local connection, tab information, preferences and tab closure
+4. Reload the relevant tabs. Open **TubePocket** from the corner of the page or from the Tampermonkey menu. Check that the panel says **Connected** and shows your intended destination
+
+**Keep the entire `private/` folder and installed script private.** Each installation generates its own key. Do not sync the paired script, upload it or paste it into an issue. The helper listens only on `127.0.0.1:38647`. No account or startup service is required.
+
+### Restarting a session
+
+The helper exits 60 seconds after the last job leaves the queue. With Firefox closed it also exits after 60 seconds if nothing is running, even when paused. Active transfers under **Keep running**, verification and saving can finish first. Paused jobs and retries stay available while Firefox is open.
+
+1. Run `/usr/bin/python3 pocket.py start` from the project folder again. The existing Tampermonkey script reconnects
+2. Open **Queue → Review saved queue**. TubePocket looks up fresh links in groups of up to 250. It keeps the requested resolution when available and prompts for a new choice otherwise
+3. Check the choices and the current folder, then click **Download**. Unsubmitted choices stay available. **Forget list** clears the saved choices and leaves running downloads alone
+
+The private restart list in `private/pending.json` holds only video IDs and chosen heights. Temporary download links, partial files, tab links and the recent results display expire on helper exit. Restored transfers start from the beginning. If a page needs a different link, open it manually to review it again. Keep the folder private. A crash or forced shutdown can lose current jobs.
+
+### Updating and troubleshooting
+
+Run `/usr/bin/python3 pocket.py status` to check the helper. If offline, run the start command again. For an upgrade, finish downloads and wanted retries, run `/usr/bin/python3 pocket.py stop`, update the source files in place and preserve `private/`. Start the helper, replace the existing Tampermonkey script with the regenerated copy and reload. Keep one enabled copy. The panel version should match [VERSION](VERSION). To uninstall, stop the helper and remove the script from Tampermonkey.
+
+To reload a whole window, [right-click a Firefox tab](https://support.mozilla.org/en-US/kb/tab-context-menu), choose **Select All Tabs**, then right-click a selected tab and choose **Reload Tabs**. Save work first. This can wake unloaded tabs and breaks pending auto-close links. **Paste group links** usually avoids the need to reload.
+
+## Review and save
+
+- **Videos** picks the highest labeled file meeting your minimum. On a playlist, opening Videos after acknowledgement checks links already on the page. Scroll to load more and choose **Review again**. No automatic pagination. Each review handles up to 250 unique items
+- **Collect loaded tabs** combines [Tampermonkey snapshots](https://www.tampermonkey.net/documentation.php?locale=en&q=GM_tabs) by video ID. For unloaded tabs, right-click a Firefox group, copy its links and choose **Paste group links**. Paste only intended links. The clipboard may retain them. Containers may limit visible tabs
+- Playlist and pasted-link reviews request missing pages individually on the current origin without cookies. **Saved items** appear first and unchecked. Their page requests are skipped. Select **Load details** if needed, then check an item to save another copy. **Dismiss** hides it for this review
+- Check the selection and click **Download** to submit. The helper checks file length and verifies minimum height and positive duration with FFprobe before saving. It keeps existing files and numbers collisions
+- Supported sources are direct HTTPS MP4, WebM and M4V files on SpankBang and sb-cd.com hosts. Unknown heights, encrypted streams, HLS, DASH, redirects, required logins and missing lengths are unsupported. An incomplete review can miss items. Respect denials and rate limits
+
+## Settings
+
+Settings save automatically. Reset the acknowledgement in Settings to stop future reviews. Use **Clear queue** to cancel outstanding work.
+
+| Control | Behavior |
+| --- | --- |
+| Minimum height | 720p by default, inclusive |
+| Choose quality per video | Off by default. Enable for a picker on videos with multiple eligible resolutions. Changes affect this review and update the preview. Turning it off restores Best |
+| Concurrent and Global KiB/s | Two simultaneous transfers by default, adjustable from 1 to 6. Use 0 for unlimited or 5120 for a shared 5 MiB/s payload cap |
+| Download folder | Blank follows the saved Firefox preference with a labeled Linux fallback. Override with an existing writable absolute path or a path starting with `~/`. Queued jobs keep their destination |
+| Metadata | Matching JSON is on by default. Tag embedding is optional, needs extra temporary space and retains the verified original on failure. Sharing files can share their tags |
+| Artwork | Choose Professional, Ooh la la or LOL. Click the header icon to preview the poster. It also fills spare space below short Queue and Completed lists |
+| Placement | Drag the inner edge when pinned. Drag the left or top edge when floating. Double-click a grip to reset. Expand and Compact change detail visibility without resizing the panel |
+| When Firefox closes | Keep running (default), pause immediately or finish active downloads then pause. Reopening Firefox before helper exit removes the automatic hold only. Detection looks for Firefox processes owned by your Linux account, across windows and profiles |
+| Close video tabs after a verified save | Off by default. Closes a linked, loaded video after its own successful save. Failures, cancellations, skipped duplicates and pages you left stay open |
+| Show private event log | Off by default. Shows the last 100 events in Queue. Turning it off clears them |
+
+**Videos → Filename pattern** defaults to `{title}`. Try `{date} - {author} - {title} [{quality}]`. Click a field in Metadata to insert it. Missing values become Unknown. Expand Filename to see the whole preview. Filesystem maximum reserves bytes for extensions and collision numbers. Optional shorter limits are 64, 128 or 220 UTF-8 bytes. The measured resolution determines the final quality label.
+
+**Close ineligible** asks before closing linked tabs already saved or below the minimum. Check the count because tabs may span windows. Unloaded tabs cannot receive close requests. Pasted links must match a unique loaded page. Firefox controls the last tab through [`browser.tabs.closeWindowWithLastTab`](https://support.mozilla.org/en-US/questions/1472137) in `about:config`. False keeps a window open with a new tab. True lets it close.
+
+## Queue and history
+
+- New submissions scroll into view. **Show** jumps back to the highlighted items. The first waiting item says **Next up**
+- **Download… → Next** moves a waiting item to the front. **Now** starts that one item even if regular slots are full or the queue is paused. It shares the speed cap. **Now + pause others** holds other transfers until this one finishes, fails or is cancelled. **Resume others** ends that hold early
+- **Pause** holds one transfer. **Pause queue** also holds current transfers and prevents regular starts. Queue resume leaves individual holds in place. A pause takes effect at the next network read. Verification and saving can finish. Long pauses can cause the server to disconnect
+- The helper checks for Firefox about once per second when needed for a close policy or idle exit. Closing a tab or minimizing Firefox does not count as exiting. If detection is unavailable, the selected hold applies. The minimized badge counts active, held and waiting transfers. Each file contributes equally to overall progress
+- **Resume** uses a matching file validator and range where possible. **Retry** starts fresh. Expired links need a new review. **Cancel** drops partial data. The queue, pause state and retry data survive Firefox restarts while the helper runs. After automatic exit use **Review saved queue**
+- **Clear completed** clears the recent display. **Clear history** forgets saves from the last hour, last 24 hours or all time. Older saves still count. Neither deletes files. The private history records video IDs, canonical page links and save times, so moving or renaming a file does not affect duplicate detection
+
+## Help and changes
+
+For ordinary issues, include the version, Linux and Firefox versions, expected behavior and a synthetic example. Keep private data out of issues and pull requests. See [SECURITY.md](SECURITY.md) for sensitive reports.
+
+Changes use feature branches and pull requests to main. Update `VERSION` for a new version. The helper reads it when generating the script. Run the offline checks with `/usr/bin/python3 -B -m unittest discover -s tests`. For UI changes, `/usr/bin/python3 -B tests/browser_check.py` uses Firefox, geckodriver, FFmpeg, temporary profiles and simulated Tampermonkey APIs.
+
+## License
+
+[Noncommercial source license](LICENSE). You may use, modify and share the
+source for noncommercial purposes under the same terms. Sales, business use
+and commercial hosting are prohibited. Artwork is excluded from the source
+license and may only be displayed in TubePocket. See the artwork notice
+before sharing a copy.
