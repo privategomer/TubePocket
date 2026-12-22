@@ -69,6 +69,12 @@ def resolve(base, value, *, playlist=False):
     part = address(value)
     if not value or '{$' in value or (part.scheme and not part.netloc) or value.startswith('///'):
         raise Problem('Invalid HLS reference',reason='invalid_reference')
+    if not part.netloc and part.path and not part.path.startswith('/'):
+        # urljoin drops empty path components in relative paths. A CDN may
+        # serve /a//b and /a/b differently. The leading dot also keeps a
+        # path beginning with // from being interpreted as a new authority.
+        directory = urlsplit(base).path.rpartition('/')[0]
+        value = '/.'+directory+'/'+value
     url = urljoin(base,value)
     public_url(url,playlist=playlist)
     if url == base:
@@ -81,6 +87,7 @@ class Variant:
     height: int | None
     audio: str
     urls: tuple
+    codec: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +96,10 @@ class Track:
     segments: tuple
     duration: float
 
+
+VIDEO_CODECS = {'avc1':'h264','avc3':'h264','hvc1':'hevc','hev1':'hevc','av01':'av1','vp09':'vp9','vp9':'vp9'}
+CODECS = {'h264':'H.264','hevc':'HEVC','av1':'AV1','vp9':'VP9','aac':'AAC','opus':'Opus',
+          'mp3':'MP3','ac3':'AC-3','eac3':'E-AC-3','unknown':'unknown'}
 
 ATTRIBUTES = {
     '#EXT-X-STREAM-INF': {'BANDWIDTH','AVERAGE-BANDWIDTH','RESOLUTION','CODECS','FRAME-RATE',
@@ -225,10 +236,15 @@ def parse(raw, base):
     variants = []
     for attrs, url in streams:
         size = re.fullmatch(r'[1-9][0-9]{0,4}x([1-9][0-9]{0,3})',attrs.get('RESOLUTION',''))
-        codecs = attrs.get('CODECS','').lower().split(',')
-        if not size or int(size[1])>8640 or ('CODECS' in attrs and
-                any(not c.strip().startswith(('avc1','avc3','mp4a')) for c in codecs)):
+        if not size or int(size[1])>8640:
             continue
+        codec = None
+        if 'CODECS' in attrs:
+            types = {c.strip().lower().split('.')[0] for c in attrs['CODECS'].split(',')}
+            videos = {VIDEO_CODECS.get(c) for c in types-{'mp4a'}}
+            if len(videos)!=1 or None in videos:
+                continue
+            codec = videos.pop()
         group = attrs.get('AUDIO')
         choices = [(name,src) for (key,name),src in audio.items() if key==group] if group else [('Included',None)]
         if not choices or (len(choices)>1 and any(src is None for _,src in choices)):
@@ -236,7 +252,7 @@ def parse(raw, base):
         for name, src in choices:
             if src==url or len(variants)>=MAX_VARIANTS:
                 raise Problem('Invalid audio or too many HLS choices',reason='invalid_choices')
-            variants.append(Variant(int(size[1]),name,(url,src) if src else (url,)))
+            variants.append(Variant(int(size[1]),name,(url,src) if src else (url,),codec))
     if not variants:
         raise Problem('No supported HLS variant with a declared height',reason='no_variant')
     return sorted(variants,key=lambda item:-item.height)
@@ -260,6 +276,7 @@ class Choice:
             # Include every playlist host that will be contacted again on download.
             targets.update(urlsplit(url).hostname for url,_ in self.manifests)
         return dict(choice=token, height=self.variant.height, audio=self.variant.audio,
+                    codec=CODECS.get(self.variant.codec),
                     hosts=sorted(targets), segments=self.segments, sharedHosts=list(self.shared_hosts))
 
 
@@ -292,6 +309,13 @@ def retry_pause():
     time.sleep(random.uniform(.05,.25))
 
 
+REQUEST_STAGES = {
+    'master':'Master playlist', 'video_playlist':'Video playlist', 'audio_playlist':'Audio playlist',
+    'video_init':'Video initialization', 'audio_init':'Audio initialization',
+    'video_segment':'Video segment', 'audio_segment':'Audio segment'
+}
+
+
 class Client:
     """All requests use the same address-pinned TLS connection as direct files."""
     def __init__(self, connection, version, *, gate=lambda:None, seconds=40, origin=None, retry_origin=None):
@@ -315,12 +339,23 @@ class Client:
         if time.monotonic()>=self.deadline:
             raise Problem('HLS request timed out',reason='request_timeout')
 
-    def get(self, value, *, playlist=False, consume=None):
+    def get(self, value, *, playlist=False, consume=None, stage=None, parent=None, segment=None):
         url = public_url(value,playlist=playlist)
         site = self.origin or (self.retry_origin if url.hostname in self.shared_hosts else None)
         try:
             return self.request(url, value, playlist, consume, site)
         except Problem as exc:
+            if stage:
+                # Attach context to this request's exception. A parallel
+                # reader can finish first or fail on a different resource.
+                source = urlsplit(parent)
+                exc.issue.update(stage=stage,sentOrigin=bool(site),otherHost=url.hostname!=source.hostname,
+                                 hasQuery=bool(url.query),playlistQuery=bool(source.query))
+                if segment is not None:
+                    exc.issue['segment'] = segment
+                if exc.issue.get('status')==404:
+                    label = REQUEST_STAGES[stage]+(f' {segment}' if segment is not None else '')
+                    raise Problem(f'HTTP 404 · {label} not found',**exc.issue) from None
             if (not self.retry_origin or site or not playlist or self.transferring
                     or exc.issue.get('status')!=412):
                 raise
@@ -423,9 +458,12 @@ class Client:
         self.transferring = True
         tracks = []
         for expected in choice.manifests:
-            result, ref = self.get(expected[0],playlist=True)
+            stage = ('master' if expected[0] not in choice.variant.urls else
+                     'video_playlist' if expected[0]==choice.variant.urls[0] else 'audio_playlist')
+            result, ref = self.get(expected[0],playlist=True,stage=stage,parent=choice.manifests[0][0])
             if ref!=expected:
-                raise Problem('HLS playlist changed. Review HLS again')
+                raise Problem(REQUEST_STAGES[stage]+' changed. Check the stream again',
+                              reason='playlist_changed',stage=stage)
             if isinstance(result,Track):
                 tracks.append(result)
         return tracks
@@ -470,7 +508,7 @@ def sample_segment(path, fmt):
     return None
 
 
-def download_track(client, job, stage, pacer, reserve, track, path, fmt):
+def download_track(client, job, stage, pacer, reserve, track, path, fmt, track_index):
     # Only allocating a file range needs playlist order. Each worker writes
     # its own range, even when later requests finish first.
     changed = threading.Condition()
@@ -510,7 +548,7 @@ def download_track(client, job, stage, pacer, reserve, track, path, fmt):
                 client.check()
                 part = response.read1(count)
                 if not part or len(part)>count or os.pwrite(output.fileno(),part,start)!=len(part):
-                    raise Problem('Incomplete HLS segment')
+                    raise Problem('Incomplete HLS segment',reason='incomplete_segment')
                 start += len(part)
                 count -= len(part)
                 size -= len(part)
@@ -522,7 +560,10 @@ def download_track(client, job, stage, pacer, reserve, track, path, fmt):
                 job['segmentsDone'] += 1
 
     def fetch(index,url):
-        client.get(url,consume=lambda response,size:consume(index,response,size))
+        kind = 'audio' if track_index else 'video'
+        client.get(url,consume=lambda response,size:consume(index,response,size),
+                   stage=kind+('_init' if index<0 else '_segment'),
+                   parent=job['hls'].variant.urls[track_index],segment=index+1 if index>=0 else None)
 
     def stop(exc):
         nonlocal failure
@@ -581,7 +622,7 @@ def transfer(client, job, stage, pacer, *, reserve):
     for index, track in enumerate(tracks):
         path = stage.with_name('track'+str(index))
         fmt = 'mov' if track.init else 'mpegts'
-        download_track(client,job,stage,pacer,reserve,track,path,fmt)
+        download_track(client,job,stage,pacer,reserve,track,path,fmt,index)
         inputs.extend(['-protocol_whitelist','file','-format_whitelist',fmt,'-f',fmt,'-i',path])
     client.check()
     if not tracks or job['segmentsDone']!=job['hls'].segments:
@@ -596,11 +637,11 @@ def transfer(client, job, stage, pacer, *, reserve):
                         '-avoid_negative_ts','make_zero','-map_metadata','-1','-map_chapters','-1','-f','mp4',stage],
                        timeout=600,stderr=subprocess.DEVNULL,check=True)
     except (OSError,subprocess.SubprocessError):
-        raise Problem('Could not assemble HLS video and audio with FFmpeg') from None
+        raise Problem('Could not assemble HLS video and audio with FFmpeg',reason='assembly_failed') from None
     return tracks[0].duration
 
 
-def verify(path, height, duration):
+def verify(path, height, duration, expected_codec=None):
     # MP4 sample durations can absorb a missing interior segment. Check every
     # packet as well as both stream timelines, without buffering a packet dump.
     args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist','mov','-f','mov']
@@ -608,12 +649,28 @@ def verify(path, height, duration):
         data = subprocess.check_output([*args,'-show_entries','stream=codec_name,height,duration,start_time',
                                         '-of','json',path],timeout=40,stderr=subprocess.DEVNULL)
         video, audio = json.loads(data)['streams']
-        if (video['codec_name']!='h264' or video['height']!=height or audio['codec_name']!='aac'
-                or type(height) is not int or not 1<=height<=8640):
-            raise Problem('HLS output does not match selected H.264 height and AAC audio')
-        for stream in (video,audio):
-            if not (abs(float(stream['duration'])-duration)<=.25 and abs(float(stream['start_time']))<=.25):
-                raise Problem('Incomplete or misaligned HLS timeline')
+        measured = video['height']
+        if not all(type(h) is int and 1<=h<=8640 for h in (height,measured)):
+            raise Problem('Invalid HLS video height',reason='no_height')
+        if measured!=height:
+            raise Problem(f'Video height mismatch · expected {height}p, measured {measured}p',
+                          reason='height_mismatch',measuredHeight=measured)
+        for stream,name,codec in ((video,'Video',expected_codec),(audio,'Audio','aac')):
+            allowed = (codec,) if codec else VIDEO_CODECS.values()
+            if stream['codec_name'] not in allowed:
+                actual = stream['codec_name'] if stream['codec_name'] in CODECS else 'unknown'
+                expected = CODECS[codec] if codec else 'H.264, HEVC, AV1 or VP9'
+                raise Problem(f'{name} codec mismatch · expected {expected}, found {CODECS[actual]}',
+                              reason=name.lower()+'_codec',codec=actual)
+            for prop,reference,reason in [('duration',duration,'duration_mismatch'),('start_time',0,'start_mismatch')]:
+                delta = float(stream[prop])-reference
+                if not math.isfinite(delta) or abs(delta)>MAX_SECONDS:
+                    raise Problem(f'Invalid {name.lower()} timeline',reason='invalid_timing')
+                if abs(delta)>.25:
+                    ms = round(delta*1000)
+                    label = 'duration' if prop=='duration' else 'start'
+                    raise Problem(f'{name} timeline · {label} off by {ms:+d} ms',reason=reason,
+                                  track=name.lower(),deltaMs=ms)
         with subprocess.Popen([*args,'-show_entries','packet=stream_index,dts_time,duration_time',
                                '-of','csv=p=0',path],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
             last = [None,None]
@@ -627,13 +684,13 @@ def verify(path, height, duration):
                     n, start, span = int(index), float(dts), float(length)
                     if (n not in (0,1) or not math.isfinite(start) or not 0<span<=.25 or
                             (last[n] is not None and abs(start-last[n])>.01)):
-                        raise Problem('Gap or overlap in HLS timeline')
+                        raise Problem('Gap or overlap in HLS timeline',reason='packet_timing')
                     last[n] = start+span
                 if proc.wait(timeout=10) or None in last:
-                    raise Problem('Incomplete HLS timeline')
+                    raise Problem('Incomplete HLS timeline',reason='incomplete_timeline')
             finally:
                 timer.cancel()
                 if proc.poll() is None:
                     proc.kill()
-    except (OSError,subprocess.SubprocessError,ValueError,KeyError,IndexError):
-        raise Problem('Could not verify HLS video and audio') from None
+    except (OSError,subprocess.SubprocessError,ValueError,KeyError,IndexError,TypeError):
+        raise Problem('Could not verify HLS video and audio',reason='verification_failed') from None

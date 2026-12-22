@@ -55,7 +55,7 @@ Since 0.8.0, you can dismiss sticky mode for a whole hostname. **Expand** opens 
 
 **New network behavior in 0.9.0** After permission acknowledgement, a visible Videos panel can check the best HLS playlist automatically, including in sticky mode. If a playlist host returns HTTP 412, the helper can retry once with the name of the site you visited. Both options start on. You can turn either off under **Settings → HLS streams**. See [which hosts receive the site name](#when-a-playlist-host-returns-http-412).
 
-HLS downloads request up to two segments per video at once by default. Set **HLS segments per video** to 1 for sequential requests. The speed limit still covers all downloads together.
+Videos lists direct files and HLS streams together. HLS downloads request up to two segments per video at once by default. Set **HLS segments per video** to 1 for sequential requests. The speed limit still covers all downloads together.
 
 An in-place upgrade keeps the pairing, settings, duplicate history and any saved queue choices. To keep partial progress, let the current helper finish those downloads before upgrading. If you prefer to restart them later, pause the queue and let the helper exit normally after closing Firefox. Use **Review saved queue** after upgrading. Each transfer starts over. The recent Completed list clears on helper exit.
 
@@ -72,7 +72,9 @@ To reload a whole window, [right-click a Firefox tab](https://support.mozilla.or
 3. Choose **Logging this page · Stop** when done. Dismissing the panel, navigating or reloading also stops recording. Minimizing keeps the page active. The setting stays local to the tab
 4. Read `TubePocket-debug.log` next to `pocket.py`. It contains one JSON record per line. For example, `tail -n 10 TubePocket-debug.log` shows the most recent ten entries. **Clear troubleshooting log** deletes this shared local file after confirmation. Stop any other recording tabs first
 
-Group entries by `session`, a random number for one recording, then read `step` in order. **Start** includes the current check result if available. The log records source and quality changes, automatic and manual checks, sharing, exceptions and queue submissions. It includes UTC times, version, detection counts, heights, source and variant numbers, playback and preload indicators, disk reservation, check duration in milliseconds and the number of 412 retries. A refusal can include an HTTP status, compression type, line number and recognized HLS tag or attribute name. Unrecognized names appear as `unknown`. For failures after submission, check **Queue**.
+Group entries by `session`, a random number for one recording, then read `step` in order. **Start** includes the current check result if available. The log records source and quality changes, automatic and manual checks, sharing, exceptions and queue submissions. It includes UTC times, version, detection counts, heights, source and variant numbers, playback and preload indicators, disk reservation, check duration in milliseconds and the number of 412 retries. A refusal can include an HTTP status, compression type, line number and recognized HLS tag or attribute name. Unrecognized names appear as `unknown`.
+
+For HLS failures after submission, start recording **before** clicking Download or retrying a download from this page. Keep the panel open until Queue shows the result. The page records a `transfer_hls` result for each attempt it observes during that recording. Match it to the submission or retry by `attempt`. A failure can identify the stage, HTTP status, track, segment number, whether the request sent the site name, whether the host changed, whether each address had a query, or the property that failed verification. The helper does not keep recording after the page closes.
 
 The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values, playlist contents and credentials. Nothing from the log is uploaded. Keep it private because timestamps can reveal activity. Only your user account has file permissions. At 64 KiB recording stops until you clear the file and turn it back on.
 
@@ -93,12 +95,12 @@ The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values,
 ### Download an unencrypted HLS video
 
 1. Open **Videos**. TubePocket checks the first listed playlist and the highest labeled quality, including a separate audio playlist if needed. These checks fetch playlists only. If the top quality has several audio options, choose one and check it
-2. Review the selected row, media hosts, filename and metadata. Where there are alternatives, changing the stream or quality checks that choice. If a check fails, the reason appears beside the controls
+2. Review the selected row, media hosts, filename and metadata. The HLS row and direct files appear in one list with a shared selection count. Changing the stream or quality checks that choice. If a check fails, the reason appears beside the controls
 3. Click the bottom **Download** button. Its label identifies the current selection. Selecting a stream clears direct selections and choosing a direct file clears the stream. No media downloads start until you click
 
 For a stream below your minimum, a previous download or a complete stream of **Unknown resolution**, check the row individually to allow that choice. A playlist without a resolution can contain audio alone or a lower quality than expected. TubePocket measures and verifies the assembled video before saving it. The filename, completed entry and measured metadata use the final resolution. A declared resolution must match exactly.
 
-With automatic checks off, choose the host, click **Find qualities** or **Check** and confirm the selected quality and audio. Use **Allow this download** if needed. In this manual mode the stream has its own **Download HLS** button.
+With automatic checks off, choose the host, click **Find qualities** or **Check** and confirm the selected quality and audio. Check the desired row and use the same **Download** button.
 
 For an unlabeled download, **Queue** can show the height and audio detected in the first segment. This uses bytes already downloaded. A segment count tells you how much of the playlist is left. Equal counts can describe different resolutions or even separate audio. The first segment is a preview of the file properties. Only the final check determines what gets saved.
 
@@ -118,7 +120,13 @@ The helper rechecks the playlists before fetching media. One queue entry covers 
 
 With **Reserve disk space before each download** on, the helper reserves space for each initialization file and segment as the server reports its size. Allow additional space for the assembled MP4. Pausing holds the current attempt. Retry starts from the first segment. Recheck the stream after a playlist changes, after the ten-minute choice expires or after helper restart.
 
-This trial accepts complete H.264/AAC video on demand with included or separate audio in MPEG-TS or fragmented MP4 with one fixed initialization map per track. FFmpeg copies local tracks into an MP4. The helper checks the chosen height, audio, timing and packet continuity before saving. Live, keyed, partial, discontinuous, byte-range and nested master playlists are unsupported. Highly variable frame timing may fail verification.
+This trial accepts complete on-demand H.264, HEVC, AV1 and VP9 video with included or separate AAC audio. Inputs can be MPEG-TS or fragmented MP4 with one fixed initialization map per track. FFmpeg copies the tracks into an MP4 without transcoding. Your player must support the original codec. The helper checks the chosen height, declared video codec, audio, timing and packet continuity before saving. Live, keyed, partial, discontinuous, byte-range and nested master playlists are unsupported. Highly variable frame timing may fail verification.
+
+#### If a queued stream fails
+
+**HTTP 404** means the host did not serve a requested file. Queue identifies the playlist, initialization file or numbered segment. In the original tab, click **Choose stream** to look for updated links and recent playback options locally. Select another source or reload the page for fresh links. **Retry** uses the original addresses. A 404 never turns on site sharing.
+
+All segments can arrive and the assembled file can still fail verification. Check the reported height, codec or timing problem. Try a different quality or audio choice. Only verified saves appear in Completed.
 
 Limits include 2 MiB per playlist both before and after gzip decompression, 8192 characters per address, 64 choices, 16 media hosts, 10000 segments and 12 hours per track, and 32 GiB of downloaded media. Only playlists can use gzip. Review has a 40-second budget and transfer has a 24-hour budget, checked between reads. The queue also applies the shared speed limit.
 

@@ -51,6 +51,10 @@ class Checks(unittest.TestCase):
                    sources=2,source=2,decoded=720,direct=480,height=None,playback=True,
                    reason='unsupported_tag',tag='EXT-X-BYTERANGE',line=4)
         for change in [dict(approved=1),dict(approved=False),dict(tag='EXT-X-PERSONAL'),
+                       dict(stage='private'),dict(segment=0),dict(segment=10001),dict(segmentsDone=-1),
+                       dict(sentOrigin='private'),dict(playlistQuery=1),dict(otherHost='private'),
+                       dict(hasQuery=1),dict(ticket='private'),dict(measuredHeight=-1),dict(codec='private'),
+                       dict(deltaMs=1.5),dict(hlsParallel=11),dict(attempt=0),
                        dict(attribute='X-PERSONAL'),dict(preload=1),dict(shareOrigin='https://example.org'),
                        dict(session='private'),dict(step=0),dict(variant=65),dict(retries412=4),
                        dict(elapsedMs=-1),dict(trigger='private'),dict(autoHls=1),dict(retryHls='true'),

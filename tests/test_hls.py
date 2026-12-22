@@ -38,6 +38,19 @@ TRACK = b"""#EXTM3U
 
 
 class Playlists(unittest.TestCase):
+    def test_relative_paths_keep_empty_components(self):
+        base='https://cdn.example.org/a//h/index.m3u8?list=x'
+        for ref,path in [('v//one.ts?piece=y','/a//h/v//one.ts?piece=y'),('../one.ts','/a//one.ts'),
+                         ('./.././v//two.ts','/a//v//two.ts'),('/v//one.ts','/v//one.ts'),
+                         ('%2F.ts?x=//','/a//h/%2F.ts?x=//')]:
+            self.assertEqual(hls.resolve(base,ref),'https://cdn.example.org'+path)
+        self.assertEqual(hls.resolve('https://cdn.example.org//other.example.org/index.m3u8','part.ts'),
+                         'https://cdn.example.org//other.example.org/part.ts')
+        self.assertEqual(hls.resolve(base,'//other.example.org/a//b.ts'),'https://other.example.org/a//b.ts')
+        for ref in ('///other.example.org/b.ts','http://other.example.org/v.ts','//127.0.0.1/v.ts'):
+            with self.assertRaises(hls.Problem):
+                hls.resolve(base,ref)
+
     def test_master_audio_and_map(self):
         choices = hls.parse(MASTER,ROOT)
         self.assertEqual([(v.height,v.audio) for v in choices],
@@ -58,6 +71,16 @@ class Playlists(unittest.TestCase):
                     decorated+b'#EXT-X-SESSION-KEY:METHOD=AES-128,URI="key"\n']:
             with self.subTest(bad=bad),self.assertRaises(hls.Problem):
                 hls.parse(bad,ROOT)
+
+    def test_variant_codec_declarations(self):
+        for name,expected in [('avc1','h264'),('avc3','h264'),('hvc1','hevc'),('hev1','hevc'),
+                              ('av01','av1'),('vp09','vp9'),('vp9','vp9')]:
+            with self.subTest(name=name):
+                choices=hls.parse(MASTER.replace(b'avc1',name.encode()),ROOT)
+                self.assertEqual(choices[0].codec,expected)
+                self.assertIsNone(choices[1].codec)
+        for name in (b'avc1abc',b'avc1,hev1',b'av01,opus',b'mp4a',b'unknown'):
+            self.assertEqual(hls.parse(MASTER.replace(b'avc1',name),ROOT)[0].height,720)
 
     def test_legacy_cache_declaration(self):
         for playlist in (MASTER,TRACK):
@@ -653,6 +676,78 @@ class Reviews(unittest.TestCase):
         with self.assertRaisesRegex(pocket.Problem,'Review HLS'):
             self.queue.action(dict(op='retry',id=job['id'],ticket=job['ticket'],version=3))
 
+    def test_queued_404_reports_the_exact_request(self):
+        original=self.net.files.copy()
+        init='https://cdn.example.org/watch/start.mp4'
+        part='https://cdn.example.org/segment.m4s'
+        audio_init='https://audio.example.org/start.mp4'
+        audio_part='https://audio.example.org/segment.m4s'
+        for url,stage,label in [(ROOT,'master','Master playlist'),
+                                (self.mid,'video_playlist','Video playlist'),
+                                (self.audio,'audio_playlist','Audio playlist'),
+                                (init,'video_init','Video initialization'),
+                                (part,'video_segment','Video segment 1'),
+                                (audio_init,'audio_init','Audio initialization'),
+                                (audio_part,'audio_segment','Audio segment 1')]:
+            with self.subTest(stage=stage):
+                self.net.files=dict(original)
+                self.net.files.update({key:b'fixture' for key in (init,part,audio_init,audio_part)})
+                self.queue.action(self.submit(self.select()))
+                self.net.requests.clear()
+                self.net.files[url]=lambda:Response(b'private',404)
+                job=self.run_next()
+                self.assertEqual(self.net.requests[-1],url)
+                self.assertEqual(self.net.requests.count(url),1)
+                self.assertTrue(job['retry'])
+                self.assertIn('HTTP 404',job['state'])
+                self.assertIn(label,job['state'])
+                issue=self.queue.action(dict(op='status'))['jobs'][0]['hlsFailure']
+                self.assertEqual(issue['stage'],stage)
+                self.assertEqual(issue.get('segment'),1 if stage.endswith('segment') else None)
+                self.assertFalse(issue['sentOrigin'])
+                self.assertEqual(issue['otherHost'],url==self.audio)
+                self.assertEqual(issue['hasQuery'],url==ROOT)
+                self.assertEqual(issue['status'],404)
+                log=pocket.log_entry(dict(event='transfer_hls',result='failed',**issue),0)
+                for private in ('example.org','private','https:',job['ticket']):
+                    self.assertNotIn(private,log.decode()+job['state'])
+                self.assertFalse(self.queue.history or self.queue.receipts or self.library.exists())
+
+    def test_parallel_404_preserves_failing_segment_and_origin_scope(self):
+        self.source.update(url=self.mid,height=720,pageOrigin='https://watch.example.org')
+        self.net.origin=self.source['pageOrigin']
+        self.net.files[self.mid]=(b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n'
+            b'#EXTINF:1,\nhttps://parts.example.org/b.ts?private=1\n#EXT-X-ENDLIST\n')
+        self.net.files['https://cdn.example.org/watch/a.ts']=b'a'
+        self.net.files['https://parts.example.org/b.ts?private=1']=lambda:Response(b'missing',404)
+        self.queue.action(self.submit(self.select(0)))
+        job=self.run_next()
+        self.assertIn('Video segment 2',job['state'])
+        issue=pocket.Queue.summary(job)['hlsFailure']
+        self.assertEqual(issue['segment'],2)
+        self.assertTrue(issue['sentOrigin'] and issue['otherHost'] and issue['hasQuery'])
+        self.assertFalse(issue['playlistQuery'])
+        self.assertNotIn('private',json.dumps(issue))
+        self.assertNotIn('partial',job)
+        self.assertNotIn('hlsFailure',self.queue.action(dict(op='retry',version=3,id=job['id'],
+                                                           ticket=job['ticket']))['jobs'][0])
+
+    def test_assembly_keeps_relative_segment_path(self):
+        self.fixtures()
+        base='https://cdn.example.org/watch/'
+        url=base+'v//hi.m3u8?list=x'
+        self.source.update(url=url,height=1080)
+        self.net.files[url]=re.sub(rb'(hi\d+.ts)',rb'parts//\1?piece=y',self.net.files[base+'hi.m3u8'])
+        for i in range(4):
+            name=f'hi{i}.ts'
+            self.net.files[base+'v//parts//'+name+'?piece=y']=self.net.files[base+name]
+            self.net.files[base+'v/parts/'+name+'?piece=y']=lambda:Response(b'missing',404)
+        self.queue.action(self.submit(self.select(0)))
+        job=self.run_next()
+        self.assertIn('filename',job,job['state'])
+        self.assertEqual(job['segmentsDone'],4)
+        self.assertEqual(pocket.verify(self.library/job['filename'],1)['height'],1080)
+
     def test_reserve_each_track_before_read(self):
         bodies = []
         def response(data):
@@ -1025,6 +1120,69 @@ class Reviews(unittest.TestCase):
                 self.assertEqual(payload(target),payload(f'{expected}.mp4'))
             self.assertNotIn('https:',target.with_suffix('.json').read_text())
 
+    def test_copy_additional_video_codecs_and_verify_after_tags(self):
+        self.queue.action(dict(op='settings',embedTags=True,minimum=1))
+        for codec,encoder,height,opts in [
+            ('hevc','libx265',2160,['-preset','ultrafast','-x265-params','pools=none:frame-threads=1:log-level=error']),
+            ('av1','libaom-av1',360,['-cpu-used','8','-usage','realtime']),
+            ('vp9','libvpx-vp9',360,['-deadline','realtime'])
+        ]:
+            with self.subTest(codec=codec):
+                name=codec+'.m3u8'
+                width=height*16//9
+                self.ffmpeg('-f','lavfi','-i',f'color=c=blue:s={width}x{height}:r=8:duration=1',
+                            '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=1',
+                            '-c:v',encoder,'-threads:v','2',*opts,'-bf','0','-c:a','aac','-f','hls',
+                            '-hls_time','1','-hls_playlist_type','vod','-hls_segment_type','fmp4',
+                            '-hls_fmp4_init_filename',codec+'-init.mp4',name)
+                for file in self.directory.glob(codec+'*'):
+                    self.net.files['https://cdn.example.org/watch/'+file.name]=file.read_bytes()
+                source=self.mid.replace('mid.m3u8',name)
+                self.source.update(url=source,height=height)
+                self.now+=1
+                self.queue.action(self.submit(self.select(0),repeat=self.now-1))
+                job=self.run_next()
+                self.assertIn('tags embedded',job['state'])
+                self.assertEqual(self.queue.history[0]['hlsCodec'],codec)
+                final=self.library/job['filename']
+                measured=pocket.verify(final,1)
+                self.assertEqual((measured['codec_name'],measured['height']),(codec,height))
+                track=hls.parse(self.net.files[source],source)
+                original=self.directory/'original.mp4'
+                original.write_bytes(b''.join(self.net.files[u] for u in (track.init,*track.segments)))
+                def hashes(file):
+                    packets=self.ffmpeg('-i',file,'-map','0:v','-map','0:a','-c','copy','-f','framehash','-')
+                    return [line.split(b',')[-1] for line in packets.splitlines() if not line.startswith(b'#')]
+                result=hashes(final)
+                self.assertEqual(hashes(original),result)
+                self.assertGreater(len(result),8)
+                with self.assertRaisesRegex(hls.Problem,'codec mismatch'):
+                    hls.verify(final,height,1,'h264')
+
+    def test_verify_distinguishes_height_codecs_and_timing(self):
+        for key,value,reason,expected in [
+                ('height',720,'height_mismatch','expected 1080p, measured 720p'),
+                ('codec_name','hevc','video_codec','HEVC'),
+                ('codec_name','private','video_codec','unknown'),
+                ('audio','opus','audio_codec','Opus'),
+                ('duration','3.5','duration_mismatch','Video timeline'),
+                ('start_time','0.45','start_mismatch','Video timeline')]:
+            with self.subTest(reason=reason):
+                video=dict(codec_name='h264',height=1080,start_time='0',duration='4')
+                audio=dict(codec_name='aac',start_time='0',duration='4')
+                if key=='audio':
+                    audio['codec_name']=value
+                else:
+                    video[key]=value
+                raw=json.dumps(dict(streams=[video,audio]))
+                with patch.object(hls.subprocess,'check_output',return_value=raw),self.assertRaises(hls.Problem) as caught:
+                    hls.verify('private',1080,4,'h264')
+                self.assertIn(expected,str(caught.exception))
+                issue=caught.exception.issue
+                self.assertEqual(issue['reason'],reason)
+                self.assertNotIn('private',str(caught.exception)+pocket.log_entry(
+                    dict(event='transfer_hls',stage='verification',result='failed',**issue),0).decode())
+
     def test_assembly_failures(self):
         self.fixtures()
         self.source.update(url=self.mid,height=720)
@@ -1053,3 +1211,14 @@ class Reviews(unittest.TestCase):
                 expected = {'no audio':'assemble','wrong height':'height','early EOF':'Incomplete','denial':'403',
                             'gap':'timeline'}
                 self.assertIn(expected[failure],job['state'])
+                issue=pocket.Queue.summary(job)['hlsFailure']
+                self.assertEqual(issue['stage'],{'no audio':'assembly','wrong height':'verification',
+                    'gap':'verification','early EOF':'video_segment','denial':'video_segment'}[failure])
+                if failure=='wrong height':
+                    self.assertEqual(issue['reason'],'height_mismatch')
+                    self.assertEqual(issue['measuredHeight'],720)
+                    self.assertIn('expected 1080p, measured 720p',job['state'])
+                if failure=='denial':
+                    self.assertEqual(issue['status'],403)
+                    self.assertIn('Stopped the queue',job['state'])
+                pocket.log_entry(dict(event='transfer_hls',result='failed',**issue),0)

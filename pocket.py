@@ -403,7 +403,8 @@ def verify(path, minimum, keywords=None):
         if not math.isfinite(duration) or duration <= 0 or stream['width'] <= 0:
             raise ValueError
         if stream['height'] < minimum:
-            raise Problem(f"Skipped after verification ({stream['height']}p)")
+            raise Problem(f"Skipped after verification ({stream['height']}p)",reason='below_minimum',
+                          measuredHeight=stream['height'])
         return dict(stream, durationSeconds=duration, bytes=path.stat().st_size,
                     container=data['format']['format_name'])
     except (OSError, subprocess.SubprocessError, KeyError, IndexError, ValueError):
@@ -637,9 +638,13 @@ def prior_saves(library):
 
 LOG_CHOICES = {
     'event': ('start','redetect','check_source','check_quality','submit_hls','submit_direct',
-              'choose_source','choose_quality','site_sharing','select_hls','hls_settings'),
+              'choose_source','choose_quality','site_sharing','select_hls','hls_settings',
+              'transfer_hls','retry_hls','find_stream'),
     'trigger': ('automatic','button','menu','playback','quality'),
-    'result': ('failed','ready','qualities','queued','skipped'),
+    'result': ('failed','ready','qualities','queued','skipped','saved'),
+    'stage': (*hls.REQUEST_STAGES,'queue','preparation','recheck','media','assembly','verification','publication'),
+    'track': ('video','audio'),
+    'codec': tuple(hls.CODECS),
     'reason': ('denied','redirect','http_error','partial','encoding','invalid_gzip','size_limit',
                'encrypted','unsupported_tag','incomplete_vod','no_variant','no_height',
                'malformed_attribute','duplicate_attribute','unsupported_attribute',
@@ -649,7 +654,10 @@ LOG_CHOICES = {
                'invalid_rendition','changing_map','invalid_duration','duplicate_tag',
                'incomplete_playlist','repeated_resource','mixed_playlist','missing_audio',
                'invalid_choices','host_limit','request_timeout','invalid_length','nested_master',
-               'track_mismatch','request_failed','offline','refused'),
+               'track_mismatch','request_failed','offline','refused','playlist_changed','incomplete_segment',
+               'transfer_failed','cancelled','below_minimum','assembly_failed','verification_failed',
+               'height_mismatch','video_codec','audio_codec','duration_mismatch','start_mismatch',
+               'invalid_timing','packet_timing','incomplete_timeline'),
     'tag': hls.REPORT_TAGS,
     'attribute': hls.REPORT_ATTRIBUTES,
     'encoding': ('br','deflate','zstd','gzip','unknown')
@@ -657,7 +665,9 @@ LOG_CHOICES = {
 LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
               'status':(100,599),'segments':(1,2*hls.MAX_SEGMENTS),'added':(0,250),
               'session':(0,2**32-1),'step':(1,65536),'variant':(1,hls.MAX_VARIANTS),
-              'retries412':(0,3),'elapsedMs':(0,86400000)}
+              'retries412':(0,3),'elapsedMs':(0,86400000),'attempt':(1,65536),
+              'segment':(1,hls.MAX_SEGMENTS),'segmentsDone':(0,2*hls.MAX_SEGMENTS),'hlsParallel':(1,10),
+              'deltaMs':(-1000*hls.MAX_SECONDS,1000*hls.MAX_SECONDS)}
 
 
 def log_entry(data, now):
@@ -676,11 +686,12 @@ def log_entry(data, now):
         elif key in LOG_RANGES:
             low,high = LOG_RANGES[key]
             valid = type(value) is int and low<=value<=high
-        elif key in ('decoded','direct','height'):
+        elif key in ('decoded','direct','height','measuredHeight'):
             valid = value is None or height(value)
         elif key=='heights':
             valid = isinstance(value,list) and len(value)<=hls.MAX_VARIANTS and all(map(height,value))
-        elif key in ('playback','preload','shareOrigin','reserveDisk','autoHls','retryHls','selected','override'):
+        elif key in ('playback','preload','shareOrigin','reserveDisk','autoHls','retryHls','selected','override',
+                    'sentOrigin','otherHost','hasQuery','playlistQuery'):
             valid = type(value) is bool
         else:
             raise Problem('Unknown troubleshooting field')
@@ -1268,7 +1279,7 @@ class Queue:
                         pending=self.review_list(), pendingError=self.pending_error,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
-                        troubleshooting=self.debug_path is not None, hlsRetry=True,
+                        troubleshooting=self.debug_path is not None, hlsRetry=True, hlsOutcomes=True,
                         jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
                              [self.summary(j) for j in reversed(self.failed.values())],
@@ -1287,6 +1298,10 @@ class Queue:
             data.update(segments=job['hls'].segments,segmentsDone=job.get('segmentsDone',0))
             if 'hlsParallel' in job:
                 data['hlsParallel'] = job['hlsParallel']
+            if 'hlsFailure' in job:
+                data['hlsFailure'] = job['hlsFailure']
+            if job.get('filename') and 'hlsCodec' in job:
+                data['hlsCodec'] = job['hlsCodec']
             if job.get('sample') and not job.get('filename'):
                 data['sample'] = job['sample']
         if job.get('spaceError'):
@@ -1302,6 +1317,12 @@ class Queue:
                     filename=job.get('filename'), resumable=bool(job.get('retry') and 'partial' in job))
 
     def finish(self, job, state):
+        if job.get('hls') and not job.get('filename'):
+            issue = job.setdefault('hlsFailure',{})
+            stage = {'Queued':'queue','Connecting':'recheck','Downloading':'media','Assembling HLS':'assembly',
+                     'Checking':'verification','Publishing':'publication'}.get(job['state'],'preparation')
+            issue.setdefault('stage',stage)
+            issue.setdefault('reason','cancelled' if job['cancel'].is_set() else 'transfer_failed')
         job['state'] = state
         self.event(job, state + f" · {job['received']} bytes")
         if job.get('discard') or job['cancel'].is_set() or job.get('filename'):
@@ -1434,14 +1455,15 @@ class Queue:
                 # Keep the requested height null for metadata and restart. A
                 # remux must preserve even a resolution learned after download.
                 expected = job['height'] if job['height'] is not None else measured['height']
-                hls.verify(stage,expected,duration)
+                hls.verify(stage,expected,duration,job['hls'].variant.codec)
+                job['hlsCodec'] = measured['codec_name']
             tag_note = ''
             if job['embedTags'] and job['info'].get('tags') and not job['cancel'].is_set():
                 job['state'] = 'Embedding tags'
                 try:
                     tagged, result = embed_tags(stage, job)
                     if job.get('hls'):
-                        hls.verify(tagged,expected,duration)
+                        hls.verify(tagged,expected,duration,measured['codec_name'])
                     stage, measured = tagged, result
                     tag_note = ' · tags embedded'
                 except (Problem, OSError, subprocess.SubprocessError):
@@ -1460,6 +1482,8 @@ class Queue:
             reservation_failed = True
         except Denied as exc:
             job.pop('etag', None)
+            if job.get('hls'):
+                job['hlsFailure'] = exc.issue
             state = str(exc)+('. Stopped the queue' if job.get('hls') else '')
             with self.guard:
                 while self.waiting:
@@ -1468,6 +1492,8 @@ class Queue:
                     other['cancel'].set()
         except Problem as exc:
             state = str(exc)
+            if job.get('hls'):
+                job['hlsFailure'] = exc.issue
         except TimeoutError:
             state = 'Network timeout'
         except (OSError, http.client.HTTPException, ValueError) as exc:
