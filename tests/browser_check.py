@@ -293,6 +293,184 @@ def check_domain_dismissal(js,click,request,url,first,remote):
     click('work')
     print('PASS · persistent exact-host dismissal, inactive tabs, menu exception, navigation and restore')
 
+def check_automatic(js,click,clickNode,queue,net,request,url,capture):
+    original=net.files.copy()
+    begin=start=len(net.requests)
+    master='https://cdn.example.org/high.m3u8'
+    high='https://cdn.example.org/hi.m3u8'
+    origin='https://watch.example.org'
+    path=queue.debug_path
+    def records(n):
+        until(lambda:path.exists() and len(path.read_text().splitlines())>=n)
+        return [json.loads(line) for line in path.read_text().splitlines()]
+    def ready(height):
+        until(lambda:js("return !$('streamPick').hidden && !$('save').disabled && $('save').textContent")
+              =='Download '+str(height)+'p HLS')
+        assert js("return $('selectHls').checked && $('reviewHls').hidden && $('checkHls').hidden && $('downloadHls').hidden")
+    def page():
+        request('/url',{'url':url+'/web/streams'})
+        assert js("return !root && !window.helperCalls")
+
+    # Start on a page with an unlabeled preload and a skipped direct file.
+    page()
+    js("""document.querySelector('script[type="application/json"]').remove();
+        const link=document.createElement('link');
+        Object.assign(link,{media:'not all',rel:'preload',as:'fetch',href:'https://cdn.example.org/high.m3u8'});
+        document.head.append(link)""")
+    heights=[2160,1080,720,480,240,144]
+    net.files[master]=b'#EXTM3U\n'+b''.join(
+        f'#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=100,RESOLUTION=3840x{h}\n{h}.m3u8\n'.encode()
+        for h in reversed(heights))
+    top='https://cdn.example.org/2160.m3u8'
+    low='https://cdn.example.org/240.m3u8'
+    net.files[top]=net.files[low]=TRACK
+    click('toggle')
+    ready(2160)
+    assert js("return $('hlsVariant').options.length===6 && $('originNote').hidden && $('hlsSource').hidden")
+    assert not queue.waiting and not path.exists()
+    capture('automatic-preload')
+    click('redetect')
+    click('settings')
+    assert js("return $('autoHls').checked && $('retryHls').checked")
+    click('debug')
+    current=records(1)[0]
+    assert current['result']=='ready' and current['preload'] and current['height']==2160 and not current['shareOrigin']
+    click('videos')
+    click('save')
+    until(lambda:len(queue.waiting)==1)
+    job,=queue.waiting
+    assert job['height']==2160 and not job['hls'].origin and not job['hls'].retry_origin
+    assert records(2)[1]['event']=='submit_hls'
+    assert net.requests[start:]==[master,top]
+    queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
+    click('settings')
+    js("window.confirm=()=>true")
+    click('clearDebug')
+    until(lambda:not path.exists())
+
+    # An explicit low quality is an individual opt-in. Returning to Videos
+    # must not reselect the highest option or redo a completed check.
+    page()
+    start=len(net.requests)
+    click('toggle')
+    ready(2160)
+    click('settings')
+    click('debug')
+    click('videos')
+    clickNode('#hlsVariant option[value="4"]')
+    until(lambda:js("return !$('streamPick').hidden && $('hlsInfo').textContent.includes('Below minimum')"))
+    assert js("return !$('selectHls').checked && $('save').disabled")
+    click('selectHls')
+    ready(240)
+    logs=records(4)
+    assert logs[1]['event']=='choose_quality' and logs[1]['height']==240 and logs[1]['variant']==5
+    assert logs[2]['trigger']=='quality' and logs[3]['override'] and logs[3]['selected']
+    assert net.requests[start:]==[master,top,low] and not queue.waiting
+    js("""const node=document.querySelector('script[type="application/json"]');
+        const data=JSON.parse(node.textContent);
+        data.mediaDefinitions.push({format:'hls',quality:1440,videoUrl:'https://cdn.example.org/other.m3u8'});
+        node.textContent=JSON.stringify(data)""")
+    until(lambda:js("return $('hlsSource').options.length===5"))
+    assert js("return $('hlsSource').selectedIndex===1 && $('selectHls').checked && $('save').textContent.includes('240p')")
+    assert net.requests[start:]==[master,top,low]
+    click('settings')
+    js("window.confirm=()=>true")
+    click('clearDebug')
+    until(lambda:not path.exists())
+
+    # An automatic result for an earlier page cannot trigger its child GET.
+    page()
+    start=len(net.requests)
+    js("window.deferHls=true")
+    click('toggle')
+    until(lambda:js("return !!window.finishReview"))
+    js("""document.querySelector('script[type="application/json"]').remove();
+        history.pushState(null,'','/web/later');window.finishReview()""")
+    until(lambda:js("return $('hls').hidden"))
+    assert net.requests[start:]==[master] and not queue.waiting
+
+    # The next page has four listings. Only the first needs a site name.
+    page()
+    start=len(net.requests)
+    def precondition():
+        net.origin=origin
+        net.files[master]=b'#EXTM3U\n#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=100,RESOLUTION=1920x1080\nhi.m3u8\n'
+        return Response(b'private',412)
+    net.files[master]=precondition
+    net.files[high]=TRACK
+    queue.action(dict(op='settings',rights=False))
+    click('toggle')
+    until(lambda:js("return !$('rights').disabled && !$('hls').hidden"))
+    assert net.requests[start:]==[]
+    click('settings')
+    click('debug')
+    assert records(1)[0]['event']=='start'
+    click('rights')
+    until(lambda:queue.config['rights'])
+    assert net.requests[start:]==[]
+    click('videos')
+    ready(1080)
+    assert net.requests[start:]==[master,master,high] and not queue.waiting
+    assert js("""return $('hlsSource').selectedIndex===0 && $('hlsVariants').hidden && !$('originNote').hidden &&
+        $('originNote').textContent.includes('watch.example.org') && $('originNote').textContent.includes('cdn.example.org')""")
+    capture('automatic-retry')
+    click('save')
+    until(lambda:len(queue.waiting)==1)
+    job,=queue.waiting
+    assert job['height']==1080 and job['hls'].shared_hosts==('cdn.example.org',)
+    assert not job['hls'].origin and job['hls'].retry_origin==origin
+    logs=records(4)
+    assert [row['step'] for row in logs]==[1,2,3,4] and len({row['session'] for row in logs})==1
+    assert [row['event'] for row in logs]==['start','check_source','check_quality','submit_hls']
+    assert all(row['source']==1 and row['shareOrigin'] for row in logs[1:])
+    assert logs[1]['retries412']==1 and logs[1]['trigger']=='automatic' and logs[2]['retries412']==0
+    assert logs[2]['elapsedMs']>=0 and logs[2]['variant']==1 and logs[3]['added']==1
+    assert logs[3]['variant']==1 and not logs[3]['override']
+    assert 'example.org' not in path.read_text() and 'private' not in path.read_text()
+    assert net.requests[start:]==[master,master,high]
+    queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
+    net.origin=None
+    click('settings')
+    js("window.confirm=()=>true")
+    click('clearDebug')
+    until(lambda:not path.exists())
+    click('retryHls')
+    assert js("return GM_getValue('retryHls')===false")
+    assert js("$('retryHls').click();return !$('retryHls').checked && GM_getValue('retryHls')===false")
+
+    page()
+    start=len(net.requests)
+    net.files[master]=lambda:Response(b'private',412)
+    click('toggle')
+    until(lambda:js("return $('hlsInfo').textContent.includes('412')"))
+    click('redetect')
+    click('settings')
+    click('debug')
+    assert records(1)[0]['status']==412
+    click('videos')
+    assert net.requests[start:]==[master]
+    clickNode('#hlsSource option[value="1"]')
+    ready(720)
+    assert net.requests[start:]==[master,'https://cdn.example.org/middle.m3u8']
+    assert records(3)[1]['event']=='choose_source' and records(3)[2]['trigger']=='menu'
+    clickNode('#results input')
+    assert js("return !$('selectHls').checked && $('save').textContent==='Download 1 direct file'")
+    click('selectHls')
+    assert js("return !root.querySelector('#results input').checked && $('save').textContent==='Download 720p HLS'")
+    click('settings')
+    js("window.confirm=()=>true")
+    click('clearDebug')
+    until(lambda:not path.exists())
+    click('autoHls')
+    assert js("return GM_getValue('autoHls')===false")
+    page()
+    click('toggle')
+    until(lambda:js("return !$('reviewHls').disabled"))
+    assert net.requests[start:]==[master,'https://cdn.example.org/middle.m3u8']
+    net.files=original
+    del net.requests[begin:]
+    print('PASS · automatic preload and listed stream, best quality, scoped 412, logging, opt-out and one download click')
+
 def check_hls(js,click,clickNode,queue,net):
     click('toggle')
     until(lambda:js("return !$('hls').hidden && !$('reviewHls').disabled"))
@@ -656,16 +834,19 @@ def check_preload_log(js,click,queue,net):
     click('pickPlayback')
     assert js("return $('hlsSource').selectedIndex===1 && $('downloadHls').hidden && $('hlsInfo').textContent.includes('unconfirmed')")
     assert net.requests[start:]==[preload]
+    assert logged(4)['trigger']=='playback'
     click('reviewHls')
-    log=logged(4)
+    log=logged(5)
     assert log['source']==2 and log['playback'] and not log['preload'] and log['status']==412
     assert js("return !$('hlsInfo').textContent.includes('Redetect') && $('pickPlayback').textContent.includes('#3')")
     click('pickPlayback')
     assert net.requests[start:]==[preload,played]
+    assert logged(6)['source']==3
     click('shareOrigin')
+    assert logged(7)['event']=='site_sharing'
     net.origin='https://watch.example.org'
     click('reviewHls')
-    log=logged(5)
+    log=logged(8)
     net.origin=None
     assert log['shareOrigin'] and log['source']==3 and log['result']=='qualities' and log['heights']==[1080,720,360]
     assert js("return $('pickPlayback').hidden && !$('hlsVariants').hidden && $('downloadHls').hidden")
@@ -713,18 +894,20 @@ def check_troubleshooting(js,click,clickNode,queue,net):
     log=logged(3)
     assert log['status']==302 and log['reason']=='redirect' and log['height']==1080
     clickNode('#hlsSource option[value="1"]')
+    assert logged(4)['event']=='choose_source'
     click('reviewHls')
-    log=logged(4)
+    log=logged(5)
     assert log['tag']=='EXT-X-BYTERANGE' and log['line']==4 and log['source']==2
     assert js("return $('downloadHls').hidden && $('hlsInfo').textContent.includes('EXT-X-BYTERANGE')")
     assert not any(s in path.read_text() for s in ['https:','example','private','Alternate sources','m3u8','50@0'])
     net.files[high]=lambda:Response(gzip.compress(TRACK,mtime=0),**{'Content-Encoding':'gzip'})
     clickNode('#hlsSource option[value="0"]')
+    assert logged(6)['trigger']=='menu'
     click('reviewHls')
-    log=logged(5)
+    log=logged(7)
     assert log['result']=='ready' and log['heights']==[1080] and log['segments']==1
     click('downloadHls')
-    log=logged(6)
+    log=logged(8)
     assert log['event']=='submit_hls' and log['added']==1 and log['height']==1080
     job,=queue.waiting
     assert job['height']==1080 and job['hls'] and not job['url']
@@ -735,30 +918,32 @@ def check_troubleshooting(js,click,clickNode,queue,net):
     click('videos')
     click('reviewHls')
     until(lambda:js("return !$('downloadHls').hidden"))
-    assert len(entries())==6
+    assert len(entries())==8
     js("""document.querySelector('script[type="application/json"]').remove();
         performance.getEntriesByType=()=>['high','middle'].map(file=>({
           name:'https://cdn.example.org/'+file+'.m3u8',initiatorType:'fetch',startTime:1}))""")
     until(lambda:js("return $('hls').hidden"))
     click('settings')
     click('debug')
-    logged(7)
+    logged(9)
     click('videos')
     click('redetect')
-    assert logged(8)['sources']==2
+    assert logged(10)['sources']==2
     clickNode('#hlsSource option[value="1"]')
+    assert logged(11)['source']==2
     click('reviewHls')
-    log=logged(9)
+    log=logged(12)
     assert log['playback'] and log['source']==2 and log['height'] is None and log['decoded']==720
     assert log['direct']==480 and log['tag']=='EXT-X-BYTERANGE' and log['line']==4
     net.files[second]=TRACK.replace(b'#EXTM3U',b'#EXTM3U\n#EXT-X-ALLOW-CACHE:YES')
     click('reviewHls')
-    log=logged(10)
+    log=logged(13)
     assert log['result']=='ready' and log['height'] is None and log['heights']==[] and log['segments']==1
     assert js("return !$('hlsException').hidden && $('downloadHls').disabled && !$('allowHls').checked")
     click('allowHls')
+    assert logged(14)['override']
     click('downloadHls')
-    log=logged(11)
+    log=logged(15)
     assert log['event']=='submit_hls' and log['height'] is None and log['added']==1
     assert log['playback'] and not log['preload']
     job,=queue.waiting
@@ -771,7 +956,7 @@ def check_troubleshooting(js,click,clickNode,queue,net):
     with queue.guard:
         job['sample']=dict(height=None,audio=True)
     until(lambda:js("return $('entries').textContent.includes('First segment · audio detected, no video')"))
-    assert js("return !$('entries').textContent.includes('720p')") and len(entries())==11
+    assert js("return !$('entries').textContent.includes('720p')") and len(entries())==15
     queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
     click('settings')
     js("history.pushState(null,'','/web/later')")
@@ -1171,6 +1356,7 @@ def run(tmp):
                        'https://media.example.org/mid.m3u8':TRACK,'https://media.example.org/low.m3u8':TRACK,
                        'https://audio.example.org/en.m3u8':TRACK})
         pocket.DirectConnection=net
+        pocket.hls.retry_pause=lambda:None
         web.requests=[]
         web.key='a'*64
         web.queue=pocket.Queue(tmp/'library',local,debug_path=tmp/'TubePocket-debug.log')
@@ -1320,6 +1506,7 @@ def run(tmp):
             request('/window',method='DELETE')
             request('/window',{'handle':first})
             web.queue.on_demand=False
+            js("GM_setValue('autoHls',false);GM_setValue('retryHls',false)")
             request('/url',{'url':url+'/web/players'})
             assert js("return !root && !window.helperCalls && !window.cardsBuilt")
             click('toggle')
@@ -1370,6 +1557,8 @@ def run(tmp):
             assert not web.requests[before:] and not calls
             request('/url',{'url':url+'/web/cards'})
             check_cards(js,click,clickNode,web.queue)
+            js("localStorage.removeItem('autoHls');localStorage.removeItem('retryHls')")
+            check_automatic(js,click,clickNode,web.queue,net,request,url,capture)
             request('/url',{'url':url+'/web/mixed'})
             check_hls(js,click,clickNode,web.queue,net)
             request('/url',{'url':url+'/web/streams'})

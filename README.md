@@ -51,7 +51,9 @@ The private restart list in `private/pending.json` holds only video IDs and chos
 
 **Upgrading to 0.9.0** Finish transfers and wanted retries, close activated tabs and stop the helper before updating the entire project in place, including `hls.py`. Preserve `private/`. With the socket already enabled, run `/usr/bin/python3 pocket.py prepare` to regenerate the script. Manual users can run **start**. Replace the existing Tampermonkey entry with the generated copy. Keep one enabled copy. The panel version should match [VERSION](VERSION). From 0.7.0, review the expanded HTTPS access and use **Open TubePocket** to activate the panel.
 
-Since 0.8.0, you can dismiss sticky mode for a whole hostname. **Expand** opens the details and shows the playback summary. TubePocket filters linked preview cards and lets you check skipped direct files individually. You can check and download supported unencrypted video under **HLS stream**. An optional troubleshooting log stays on your computer and starts off. No new userscript permissions are required. Before returning to 0.8.0, finish or forget pending HLS and unknown-height choices, then restore the matching helper and script while idle.
+Since 0.8.0, you can dismiss sticky mode for a whole hostname. **Expand** opens the details and shows the playback summary. TubePocket filters linked preview cards and lets you check skipped direct files individually. An optional troubleshooting log stays on your computer and starts off. No new userscript permissions are required. Before returning to 0.8.0, finish or forget pending HLS and unknown-height choices, then restore the matching helper and script while idle.
+
+**New network behavior in 0.9.0** After permission acknowledgement, a visible Videos panel can check the best HLS playlist automatically, including in sticky mode. If a playlist host returns HTTP 412, the helper can retry once with the name of the site you visited. Both options start on. You can turn either off under **Settings → HLS streams**. See [which hosts receive the site name](#when-a-playlist-host-returns-http-412).
 
 An in-place upgrade keeps the pairing, settings, duplicate history and any saved queue choices. To keep partial progress, let the current helper finish those downloads before upgrading. If you prefer to restart them later, pause the queue and let the helper exit normally after closing Firefox. Use **Review saved queue** after upgrading. Each transfer starts over. The recent Completed list clears on helper exit.
 
@@ -68,7 +70,9 @@ To reload a whole window, [right-click a Firefox tab](https://support.mozilla.or
 3. Choose **Logging this page · Stop** when done. Dismissing the panel, navigating or reloading also stops recording. Minimizing keeps the page active. The setting stays local to the tab
 4. Read `TubePocket-debug.log` next to `pocket.py`. It contains one JSON record per line. For example, `tail -n 10 TubePocket-debug.log` shows the most recent ten entries. **Clear troubleshooting log** deletes this shared local file after confirmation. Stop any other recording tabs first
 
-The helper saves UTC times, version, detection counts, resolutions, source numbers, playback and preload indicators, whether origin sharing and disk reservation were on, check outcomes and queue submission counts. A refusal can include an HTTP status, compression type, line number and recognized HLS tag or attribute name. Unrecognized names appear as `unknown`. For failures after submission, check **Queue**. The log omits URLs, hostnames, names, video IDs, raw headers, attribute values, playlist contents and credentials. Nothing from the log is uploaded. Keep it private because timestamps can reveal activity. Only your user account has file permissions. At 64 KiB recording stops until you clear the file and turn it back on.
+Group entries by `session`, a random number for one recording, then read `step` in order. **Start** includes the current check result if available. The log records source and quality changes, automatic and manual checks, sharing, exceptions and queue submissions. It includes UTC times, version, detection counts, heights, source and variant numbers, playback and preload indicators, disk reservation, check duration in milliseconds and the number of 412 retries. A refusal can include an HTTP status, compression type, line number and recognized HLS tag or attribute name. Unrecognized names appear as `unknown`. For failures after submission, check **Queue**.
+
+The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values, playlist contents and credentials. Nothing from the log is uploaded. Keep it private because timestamps can reveal activity. Only your user account has file permissions. At 64 KiB recording stops until you clear the file and turn it back on.
 
 ## Review and save
 
@@ -86,21 +90,25 @@ The helper saves UTC times, version, detection counts, resolutions, source numbe
 
 ### Download an unencrypted HLS video
 
-1. Under **HLS stream**, choose a source. Known resolutions appear highest first. Check the hostname and click **Check 1080p** or the displayed quality. **Find qualities** checks a source whose resolution is unknown. These buttons request a list of available video or audio files without downloading the video
-2. If a second list appears, choose quality and audio. Check the hosts shown and click **Check 720p** or the displayed quality. If a check fails, the reason appears beside the controls
-3. Review the media hosts, filename and metadata. Streams and direct files share one scrolling list. **Download HLS** queues only the chosen stream. The button at the bottom applies to direct files
+1. Open **Videos**. TubePocket checks the first listed playlist and the highest labeled quality, including a separate audio playlist if needed. These checks fetch playlists only. If the top quality has several audio options, choose one and check it
+2. Review the selected row, media hosts, filename and metadata. Where there are alternatives, changing the stream or quality checks that choice. If a check fails, the reason appears beside the controls
+3. Click the bottom **Download** button. Its label identifies the current selection. Selecting a stream clears direct selections and choosing a direct file clears the stream. No media downloads start until you click
 
-For a stream below your minimum, a previous download or a complete stream of **Unknown resolution**, check **Allow this download** before clicking Download. This applies to that choice only. A playlist without a resolution can contain audio alone or a lower quality than expected. TubePocket measures and verifies the assembled video before saving it. The filename, completed entry and measured metadata use the final resolution. A declared resolution must match exactly.
+For a stream below your minimum, a previous download or a complete stream of **Unknown resolution**, check the row individually to allow that choice. A playlist without a resolution can contain audio alone or a lower quality than expected. TubePocket measures and verifies the assembled video before saving it. The filename, completed entry and measured metadata use the final resolution. A declared resolution must match exactly.
+
+With automatic checks off, choose the host, click **Find qualities** or **Check** and confirm the selected quality and audio. Use **Allow this download** if needed. In this manual mode the stream has its own **Download HLS** button.
 
 For an unlabeled download, **Queue** can show the height and audio detected in the first segment. This uses bytes already downloaded. A segment count tells you how much of the playlist is left. Equal counts can describe different resolutions or even separate audio. The first segment is a preview of the file properties. Only the final check determines what gets saved.
 
-**Page link** identifies a playlist the page asks Firefox to preload. If a blob player has no listed stream or a check fails, try **Redetect** during playback. TubePocket checks for additional HTTPS `.m3u8` addresses Firefox recorded on this page. Choose **Playback** from the menu or use **Select Playback #2** when offered. This only changes the selection. Check the host before clicking **Find qualities**. These links can belong to other players. TubePocket marks them **unconfirmed**, keeps them separate and leaves the tab open. Remote player lists stay unloaded.
+**Page link** identifies a playlist the page asks Firefox to preload. If a blob player has no listed stream or a check fails, try **Redetect** during playback. TubePocket checks for additional HTTPS `.m3u8` addresses Firefox recorded on this page. Choose **Playback** from the menu or use **Select Playback #2** when offered. These links can belong to other players. TubePocket marks them **unconfirmed**, keeps them separate and leaves the tab open. Remote player lists stay unloaded.
 
-**HTTP 412** means a server precondition failed. The status alone cannot identify it. Some hosts expect to know which site presented the stream. TubePocket never retries a rejected check automatically.
+#### When a playlist host returns HTTP 412
 
-**Share [site] for HLS on this page** starts off. To share the site, check the box, review the receiving hosts and check the stream again. For a page on `https://watch.example.org`, the helper sends `Origin: https://watch.example.org` and `Referer: https://watch.example.org/` to the listed hosts for the selected playlists, video and audio. It sends no page path, query, cookies or credentials. This can reveal which site you visited. Direct files are unaffected.
+With retry enabled, the userscript gives the local helper the page’s HTTPS origin along with the playlist check. The helper first contacts each host without site headers. After a 412 it retries that playlist once with the site name. For example, a page at `https://watch.example.org/item?private=1` adds `Origin: https://watch.example.org` and `Referer: https://watch.example.org/`. This tells the host which site you visited. The headers contain no page path, query, cookies or credentials. The media request still uses its own address, which can contain a signed query.
 
-Changing the checkbox clears the stream review. Sharing resets when you navigate, reload or dismiss the panel. Already queued jobs keep their choice in memory for rechecks, downloads and retries. A restored queue requires a fresh review.
+The panel identifies the receiving hosts. Only hosts that needed the retry get those headers on later requests for that choice. A new media host never receives them automatically during transfer. Redirects, denials and rate limits do not trigger sharing. Direct files are unaffected.
+
+The separate manual **Share** checkbox starts off. When available, it sends the site name from the first request to all selected HLS hosts on that page. Changing either setting clears the review. Manual sharing resets on navigation, reload and dismissal. Already queued jobs keep their decision in memory for rechecks, downloads and retries. A restored queue requires a fresh review.
 
 The helper rechecks the playlists before fetching media. One queue entry covers both tracks. With **Reserve disk space before each download** on, the helper reserves space for each initialization file and segment as the server reports its size. Allow additional space for the assembled MP4. Pausing holds the current attempt. Retry starts from the first segment. Recheck the stream after a playlist changes, after the ten-minute choice expires or after helper restart.
 
@@ -116,6 +124,8 @@ Settings save automatically. Reset the acknowledgement in Settings to stop futur
 | --- | --- |
 | Minimum height | 720p by default, inclusive |
 | Choose quality per video | Off by default. Enable for a picker on videos with multiple direct resolutions. Changes affect this review and update the preview. Turning it off restores Best |
+| Check the best stream automatically | On by default. Turn off to choose each playlist and quality before checking |
+| Retry with the site name after HTTP 412 | On by default. Turn off to prevent automatic site disclosure during playlist checks |
 | Concurrent and Global KiB/s | Two simultaneous transfers by default, adjustable from 1 to 6. Use 0 for unlimited or 5120 for a shared 5 MiB/s payload cap |
 | Download folder | Blank follows the saved Firefox preference with a labeled Linux fallback. Override with an existing writable absolute path or a path starting with `~/`. Queued jobs keep their destination |
 | Reserve disk space before each download | Off by default. The helper checks this setting when a transfer starts. It reserves the remaining bytes for direct files and one segment at a time for HLS. The rest of the queue takes no space in advance |

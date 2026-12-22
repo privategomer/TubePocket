@@ -635,7 +635,9 @@ def prior_saves(library):
 
 
 LOG_CHOICES = {
-    'event': ('start','redetect','check_source','check_quality','submit_hls','submit_direct'),
+    'event': ('start','redetect','check_source','check_quality','submit_hls','submit_direct',
+              'choose_source','choose_quality','site_sharing','select_hls','hls_settings'),
+    'trigger': ('automatic','button','menu','playback','quality'),
     'result': ('failed','ready','qualities','queued','skipped'),
     'reason': ('denied','redirect','http_error','partial','encoding','invalid_gzip','size_limit',
                'encrypted','unsupported_tag','incomplete_vod','no_variant','no_height',
@@ -652,7 +654,9 @@ LOG_CHOICES = {
     'encoding': ('br','deflate','zstd','gzip','unknown')
 }
 LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
-              'status':(100,599),'segments':(1,2*hls.MAX_SEGMENTS),'added':(0,250)}
+              'status':(100,599),'segments':(1,2*hls.MAX_SEGMENTS),'added':(0,250),
+              'session':(0,2**32-1),'step':(1,65536),'variant':(1,hls.MAX_VARIANTS),
+              'retries412':(0,3),'elapsedMs':(0,86400000)}
 
 
 def log_entry(data, now):
@@ -675,7 +679,7 @@ def log_entry(data, now):
             valid = value is None or height(value)
         elif key=='heights':
             valid = isinstance(value,list) and len(value)<=hls.MAX_VARIANTS and all(map(height,value))
-        elif key in ('playback','preload','shareOrigin','reserveDisk'):
+        elif key in ('playback','preload','shareOrigin','reserveDisk','autoHls','retryHls','selected','override'):
             valid = type(value) is bool
         else:
             raise Problem('Unknown troubleshooting field')
@@ -995,8 +999,10 @@ class Queue:
                 if self.stopping or self.permission_epoch!=epoch:
                     raise Problem('HLS review cancelled')
 
+        client = None
         try:
-            client = hls.Client(DirectConnection,VERSION,gate=check,origin=data.get('pageOrigin'))
+            client = hls.Client(DirectConnection,VERSION,gate=check,origin=data.get('pageOrigin'),
+                                retry_origin=data.get('retryOrigin'))
             options = ([client.confirm(choice)] if choice else
                        client.review(video_id,data.get('url'),data.get('height')))
             with self.guard:
@@ -1009,9 +1015,14 @@ class Queue:
                     token = secrets.token_hex(16)
                     self.choices[token] = (self.clock()+hls.REVIEW_SECONDS,option)
                     display.append(option.display(token))
-                return dict(options=display)
+                return dict(options=display,retries412=client.retries)
+        except Problem as exc:
+            if client and client.retries:
+                exc.issue.update(retries412=client.retries)
+            raise
         except (OSError,http.client.HTTPException,ValueError):
-            raise Problem('HLS playlist request failed',reason='request_failed') from None
+            raise Problem('HLS playlist request failed',reason='request_failed',
+                          retries412=client.retries if client else 0) from None
         finally:
             with self.guard:
                 self.reviewing -= 1
@@ -1256,7 +1267,7 @@ class Queue:
                         pending=self.review_list(), pendingError=self.pending_error,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
-                        troubleshooting=self.debug_path is not None,
+                        troubleshooting=self.debug_path is not None, hlsRetry=True,
                         jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
                              [self.summary(j) for j in reversed(self.failed.values())],
@@ -1403,7 +1414,7 @@ class Queue:
             wait_for_transfer(job)
             if job.get('hls'):
                 client = hls.Client(DirectConnection,VERSION,gate=lambda:wait_for_transfer(job),
-                                    seconds=86400,origin=job['hls'].origin)
+                                    seconds=86400,origin=job['hls'].origin,retry_origin=job['hls'].retry_origin)
                 duration = hls.transfer(client,job,stage,self.pacer,
                                         reserve=reserve_video if job['preallocate'] else None)
             else:

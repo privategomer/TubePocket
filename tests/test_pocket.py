@@ -52,6 +52,9 @@ class Checks(unittest.TestCase):
                    reason='unsupported_tag',tag='EXT-X-BYTERANGE',line=4)
         for change in [dict(approved=1),dict(approved=False),dict(tag='EXT-X-PERSONAL'),
                        dict(attribute='X-PERSONAL'),dict(preload=1),dict(shareOrigin='https://example.org'),
+                       dict(session='private'),dict(step=0),dict(variant=65),dict(retries412=4),
+                       dict(elapsedMs=-1),dict(trigger='private'),dict(autoHls=1),dict(retryHls='true'),
+                       dict(selected=0),dict(override='private'),dict(retryOrigin='https://example.org'),
                        dict(url='secret'),dict(reason='secret'),dict(encoding='secret'),
                        dict(event=[]),dict(decoded=True),dict(height=0),dict(line=-1),
                        dict(heights=[720,'secret']),dict(playback=1),dict(result='secret')]:

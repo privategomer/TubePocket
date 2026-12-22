@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import threading
@@ -249,14 +250,17 @@ class Choice:
     hosts: tuple
     segments: int = 0
     origin: str | None = None
+    retry_origin: str | None = None
+    shared_hosts: tuple = ()
 
     def display(self, token):
         targets = set(self.hosts)
+        targets.update(self.shared_hosts)
         if self.origin:
             # Include every playlist host that will be contacted again on download.
             targets.update(urlsplit(url).hostname for url,_ in self.manifests)
         return dict(choice=token, height=self.variant.height, audio=self.variant.audio,
-                    hosts=sorted(targets), segments=self.segments)
+                    hosts=sorted(targets), segments=self.segments, sharedHosts=list(self.shared_hosts))
 
 
 def hosts(urls):
@@ -283,14 +287,24 @@ def decode_gzip(raw):
     return text
 
 
+def retry_pause():
+    # One changed request only. Spread simultaneous tab checks over a short interval.
+    time.sleep(random.uniform(.05,.25))
+
+
 class Client:
     """All requests use the same address-pinned TLS connection as direct files."""
-    def __init__(self, connection, version, *, gate=lambda:None, seconds=40, origin=None):
-        if origin is not None:
-            page = public_url(origin,playlist=True)
-            if origin!='https://'+page.hostname:
-                raise Problem('pageOrigin must be a bare HTTPS origin without a path or query')
+    def __init__(self, connection, version, *, gate=lambda:None, seconds=40, origin=None, retry_origin=None):
+        if origin is not None and retry_origin is not None:
+            raise Problem('Choose either pageOrigin or retryOrigin')
+        for name,site in (('pageOrigin',origin),('retryOrigin',retry_origin)):
+            if site is not None and site!='https://'+public_url(site,playlist=True).hostname:
+                raise Problem(name+' must be a bare HTTPS origin without a path or query')
         self.origin = origin
+        self.retry_origin = retry_origin
+        self.shared_hosts = set()
+        self.retries = 0
+        self.transferring = False
         self.connection = connection
         self.version = version
         self.gate = gate
@@ -303,14 +317,28 @@ class Client:
 
     def get(self, value, *, playlist=False, consume=None):
         url = public_url(value,playlist=playlist)
+        site = self.origin or (self.retry_origin if url.hostname in self.shared_hosts else None)
+        try:
+            return self.request(url, value, playlist, consume, site)
+        except Problem as exc:
+            if (not self.retry_origin or site or not playlist or self.transferring
+                    or exc.issue.get('status')!=412):
+                raise
+        retry_pause()
+        self.check()
+        self.retries += 1
+        self.shared_hosts.add(url.hostname)
+        return self.request(url, value, playlist, consume, self.retry_origin)
+
+    def request(self, url, value, playlist, consume, site):
         self.check()
         client = self.connection(url.hostname,timeout=10 if playlist else 30)
         try:
             target = (url.path or '/') + ('?'+url.query if url.query else '')
             headers = {'User-Agent':'TubePocket/'+self.version,
                        'Accept-Encoding':'gzip, identity' if playlist else 'identity'}
-            if self.origin:
-                headers.update(Origin=self.origin,Referer=self.origin+'/')
+            if site:
+                headers.update(Origin=site,Referer=site+'/')
             client.request('GET',target,headers=headers)
             response = client.getresponse()
             status = response.status
@@ -356,7 +384,18 @@ class Client:
         finally:
             client.close()
 
+    def sharing(self):
+        # A site accepted for one playlist host must not reach other CDNs.
+        return dict(origin=self.origin,shared_hosts=tuple(sorted(self.shared_hosts)),
+                    retry_origin=self.retry_origin if self.shared_hosts else None)
+
+    def restore(self,choice):
+        if choice.origin!=self.origin or (choice.shared_hosts and choice.retry_origin!=self.retry_origin):
+            raise Problem('Site sharing changed. Check the stream again')
+        self.shared_hosts = set(choice.shared_hosts)
+
     def review(self, video_id, url, height):
+        self.shared_hosts.clear()
         if height is not None and (type(height) is not int or not 1<=height<=8640):
             raise Problem('HLS height must be an integer from 1 to 8640 or null',reason='no_height')
         result, ref = self.get(url,playlist=True)
@@ -364,12 +403,11 @@ class Client:
             # A standalone playlist can omit resolution. Submission then needs
             # the same individual approval as an unlabeled direct file.
             variant = Variant(height,'Included',(url,))
-            return [confirmed(video_id,variant,(ref,),[result],self.origin)]
-        return [Choice(video_id,v,(ref,),hosts(v.urls),origin=self.origin) for v in result]
+            return [confirmed(video_id,variant,(ref,),[result],self.sharing())]
+        return [Choice(video_id,v,(ref,),hosts(v.urls),**self.sharing()) for v in result]
 
     def confirm(self, choice):
-        if choice.origin!=self.origin:
-            raise Problem('Site sharing changed. Check the stream again')
+        self.restore(choice)
         refs = list(choice.manifests)
         tracks = []
         for url in choice.variant.urls:
@@ -378,11 +416,11 @@ class Client:
                 raise Problem('Nested HLS masters are unsupported',reason='nested_master')
             refs.append(ref)
             tracks.append(track)
-        return confirmed(choice.video_id,choice.variant,tuple(refs),tracks,self.origin)
+        return confirmed(choice.video_id,choice.variant,tuple(refs),tracks,self.sharing())
 
     def recheck(self, choice):
-        if choice.origin!=self.origin:
-            raise Problem('Site sharing changed. Check the stream again')
+        self.restore(choice)
+        self.transferring = True
         tracks = []
         for expected in choice.manifests:
             result, ref = self.get(expected[0],playlist=True)
@@ -393,13 +431,13 @@ class Client:
         return tracks
 
 
-def confirmed(video_id, variant, refs, tracks, origin):
+def confirmed(video_id, variant, refs, tracks, sharing):
     if len(tracks)==2 and abs(tracks[0].duration-tracks[1].duration)>.25:
         raise Problem('HLS audio and video lengths differ',reason='track_mismatch')
     resources = [url for track in tracks for url in (track.init,*track.segments) if url]
     if set(resources).intersection(url for url,_ in refs):
         raise Problem('Recursive HLS resource',reason='recursive_reference')
-    return Choice(video_id,variant,refs,hosts(resources),sum(len(t.segments) for t in tracks),origin)
+    return Choice(video_id,variant,refs,hosts(resources),sum(len(t.segments) for t in tracks),**sharing)
 
 
 def capacity(path, required):
@@ -452,13 +490,16 @@ def transfer(client, job, stage, pacer, *, reserve):
             count, delay = pacer.reserve(size)
             if job['cancel'].wait(delay):
                 raise Problem('Cancelled')
-            client.check()
-            part = response.read1(count)
-            if not part or len(part)>size or output.write(part)!=len(part):
-                raise Problem('Incomplete HLS segment')
-            size -= len(part)
-            job['received'] += len(part)
-            job['meter'].record(job['received'])
+            # Short TLS reads must not charge the unused part of this slice again.
+            while count:
+                client.check()
+                part = response.read1(count)
+                if not part or len(part)>count or output.write(part)!=len(part):
+                    raise Problem('Incomplete HLS segment')
+                count -= len(part)
+                size -= len(part)
+                job['received'] += len(part)
+                job['meter'].record(job['received'])
 
     inputs = []
     for index, track in enumerate(tracks):

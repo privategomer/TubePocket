@@ -164,6 +164,62 @@ class FakeHTTPS:
 
 
 class OriginRequests(unittest.TestCase):
+    def test_retry_only_the_host_that_returned_412(self):
+        origin='https://watch.example.org'
+        calls=[]
+        denied=set()
+        class Site:
+            def __init__(self,host,timeout):
+                self.host=host
+            def request(self,method,target,headers):
+                self.target=target
+                self.sent=(headers.get('Origin'),headers.get('Referer'))
+                calls.append((self.host,self.sent))
+            def getresponse(self):
+                if self.host in denied and not self.sent[0]:
+                    return Response(b'private',412)
+                return Response(MASTER if 'root' in self.target else TRACK)
+            def close(self):
+                pass
+
+        cdn,audio='cdn.example.org','audio.example.org'
+        private=(None,None)
+        shared=(origin,origin+'/')
+        for blocked in (set(),{cdn},{audio},{cdn,audio}):
+            calls.clear()
+            denied=blocked
+            with self.subTest(blocked=blocked),patch.object(hls,'retry_pause') as pause:
+                def client():
+                    return hls.Client(Site,'test',retry_origin=origin)
+                variant=client().review('example',ROOT,None)[1]
+                self.assertEqual(variant.retry_origin,origin if cdn in blocked else None)
+                ready=client().confirm(variant)
+                self.assertEqual(pause.call_count,len(blocked))
+                self.assertEqual(ready.display('test')['sharedHosts'],sorted(blocked))
+                self.assertEqual(ready.retry_origin,origin if blocked else None)
+                def first(host):
+                    return [(host,private)]+([(host,shared)] if host in blocked else [])
+                def later(host):
+                    return (host,shared if host in blocked else private)
+                self.assertEqual(calls,first(cdn)+[later(cdn)]+first(audio))
+                if blocked:
+                    with self.assertRaises(hls.Problem):
+                        hls.Client(Site,'test').recheck(ready)
+                    with self.assertRaises(hls.Problem):
+                        hls.Client(Site,'test',retry_origin='https://other.example.org').recheck(ready)
+                calls.clear()
+                worker=hls.Client(Site,'test',retry_origin=ready.retry_origin)
+                worker.recheck(ready)
+                worker.get('https://pieces.example.org/piece.ts',consume=lambda *_:None)
+                self.assertEqual(calls,[later(cdn),later(cdn),later(audio),('pieces.example.org',private)])
+                # No new disclosures from a queued job, even if a host
+                # changes policy after the download click.
+                denied={'pieces.example.org'}
+                with self.assertRaisesRegex(hls.Problem,'412'):
+                    worker.get('https://pieces.example.org/index.m3u8',playlist=True)
+                self.assertEqual(calls[4:],[('pieces.example.org',private)])
+                self.assertEqual(pause.call_count,len(blocked))
+
     def test_loopback_request_headers(self):
         origin='https://watch.example.org'
         requests=[]
@@ -421,6 +477,30 @@ class Reviews(unittest.TestCase):
         self.assertEqual(response.tell(),0)
         self.assertFalse(self.queue.choices)
 
+    def test_automatic_origin_retry_stops_on_second_failure(self):
+        origin='https://watch.example.org'
+        for bad in [dict(retryOrigin=origin+'/item'),dict(retryOrigin=True),
+                    dict(retryOrigin=origin,pageOrigin=origin)]:
+            with self.assertRaises(pocket.Problem):
+                self.queue.action(dict(self.source,**bad))
+        self.assertEqual(self.net.requests,[])
+        for code in [412,401,403,429,302,404,503]:
+            self.net.requests.clear()
+            self.net.origin=None
+            def refuse():
+                if code==412:
+                    self.net.origin=origin
+                return Response(b'private',code)
+            self.net.files[ROOT]=refuse
+            with self.subTest(code=code),patch.object(hls,'retry_pause') as pause:
+                with self.assertRaises(pocket.Problem) as error:
+                    self.queue.action(dict(self.source,retryOrigin=origin))
+                retries=int(code==412)
+                self.assertEqual(pause.call_count,retries)
+                self.assertEqual(error.exception.issue.get('retries412',0),retries)
+                self.assertEqual(self.net.requests,[ROOT]*(1+retries))
+                self.assertFalse(self.queue.choices)
+
     def test_bounded_gzip_review_and_recheck(self):
         def compressed(raw):
             return lambda:Response(gzip.compress(raw,mtime=0),**{'Content-Encoding':'GZip'})
@@ -611,6 +691,32 @@ class Reviews(unittest.TestCase):
         assemble.assert_called_once()
         self.assertEqual(job['received'],18)
         self.assertEqual([body.tell() for body in bodies[4:]],[4,6,3,5])
+
+    def test_short_reads_spend_each_bandwidth_reservation_once(self):
+        # A single TLS read may deliver only a fraction of the allowed slice.
+        raw=bytes(range(256))*1024
+        class ShortRead(Response):
+            def read1(self,n):
+                return super().read1(min(n,16384))
+
+        self.source.update(url=self.mid,height=720)
+        self.net.files[self.mid]=TRACK.replace(b'#EXT-X-MAP:URI="start.mp4"\n',b'')
+        self.net.files['https://cdn.example.org/segment.m4s']=lambda:ShortRead(raw)
+        self.queue.action(self.submit(self.select(0)))
+        job=self.queue.waiting[0]
+        self.queue.pacer=pocket.Pacer(clock=lambda:self.now)
+        self.queue.pacer.set_rate(2048)
+        def wait(delay):
+            self.now+=delay
+            return False
+        def inspect(args,**kwargs):
+            self.assertEqual(Path(args[args.index('-i')+1]).read_bytes(),raw)
+            raise OSError('stop before assembly')
+        with patch.object(job['cancel'],'wait',wait),patch.object(hls.subprocess,'run',side_effect=inspect):
+            result=self.run_next()
+        self.assertIn('assemble',result['state'])
+        self.assertEqual(result['received'],len(raw))
+        self.assertEqual(self.now,len(raw)/(2048*1024))
 
     def test_space_limit_cancel_and_retry(self):
         self.source.update(url=self.mid,height=720)

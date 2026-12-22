@@ -599,7 +599,8 @@ section>*{flex:none}
 <small>{id} {date} {published} {height} {playlist} {site} {headline} {duration} {tags} {genre} {language} {views} {likes} {comments} {categories}</small>
 </details>
 <article id="hls" hidden>
-<strong>HLS stream</strong>
+<strong id="hlsHeading">HLS stream</strong>
+<label id="streamPick" class="item" hidden><input type="checkbox" id="selectHls" autocomplete="off"><span id="streamName"></span></label>
 <div class="line"><select id="hlsSource" aria-label="Stream quality and host"></select><button id="reviewHls">Check stream</button></div>
 <div id="hlsVariants" class="line" hidden><select id="hlsVariant" aria-label="HLS quality and audio"></select>
 <button id="checkHls">Check quality</button></div>
@@ -613,7 +614,7 @@ section>*{flex:none}
 <button id="downloadHls" hidden>Download HLS</button>
 </article>
 <strong id="directHeading" hidden>Direct files</strong>
-<div id="pick" class="line" hidden><label class="item"><input id="all" type="checkbox">Select new</label><small id="count"></small></div>
+<div id="pick" class="line" hidden><label class="item"><input id="all" type="checkbox"><span id="allLabel">Select new</span></label><small id="count"></small></div>
 <div id="cleanup" hidden><button id="prune">Close ineligible</button><small id="unreachable"></small></div>
 <div id="results"></div>
 </div>
@@ -645,6 +646,13 @@ section>*{flex:none}
 <label class="item"><input id="qualityPicker" type="checkbox">Choose quality per video</label>
 <small>Best stays automatic. Check a lower quality individually to override the minimum.</small>
 <hr>
+<strong>HLS streams</strong>
+<label class="item"><input id="autoHls" type="checkbox">Check the best stream automatically</label>
+<small>When Videos is open on a visible page, check the first playlist and its best quality. Downloads still wait for your click.</small>
+<label class="item"><input id="retryHls" type="checkbox">Retry with the site name after HTTP 412</label>
+<small>Start without sharing. If a playlist host replies 412, send it this page’s HTTPS site name to retry once and on that host’s requests for the selected stream. No page path or cookies.</small>
+<small id="hlsUpgrade" hidden>Update the helper after the queue drains to enable automatic checks and retry.</small>
+<hr>
 <label>Download folder<input type="text" id="folder" placeholder="Follow Firefox" maxlength="4096" autocomplete="off" spellcheck="false"></label>
 <small id="location"></small>
 <small>Use an existing writable path or clear this field to follow Firefox. Queued items keep their folder.</small>
@@ -658,7 +666,7 @@ section>*{flex:none}
 <label class="item"><input type="checkbox" id="diagnostics">Show private event log in Queue</label>
 <hr>
 <label class="item"><input type="checkbox" id="debug" disabled>Save troubleshooting log for this page</label>
-<small>Records detection, stream checks and queue submissions in TubePocket-debug.log beside pocket.py. No uploads, URLs or titles. Stops on navigation. Logs stay on disk until cleared.</small>
+<small>Records detection, stream selections, checks, retries and queue submissions in TubePocket-debug.log beside pocket.py. No uploads, URLs or titles. Stops on navigation. Logs stay on disk until cleared.</small>
 <small id="debugUpgrade" hidden>Update the helper after the queue drains to enable logging.</small>
 <small id="debugStatus" role="status"></small>
 <button id="clearDebug" disabled>Clear troubleshooting log</button>
@@ -691,6 +699,7 @@ document.documentElement.append(box);
 const $ = id=>shadow.getElementById(id);
 const panel=shadow.querySelector("section");
 let hlsSources=[],hlsOptions=[],hlsReady,hlsRequest,hlsException,hlsError="",hlsRow;
+let autoChecked=false,directTouched=false,lastCheck=null;
 const pageOrigin=location.origin;
 let sharedPage="";
 const notices={videos:$("note").textContent};
@@ -727,6 +736,10 @@ function stopDebug(message=""){
 function recordDebug(session,event,fields={}){
   if(!session || session!==debugSession || session.href!==location.href) return;
   const data={op:"troubleshoot",approved:true,event,...debugSnapshot,...fields};
+  if(snapshot?.hlsRetry){
+    data.session=session.id;
+    data.step=++session.step;
+  }
   debugWrites=debugWrites.then(async()=>{
     if(session!==debugSession || session.href!==location.href) return;
     await send(data);
@@ -745,14 +758,24 @@ function debugFailure(error){
 function debugSource(height){
   const source=hlsSource();
   return {source:$("hlsSource").selectedIndex+1,height,playback:source.observed,preload:source.preload,
-    shareOrigin:sharedPage===location.href};
+    shareOrigin:sharedPage===location.href || !!selectedOption()?.sharedHosts?.length};
+}
+function logChoice(event,fields={}){
+  if(!debugSession || !snapshot?.hlsRetry) return;
+  const option=selectedOption();
+  const source=hlsSource()?debugSource(option?.height||hlsSource().height||null):{};
+  recordDebug(debugSession,event,{...source,variant:hlsOptions.length?$("hlsVariant").selectedIndex+1:undefined,...fields});
 }
 click($("debug"),()=>{
   if(!$("debug").checked) return stopDebug("Logging stopped.");
   if(!online || snapshot?.troubleshooting!==true || current!==location.href) return stopDebug();
-  debugSession={href:current};
+  debugSession={href:current,id:crypto.getRandomValues(new Uint32Array(1))[0],step:0};
   debugControls();
-  recordDebug(debugSession,"start");
+  // When automatic review preceded recording, report the visible result
+  // and effective sharing decision without replaying any earlier actions.
+  const currentCheck=lastCheck && { ...lastCheck,
+    retries412:Math.max(lastCheck.retries412||0,selectedOption()?.sharedHosts?.length||0)};
+  recordDebug(debugSession,"start",snapshot.hlsRetry?{...currentCheck,autoHls:autoEnabled(),retryHls:retryEnabled()}:{});
   $("clearDebug").scrollIntoView({block:"nearest"});
 });
 click($("debugActive"),()=>stopDebug("Logging stopped."));
@@ -1116,6 +1139,7 @@ function qualityControl(row){
   }
   select.value=row.quality?String(row.quality):"";
   select.onchange=()=>{
+    if(mode==="page") chooseDirect();
     delete row.override;
     row.quality=Number(select.value)||undefined;
     const card=label.closest("article");
@@ -1150,6 +1174,60 @@ function exceptionKey(row){
 function eligible(row) {
   return selectable(row) && (meetsMinimum(chosenFile(row)) || row.override===exceptionKey(row));
 }
+function autoEnabled(){
+  return snapshot?.hlsRetry===true && $("autoHls").checked;
+}
+function retryEnabled(){
+  return snapshot?.hlsRetry===true && $("retryHls").checked && canShareOrigin() && !sharedPage;
+}
+function applyHlsSetting(key,value){
+  if(typeof value!=="boolean"){
+    note(key+" received "+String(value).slice(0,20)+". Use true or false. Disabled.","settings");
+    value=false;
+  }
+  $(key).checked=value;
+}
+for(const key of ["autoHls","retryHls"]){
+  const input=$(key);
+  applyHlsSetting(key,GM_getValue(key,true));
+  function changed(value){
+    applyHlsSetting(key,value);
+    clearOrigin();
+    autoChecked=false;
+    logChoice("hls_settings",{autoHls:autoEnabled(),retryHls:retryEnabled()});
+    selection();
+  }
+  input.onclick=evt=>{
+    if(!evt.isTrusted) return evt.preventDefault();
+    GM_setValue(key,input.checked);
+    changed(input.checked);
+  };
+  GM_addValueChangeListener(key,(_key,_old,value,remote)=>{if(remote) changed(value);});
+}
+function selectedOption(){
+  return hlsReady || hlsOptions[$("hlsVariant").selectedIndex];
+}
+function chooseDirect(){
+  directTouched=true;
+  $("selectHls").checked=false;
+}
+function streamPicked(){
+  return autoEnabled() && !$("hls").hidden && !!hlsReady && $("selectHls").checked;
+}
+function selectStream(){
+  // One download action. Never submit both versions of the same video.
+  for(const row of rows){
+    row.checked=false;
+    if(row.check) row.check.checked=false;
+  }
+}
+$("selectHls").onchange=evt=>{
+  if(!evt.isTrusted || !hlsReady) return;
+  directTouched=!$("selectHls").checked;
+  if($("selectHls").checked) selectStream();
+  logChoice("select_hls",{selected:$("selectHls").checked,override:!!hlsExceptionFor(hlsSource().info.id).reason});
+  selection();
+};
 function clearOrigin(){
   sharedPage="";
   $("shareOrigin").checked=false;
@@ -1165,10 +1243,14 @@ $("shareOrigin").addEventListener("click",evt=>{
   }
   sharedPage=$("shareOrigin").checked?current:"";
   clearHls();
-  pageControls();
+  logChoice("site_sharing");
+  autoChecked=false;
+  selection();
 });
 function clearHls(){
   hlsRequest=hlsReady=hlsException=null;
+  lastCheck=null;
+  $("selectHls").checked=false;
   hlsError="";
   hlsOptions=[];
   $("hlsVariant").replaceChildren();
@@ -1177,13 +1259,13 @@ function clearHls(){
 function setSources(sources){
   // Refresh display metadata without losing approval for an unchanged source.
   const selected=hlsSource();
-  const same=sources.length===hlsSources.length && sources.every(({url,height,info,observed,preload},i)=>{
-    const old=hlsSources[i];
-    return old.url===url && old.height===height && old.info.id===info.id && old.observed===observed && old.preload===preload;
-  });
+  const matches=(a,b)=>a.url===b.url && a.height===b.height && a.info.id===b.info.id &&
+    a.observed===b.observed && a.preload===b.preload;
+  const same=sources.length===hlsSources.length && sources.every((source,i)=>matches(source,hlsSources[i]));
   hlsSources=sources;
   if(same) return false;
-  clearHls();
+  const index=sources.findIndex(source=>source.url===selected?.url);
+  if(!autoEnabled() || !hlsReady || index<0 || !matches(selected,sources[index])) clearHls();
   const hasListed=sources.some(source=>!source.observed);
   const labels=sources.map(({url,height,observed,preload})=>{
     const label=preload?"Page link":observed && hasListed?"Playback":height?height+"p":"Unknown quality";
@@ -1191,7 +1273,6 @@ function setSources(sources){
   });
   $("hlsSource").replaceChildren(...labels.map((label,i)=>
     new Option(labels.indexOf(label)===labels.lastIndexOf(label)?label:label.replace(" · "," #"+(i+1)+" · "),String(i))));
-  const index=sources.findIndex(source=>source.url===selected?.url);
   if(index>=0) $("hlsSource").selectedIndex=index;
   return true;
 }
@@ -1218,7 +1299,7 @@ function hlsSelection(){
   const info=hlsSource()?.info;
   if(!info || !hlsReady || suspended || mode!=="page" || hlsBlock()) return [];
   const {reason,repeat,override}=hlsExceptionFor(info.id);
-  if(reason && !$("allowHls").checked) return [];
+  if(autoEnabled() ? !streamPicked() : reason && !$("allowHls").checked) return [];
   const {choice,height}=hlsReady;
   return [{info,best:{kind:"hls",choice,height,ext:"mp4"},override,repeat,
     tab:autoClose() && !hlsSource().separate && info.id===singleId?pageToken:undefined}];
@@ -1240,6 +1321,9 @@ function showHlsDetails(source,height){
 }
 function showHls(local){
   const source=hlsSource();
+  const automatic=autoEnabled();
+  $("autoHls").disabled=$("retryHls").disabled=!snapshot?.hlsRetry;
+  $("hlsUpgrade").hidden=!online || !!snapshot?.hlsRetry;
   if(!$("rights").checked || !snapshot?.settings.rights || !snapshot.hls ||
      (sharedPage && (sharedPage!==location.href || !canShareOrigin()))) clearOrigin();
   $("hls").hidden=!local || !source;
@@ -1250,43 +1334,64 @@ function showHls(local){
   }
   const disabled=busy || !!hlsRequest;
   const block=hlsBlock();
+  if(automatic && !autoChecked && visibleReview()) queueMicrotask(autoCheck);
   $("hlsSource").disabled=$("hlsVariant").disabled=disabled;
   $("reviewHls").disabled=$("checkHls").disabled=disabled || !online || (!hlsReady && !!block);
   $("reviewHls").textContent=hlsReady || hlsOptions.length?"Recheck stream":
     source.height?"Check "+source.height+"p":"Find qualities";
-  $("hlsVariants").hidden=!hlsOptions.length;
-  $("checkHls").hidden=!!hlsReady;
+  const simple=automatic && !hlsError;
+  $("hlsSource").hidden=simple && hlsSources.length===1;
+  $("reviewHls").hidden=simple && (disabled || !!hlsReady || !!hlsOptions.length);
+  $("hlsVariants").hidden=!hlsOptions.length || (simple && hlsOptions.length===1 && !!hlsReady);
+  $("checkHls").hidden=!!hlsReady || (simple && !!hlsRequest);
   for(const [i,variant] of hlsOptions.entries()){
-    const label=variant.height+"p · "+variant.audio+(meetsMinimum(variant)?"":" · below minimum");
+    const audio=simple && variant.audio==="Included"?"":" · "+variant.audio;
+    const label=variant.height+"p"+audio+(meetsMinimum(variant)?"":" · below minimum");
     if($("hlsVariant").options[i].text!==label) $("hlsVariant").options[i].text=label;
   }
-  $("hlsException").hidden=$("downloadHls").hidden=!hlsReady;
+  $("streamPick").hidden=!automatic || !hlsReady;
+  $("hlsHeading").hidden=!$("streamPick").hidden;
+  $("selectHls").disabled=disabled || !!block;
+  $("hlsException").hidden=$("downloadHls").hidden=automatic || !hlsReady;
   $("downloadHls").disabled=true;
-  const option=hlsReady || hlsOptions[$("hlsVariant").selectedIndex];
-  $("originControl").hidden=!canShareOrigin();
+  const option=selectedOption();
+  $("originControl").hidden=!canShareOrigin() || (simple && !sharedPage);
   $("shareOrigin").disabled=disabled || !online || !$("rights").checked || !snapshot?.settings.rights;
   $("shareOrigin").checked=sharedPage===location.href;
-  $("originLabel").textContent="Share "+new URL(pageOrigin).hostname+" for HLS on this page";
-  $("originNote").hidden=!sharedPage;
+  $("originLabel").textContent="Share "+new URL(pageOrigin).hostname+" with all selected HLS hosts on this page";
+  const recipients=option?.sharedHosts||[];
+  $("originNote").hidden=!sharedPage && !recipients.length && !lastCheck?.retries412;
   if(sharedPage){
     const targets=option?option.hosts:[new URL(source.url).hostname];
     $("originNote").textContent="Send "+pageOrigin+" to "+targets.join(", ")+
       " for checks and queued downloads. No page path or cookies.";
+  }else if(!$("originNote").hidden){
+    $("originNote").textContent="Sent "+new URL(pageOrigin).hostname+
+      " to "+(recipients.join(", ")||"the playlist host")+" after HTTP 412. Change in Settings.";
   }
   showHlsDetails(source,option?option.height:source.height||null);
   let message="Check availability on "+new URL(source.url).hostname+" without saving video.";
   if(hlsReady){
     const {reason,repeat}=hlsExceptionFor(source.info.id);
     const key=JSON.stringify([option.choice,repeat,$("minimum").value]);
-    if(key!==hlsException) $("allowHls").checked=false;
+    if(key!==hlsException){
+      $("allowHls").checked=false;
+      const direct=rows.filter(row=>eligible(row) && row.checked);
+      const best=!direct.length || (rows.length===1 && option.height>chosenFile(direct[0]).height);
+      $("selectHls").checked=automatic && !block && !reason && !directTouched && best;
+      if(streamPicked()) selectStream();
+    }
     hlsException=key;
-    $("hlsException").hidden=!reason;
+    $("hlsException").hidden=automatic || !reason;
+    $("streamName").textContent=source.info.title || "HLS stream";
     $("hlsReason").textContent=reason+" · Allow this download";
     $("downloadHls").disabled=disabled || !hlsSelection().length;
     $("downloadHls").textContent=option.height?"Download "+option.height+"p HLS":"Download HLS";
-    const audio=option.audio==="Included"?"Audio included":option.audio+" audio";
-    message="MP4 · "+(option.height?audio:"Resolution and audio checked after download")+" · "+option.hosts.join(", ");
-    if($("preallocate").checked) message+=" · Reserves space one segment at a time";
+    const audio=option.audio==="Included"?"":option.audio+" audio";
+    message=[option.height && option.height+"p","HLS","MP4",
+      option.height?audio:"Resolution and audio checked after download",option.hosts.join(", ")].filter(Boolean).join(" · ");
+    if(reason && automatic) message+="\n"+reason+" · Check to allow";
+    if(!automatic && $("preallocate").checked) message+=" · Reserves space one segment at a time";
   }else if(option){
     $("checkHls").textContent="Check "+option.height+"p";
     message="Choose quality and audio, then check availability on "+option.hosts.join(", ")+".";
@@ -1303,11 +1408,9 @@ function showHls(local){
 click($("pickPlayback"),()=>{
   const next=nextPlayback();
   if($("pickPlayback").hidden || next<0 || location.href!==current) return;
-  // Only change the selection. The owner checks the new host before requesting it.
   $("hlsSource").selectedIndex=next;
-  clearHls();
-  pageControls();
-  $("reviewHls").focus();
+  chooseSource("playback");
+  if(!autoEnabled()) $("reviewHls").focus();
 });
 click($("hlsSettings"),()=>{
   const setting=hlsBlock()?.setting;
@@ -1316,48 +1419,93 @@ click($("hlsSettings"),()=>{
   $(setting).focus();
   $(setting).scrollIntoView({block:"center"});
 });
-async function reviewHls(variant){
+function visibleReview(){
+  return !document.hidden && !panel.hidden && !suspended && mode==="page" && page==="videos" &&
+    !$("hls").hidden && current===location.href && online && $("rights").checked && snapshot?.settings.rights;
+}
+function autoCheck(){
+  const source=hlsSource();
+  if(autoChecked || !autoEnabled() || !visibleReview() || busy || hlsRequest || hlsError || hlsReady ||
+     hlsOptions.length || !source || source.observed || hlsBlock() || submitted===current ||
+     snapshot.jobs.some(job=>job.id===source.info.id && !job.retry)) return;
+  reviewHls(false,"automatic");
+}
+async function reviewHls(variant,trigger="button"){
   const source=hlsSource(),href=location.href;
-  if(hlsRequest || !source || href!==current || busy || !$("rights").checked || !snapshot?.hls) return;
+  if(hlsRequest || !source || !visibleReview() || busy || !snapshot.hls) return;
+  autoChecked=true;
   const selected=hlsOptions[$("hlsVariant").selectedIndex];
   const session=debugSession,event=variant?"check_quality":"check_source";
-  const context={...debugSource((variant?selected.height:source.height)||null),reserveDisk:$("preallocate").checked};
+  if(variant && !selected) return;
   if(!variant) clearHls();
+  const start=performance.now();
+  const context={...debugSource((variant?selected.height:source.height)||null),reserveDisk:$("preallocate").checked};
+  if(snapshot.hlsRetry) Object.assign(context,{trigger,autoHls:autoEnabled(),retryHls:retryEnabled(),
+    variant:variant?$("hlsVariant").selectedIndex+1:undefined});
+  function checked(fields,retries=0){
+    const trace=snapshot?.hlsRetry?{retries412:retries,elapsedMs:Math.min(86400000,Math.round(performance.now()-start))}:{};
+    lastCheck={...context,...trace,...fields,shareOrigin:context.shareOrigin || retries>0};
+    recordDebug(session,event,lastCheck);
+  }
   hlsError="";
   const request=hlsRequest={op:"reviewHls",version:3,approved:true,id:source.info.id,
     ...(sharedPage===href && canShareOrigin()?{pageOrigin}:{}),
+    ...(retryEnabled()?{retryOrigin:pageOrigin}:{}),
     ...(variant?{choice:selected.choice}:{url:source.url,height:context.height})};
-  pageControls();
+  selection();
+  let follow=false;
   try{
-    const {options}=await send(request);
+    const {options,retries412}=await send(request);
     if(hlsRequest!==request || location.href!==href || suspended || !$("rights").checked) return;
-    recordDebug(session,event,{...context,result:options[0].segments?"ready":"qualities",
-      heights:[...new Set(options.map(o=>o.height).filter(h=>h!=null))],segments:options[0].segments||undefined});
+    checked({result:options[0].segments?"ready":"qualities",
+      heights:[...new Set(options.map(o=>o.height).filter(h=>h!=null))],segments:options[0].segments||undefined},retries412);
     if(options[0].segments) hlsReady=options[0];
     else{
       hlsOptions=options.sort(bestFirst);
       $("hlsVariant").replaceChildren(...options.map((_,i)=>new Option("",String(i))));
+      // Two renditions at the best height may have different languages or audio.
+      follow=autoEnabled() && options[0].height!==options[1]?.height;
     }
     await inspectSingle();
   }catch(error){
     if(hlsRequest===request && href===location.href){
       hlsError=error.message;
       if(error.issue?.status===412){
-        if(!sharedPage && canShareOrigin()) hlsError+=" This host may require the page origin. To try it, enable Share below and check again.";
+        if(!sharedPage && canShareOrigin() && !retryEnabled()) hlsError+=" To retry with the site name, enable Share below.";
         if(!hlsSources.some(item=>item.observed)) hlsError+=" Redetect can look for other streams during playback.";
       }
-      recordDebug(session,event,{...context,...debugFailure(error)});
+      checked(debugFailure(error),error.issue?.retries412);
     }
   }finally{
-    if(hlsRequest===request) hlsRequest=null;
-    pageControls();
+    if(hlsRequest===request){
+      hlsRequest=null;
+      if(follow && !hlsError && visibleReview() && autoEnabled()) reviewHls(true,"automatic");
+    }
+    selection();
   }
 }
 click($("reviewHls"),()=>reviewHls(false));
 click($("checkHls"),()=>reviewHls(true));
-$("hlsSource").onchange=()=>{clearHls();pageControls();};
-$("hlsVariant").onchange=()=>{hlsReady=hlsException=null;hlsError="";pageControls();};
-$("allowHls").onchange=pageControls;
+function chooseSource(trigger){
+  clearHls();
+  logChoice("choose_source",{trigger});
+  if(autoEnabled()) reviewHls(false,trigger);
+  selection();
+}
+$("hlsSource").onchange=evt=>{if(evt.isTrusted) chooseSource("menu");};
+$("hlsVariant").onchange=evt=>{
+  if(!evt.isTrusted) return;
+  hlsReady=hlsException=lastCheck=null;
+  $("selectHls").checked=false;
+  hlsError="";
+  logChoice("choose_quality",{trigger:"quality"});
+  if(autoEnabled()) reviewHls(true,"quality");
+  selection();
+};
+$("allowHls").onchange=()=>{
+  logChoice("select_hls",{selected:$("allowHls").checked,override:true});
+  pageControls();
+};
 function pageControls(){
   const local=mode==="page" && !autoStarted && $("scan").hidden;
   $("redetect").hidden=$("detection").hidden=!local;
@@ -1375,10 +1523,15 @@ function selection() {
   $("all").disabled=!fresh.length;
   $("all").checked=fresh.length>0 && fresh.every(r=>r.checked);
   $("all").indeterminate=!$("all").checked && fresh.some(r=>r.checked);
-  $("save").hidden=!rows.length;
+  const stream=streamPicked();
+  $("allLabel").textContent=$("hls").hidden?"Select new":"Select direct files";
+  $("save").hidden=!rows.length && $("streamPick").hidden;
   const direct=chosen.length===1?"1 direct file":(chosen.length?chosen.length+" ":"")+"direct files";
-  $("save").textContent="Download "+($("hls").hidden?chosen.length||"selected":direct);
-  $("save").disabled=!online || !snapshot?.destination?.path || busy || !chosen.length || !$("rights").checked || !snapshot?.settings.rights;
+  const directLabel=$("hls").hidden?chosen.length||"selected":direct;
+  $("save").textContent=stream?$("downloadHls").textContent:
+    "Download "+(!chosen.length && autoEnabled()?"selected":directLabel);
+  $("save").disabled=!online || !snapshot?.destination?.path || busy || !(stream?hlsSelection():chosen).length ||
+    !$("rights").checked || !snapshot?.settings.rights;
   $("collect").disabled=busy;
   $("collect").hidden=!tabSupport && mode==="page";
   $("collect").textContent=mode==="page"?"Collect loaded tabs":"Back to page";
@@ -1502,10 +1655,12 @@ function appendFileDetails(card,row){
 function videoCard(row){
   const line=el("label"); line.className="item";
   const check=el("input"); check.type="checkbox";
+  row.check=check;
   if(row.override!==exceptionKey(row) || !selectable(row)) delete row.override;
   check.disabled=!selectable(row); check.checked=eligible(row) && row.checked;
   check.onchange=evt=>{
     if(!evt.isTrusted) return;
+    if(mode==="page") chooseDirect();
     row.checked=check.checked;
     row.override=check.checked && !meetsMinimum(chosenFile(row))?exceptionKey(row):undefined;
     selection();
@@ -2049,6 +2204,7 @@ function autoPick(row){
   return !row.recovered && row.saved==null && meetsMinimum(chosenFile(row));
 }
 $("all").onchange=()=>{
+  if(mode==="page") chooseDirect();
   for(const row of rows) if(autoPick(row)) row.checked=$("all").checked;
   draw();
 };
@@ -2244,6 +2400,7 @@ async function inspectSingle(force=false){
   if(current!==location.href){
     stopDebug();
     clearOrigin();
+    autoChecked=directTouched=false;
     debugSnapshot={};
     scanning?.abort();
     if(busy) return;
@@ -2313,8 +2470,9 @@ async function inspectSingle(force=false){
   if(!videos.length){
     if(rows.length && !autoStarted){rows=[];draw();}
     if(!autoStarted && !panel.hidden){
-      if(force || !members(document,href)) note(playbackNote || (force && !changed?"No change. ":"")+"No direct video found. "+
-        (sources.length?"Use the HLS controls below.":"No supported HLS address found."),"videos");
+      if(force || !members(document,href)) note(playbackNote || (force && !changed?"No change. ":"")+
+        (sources.length && autoEnabled()?"Review the stream below.":"No direct video found. "+
+        (sources.length?"Use the HLS controls below.":"No supported HLS address found.")),"videos");
       if(!force) autoReview();
     }
     return;
@@ -2332,7 +2490,7 @@ async function inspectSingle(force=false){
     return;
   }
   rows=next;draw();
-  note(sources.length?playbackNote || "Choose an HLS stream or a direct file below.":
+  note(sources.length?playbackNote || (autoEnabled()?"":"Review the available videos below."):
     force?"Updated sources. Check your selection.":"Review the selected videos and their sources before downloading.","videos");
 }
 async function loadedVideos(){
@@ -2495,6 +2653,7 @@ async function refreshBadge(){
 }
 document.addEventListener("visibilitychange",()=>{
   if(document.hidden) return stopBadge();
+  pageControls();
   if(singleId && autoClose()) status();
   refreshBadge();
 });
@@ -2669,7 +2828,7 @@ async function review(list,group=null){
     if(location.href!==current) inspectSingle();
   }
 }
-click($("save"),()=>submit(false));
+click($("save"),()=>submit(streamPicked()));
 click($("downloadHls"),()=>submit(true));
 async function submit(stream){
   if(busy || !$("rights").checked) return;
@@ -2682,6 +2841,10 @@ async function submit(stream){
   if(!selected.length) return;
   const session=debugSession,event=stream?"submit_hls":"submit_direct";
   const context=stream?debugSource(selected[0].best.height):{};
+  if(stream && snapshot.hlsRetry){
+    context.variant=hlsOptions.length?$("hlsVariant").selectedIndex+1:undefined;
+    context.override=selected[0].override;
+  }
   const started=navigation;
   busy=true; $("scan").disabled=true; selection();
   try {
