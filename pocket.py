@@ -47,6 +47,10 @@ class Denied(Problem):
     pass
 
 
+class ReservationError(Problem):
+    """No payload consumed. Keep this ticket available for explicit resume."""
+
+
 TOKENS = ('title','id','author','published','date','quality','height','playlist','site',
           'headline','duration','tags','genre','language','views','likes','comments','categories')
 TOKEN = re.compile(r'\{([a-z]+)\}')
@@ -98,7 +102,7 @@ def settings(data):
         limits[key] = value
     if type(data.get('metadata')) is not bool:
         raise Problem('metadata must be true or false')
-    for field in ('diagnostics','embedTags','rights','wide'):
+    for field in ('diagnostics','embedTags','rights','wide','preallocate'):
         value = data.get(field, False)
         if type(value) is not bool:
             raise Problem(f'{field} received {str(value)[:30]}. Use true or false')
@@ -465,6 +469,24 @@ class DirectConnection(http.client.HTTPSConnection):
             return
 
 
+SPACE_ERRORS = {errno.ENOSPC:'Not enough disk space',errno.EDQUOT:'Disk quota exceeded'}
+
+
+def reserve_video(dest, offset, total):
+    try:
+        os.posix_fallocate(dest.fileno(),offset,total-offset)
+    except OSError as exc:
+        if exc.errno in SPACE_ERRORS:
+            message = SPACE_ERRORS[exc.errno]
+        elif exc.errno in (errno.EOPNOTSUPP,errno.ENOSYS,errno.EINVAL):
+            message = 'Storage does not support preallocation. Turn it off in Settings'
+        else:
+            message = 'Cannot reserve space · '+errno.errorcode.get(exc.errno,'storage error')
+        raise ReservationError(message) from None
+    except (AttributeError,OverflowError):
+        raise ReservationError('Cannot reserve this file. Check the size or disable preallocation') from None
+
+
 def transfer(job, path, pacer):
     url = media_url(job['url'],direct=True)
     client = DirectConnection(url.hostname, timeout=30)
@@ -506,7 +528,8 @@ def transfer(job, path, pacer):
                     int(length) != total-offset or tag != job['etag']):
                 job.pop('etag', None)
                 raise Problem('Range mismatch. Retry from the beginning')
-            mode = 'ab'
+            # Append mode would write beyond the reserved tail on a range retry.
+            mode = 'r+b'
             job['state'] = 'Resuming'
         else:
             if response.getheader('Content-Range'):
@@ -516,27 +539,36 @@ def transfer(job, path, pacer):
             total = int(length)
         disk = os.statvfs(path.parent)
         if total-offset > disk.f_bavail * disk.f_frsize:
-            raise Problem('Not enough disk space')
-        with path.open(mode) as dest:
+            raise ReservationError(SPACE_ERRORS[errno.ENOSPC])
+        with path.open(mode,buffering=0) as dest:
             if response.status == 200:
                 job['received'] = 0
                 job['total'] = total
                 job['etag'] = tag if re.fullmatch(r'"[!#-~]*"', tag) else None
-            job['meter'].begin(job['received'])
-            while job['received'] < total:
-                wait_for_transfer(job)
-                size, delay = pacer.reserve(total - job['received'])
-                if job['cancel'].wait(delay):
-                    raise Problem('Cancelled')
-                wait_for_transfer(job)
-                part = response.read(size)
-                if not part:
-                    raise Problem('Transfer ended early')
-                dest.write(part)
-                job['received'] += len(part)
-                job['meter'].record(job['received'])
-            dest.flush()
-            os.fsync(dest.fileno())
+            try:
+                if job.get('preallocate'):
+                    reserve_video(dest,job['received'],total)
+                dest.seek(job['received'])
+                job['meter'].begin(job['received'])
+                while job['received'] < total:
+                    wait_for_transfer(job)
+                    size, delay = pacer.reserve(total - job['received'])
+                    if job['cancel'].wait(delay):
+                        raise Problem('Cancelled')
+                    wait_for_transfer(job)
+                    part = response.read(size)
+                    if not part:
+                        raise Problem('Transfer ended early')
+                    if dest.write(part)!=len(part):
+                        raise Problem('Incomplete disk write')
+                    job['received'] += len(part)
+                    job['meter'].record(job['received'])
+                os.fsync(dest.fileno())
+            finally:
+                # A retry trusts the actual file length. Never retain unwritten
+                # reservation bytes after a cancellation, timeout or failed read.
+                if job['received']<total:
+                    dest.truncate(job['received'])
     finally:
         client.close()
 
@@ -783,6 +815,15 @@ class Queue:
                 job['discard'] = True
                 job['cancel'].set()
 
+    def pause_queue(self, paused, *, force=False):
+        if self.paused==paused and not force:
+            return
+        self.paused = paused
+        for active in self.active.values():
+            active['run_paused'] = False
+            self.event(active,'Queue paused' if paused else 'Queue resumed')
+        self.sync_holds()
+
     def sync_holds(self):
         for job in self.active.values():
             hold = (self.browser_hold=='pause' or job.get('manual_hold')
@@ -905,12 +946,7 @@ class Queue:
                 paused = data.get('paused')
                 if type(paused) is not bool:
                     raise Problem(f'paused received {str(paused)[:30]}. Use true or false')
-                if self.paused!=paused:
-                    self.paused = paused
-                    for active in self.active.values():
-                        active['run_paused'] = False
-                        self.event(active,'Queue paused' if paused else 'Queue resumed')
-                    self.sync_holds()
+                self.pause_queue(paused)
                 note = 'Queue paused. Active transfers stop at the next read.' if paused else 'Queue resumed.'
             elif op == 'hold':
                 job = self.active.get(data.get('id'))
@@ -1058,6 +1094,8 @@ class Queue:
     @staticmethod
     def summary(job):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
+        if job.get('spaceError'):
+            data['spaceError'] = job['spaceError']
         speed, idle = job['meter'].read(data['received'])
         if Queue.pausable(job):
             data['pausable'] = True
@@ -1088,6 +1126,7 @@ class Queue:
 
     def start_job(self, job, immediate=False):
         self.waiting.remove(job)
+        job.pop('spaceError',None)
         job['state'] = 'Preparing'
         job['immediate'] = immediate
         job['run_paused'] = immediate and self.paused
@@ -1158,6 +1197,7 @@ class Queue:
 
     def run(self, job):
         state = 'Transfer failed'
+        reservation_failed = False
         try:
             location = job['location']
             library = Path(location['path'])
@@ -1173,6 +1213,7 @@ class Queue:
                 raise Problem('Cancelled')
             with self.guard:
                 job['state'] = 'Connecting'
+                job['preallocate'] = self.config['preallocate']
                 self.event(job, 'Connecting')
             wait_for_transfer(job)
             self.fetch(job, stage, self.pacer)
@@ -1198,6 +1239,9 @@ class Queue:
                 state = self.publish(job, stage, measured) + tag_note
                 if self.history_error:
                     state += ' · history not saved'
+        except ReservationError as exc:
+            state = str(exc)
+            reservation_failed = True
         except Denied as exc:
             job.pop('etag', None)
             state = str(exc)
@@ -1212,14 +1256,28 @@ class Queue:
             state = 'Network timeout'
         except (OSError, http.client.HTTPException, ValueError) as exc:
             state = f"{job['state']} failed · {type(exc).__name__}"
-            if isinstance(exc, OSError) and exc.errno:
+            if isinstance(exc,OSError) and exc.errno in SPACE_ERRORS:
+                # Even creating the staging file can exhaust the last free block.
+                state = SPACE_ERRORS[exc.errno]
+                if not job['received']:
+                    reservation_failed = True
+                else:
+                    with self.guard:
+                        self.pause_queue(True,force=True)
+            elif isinstance(exc, OSError) and exc.errno:
                 state += ' · ' + errno.errorcode.get(exc.errno, str(exc.errno))
         finally:
             with self.guard:
                 if not (job.get('etag') and 0 < job['received'] < job['total']):
                     self.discard_partial(job)
-                self.finish(job, state)
                 self.active.pop(job['id'])
+                if reservation_failed and not job['cancel'].is_set() and not job.get('discard'):
+                    self.pause_queue(True,force=True)
+                    job.update(state='Queued',spaceError=state)
+                    self.waiting.appendleft(job)
+                    self.event(job,state+' · Queue paused')
+                else:
+                    self.finish(job, state)
                 if self.solo==job['ticket']:
                     self.solo=None
                     self.sync_holds()

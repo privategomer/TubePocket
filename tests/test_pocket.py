@@ -1,5 +1,6 @@
 import http.client
 import base64
+import errno
 import json
 import os
 from pathlib import Path
@@ -635,6 +636,111 @@ pocket.main('activated')
         self.assertTrue(done.wait(7))
         self.assertFalse(q.action(dict(op='status'))['jobs'])
         self.assertFalse(self.lib.exists())
+
+    def test_preallocate_setting(self):
+        prefs=self.base/'limits.json'
+        q=app.Queue(self.lib,Mock(),prefs)
+        self.assertFalse(q.config['preallocate'])
+        with self.assertRaisesRegex(app.Problem,'preallocate received 1. Use true or false'):
+            q.action(dict(op='settings',preallocate=1))
+        q.action(dict(op='settings',preallocate=True))
+        self.assertTrue(app.Queue(self.lib,Mock(),prefs).config['preallocate'])
+
+    def test_preallocate_before_read_and_resume(self):
+        path=self.base/'stage'
+        job=app.validate(row(),app.settings(batch()))
+        job['preallocate']=True
+        headers={'Content-Length':'8','ETag':'"v1"'}
+        calls=[]
+        def reserve(fd,start,length):
+            calls.append((start,length))
+            os.ftruncate(fd,start+length)
+        def read(size):
+            self.assertEqual(path.stat().st_size,8)
+            if job['received']==0:
+                return b'abc'
+            if r.status==200:
+                raise TimeoutError
+            return b'defgh'
+        with patch.object(app,'DirectConnection') as ctor,patch.object(os,'posix_fallocate',reserve):
+            r=ctor.return_value.getresponse.return_value
+            r.headers.get_content_type.return_value='video/mp4'
+            r.getheader.side_effect=headers.get
+            r.status=200
+            r.read.side_effect=read
+            with self.assertRaises(TimeoutError):
+                app.transfer(job,path,app.Pacer())
+            self.assertEqual(path.read_bytes(),b'abc')
+            self.assertEqual(job['received'],3)
+            r.status=206
+            headers.update({'Content-Range':'bytes 3-7/8','Content-Length':'5'})
+            app.transfer(job,path,app.Pacer())
+            self.assertEqual(path.read_bytes(),b'abcdefgh')
+            self.assertEqual(calls,[(0,8),(3,5)])
+
+    def test_preallocate_pauses_without_losing_ticket(self):
+        for error,message in [(errno.ENOSPC,'space'),(errno.EDQUOT,'quota'),(errno.EOPNOTSUPP,'support')]:
+            with self.subTest(error=error),patch.object(threading.Thread,'start'), \
+                 patch.object(app,'DirectConnection') as ctor, \
+                 patch.object(os,'posix_fallocate',side_effect=OSError(error,'simulated')) as reserve:
+                q=app.Queue(self.lib)
+                r=ctor.return_value.getresponse.return_value
+                r.headers.get_content_type.return_value='video/mp4'
+                r.getheader.side_effect={'Content-Length':'8'}.get
+                r.status=200
+                a,b,c=q.action(batch('a','b','c',preallocate=True))['jobs']
+                q.run(q.active['a'])
+                state=q.action(dict(op='status'))
+                self.assertTrue(state['paused'])
+                self.assertFalse(q.active['b']['ready'].is_set())
+                self.assertEqual([j['ticket'] for j in q.waiting],[a['ticket'],c['ticket']])
+                self.assertIn(message,state['jobs'][1]['spaceError'])
+                self.assertNotIn('partial',q.waiting[0])
+                r.read.assert_not_called()
+                self.assertFalse(q.records or q.failed or q.receipts)
+                q.action(dict(op='settings',preallocate=False))
+                q.action(dict(op='pause',paused=False))
+                self.assertEqual(q.active['a']['ticket'],a['ticket'])
+                self.assertNotIn('spaceError',q.active['a'])
+                r.read.side_effect=[b'abcdefgh']
+                with patch.object(app,'verify',return_value={'height':720}):
+                    q.run(q.active['a'])
+                self.assertIn('a',q.records)
+                reserve.assert_called_once()
+
+    def test_preallocate_full_before_staging(self):
+        q=app.Queue(self.lib,Mock())
+        with patch.object(threading.Thread,'start'), \
+             patch.object(app,'staging_folder',side_effect=OSError(errno.ENOSPC,'full')):
+            q.action(batch('a','b',parallel=1,preallocate=True))
+            q.run(q.active['a'])
+            self.assertTrue(q.paused)
+            self.assertEqual([j['id'] for j in q.waiting],['a','b'])
+            self.assertIn('space',q.waiting[0]['spaceError'])
+            q.fetch.assert_not_called()
+
+    def test_preallocate_refused_range_preserves_file(self):
+        path=self.base/'stage'
+        path.write_bytes(b'abc')
+        job=app.validate(row(),app.settings(batch()))
+        job.update(received=3,total=8,etag='"v1"',preallocate=True)
+        with patch.object(app,'DirectConnection') as ctor,patch.object(os,'posix_fallocate') as reserve:
+            r=ctor.return_value.getresponse.return_value
+            r.headers.get_content_type.return_value='video/mp4'
+            r.status=206
+            headers={'Content-Length':'5','ETag':'"v1"','Content-Range':'bytes 4-7/8'}
+            r.getheader.side_effect=headers.get
+            with self.assertRaisesRegex(app.Problem,'Range mismatch'):
+                app.transfer(job,path,app.Pacer())
+            reserve.assert_not_called()
+            job['etag']='"v1"'
+            headers['Content-Range']='bytes 3-7/8'
+            reserve.side_effect=OSError(errno.ENOSPC,'simulated')
+            with self.assertRaisesRegex(app.ReservationError,'space'):
+                app.transfer(job,path,app.Pacer())
+            r.read.assert_not_called()
+            self.assertEqual(job['received'],3)
+            self.assertEqual(path.read_bytes(),b'abc')
 
     def test_interrupted_file_resume(self):
         path=self.base/'source.mp4'

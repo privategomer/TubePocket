@@ -71,6 +71,7 @@ Settings save automatically. Reset the acknowledgement in Settings to stop futur
 | Choose quality per video | Off by default. Enable for a picker on videos with multiple eligible resolutions. Changes affect this review and update the preview. Turning it off restores Best |
 | Concurrent and Global KiB/s | Two simultaneous transfers by default, adjustable from 1 to 6. Use 0 for unlimited or 5120 for a shared 5 MiB/s payload cap |
 | Download folder | Blank follows the saved Firefox preference with a labeled Linux fallback. Override with an existing writable absolute path or a path starting with `~/`. Queued jobs keep their destination |
+| Reserve disk space before each download | Off by default. The helper checks this setting when a transfer starts. Once the server confirms the file length, it reserves the remaining bytes in the temporary file. The rest of the queue takes no space in advance |
 | Metadata | Matching JSON is on by default. Tag embedding is optional, needs extra temporary space and retains the verified original on failure. Sharing files can share their tags |
 | Artwork | Choose Professional, Ooh la la or LOL. Click the header icon to preview the poster. It also fills spare space below short Queue and Completed lists |
 | Placement | Drag the inner edge when pinned. Drag the left or top edge when floating. Double-click a grip to reset. Expand and Compact change detail visibility without resizing the panel |
@@ -86,6 +87,7 @@ If a background tab misses the close message, TubePocket checks the queue again 
 
 ## Queue and history
 
+- A failed reservation pauses the queue and leaves the video waiting at the front. Check the message in Queue. Free space or resolve the storage issue, then click **Resume queue**. If storage does not support reservations, turn off the setting first. An interrupted transfer releases any unwritten space. Embedding tags may still need space for a second file
 - New submissions scroll into view. **Show** jumps back to the highlighted items. The first waiting item says **Next up**
 - Drag a waiting row by **⠿** and release at the insertion line. Hold near the top or bottom to scroll. Click the handle or right-click a waiting row for **Move to top** and **Move to bottom**. Only waiting items move
 - Right-click a transfer to pause, resume or retry when available. **Remove from queue** asks before discarding one attempt and its partial download. Saved files stay on disk

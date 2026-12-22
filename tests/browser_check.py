@@ -1082,6 +1082,32 @@ def run(tmp):
             release.set()
             until(lambda:not web.queue.active)
             assert sorted(calls[prior:])==['onlyA','onlyB']
+            request('/url',{'url':url+'/blank'})
+            def disk_limit(job,path,rate):
+                if job['preallocate']:
+                    raise pocket.ReservationError('Not enough disk space')
+                local(job,path,rate)
+            web.queue=pocket.Queue(tmp/'library',disk_limit)
+            web.queue.action(dict(op='settings',rights=True))
+            request('/url',{'url':url+'/other/video/title'})
+            click('toggle')
+            until(lambda:js("return !$('save').disabled"))
+            click('settings')
+            assert js("return !$('preallocate').checked")
+            click('preallocate')
+            until(lambda:web.queue.config['preallocate'])
+            click('videos')
+            click('save')
+            until(lambda:js("return !$('spaceError').hidden && $('pause').textContent==='Resume queue'"))
+            assert js("return $('spaceError').textContent.includes('Not enough disk space')")
+            assert web.queue.paused and len(web.queue.waiting)==1 and not web.queue.records
+            click('settings')
+            click('preallocate')
+            until(lambda:not web.queue.config['preallocate'])
+            click('work')
+            click('pause')
+            until(lambda:'other' in web.queue.records)
+            until(lambda:js("return $('spaceError').hidden && $('done').textContent==='Completed (1)'"))
             print('PASS · saved queue recovery, long queue jump, hold, solo, now, browser policy, fixed detail modes, pinned presets, picker and submitted URL, incremental cards, saved lookup on demand, badge, priority, poster fit, cross-tab success and navigation, low/unknown quality, artwork choices, close after save, ineligible cleanup, group links, unloaded tabs, page reflow, real pointer drags, restored width, version badge, visible pin buttons, steady frame at two viewport sizes, left and right dock, Firefox restart, explicit repeat, auto-review, saved permission, tabs, long names, history, pause, ETA, panels, retry, cancel, clear, permission gate, dedup, 720p floor, highest, unknown, batch, navigation, JSON, single, replay, two tabs, progress, auto-save, completed, clear')
         finally:
             release.set()

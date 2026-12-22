@@ -267,6 +267,7 @@ label.item{cursor:pointer;font-size:13px;margin:9px 0}.item>div,.item>span{flex:
 #jobs .item{align-items:flex-start;padding:12px 0}
 #jobs .item>div{font-weight:600}
 #jobs .item small{color:#d3deef}
+#spaceError{color:var(--fill);margin:3px 0 9px}
 #jobs .transfer{display:flex;align-items:center;gap:12px;margin:7px 0}
 .meter{display:block;flex:1;height:16px;border-radius:5px;background:var(--track);border:1px solid var(--edge);overflow:hidden}
 .meter i{display:block;height:100%;background:var(--fill)}
@@ -418,6 +419,8 @@ section>*{flex:none}
 <label>Download folder<input type="text" id="folder" placeholder="Follow Firefox" maxlength="4096" autocomplete="off" spellcheck="false"></label>
 <small id="location"></small>
 <small>Use an existing writable path or clear this field to follow Firefox. Queued items keep their folder.</small>
+<label class="item"><input type="checkbox" id="preallocate">Reserve disk space before each download</label>
+<small>Reserve each video’s remaining bytes when it starts. A failed reservation pauses the queue. Embedding tags can need extra space.</small>
 <hr>
 <label class="item"><input type="checkbox" id="metadata" checked>Save matching metadata JSON</label>
 <label class="item"><input type="checkbox" id="embedTags">Embed detected tags in the video</label>
@@ -427,6 +430,7 @@ section>*{flex:none}
 </div>
 <div id="queue" hidden>
 <div class="line"><button id="pause">Pause queue</button><button id="clear" disabled>Clear queue</button></div>
+<small id="spaceError" role="alert" hidden></small>
 <div id="pendingLine" class="line" hidden>
 <button id="reviewPending">Review saved queue</button><select id="pendingPage" aria-label="Saved queue batch" hidden></select>
 <button id="clearPending">Forget list</button>
@@ -545,7 +549,7 @@ click($("artShortcut"),()=>{
   $("poster").open=true;
 });
 
-const inputs=["closePolicy","minimum","parallel","kib","metadata","pattern","diagnostics","embedTags","rights","wide","folder","nameLimit","dock"];
+const inputs=["closePolicy","minimum","parallel","kib","metadata","pattern","diagnostics","embedTags","rights","wide","folder","nameLimit","dock","preallocate"];
 let rows=[], current="", busy=false, timer, scanning, online=false, polling=false;
 let dirty=new Set(), writing=null, saveTimer, page="videos", snapshot, sequence=0;
 let mode="page", autoStarted=false, submitted="", scanTimer;
@@ -1238,6 +1242,12 @@ function renderQueue(){
   if($("queue").hidden) return;
   $("pause").textContent=snapshot.paused?"Resume queue":"Pause queue";
   $("pause").setAttribute("aria-pressed",snapshot.paused);
+  const blocked=work.find(item=>item.spaceError);
+  $("spaceError").hidden=page!=="jobs" || !snapshot.paused || !blocked;
+  if(!$("spaceError").hidden){
+    const text="#"+blocked.number+" · "+blocked.spaceError+". Resolve the issue, then resume the queue.";
+    if($("spaceError").textContent!==text) $("spaceError").textContent=text;
+  }
   const count=Object.keys(snapshot.seen).length;
   $("historyCount").textContent=count+" unique video"+(count===1?"":"s")+" remembered";
   $("forget").disabled=!count;
