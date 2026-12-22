@@ -321,6 +321,7 @@ def check_hls(js,click,clickNode,queue,net):
     click('checkHls')
     until(lambda:js("return !$('downloadHls').hidden && !$('downloadHls').disabled"))
     assert js("return $('downloadHls').textContent.includes('720p') && $('hlsInfo').textContent.includes('English')")
+    assert js("return !$('hlsInfo').textContent.includes('Reserves space')")
     js("document.title='Updated title'")
     until(lambda:js("return $('results').textContent.includes('Updated title')"))
     assert js("return !$('downloadHls').hidden && !$('downloadHls').disabled"),'Title change cleared HLS'
@@ -365,20 +366,18 @@ def check_streams(js,click,clickNode,queue,net):
     until(lambda:queue.config['preallocate'])
     click('videos')
     click('reviewHls')
-    until(lambda:js("return !$('downloadHls').hidden && $('downloadHls').disabled"))
-    assert js("return $('hlsInfo').textContent.includes('Reserve disk space') && !$('hlsSettings').hidden")
-    click('hlsSettings')
-    assert js("return !$('preferences').hidden && root.activeElement===$('preallocate')")
-    click('preallocate')
-    until(lambda:not queue.config['preallocate'])
-    click('videos')
-    until(lambda:js("return !$('downloadHls').disabled"))
+    until(lambda:js("return !$('downloadHls').hidden"))
+    assert js("return !$('downloadHls').disabled && $('hlsSettings').hidden && $('hlsInfo').textContent.includes('segment')")
     assert net.requests[-1]=='https://cdn.example.org/middle.m3u8'
     click('downloadHls')
     until(lambda:len(queue.waiting)==1)
     job=queue.waiting[0]
-    assert job['height']==720 and job['hls'] and not job['url']
+    assert queue.config['preallocate'] and job['height']==720 and job['hls'] and not job['url']
     queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
+    click('settings')
+    click('preallocate')
+    until(lambda:not queue.config['preallocate'])
+    click('videos')
     print('PASS · descending streams, all details, inline errors, disk setting and direct HLS choice')
 
 def check_playback_sources(js,click,clickNode,net):
@@ -421,10 +420,12 @@ def check_playback_sources(js,click,clickNode,net):
     click('redetect')
     until(lambda:js("return window.timingReads===2 && $('note').textContent.includes('No HLS address')"))
     assert js("return $('hls').hidden")
-    js("""const node=document.createElement('script');
+    # With no unrelated direct link the single listing uses the page's history ID.
+    js("""document.querySelector('a[href]').remove();
+        const node=document.createElement('script');
         node.type='application/json';
         node.textContent='window.player = '+JSON.stringify({video:{sources:{hls:{h264:{
-          url:'https://media.example.org/nested.m3u8?private=1'}}}},
+          url:'https://media.example.org/nested.m3u8?private=1',height:1080}}}},
           related:[{hls:'https://cdn.example.org/extra.m3u8'}]})+';';
         document.body.append(node)""")
     until(lambda:js("return !$('hls').hidden && $('hlsSource').textContent.includes('media.example.org')"))
@@ -433,7 +434,51 @@ def check_playback_sources(js,click,clickNode,net):
     until(lambda:js("return $('note').textContent.includes('No change')"))
     assert js("return window.timingReads===2")
     assert len(net.requests)==start+2
-    print('PASS · nested stream settings, explicit playback lookup and stale URL exclusion')
+    listed='https://media.example.org/nested.m3u8?private=1'
+    played='https://cdn.example.org/from-player.m3u8?private=1'
+    net.files[listed]=lambda:Response(b'private',412)
+    js("""const send=window.GM_xmlhttpRequest;
+        window.reviewIds=[];
+        window.GM_xmlhttpRequest=opts=>{
+          const data=JSON.parse(opts.data);
+          if(data.op==='reviewHls') window.reviewIds.push(data.id);
+          send(opts);
+        };
+        window.playlists=['https://media.example.org/nested.m3u8?private=1','https://cdn.example.org/from-player.m3u8?private=1'];
+        performance.getEntriesByType=()=>{
+          window.timingReads++;
+          return window.playlists.map(name=>({name,initiatorType:'fetch',startTime:performance.now()}));
+        }""")
+    click('reviewHls')
+    until(lambda:js("return $('hlsInfo').textContent.includes('412')"))
+    assert js("return $('hlsInfo').textContent.includes('Redetect') && $('downloadHls').hidden && window.timingReads===2")
+    click('redetect')
+    until(lambda:js("return $('hlsSource').options.length===2"))
+    assert js("return $('reviewHls').textContent==='Check 1080p' && !$('hlsInfo').textContent.includes('unconfirmed')")
+    assert js("return $('hlsSource').options[1].text.includes('Playback') && !root.textContent.includes('private=1')")
+    clickNode('#hlsSource option[value="1"]')
+    assert js("return $('hlsInfo').textContent.includes('unconfirmed') && $('reviewHls').textContent==='Find qualities'")
+    assert net.requests[start+2:]==[listed]
+    click('reviewHls')
+    until(lambda:js("return !$('hlsVariants').hidden"))
+    assert net.requests[start+2:]==[listed,played]
+    assert js("return window.timingReads===3 && $('downloadHls').hidden")
+    js("window.playlists.unshift('https://cdn.example.org/another.m3u8')")
+    click('redetect')
+    until(lambda:js("return $('hlsSource').options.length===3"))
+    assert js("return $('hlsSource').selectedIndex===2 && $('hlsVariants').hidden")
+    assert net.requests[start+2:]==[listed,played]
+    clickNode('#hlsSource option[value="0"]')
+    net.files[listed]=TRACK
+    click('reviewHls')
+    until(lambda:js("return !$('downloadHls').hidden"))
+    page=js("return location.href")+'\n'
+    def identity(source):
+        return 'web'+hashlib.sha256((page+source).encode()).hexdigest()[:61]
+    assert js("return window.reviewIds")==[identity(''),identity('hls\n'+played),identity('')]
+    js("history.pushState(null,'','/web/another')")
+    until(lambda:js("return $('hlsSource').options.length===1 && $('downloadHls').hidden"))
+    print('PASS · nested stream settings, 412, explicit playback lookup, duplicate and stale URL exclusion')
 
 def check_troubleshooting(js,click,clickNode,queue,net):
     path=queue.debug_path

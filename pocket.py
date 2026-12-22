@@ -294,8 +294,6 @@ def validate(item, config, *, reviewed=False, resolve_choice=None):
         choice = resolve_choice(best['choice'],info['id'])
         if not choice.segments or choice.variant.height!=height:
             raise Problem('Check the selected HLS variant again')
-        if config['preallocate']:
-            raise Problem('HLS size is unknown. Turn off disk reservation before submitting')
     elif 'kind' in best or 'choice' in best:
         raise Problem('Unknown media choice')
     else:
@@ -1390,10 +1388,9 @@ class Queue:
                 self.event(job, 'Connecting')
             wait_for_transfer(job)
             if job.get('hls'):
-                if job['preallocate']:
-                    raise ReservationError('HLS size is unknown. Turn off disk reservation and resume')
                 client = hls.Client(DirectConnection,VERSION,gate=lambda:wait_for_transfer(job),seconds=86400)
-                duration = hls.transfer(client,job,stage,self.pacer)
+                duration = hls.transfer(client,job,stage,self.pacer,
+                                        reserve=reserve_video if job['preallocate'] else None)
             else:
                 self.fetch(job, stage, self.pacer)
             job['meter'].end(job['received'])

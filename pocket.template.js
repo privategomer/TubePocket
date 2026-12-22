@@ -215,7 +215,7 @@ function inspectPage(doc, href, playback){
         const height=measured || Array.isArray(hint)?0:heightOf(hint);
         const old=playlists.get(url.href);
         if(old && height && height!==old.height) old.height=old.height===0?height:null;
-        if(!old && playlists.size<64) playlists.set(url.href,{url:url.href,height,group});
+        if(!old && playlists.size<64) playlists.set(url.href,{url:url.href,height,group,observed:via==="Playback"});
       }
       return;
     }
@@ -298,10 +298,10 @@ function inspectPage(doc, href, playback){
   }
   // A timing entry belongs to the document, not necessarily to its player.
   // Never inherit a decoded height or auto-close a tab for this fallback.
-  if(blob && !playlists.size && playback){
-    for(const url of playback()) add(url,0,"hls",null,"Playback");
-    for(const entry of playlists.values()) entry.observed=true;
-    if(playlists.size) facts.add("HLS address seen during playback · player unconfirmed");
+  const listed=playlists.size;
+  if(blob && playback){
+    for(const url of playback(listed)) add(url,0,"hls",null,"Playback");
+    if(playlists.size>listed) facts.add("HLS address seen during playback · player unconfirmed");
   }
   // Group sources from one player. Separate players and distinct links at
   // the same height must never disappear into a quality picker.
@@ -322,7 +322,8 @@ function inspectPage(doc, href, playback){
   });
   const sources=[...playlists.values()].sort(bestFirst).map(({url,height,group,observed})=>{
     const owner=group?.owner||group;
-    const separate=observed || playlists.size>1 || groups.size>1 ||
+    // An extra playback candidate must not change a listed source's history ID.
+    const separate=observed || listed>1 || groups.size>1 ||
       (groups.size && !groups.has(owner) && (owner?.localName || !groups.has(null)));
     return {url,height,info:{...info},separate:!!separate,observed};
   });
@@ -597,7 +598,7 @@ section>*{flex:none}
 <small id="location"></small>
 <small>Use an existing writable path or clear this field to follow Firefox. Queued items keep their folder.</small>
 <label class="item"><input type="checkbox" id="preallocate">Reserve disk space before each download</label>
-<small>Reserve each video’s remaining bytes when it starts. A failed reservation pauses the queue. Embedding tags can need extra space.</small>
+<small>Reserve the remaining space for a direct file or one segment at a time for HLS. A failed reservation pauses the queue. Assembling an MP4 and embedding tags can need extra space.</small>
 <hr>
 <label class="item"><input type="checkbox" id="metadata" checked>Save matching metadata JSON</label>
 <label class="item"><input type="checkbox" id="embedTags">Embed detected tags in the video</label>
@@ -1100,6 +1101,7 @@ function clearHls(){
 }
 function setSources(sources){
   // Refresh display metadata without losing approval for an unchanged source.
+  const selected=hlsSource();
   const same=sources.length===hlsSources.length && sources.every(({url,height,info,observed},i)=>{
     const old=hlsSources[i];
     return old.url===url && old.height===height && old.info.id===info.id && old.observed===observed;
@@ -1107,9 +1109,13 @@ function setSources(sources){
   hlsSources=sources;
   if(same) return false;
   clearHls();
-  const labels=sources.map(({url,height})=>(height?height+"p":"Unknown quality")+" · "+new URL(url).hostname);
+  const hasListed=sources.some(source=>!source.observed);
+  const labels=sources.map(({url,height,observed})=>
+    (height?height+"p":observed && hasListed?"Playback":"Unknown quality")+" · "+new URL(url).hostname);
   $("hlsSource").replaceChildren(...labels.map((label,i)=>
     new Option(labels.indexOf(label)===labels.lastIndexOf(label)?label:label.replace(" · "," #"+(i+1)+" · "),String(i))));
+  const index=sources.findIndex(source=>source.url===selected?.url);
+  if(index>=0) $("hlsSource").selectedIndex=index;
   return true;
 }
 function reviewedHeight(){
@@ -1125,8 +1131,6 @@ function hlsBlock(){
   if(!hlsReady) return;
   if(!snapshot.destination.path) return {message:"Choose a writable download folder in Settings.",setting:"folder"};
   if(!$("minimum").validity.valid) return {message:"Set a minimum height from 1 to 8640 in Settings.",setting:"minimum"};
-  if($("preallocate").checked) return {
-    message:"The stream size is unknown. Turn off “Reserve disk space before each download” in Settings.",setting:"preallocate"};
   if(snapshot.jobs.some(job=>job.id===hlsSource().info.id && !job.retry)) return {message:"Already in the queue."};
 }
 function hlsSelection(){
@@ -1176,6 +1180,7 @@ function showHls(local){
     $("downloadHls").disabled=disabled || !hlsSelection().length;
     $("downloadHls").textContent="Download "+option.height+"p HLS";
     message="MP4 · "+(option.audio==="Included"?"Audio included":option.audio+" audio")+" · "+option.hosts.join(", ");
+    if($("preallocate").checked) message+=" · Reserves space one segment at a time";
   }else if(option){
     $("checkHls").textContent="Check "+option.height+"p";
     message="Choose quality and audio, then check availability on "+option.hosts.join(", ")+".";
@@ -1218,6 +1223,7 @@ async function reviewHls(variant){
   }catch(error){
     if(hlsRequest===request && href===location.href){
       hlsError=error.message;
+      if(error.issue?.status===412) hlsError+=" If the video plays, click Redetect to look for other streams.";
       recordDebug(session,event,{...context,...debugFailure(error)});
     }
   }finally{
@@ -2116,8 +2122,8 @@ async function inspectSingle(force=false){
   const seq=++inspection,href=current,session=debugSession;
   let videos,player,facts,decoded,sources;
   try{
-    ({videos,player,facts,decoded,sources}=inspectPage(document,href,()=>{
-      if(force) playback=playbackStreams();
+    ({videos,player,facts,decoded,sources}=inspectPage(document,href,listed=>{
+      if(force && (!listed || playback.length || (hlsError && !hlsReady))) playback=playbackStreams();
       return playback;
     }));
     if(!sources.some(source=>source.observed)) playback=[];

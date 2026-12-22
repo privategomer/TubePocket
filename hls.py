@@ -170,7 +170,8 @@ def parse(raw, base):
             pending = float(seconds)
         elif line=='#EXT-X-ENDLIST':
             end = True
-        elif line in ('#EXT-X-INDEPENDENT-SEGMENTS','#EXT-X-PLAYLIST-TYPE:VOD') or re.fullmatch(
+        elif line in ('#EXT-X-INDEPENDENT-SEGMENTS','#EXT-X-PLAYLIST-TYPE:VOD',
+                      '#EXT-X-ALLOW-CACHE:YES','#EXT-X-ALLOW-CACHE:NO') or re.fullmatch(
                 r'#EXT-X-(?:(?:VERSION|TARGETDURATION):[1-9][0-9]{0,9}|MEDIA-SEQUENCE:[0-9]{1,20})',line):
             if tag in seen:
                 raise Problem('Duplicate HLS declaration')
@@ -187,7 +188,7 @@ def parse(raw, base):
         if len(set(segments))!=len(segments) or init in segments:
             raise Problem('Repeated HLS resource')
         return Track(init,tuple(segments),duration)
-    if init or segments or end or seen-{'#EXT-X-INDEPENDENT-SEGMENTS','#EXT-X-VERSION'}:
+    if init or segments or end or seen-{'#EXT-X-INDEPENDENT-SEGMENTS','#EXT-X-VERSION','#EXT-X-ALLOW-CACHE'}:
         raise Problem('Mixed master and media playlists')
     variants = []
     for attrs, url in streams:
@@ -271,6 +272,9 @@ class Client:
             status = response.status
             if status in (401,403,429):
                 raise Denied(f'HTTP {status}. HLS request denied',reason='denied',status=status)
+            if status==412:
+                raise Problem('HTTP 412 · Precondition failed. The server rejected this stream request. '
+                              'Choose another source.',reason='http_error',status=status)
             if 300<=status<400:
                 raise Problem(f'HTTP {status}. HLS redirects are unsupported',reason='redirect',status=status)
             if status==206 or response.getheader('Content-Range') is not None:
@@ -354,16 +358,21 @@ def capacity(path, required):
         raise ReservationError('HLS needs space for the source tracks and assembled MP4')
 
 
-def transfer(client, job, stage, pacer):
+def transfer(client, job, stage, pacer, *, reserve):
     job.update(received=0,segmentsDone=0)
     tracks = client.recheck(job['hls'])
     job['state'] = 'Downloading'
     job['meter'].begin()
 
     def consume(response, size):
+        client.check()
         if job['received']+size>MAX_MEDIA:
             raise Problem('HLS download exceeds the media size limit')
         capacity(stage,job['received']+2*size)
+        if reserve:
+            # Each track starts at byte zero. The job counter spans both tracks.
+            offset = output.tell()
+            reserve(output,offset,offset+size)
         while size:
             client.check()
             count, delay = pacer.reserve(size)

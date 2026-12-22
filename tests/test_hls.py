@@ -1,4 +1,5 @@
 """No remote connections. All manifests, segment bytes and transports are synthetic."""
+import errno
 import gzip
 import io
 import json
@@ -41,6 +42,18 @@ class Playlists(unittest.TestCase):
         self.assertEqual(choices[1].urls,('https://cdn.example.org/watch/mid.m3u8','https://audio.example.org/en.m3u8'))
         self.assertEqual(hls.parse(TRACK,ROOT),hls.Track('https://cdn.example.org/watch/start.mp4',
                          ('https://cdn.example.org/segment.m4s',),1.5))
+
+    def test_legacy_cache_declaration(self):
+        for playlist in (MASTER,TRACK):
+            def with_hint(value):
+                return playlist.replace(b'#EXTM3U',b'#EXTM3U\n#EXT-X-ALLOW-CACHE:'+value)
+            for value in (b'YES',b'NO'):
+                self.assertEqual(hls.parse(with_hint(value),ROOT),hls.parse(playlist,ROOT))
+            for value in (b'',b'MAYBE',b'YES\n#EXT-X-ALLOW-CACHE:NO'):
+                with self.assertRaises(hls.Problem):
+                    hls.parse(with_hint(value),ROOT)
+            with self.assertRaisesRegex(hls.Problem,'Encrypted'):
+                hls.parse(with_hint(b'YES\n#EXT-X-KEY:METHOD=AES-128,URI="key"'),ROOT)
 
     def test_reject_unsafe_or_incomplete(self):
         for extra in [b'#EXT-X-KEY:METHOD=AES-128,URI="key"',b'#EXT-X-KEY:METHOD=SAMPLE-AES',
@@ -215,6 +228,17 @@ class Reviews(unittest.TestCase):
                 self.assertIn(str(status),str(failure.exception))
         self.assertEqual(self.net.requests,[ROOT]*6)
 
+    def test_server_precondition_failure(self):
+        response=Response(b'private',412)
+        self.net.files[ROOT]=lambda:response
+        with self.assertRaisesRegex(pocket.Problem,'HTTP 412.*[Pp]recondition') as failure:
+            self.queue.action(self.source)
+        self.assertEqual(failure.exception.issue,dict(status=412,reason='http_error'))
+        self.assertNotIn('private',str(failure.exception))
+        self.assertEqual(self.net.requests,[ROOT])
+        self.assertEqual(response.tell(),0)
+        self.assertFalse(self.queue.choices)
+
     def test_bounded_gzip_review_and_recheck(self):
         def compressed(raw):
             return lambda:Response(gzip.compress(raw,mtime=0),**{'Content-Encoding':'GZip'})
@@ -323,19 +347,11 @@ class Reviews(unittest.TestCase):
         self.queue.action(self.submit(low,override=True))
         self.assertEqual(self.queue.waiting[0]['minimum'],360)
 
-    def test_changed_before_media_and_reservation(self):
+    def test_changed_before_media(self):
         request = self.submit(self.select())
         self.queue.action(dict(op='settings',preallocate=True))
-        with self.assertRaisesRegex(pocket.Problem,'reservation'):
-            self.queue.action(request)
-        self.queue.action(dict(op='settings',preallocate=False))
         self.queue.action(request)
-        self.queue.action(dict(op='settings',preallocate=True))
         self.net.requests.clear()
-        job = self.run_next()
-        self.assertIn('reservation',job['spaceError'])
-        self.assertFalse(self.net.requests)
-        self.queue.action(dict(op='settings',preallocate=False))
         self.net.files[self.mid] = TRACK+b'# changed'
         job = self.run_next()
         self.assertIn('changed',job['state'])
@@ -344,6 +360,46 @@ class Reviews(unittest.TestCase):
         self.now = hls.REVIEW_SECONDS
         with self.assertRaisesRegex(pocket.Problem,'Review HLS'):
             self.queue.action(dict(op='retry',id=job['id'],ticket=job['ticket'],version=3))
+
+    def test_reserve_each_track_before_read(self):
+        bodies = []
+        def response(data):
+            def send():
+                bodies.append(Response(data))
+                return bodies[-1]
+            return send
+        self.net.files.update({
+            self.mid.replace('mid.m3u8','start.mp4'):response(b'init'),
+            'https://cdn.example.org/segment.m4s':response(b'frames'),
+            'https://audio.example.org/start.mp4':response(b'map'),
+            'https://audio.example.org/segment.m4s':response(b'audio')})
+        self.queue.action(self.submit(self.select()))
+        ticket = self.queue.waiting[0]['ticket']
+        self.queue.action(dict(op='settings',preallocate=True))
+        calls = []
+        def reserve(fd,start,size):
+            calls.append((start,size,bodies[-1].tell()))
+            if len(calls)==4:
+                raise OSError(errno.EDQUOT,'fixture')
+        # Let the worker run synchronously, starting with the queue unpaused.
+        self.queue.pause_queue(False)
+        with patch.object(hls.os,'posix_fallocate',reserve),patch.object(self.queue,'pump'):
+            job = self.run_next()
+        self.assertEqual(calls,[(0,4,0),(4,6,0),(0,3,0),(3,5,0)])
+        self.assertEqual([body.tell() for body in bodies],[4,6,3,0])
+        self.assertIn('quota',job['spaceError'])
+        self.assertTrue(self.queue.paused)
+        self.assertEqual(self.queue.waiting[0]['ticket'],ticket)
+        self.assertNotIn('partial',job)
+        self.assertFalse(self.queue.records or self.queue.receipts or self.library.exists())
+        self.queue.action(dict(op='settings',preallocate=False))
+        with patch.object(hls.os,'posix_fallocate') as allocate,patch.object(
+                hls.subprocess,'run',side_effect=OSError) as assemble:
+            job = self.run_next()
+        allocate.assert_not_called()
+        assemble.assert_called_once()
+        self.assertEqual(job['received'],18)
+        self.assertEqual([body.tell() for body in bodies[4:]],[4,6,3,5])
 
     def test_space_limit_cancel_and_retry(self):
         self.source.update(url=self.mid,height=720)
@@ -378,7 +434,10 @@ class Reviews(unittest.TestCase):
             self.queue.active['example']['cancel'].set()
             return Response(b'init')
         self.net.files[init]=cancel
-        job=self.run_next()
+        self.queue.action(dict(op='settings',preallocate=True))
+        with patch.object(hls.os,'posix_fallocate') as allocate:
+            job=self.run_next()
+        allocate.assert_not_called()
         self.assertEqual(job['state'],'Cancelled')
         self.assertEqual(self.net.requests,[self.mid,init])
         self.assertEqual(job['received'],0)
@@ -408,7 +467,7 @@ class Reviews(unittest.TestCase):
         high=self.mid.replace('mid.m3u8','hi.m3u8')
         packed=gzip.compress(self.net.files[high],mtime=0)
         self.net.files[high]=lambda:Response(packed,**{'Content-Encoding':'gzip'})
-        self.queue.action(dict(op='settings',embedTags=True))
+        self.queue.action(dict(op='settings',embedTags=True,preallocate=True))
         for index,height,segments in [(1,720,9),(0,1080,4),(0,720,4)]:
             if len(self.queue.history)==2:
                 self.source.update(url=self.mid.replace('mid','mux'),height=720)
