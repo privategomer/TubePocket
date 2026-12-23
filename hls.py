@@ -1,6 +1,7 @@
 """Bounded, unencrypted VOD playlists. Never hand a playlist to a media tool."""
 from bisect import bisect_right
 from dataclasses import dataclass
+from itertools import chain
 import hashlib
 import http.client
 import json
@@ -103,9 +104,25 @@ class Variant:
 
 
 @dataclass(frozen=True)
+class SegmentURLs:
+    # A short relative name can inherit almost 8 KiB from the playlist.
+    # Share that prefix without resolving the address again during transfer.
+    parts: tuple
+
+    def __len__(self):
+        return len(self.parts)
+
+    def __getitem__(self, index):
+        if isinstance(index,slice):
+            return SegmentURLs(self.parts[index])
+        prefix, tail = self.parts[index]
+        return prefix+tail
+
+
+@dataclass(frozen=True)
 class Track:
     init: str
-    segments: tuple
+    segments: SegmentURLs
     duration: float
 
 
@@ -172,6 +189,11 @@ def parse(raw, base):
     if lines[0]!='#EXTM3U':
         raise Problem('Expected an HLS playlist',reason='invalid_header')
     streams, audio, segments = [], {}, []
+    directory = base.partition('?')[0].rpartition('/')[0]+'/'
+
+    def parts(url):
+        return (directory,url[len(directory):]) if url.startswith(directory) else ('',url)
+
     seek_tracks = 0
     init = ''
     duration = 0
@@ -197,7 +219,7 @@ def parse(raw, base):
                 if len(streams)>MAX_VARIANTS:
                     raise Problem('Too many HLS variants',reason='variant_limit',line=number)
             else:
-                segments.append(resolve(base,line))
+                segments.append(parts(resolve(base,line)))
                 duration += pending
                 if len(segments)>MAX_SEGMENTS or duration>MAX_SECONDS:
                     raise Problem('HLS track exceeds segment or duration limit',reason='track_limit',line=number)
@@ -252,9 +274,9 @@ def parse(raw, base):
     if not streams and not audio and not seek_tracks:
         if not end or not segments or '#EXT-X-TARGETDURATION' not in seen:
             raise Problem('Expected a complete on-demand HLS playlist',reason='incomplete_vod')
-        if len(set(segments))!=len(segments) or init in segments:
+        if len(set(segments))!=len(segments) or parts(init) in segments:
             raise Problem('Repeated HLS resource',reason='repeated_resource')
-        return Track(init,tuple(segments),duration)
+        return Track(init,SegmentURLs(tuple(segments)),duration)
     if init or segments or end or seen-{'#EXT-X-INDEPENDENT-SEGMENTS','#EXT-X-VERSION','#EXT-X-ALLOW-CACHE'}:
         raise Problem('Mixed master and media playlists',reason='mixed_playlist')
     variants = []
@@ -358,7 +380,7 @@ class Client:
         self.shared_hosts = set()
         self.retries = 0
         self.transferring = False
-        self.reviewed_media = ()
+        self.reviewed_tracks = ()
         self.connection = connection
         self.version = version
         self.gate = gate
@@ -372,9 +394,13 @@ class Client:
     def site_for(self, host):
         return self.origin or (self.retry_origin if host in self.shared_hosts else None)
 
+    def reviewed_media(self):
+        for track in self.reviewed_tracks:
+            yield from chain((track.init,) if track.init else (),track.segments)
+
     def includes_gone(self, gone):
         return bool(gone) and any((url,self.site_for(urlsplit(url).hostname)) in gone
-                                  for url in self.reviewed_media)
+                                  for url in self.reviewed_media())
 
     def get(self, value, *, playlist=False, consume=None, stage=None, parent=None, segment=None):
         url = public_url(value,playlist=playlist)
@@ -483,7 +509,7 @@ class Client:
 
     def review(self, video_id, url, height, *, master_id=None):
         self.shared_hosts.clear()
-        self.reviewed_media = ()
+        self.reviewed_tracks = ()
         if height is not None and (type(height) is not int or not 1<=height<=8640):
             raise Problem('HLS height must be an integer from 1 to 8640 or null',reason='no_height')
         result, ref = self.get(url,playlist=True)
@@ -511,15 +537,15 @@ class Client:
     def confirmed(self, video_id, variant, refs, tracks):
         if len(tracks)==2 and abs(tracks[0].duration-tracks[1].duration)>.25:
             raise Problem('HLS audio and video lengths differ',reason='track_mismatch')
-        self.reviewed_media = [url for track in tracks for url in (track.init,*track.segments) if url]
-        if set(self.reviewed_media).intersection(url for url,_ in refs):
+        self.reviewed_tracks = tracks
+        if {url for url,_ in refs}.intersection(self.reviewed_media()):
             raise Problem('Recursive HLS resource',reason='recursive_reference')
         # Only the video playlist's own host can receive the optional
         # first-segment retry. An initialization file already transfers bytes.
         host = urlsplit(variant.urls[0]).hostname
         eligible = (self.retry410 and not tracks[0].init and not self.site_for(host)
                     and urlsplit(tracks[0].segments[0]).hostname==host)
-        return Choice(video_id,variant,refs,hosts(self.reviewed_media),sum(len(t.segments) for t in tracks),
+        return Choice(video_id,variant,refs,hosts(self.reviewed_media()),sum(len(t.segments) for t in tracks),
                       segment_origin=self.retry_origin if eligible else None,**self.sharing())
 
     def recheck(self, choice):
@@ -615,6 +641,7 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
     completed = {}
     failure = None
     skip = max(0,turn)
+    readers = 1  # Initialization and first-segment probes run alone.
     pending = iter(enumerate(track.segments[skip:],skip))
 
     def consume(index, response, size):
@@ -630,7 +657,9 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
         if planned>MAX_MEDIA:
             raise Problem('HLS download exceeds the media size limit')
         # Include other workers' unfinished ranges and the assembled copy.
-        capacity(stage,2*planned-job['received'])
+        # Preallocated ranges already reduce free space before reads finish.
+        allocated = base+start if reserve else job['received']
+        capacity(stage,2*planned-allocated)
         if reserve:
             reserve(output,start,end)
         with changed:
@@ -640,7 +669,7 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
         digest = hashlib.sha256()
         while size:
             client.check()
-            count, delay = pacer.reserve(size)
+            count, delay = pacer.reserve(size,readers)
             if job['cancel'].wait(delay):
                 raise Problem('Cancelled')
             # Short TLS reads must not charge the unused part of this slice again.

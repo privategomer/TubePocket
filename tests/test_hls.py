@@ -166,8 +166,19 @@ class Playlists(unittest.TestCase):
         self.assertEqual([(v.height,v.audio) for v in choices],
                          [(1080,'Included'),(720,'English'),(720,'French'),(360,'Included')])
         self.assertEqual(choices[1].urls,('https://cdn.example.org/watch/mid.m3u8','https://audio.example.org/en.m3u8'))
-        self.assertEqual(hls.parse(TRACK,ROOT),hls.Track('https://cdn.example.org/watch/start.mp4',
-                         ('https://cdn.example.org/segment.m4s',),1.5))
+        track=hls.parse(TRACK,ROOT)
+        self.assertEqual((track.init,tuple(track.segments),track.duration),
+                         ('https://cdn.example.org/watch/start.mp4',('https://cdn.example.org/segment.m4s',),1.5))
+
+    def test_long_playlist_directory_is_shared_without_changing_addresses(self):
+        directory='https://cdn.example.org/'+'a'*7900+'/'
+        base=directory+'index.m3u8?x=/'
+        raw=b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts?x=/\n#EXT-X-ENDLIST\n'
+        urls=hls.parse(raw,base).segments
+        self.assertEqual(list(urls),[directory+'a.ts',directory+'b.ts?x=/'])
+        self.assertIs(urls.parts[0][0],urls.parts[1][0])
+        with self.assertRaisesRegex(hls.Problem,'Repeated'):
+            hls.parse(raw.replace(b'b.ts?x=/',(directory+'a.ts').encode()),base)
 
     def test_variant_metadata_keeps_the_declared_video_and_audio(self):
         legacy = MASTER.replace(b'BANDWIDTH=',b'PROGRAM-ID=1,BANDWIDTH=')
@@ -276,7 +287,7 @@ class FakeHTTPS:
         self.origin = None
         self.sent = []
 
-    def __call__(self, host, timeout):
+    def __call__(self, host, timeout, *, context=None):
         fixture = self
         class Connection:
             def request(self, method, target, headers):
@@ -1121,8 +1132,12 @@ class Reviews(unittest.TestCase):
                 self.queue.action(dict(op='settings',hlsParallel=workers,preallocate=True))
                 with patch.object(hls.threading,'Thread',wraps=threading.Thread) as threads, \
                         patch.object(pocket,'reserve_video',lambda f,start,end:allocations.append((start,end))), \
-                        patch.object(hls,'run_assembly',side_effect=inspect):
+                        patch.object(hls,'run_assembly',side_effect=inspect), \
+                        patch.object(pocket,'tls_context',wraps=pocket.tls_context) as contexts, \
+                        patch.object(self.queue.pacer,'reserve',wraps=self.queue.pacer.reserve) as pacing:
                     job=self.run_next()
+                contexts.assert_called_once_with()
+                self.assertEqual({call.args[1] for call in pacing.call_args_list},{workers})
                 self.assertEqual(threads.call_count,workers-1)
                 self.assertIn('assemble',job['state'])
                 self.assertEqual(sorted(finished),list(range(len(chunks))))
@@ -1225,6 +1240,31 @@ class Reviews(unittest.TestCase):
                 self.assertEqual(job['segmentsDone'],0 if cancel else 4)
                 self.assertEqual(assemble.called,not cancel)
                 self.assertNotIn('partial',job)
+
+    def test_parallel_preallocation_counts_reserved_bytes_once(self):
+        urls=self.segment_fixture(2)
+        self.queue.action(dict(op='settings',hlsParallel=2,preallocate=True))
+        self.queue.action(self.submit(self.select(0)))
+        release=threading.Event()
+        class Waiting(Response):
+            def read1(self,n):
+                release.wait(4)
+                return super().read1(n)
+        self.net.files.update({urls[0]:lambda:Waiting(b'a'*40),urls[1]:b'b'*10})
+        free=[100]
+        checks=[]
+        def allocate(fd,start,length):
+            free[0]-=length
+        def capacity(path,required):
+            checks.append((required,free[0]))
+            if len(checks)==2:
+                release.set()
+            if required>free[0]:
+                raise hls.ReservationError('insufficient space')
+        with patch.object(hls,'capacity',capacity),patch.object(hls.os,'posix_fallocate',allocate), \
+                patch.object(hls,'run_assembly',side_effect=OSError):
+            self.run_next()
+        self.assertEqual(checks,[(80,100),(60,60),(50,50)])
 
     def test_parallel_space_and_size_limits_include_inflight_segments(self):
         urls=self.segment_fixture(3)

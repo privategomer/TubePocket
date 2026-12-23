@@ -142,6 +142,7 @@ class Fixture(pocket.LocalHandler):
             # Only the synthetic provider paths simulate the original host.
             script=script.replace('.test(location.hostname)', '''.test(location.pathname.startsWith('/web/')?
                 location.hostname:'spankbang.com')''')
+            script=script.replace('async function readHtml(response)', 'window.testHtml=readHtml; async function readHtml(response)')
             # Share the mock userscript storage across two synthetic hostnames.
             script=script.replace('const panelHost=location.hostname',
                 "const panelHost=(location.pathname.startsWith('/web/')?'docs.example.org':'example.org')")
@@ -205,6 +206,7 @@ class Fixture(pocket.LocalHandler):
             function GM_xmlhttpRequest(opts) {
                 window.helperCalls++;
                 const op=JSON.parse(opts.data).op;
+                if(op==='settings' && window.holdSettings) window.settingsWrites++;
                 if(op==='tabState' && JSON.parse(opts.data).ticket){
                     if(++window.receiptChecks<=window.failReads) return opts.onerror();
                 }
@@ -213,6 +215,11 @@ class Fixture(pocket.LocalHandler):
                 fetch(location.origin+'/queue',{method:'POST',headers:opts.headers,body:opts.data})
                   .then(async r=>{
                     const reply={status:r.status,responseText:await r.text()};
+                    if(op==='status' && JSON.parse(reply.responseText).seen===null) window.reusedHistory=true;
+                    if(op==='settings' && window.holdSettings && !window.releaseSettings){
+                        window.releaseSettings=()=>opts.onload(reply);
+                        return;
+                    }
                     if(op==='submit' && window.deferSubmit){
                         window.finishSubmit=()=>opts.onload(reply);
                         return;
@@ -315,6 +322,10 @@ def check_video_queue(js,click,clickNode,web,request,url,tmp,capture):
         q.records['web'+hashlib.sha256(exact.encode()).hexdigest()[:61]]=[0]
     open_page('three')
     assert js("return !!root.querySelector('.saved .prior') && $('save').disabled")
+    click('collect')
+    until(lambda:js("return !$('refreshTabs').hidden"))
+    assert js("return !!root.querySelector('.saved .prior') && $('save').disabled")
+    open_page('three')
     js("""document.querySelector('script[type="application/ld+json"]').remove();
         const high=document.querySelector('source');
         high.setAttribute('src','https://media.example.org/four/replacement.mp4/?key=four');
@@ -888,6 +899,21 @@ def check_file_versions(js,click,clickNode,queue,request,url):
         document.body.insertAdjacentHTML('beforeend','<a href="https://media.example.org/download/234567-720p.mp4">Other</a>')""")
     click('redetect')
     until(lambda:js("return $('results').children.length===2"))
+    js("""document.querySelectorAll('a').forEach(a=>a.remove());
+        const player=document.querySelector('video');
+        player.preload='none';
+        player.innerHTML='<source data-src="https://media.example.org/a-720p.mp4"><source data-src="https://media.example.org/a-720p.webm">'""")
+    click('redetect')
+    until(lambda:js("return $('results').children.length===1 && $('results').querySelector('select')?.options.length===2"))
+    clickNode('#results select option:nth-child(2)')
+    if not js("return $('results').querySelector('input').checked"):
+        clickNode('#results input')
+    assert js("return !$('save').disabled && $('results').textContent.includes('a-720p.webm')")
+    click('save')
+    until(lambda:len(queue.waiting)==1)
+    choice,=queue.waiting
+    assert choice['url']=='https://media.example.org/a-720p.webm'
+    queue.action(dict(op='clearQueue',tickets=[choice['ticket']]))
     print('PASS · grouped file versions, exact codec selection, stale choice, independent clip and direct diagnostics')
 
 def check_automatic(js,click,clickNode,queue,net,request,url,capture):
@@ -1877,6 +1903,15 @@ def check_tab_refresh(js, click, clickNode):
     clickNode('.quality option[value=""]')
     assert js("return $('save').textContent==='Download 1'")
     js("""
+      const tab=GM_getValue('mockTab-one');
+      Object.assign(tab.tubePocket,{versions:true,alternates:[{...tab.tubePocket.best,url:'https://video.sb-cd.com/other.mp4'}]});
+      tab.tubePocket.info.heights=[1080];
+      GM_setValue('mockTab-one',tab);
+    """)
+    click('refreshTabs')
+    clickNode('.quality option[value="file-1"]')
+    assert cards()[0]==['a',True,'file-1'],cards()
+    js("""
       window.testTabIds=Array.from({length:251},(_,i)=>'many'+i);
       for(const id of testTabIds) GM_setValue('mockTab-'+id,{tubePocket:{info:{id}}});
     """)
@@ -2048,6 +2083,23 @@ def run(tmp):
             assert js("return window.helperCalls") == 0
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
             check_video_queue(js,click,clickNode,web,request,url,tmp,capture)
+            # Two pending saves must not both write after the first reply.
+            request('/url',{'url':url+'/other/video/title'})
+            click('toggle')
+            until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+            click('settings')
+            js("window.holdSettings=true;window.settingsWrites=0")
+            click('metadata')
+            until(lambda:js("return !!window.releaseSettings"))
+            click('preallocate')
+            click('embedTags')
+            js("window.releaseSettings()")
+            until(lambda:js("return $('saved').textContent==='Saved'"))
+            assert js("return window.settingsWrites===2")
+            assert web.queue.config['preallocate'] and web.queue.config['embedTags'] and not web.queue.config['metadata']
+            web.queue.action(dict(op='settings',preallocate=False,embedTags=False,metadata=True))
+            request('/url',{'url':url+'/blank'})
+            js("sessionStorage.removeItem('registered')")
             # Idle polling must not reactivate the helper. Another tab changing
             # the queue must still wake an open panel without a polling timer.
             web.queue.on_demand=True
@@ -2056,6 +2108,20 @@ def run(tmp):
             click('toggle')
             until(lambda:js("return $('online').textContent.startsWith('Connected')"))
             assert js("window.pollNow(); return window.statusCalls===1")
+            js("""(async()=>{
+                const valid=new ReadableStream({start(c){
+                    c.enqueue(new Uint8Array([195]));c.enqueue(new Uint8Array([169]));c.close();
+                }});
+                window.decoded=await testHtml(new Response(valid));
+                const oversized=new ReadableStream({
+                    pull(c){c.enqueue(new Uint8Array(1000000))},
+                    cancel(){window.cancelledPage=true}
+                });
+                try{await testHtml(new Response(oversized))}
+                catch(e){window.pageError=e.message}
+            })()""")
+            until(lambda:js("return window.cancelledPage && window.pageError==='Oversized page'"))
+            assert js("return window.decoded==='é'")
             remote=request('/window/new',{'type':'tab'})['handle']
             request('/window',{'handle':remote})
             request('/url',{'url':url+'/other/video/title#idle'})
@@ -2066,7 +2132,7 @@ def run(tmp):
             until(lambda:web.queue.paused)
             request('/window',{'handle':first})
             until(lambda:js("return $('online').textContent.includes('Queue paused')"))
-            assert js("return window.statusCalls===2")
+            assert js("return window.statusCalls===2 && window.reusedHistory")
             click('close')
             until(lambda:js("return window.badgeReplies>0"))
             assert js("return window.badgeTimers===0")
