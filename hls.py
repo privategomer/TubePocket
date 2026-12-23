@@ -12,6 +12,7 @@ import socket
 import ssl
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from urllib.parse import urljoin, urlsplit
@@ -837,18 +838,15 @@ class AACClock:
     peak: int = 0
     error: int = 0
 
-    def observe(self, dts, span):
-        # AAC frames can have other lengths. At 44.1 kHz a frame spans a
-        # fractional number of ticks, so never sum rounded packet durations.
-        if abs(span*self.rate-AAC_SAMPLES*TS_HZ)>self.rate:
-            return False
+    def observe(self, dts):
+        # A frame can span a fractional number of ticks, so never sum
+        # rounded packet durations.
         if not self.count:
             self.first = dts
         self.error = dts-self.first-round(self.count*AAC_SAMPLES*TS_HZ/self.rate)
         if abs(self.error)>abs(self.peak):
             self.peak = self.error
         self.count += 1
-        return True
 
     def fits(self, detail):
         if abs(self.peak)<=TS_HZ*MAX_SECONDS:
@@ -860,6 +858,13 @@ class AACClock:
                 abs(self.error)*1000<=MAX_AAC_END_ERROR_MS*TS_HZ)
 
 
+@dataclass(frozen=True)
+class ClockRepair:
+    mode: str
+    first: int = 0
+    frames: int = 0
+
+
 def clock_repair(lines, ends, detail, check, rate=None):
     # MPEG-TS uses a 90 kHz clock. The first packet of a PES has a
     # position, later audio packets may have none. Track audio jitter
@@ -868,6 +873,8 @@ def clock_repair(lines, ends, detail, check, rate=None):
     jumps = {}
     interior = False
     aac = AACClock(rate) if rate else None
+    candidate = AACClock(48000) if rate==44100 else None
+    video_start = None
     for number,line in enumerate(lines):
         if number%1024==0:
             check()
@@ -887,8 +894,18 @@ def clock_repair(lines, ends, detail, check, rate=None):
             if not 0<=offset<ends[-1]:
                 return None
             index = bisect_right(ends,offset)
-        if kind==b'audio' and aac and not aac.observe(dts,span):
-            aac = None
+        if kind==b'audio' and aac:
+            if abs(span*rate-AAC_SAMPLES*TS_HZ)>rate:
+                aac = candidate = None
+            else:
+                aac.observe(dts)
+                if candidate:
+                    candidate.observe(dts)
+        if kind==b'video':
+            if video_start is None:
+                video_start = dts
+            elif abs(dts-prior[1]-prior[2])>TS_HZ//100:
+                candidate = None
         if prior:
             old_stream,last,duration,part = prior
             if stream!=old_stream or index not in (part,part+1):
@@ -909,7 +926,20 @@ def clock_repair(lines, ends, detail, check, rate=None):
     if not jumps or len(previous)!=2 or any(row[3]!=len(ends)-1 for row in previous.values()):
         return None
     if aac and not any(b'video' in pair for pair in jumps.values()):
-        return 'aac' if aac.fits(detail) else None
+        if aac.fits(detail):
+            return ClockRepair('aac')
+        # A wrong frequency index causes sustained drift at a fixed slope.
+        # Require a full second of disagreement and independently check the
+        # alternative against every packet and the video decode timeline.
+        if candidate and aac.error<=-TS_HZ:
+            _,last,span,_ = previous[b'video']
+            length = last+span-video_start
+            ticks = candidate.count*AAC_SAMPLES*TS_HZ//candidate.rate
+            if abs(candidate.peak)<=TS_HZ*MAX_SECONDS:
+                detail['aac48PeakMs'] = round(candidate.peak*1000/TS_HZ)
+            if max(abs(candidate.peak),abs(length-ticks))*1000<=MAX_AAC_JITTER_MS*TS_HZ:
+                return ClockRepair('rate',candidate.first,candidate.count)
+        return None
     if interior:
         return None
     drift = 0
@@ -924,7 +954,7 @@ def clock_repair(lines, ends, detail, check, rate=None):
         drift += video-audio
         if max(abs(video-audio),abs(drift))>min(vspan+aspan,TS_HZ*MAX_PACKET_SECONDS):
             return None
-    return 'segments'
+    return ClockRepair('segments')
 
 
 def inspect_clocks(path, pieces, detail, check):
@@ -939,9 +969,9 @@ def inspect_clocks(path, pieces, detail, check):
             try:
                 timer.start()
                 ends = [end for end,_ in pieces]
-                mode = clock_repair(proc.stdout,ends,detail,check,rate)
-                if mode and proc.wait(timeout=10)==0:
-                    return mode
+                repair = clock_repair(proc.stdout,ends,detail,check,rate)
+                if repair and proc.wait(timeout=10)==0:
+                    return repair
             finally:
                 timer.cancel()
                 if proc.poll() is None:
@@ -950,11 +980,56 @@ def inspect_clocks(path, pieces, detail, check):
         return None
 
 
+def correct_adts(source, output, frames, check):
+    # Only rewrite the four-bit frequency index on complete, consistent
+    # AAC-LC frames without CRC or multiple raw blocks. Never edit a track.
+    channels = None
+    for index in range(frames):
+        if index%256==0:
+            check()
+        header = bytearray(source.read(7))
+        # AAC-LC profile 1, frequency index 4 (44.1 kHz) becomes 3 (48 kHz).
+        if (len(header)!=7 or header[0]!=255 or header[1] not in (0xf1,0xf9) or
+                header[2]>>6!=1 or (header[2]>>2)&15!=4 or header[6]&3):
+            return False
+        config = ((header[2]&1)<<2)|(header[3]>>6)
+        length = (int.from_bytes(header[3:6],'big')>>5)&8191
+        if config not in (1,2) or channels not in (None,config) or length<=7:
+            return False
+        channels = config
+        payload = source.read(length-7)
+        if len(payload)!=length-7:
+            return False
+        header[2] = (header[2]&0xc3)|(3<<2)
+        output.write(header)
+        output.write(payload)
+    return frames>0 and not source.read(1)
+
+
+def copy_rate_corrected_audio(inputs, output, frames, check):
+    # Use the demuxer's packet boundaries. Scanning for sync bytes in
+    # the transport stream could rewrite ordinary compressed payload.
+    args = [*inputs,'-map','0:a:0','-c','copy','-bsf:a',f'setts=ts=N*{AAC_SAMPLES}/48000/TB',
+            '-f','data','pipe:1']
+    with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
+        timer = threading.Timer(120,proc.kill)
+        try:
+            timer.start()
+            if not correct_adts(proc.stdout,output,frames,check) or proc.wait(timeout=10):
+                raise Problem('Could not verify AAC frame headers. Try another quality',
+                              reason='assembly_failed',assembly='timing',stage='assembly',timingMode='rate')
+            output.flush()
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+
+
 def assemble(job, stage, inputs, tracks, check, timing):
     # Shift both tracks together. Resetting each input's start would mask
     # a missing lead-in on one track and move the audio out of sync.
-    start = ['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror','-n','-copyts',
-             *inputs,'-map','0:V','-map',f'{len(tracks)-1}:a','-c','copy']
+    source = ['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror','-n','-copyts',*inputs]
+    start = [*source,'-map','0:V','-map',f'{len(tracks)-1}:a','-c','copy']
     end = ['-avoid_negative_ts','make_zero','-map_metadata','-1','-map_chapters','-1','-f','mp4',stage]
     try:
         run_assembly(start+end)
@@ -964,13 +1039,26 @@ def assemble(job, stage, inputs, tracks, check, timing):
             raise
     check()
     stage.unlink(missing_ok=True)
-    mode = None
+    repair = None
     if len(tracks)==1 and not tracks[0].init and len(tracks[0].segments)>1:
-        mode = inspect_clocks(stage.with_name('track0'),job['checkpoints'][0],timing,check)
+        repair = inspect_clocks(stage.with_name('track0'),job['checkpoints'][0],timing,check)
+    mode = repair.mode if repair else 'packet'
     if timing:
-        timing['timingMode'] = mode or 'packet'
+        timing['timingMode'] = mode
     check()
     job['timingRetry'] = True
+    if mode=='rate':
+        with tempfile.NamedTemporaryFile(dir=stage.parent) as audio:
+            copy_rate_corrected_audio(source,audio,repair.frames,check)
+            capacity(stage,job['received'])
+            check()
+            # Raw ADTS starts at zero. Restore the first audio DTS relative
+            # to the unmodified video, including any intentional lead-in.
+            run_assembly([*source,'-itsoffset',f'{repair.first/TS_HZ:.9f}',
+                          '-protocol_whitelist','file','-format_whitelist','aac','-f','aac','-i',audio.name,
+                          '-map','0:V','-map','1:a:0','-c','copy',*end])
+            job['aacFrames48'] = repair.frames
+        return
     if mode=='aac':
         # Leave video untouched and keep the original audio lead or delay.
         step = f'+N*{AAC_SAMPLES}/SR/TB'
@@ -1032,14 +1120,18 @@ def transfer(client, job, stage, pacer, *, reserve):
     return tracks[0].duration
 
 
-def verify(path, height, duration, expected_codec=None, expected_width=None):
+def verify(path, height, duration, expected_codec=None, expected_width=None, *, aac_frames_48=None):
     # MP4 sample durations can absorb a missing interior segment. Check every
     # packet as well as both stream timelines, without buffering a packet dump.
     args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist','mov','-f','mov']
     try:
-        data = subprocess.check_output([*args,'-show_entries','stream=codec_name,width,height,duration,start_time',
+        data = subprocess.check_output([*args,'-show_entries','stream=codec_name,width,height,duration,start_time,sample_rate,nb_frames',
                                         '-of','json',path],timeout=40,stderr=subprocess.DEVNULL)
         video, audio = json.loads(data)['streams']
+        if aac_frames_48 is not None and (audio.get('sample_rate')!='48000' or
+                                         audio.get('nb_frames')!=str(aac_frames_48)):
+            raise Problem('Corrected AAC sample rate or frame count did not verify',
+                          reason='verification_failed',track='audio',timingMode='rate')
         measured,width = video['height'],video['width']
         if type(width) is not int or not 1<=width<=99999:
             raise Problem('Invalid HLS video width',reason='verification_failed')
