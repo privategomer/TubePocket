@@ -222,6 +222,7 @@ class Fixture(pocket.LocalHandler):
                 window.helperCalls++;
                 const op=JSON.parse(opts.data).op;
                 if(op==='settings' && window.holdSettings) window.settingsWrites++;
+                if(op==='settings' && window.legacyEmbedding) window.legacySettings=JSON.parse(opts.data);
                 if(op==='tabState' && JSON.parse(opts.data).ticket){
                     if(++window.receiptChecks<=window.failReads) return opts.onerror();
                 }
@@ -231,6 +232,13 @@ class Fixture(pocket.LocalHandler):
                 fetch(location.origin+'/queue',{method:'POST',headers:opts.headers,body:opts.data})
                   .then(async r=>{
                     const reply={status:r.status,responseText:await r.text()};
+                    if(window.legacyEmbedding){
+                        const result=JSON.parse(reply.responseText);
+                        if(result.settings){
+                            delete result.settings.embeddingMode;
+                            reply.responseText=JSON.stringify(result);
+                        }
+                    }
                     if(op==='status' && JSON.parse(reply.responseText).seen===null) window.reusedHistory=true;
                     if(op==='settings' && window.holdSettings && !window.releaseSettings){
                         window.releaseSettings=()=>opts.onload(reply);
@@ -2849,11 +2857,20 @@ def run(tmp):
             click('metadata')
             until(lambda:js("return !!window.releaseSettings"))
             click('preallocate')
-            click('embedTags')
+            js("$('embeddingMode').value='keywords';$('embeddingMode').dispatchEvent(new Event('input'))")
             js("window.releaseSettings()")
             until(lambda:js("return $('saved').textContent==='Saved'"))
             assert js("return window.settingsWrites===2")
-            assert web.queue.config['preallocate'] and web.queue.config['embedTags'] and not web.queue.config['metadata']
+            assert web.queue.config['preallocate'] and web.queue.config['embeddingMode']=='keywords' and not web.queue.config['metadata']
+            # A new script paired temporarily with an older helper exposes
+            # only its supported choices and sends the legacy boolean.
+            js("window.holdSettings=false;window.legacyEmbedding=true")
+            until(lambda:js("return $('embeddingMode').options[0].disabled"))
+            js("$('embeddingMode').value='off';$('embeddingMode').dispatchEvent(new Event('input'))")
+            until(lambda:web.queue.config['embeddingMode']=='off')
+            assert js("return window.legacySettings.embedTags===false && !('embeddingMode' in window.legacySettings)")
+            js("window.legacyEmbedding=false")
+            until(lambda:js("return !$('embeddingMode').options[0].disabled"))
             web.queue.action(dict(op='settings',preallocate=False,embedTags=False,metadata=True))
             request('/url',{'url':url+'/blank'})
             js("sessionStorage.removeItem('registered')")
@@ -3373,7 +3390,10 @@ def run(tmp):
             until(lambda:len(web.queue.history)==2)
             assert sorted(calls)==['a','c']
             assert js("return window.closeCalls")==0
-            assert [x['state'] for x in web.queue.history]==['Saved','Saved']
+            assert [x['state'] for x in web.queue.history]==['Saved · tags embedded','Saved · tags embedded']
+            for entry in web.queue.history:
+                tags=pocket.container_tags(tmp/'library'/entry['filename'],[pocket.STRUCTURED_TAG])
+                assert json.loads(tags[pocket.STRUCTURED_TAG])['id']==entry['id']
             assert json.loads((tmp/'library'/'First _ title.json').read_text())['tags']==['demo','test']
             until(lambda:js("return $('done').textContent==='Completed (2)'"))
             click('done')

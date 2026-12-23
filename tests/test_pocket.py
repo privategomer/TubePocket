@@ -296,7 +296,7 @@ class Checks(unittest.TestCase):
         clip(self.base/'sample.mp4')
         payload=(self.base/'sample.mp4').read_bytes()
         q=app.Queue(self.lib)
-        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='settings',rights=True,embeddingMode='off'))
         q.action(dict(op='pause',paused=True))
         q.action(batch('a',version=3,destination=str(self.lib),rights=True))
         job=q.waiting.popleft()
@@ -420,7 +420,7 @@ class Checks(unittest.TestCase):
             finish(job,state)
             finished.set()
         q.finish=signal
-        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='settings',rights=True,embeddingMode='off'))
         item=row('web'+'d'*61)
         item['info'].update(site='page.example.org',author='Test author')
         item['best']['url']='https://media.example.net/720.mp4?token=synthetic'
@@ -505,7 +505,7 @@ class Checks(unittest.TestCase):
             release.wait(8)
             shutil.copyfile(path,dest)
         q=app.Queue(self.lib,local)
-        q.action(batch('a','b','c','a'))
+        q.action(batch('a','b','c','a',embeddingMode='off'))
         start.wait()
         self.assertEqual(len(q.active),2)
         self.assertEqual(len(q.waiting),1)
@@ -1710,7 +1710,7 @@ pocket.main('activated')
             headers={'Content-Length':str(len(data)), 'ETag':'"v1"'}
             r.getheader.side_effect=headers.get
             r.read.side_effect=[data[:split],TimeoutError()]
-            q.action(batch('a'))
+            q.action(batch('a',embeddingMode='off'))
             self.assertTrue(done.wait(8))
             first=q.action(dict(op='status'))['jobs'][0]
             self.assertTrue(first['resumable'])
@@ -2040,8 +2040,11 @@ pocket.main('activated')
     def test_acknowledgement(self):
         path=self.base/'limits.json'
         q=app.Queue(self.lib,Mock(),prefs=path)
+        self.assertEqual(q.config['embeddingMode'],'detailed')
+        self.assertTrue(q.config['embedTags'])
         for field in ['rights','wide','embedTags']:
-            self.assertFalse(q.config[field])
+            if field!='embedTags':
+                self.assertFalse(q.config[field])
             with self.assertRaisesRegex(app.Problem,field):
                 q.action({'op':'settings',field:1})
         with self.assertRaisesRegex(app.Problem,'permission'):
@@ -2090,6 +2093,98 @@ pocket.main('activated')
                 self.assertEqual(packets(saved),original)
                 self.assertFalse(list(self.lib.glob('*.json')))
 
+    def test_detailed_embedding_preserves_media_and_metadata(self):
+        for ext in ('mp4','m4v','webm'):
+            with self.subTest(ext=ext):
+                source=self.base/('rich.'+ext)
+                video,audio,fmt=('libvpx-vp9','libvorbis','webm') if ext=='webm' else ('mpeg4','aac','mp4')
+                subprocess.run(['/usr/bin/ffmpeg','-v','error','-f','lavfi','-i','color=blue:s=1280x720:r=4',
+                                '-f','lavfi','-i','sine=frequency=400','-t','1','-threads','1',
+                                '-metadata','title=Original title','-metadata','album=Existing album',
+                                '-c:v',video,'-c:a',audio,'-f',fmt,source],check=True)
+                def probe(path):
+                    return json.loads(subprocess.check_output(['/usr/bin/ffprobe','-v','error',
+                        '-show_packets','-show_data_hash','sha256','-show_streams','-show_format',
+                        '-of','json',path]))
+                q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+                item=row()
+                item['best']['ext']=ext
+                item['info'].update(author='Example artist',description='Example description',
+                                    published='2024-02-29',genre='Dance',language='en',
+                                    categories=['Category'],tags=['example'],playlist='Collection')
+                done=self.complete(q,batch(rows=[item],embeddingMode='detailed',metadata=False))
+                self.assertIn('tags embedded',done['state'])
+                saved=self.lib/done['filename']
+                before, after=probe(source),probe(saved)
+                tags={k.lower():v for k,v in after['format']['tags'].items()}
+                for key,value in dict(title='Original title',artist='Example artist',
+                        comment='Example description',date='2024-02-29',genre='Dance',language='en',
+                        album='Existing album',keywords='example').items():
+                    self.assertEqual(tags[key],value,key)
+                if ext!='webm':
+                    for field,alias in (('artist','artist'),('description','description'),
+                                        ('date','creationdate'),('genre','genre')):
+                        self.assertEqual(tags['com.apple.quicktime.'+alias],tags[field])
+                doc=json.loads(tags[app.STRUCTURED_TAG])
+                self.assertEqual(doc['version'],1)
+                self.assertEqual(doc['title'],'Same: title')
+                self.assertEqual(doc['categories'],['Category'])
+                self.assertEqual(doc['playlist'],'Collection')
+                self.assertEqual((doc['selectedHeight'],doc['measuredHeight'],doc['verifiedQuality']),(720,720,720))
+                self.assertNotIn('secret',str(doc))
+                self.assertNotIn('occurrence',doc)
+                self.assertNotIn('ticket',doc)
+                self.assertNotIn('sourcePage',doc)
+                for index in (0,1):
+                    def packets(data):
+                        return [p['data_hash'] for p in data['packets'] if p['stream_index']==index]
+                    self.assertTrue(packets(before))
+                    self.assertEqual(packets(before),packets(after))
+                    for key in ('codec_name','codec_type','width','height'):
+                        self.assertEqual(before['streams'][index].get(key),after['streams'][index].get(key))
+                self.assertAlmostEqual(float(before['format']['duration']),float(after['format']['duration']),places=1)
+                self.assertFalse(list(self.lib.glob('*.json')))
+
+    def test_embedding_verification_failures_keep_original(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        original=source.read_bytes()
+        for index, failure in enumerate(('layout','verify','ffmpeg','duration','dimensions','codec')):
+            q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+            verify=app.verify
+            def verify_remux(path,*args,**kwargs):
+                result=verify(path,*args,**kwargs)
+                if path.name=='tagged':
+                    if failure=='verify':
+                        raise app.Problem('Synthetic verification mismatch')
+                    result.update({'duration':dict(durationSeconds=2),
+                                   'dimensions':dict(width=640),
+                                   'codec':dict(codec_name='other')}[failure])
+                return result
+            run=subprocess.run
+            def fail_remux(*args,**kwargs):
+                if args[0][0]=='/usr/bin/ffmpeg':
+                    raise FileNotFoundError('FFmpeg unavailable')
+                return run(*args,**kwargs)
+            context={'layout':patch.object(app,'stream_layout',side_effect=[[{'codec_name':'aac'}],[]]),
+                     'verify':patch.object(app,'verify',side_effect=verify_remux),
+                     'ffmpeg':patch.object(subprocess,'run',side_effect=fail_remux)}.get(
+                        failure,patch.object(app,'verify',side_effect=verify_remux))
+            with self.subTest(failure=failure),context:
+                done=self.complete(q,batch(str(index),embeddingMode='detailed'))
+                self.assertIn('original kept',done['state'])
+                self.assertEqual((self.lib/done['filename']).read_bytes(),original)
+                self.assertIn(str(index),q.records)
+
+    def test_legacy_embedding_preference_files(self):
+        for legacy,expected in (({},'detailed'),({'embedTags':True},'keywords'),({'embedTags':False},'off'),
+                                ({'embedTags':False,'embeddingMode':'detailed'},'detailed')):
+            prefs=self.base/'limits.json'
+            prefs.write_text(json.dumps(dict(minimum=720,parallel=1,kib=0,metadata=True,**legacy)))
+            q=app.Queue(self.lib,prefs=prefs)
+            self.assertEqual(q.config['embeddingMode'],expected)
+            self.assertEqual(q.config['embedTags'],expected!='off')
+
     def test_verify_requires_both_mp4_keywords(self):
         source=self.base/'sample.mp4'
         source.write_bytes(b'sample')
@@ -2107,6 +2202,24 @@ pocket.main('activated')
                     with self.assertRaisesRegex(app.Problem,'keywords'):
                         app.verify(source,720,'A, B')
 
+    def test_verify_requires_structured_metadata(self):
+        path=self.base/'synthetic.mp4'
+        path.write_bytes(b'fixture')
+        expected={app.STRUCTURED_TAG:'{"version":1,"id":"a"}','title':'Example'}
+        for key in expected:
+            for replacement in (None,'wrong'):
+                tags=expected.copy()
+                if replacement is None:
+                    del tags[key]
+                else:
+                    tags[key]=replacement
+                probe=dict(format=dict(format_name='mov,mp4',duration='1',tags=tags),
+                           streams=[dict(width=1280,height=720)])
+                with self.subTest(key=key,replacement=replacement),patch.object(
+                        subprocess,'check_output',return_value=json.dumps(probe)):
+                    with self.assertRaisesRegex(app.Problem,'metadata'):
+                        app.verify(path,720,expected_tags=expected)
+
     def test_embed_fallback(self):
         source=self.base/'sample.mp4'
         clip(source)
@@ -2114,7 +2227,7 @@ pocket.main('activated')
         item=row()
         item['info']['tags']=['test']
         with patch.object(app,'embed_tags',side_effect=OSError) as embed:
-            self.complete(q,batch(rows=[item]))
+            self.complete(q,batch(rows=[item],embedTags=False))
             self.complete(q,batch('b',embedTags=True))
             embed.assert_not_called()
             item['info']['id']='c'
@@ -2321,6 +2434,7 @@ pocket.main('activated')
             state=q.action(dict(op='status'))
             self.assertEqual([j['state'] for j in state['jobs']],['Paused','Queued'])
             self.assertEqual(calls,['a'])
+            q.action(dict(op='settings',embeddingMode='off'))
             q.action(hold)
             self.assertFalse(q.action(dict(op='pause',paused=False))['paused'])
             q.action(dict(hold,paused=False,ticket='stale'))
@@ -2519,7 +2633,7 @@ pocket.main('activated')
             shutil.copyfile(source,path)
         q=app.Queue(self.lib,local)
         with patch.object(tempfile,'TemporaryDirectory',side_effect=create):
-            result=self.complete(q,batch('a',diagnostics=True))
+            result=self.complete(q,batch('a',diagnostics=True,embeddingMode='off'))
         self.assertEqual(parents,[self.base,self.lib])
         self.assertEqual((self.lib/result['filename']).read_bytes(),source.read_bytes())
         self.assertFalse(list(self.lib.glob('.tube-stage-*')))

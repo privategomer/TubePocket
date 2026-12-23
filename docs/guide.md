@@ -88,7 +88,7 @@ If you reopen Firefox before the helper exits, the browser hold lifts. Manual pa
 - When using network storage, confirm the share is mounted before opening TubePocket. If the folder changes during a session, check the mount before reselecting the folder. A local folder at the same path can look valid when the helper first starts
 - **Reserve disk space before each download** starts off. Enable it to catch low space sooner. A failed reservation pauses the queue. HLS assembly and embedded tags can need additional space
 - **Clear partial downloads** frees data kept for failed or waiting items. Their rows remain and they start over next time. Active transfers and finished files stay intact
-- **Save matching metadata JSON** starts on. Leave it on to keep a companion file with details about the video. **Embed detected tags in the video** makes tags travel with a shared file. Leave it off to keep those details separate
+- **Save matching metadata JSON** starts on. Leave it on to keep a companion file with details about the video. **Embedded metadata** offers Detailed metadata, Keywords only and Off. Tags travel with shared files. Enable **Include source page URLs in saved JSON and detailed embedded metadata** only when you intend to share those addresses
 
 ### Troubleshooting
 
