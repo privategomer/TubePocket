@@ -159,6 +159,14 @@ The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values,
 - TubePocket looks for direct MP4, WebM and M4V files and HLS playlists in the top page’s video elements, links and metadata. The helper requires an HTTPS hostname on port 443 with public addresses. Private networks, embedded frames, blob URLs, encrypted streams, DASH, HLS redirects, required logins and missing media lengths are unsupported. Respect denials and rate limits
 - Direct downloads follow up to three validated HTTPS redirects. Each destination can see your IP address and the link supplied by the preceding server. TubePocket sends no browser cookies, credentials or page headers. The optional troubleshooting log records the redirect count and whether the host changed. Partial downloads resume only at the exact final address with a matching validator. A new link requires the full file
 
+### Optional Firefox tab companion
+
+For a temporary unsigned install, run `python3 companion/build.py` from the checkout. In Firefox open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the generated `companion/TubePocket-companion.zip`. Open **TubePocket Tab Companion** from the extensions menu. Firefox removes temporary add-ons on restart.
+
+Choose **Allow tab access** to list loaded and discarded pages under numbered windows and groups. Private windows, direct media links and addresses with credentials or unrecognized query fields are omitted. Select individual pages, a group or a window, then **Copy selected links**. In TubePocket on the same site, confirm download permission, choose **Paste links**, review the selection and click **Download** when ready. If Firefox declines the clipboard write, copy the selected text manually.
+
+**Focus** activates the listed tab and can load a discarded page. **Reopen if missing** opens its known address in the companion's window only if the exact address is absent. Refresh after a tab moves or navigates. Close the companion page to discard its list, or revoke tab access in Firefox Add-ons Manager. Links already copied can remain on the system clipboard.
+
 ### Download an unencrypted HLS video
 
 1. Open **Videos**. TubePocket checks the first listed playlist and the highest labeled quality, including a separate audio playlist if needed. These checks fetch playlists only. If the top quality has several audio options, choose one and check it

@@ -72,5 +72,8 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends ffmpeg
           node --check pocket.template.js
+          node --check companion/panel.js
+          node --check companion/toolbar.js
           /usr/bin/python3 -B -m unittest discover -s tests
           /usr/bin/python3 -B tests/browser_check.py
+          /usr/bin/python3 -B tests/companion_browser.py
