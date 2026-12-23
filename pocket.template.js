@@ -146,15 +146,15 @@ function playerSettings(text,add,addFiles,facts){
   try{root=JSON.parse(assignment?literal.slice(assignment[0].length):literal);}
   catch{
     // In mixed scripts read only literal arrays. Never run player code.
-    function readLists(pattern,encodings){
+    const readLists=(pattern,encodings)=>{
       for(const match of text.matchAll(pattern)){
         let files;
         try{files=JSON.parse(match[1]);}catch{facts.add("Unreadable source list");continue;}
         addFiles(files,encodings);
       }
-    }
-    readLists(/\b(?:mediaDefinitions|sources)["']?\s*[:=]\s*(\[(?:[^\[\]]|\[[^\[\]]*\])*\])/g,false);
-    readLists(/^[ \t]*(?:(?:var|const|let)\s+)?(?:window\.)?[Ee]ncodings\s*=\s*(\[(?:[^\[\]]|\[[^\[\]]*\])*\])\s*(?:;|$)/gm,true);
+    };
+    readLists(/\b(?:mediaDefinitions|sources)["']?\s*[:=]\s*(\[(?:[^[\]]|\[[^[\]]*\])*\])/g,false);
+    readLists(/^[ \t]*(?:(?:var|const|let)\s+)?(?:window\.)?[Ee]ncodings\s*=\s*(\[(?:[^[\]]|\[[^[\]]*\])*\])\s*(?:;|$)/gm,true);
     return;
   }
   const field=assignment?.[1].split(".").pop();
@@ -250,14 +250,14 @@ function inspectPage(doc, href, playback){
   if(doc===document) mediaBase=doc.baseURI;
   else {
     const declared=doc.querySelector("base[href]");
-    if(declared) try{mediaBase=new URL(declared.getAttribute("href"),base);}catch{}
+    if(declared) try{mediaBase=new URL(declared.getAttribute("href"),base);}catch{ /* Keep the page URL for invalid bases. */ }
   }
   const meta = key => tidy(doc.querySelector('meta[property="'+key+'"],meta[name="'+key+'"]')?.content,4000);
   const nodes = [];
   for (const tag of doc.querySelectorAll('script[type="application/ld+json"]')) {
     try {
       for (const data of [].concat(JSON.parse(tag.textContent))) nodes.push(...[].concat(data?.["@graph"] || data));
-    } catch {}
+    } catch { /* A malformed block must not hide later video metadata. */ }
   }
   const ld = nodes.find(x => [].concat(x?.["@type"]).includes("VideoObject")) || {};
   const title = tidy(doc.title) || meta("og:title") || tidy(ld.name) || tidy(doc.querySelector("h1")?.textContent) || base.hostname;
@@ -313,7 +313,7 @@ function inspectPage(doc, href, playback){
        !url.hostname.includes(".") || /(?:\.local|\.localhost|\.\d+)$/.test(url.hostname)) return;
     const ext = url.pathname.match(/\.(mp4|webm|m4v)$/i)?.[1].toLowerCase()
       || (type==="video/mp4" ? "mp4" : type==="video/webm" ? "webm" : "");
-    if(/(?:^|[\/_.-])(?:previews?|thumbs?|thumbnails?)(?:[\/_.-]|$)/i.test(url.pathname)) return;
+    if(/(?:^|[/_.-])(?:previews?|thumbs?|thumbnails?)(?:[/_.-]|$)/i.test(url.pathname)) return;
     url.hash="";
     const hls=/\.m3u8$/i.test(url.pathname) || /hls|mpegurl/i.test(type);
     if(via==="Preload" && !hls) return;
@@ -382,7 +382,7 @@ function inspectPage(doc, href, playback){
     const explicit=data.hlsUrl||data.hls;
     if(explicit && streamAddress.test(explicit))
       add(explicit,data.height||data.quality,"hls",el,"Player settings");
-    function addFiles(files,encodings=false){
+    const addFiles=(files,encodings=false)=>{
       const owners=new Set(),list={owner:el.closest("video")};
       for(const f of files){
         if(!f || typeof f!=="object") continue;
@@ -404,7 +404,7 @@ function inspectPage(doc, href, playback){
         if(owner && owner!==list) owners.add(owner);
       }
       if(owners.size===1) list.owner=[...owners][0];
-    }
+    };
     for(const config of [data.setup,data.sources && "sources="+data.sources,
                          data.mediaDefinitions && "mediaDefinitions="+data.mediaDefinitions])
       playerSettings(config,add,addFiles,facts);
@@ -440,8 +440,9 @@ function inspectPage(doc, href, playback){
     const rank=f=>f.via!=="Link"?2:f.codec?1:0;
     files.sort((a,b)=>bestFirst(a,b) || (group?.versions?rank(a)-rank(b):0));
     const heights=[...new Set(files.map(f=>f.height).filter(Boolean))];
-    return {info:{...info,heights},playerMax,best:files[0],versions:!!group?.versions,alias:files.find(f=>f.playerAlias)?.url,
-      alternates:group?.versions?files.slice(1):heights.slice(1).map(h=>files.find(f=>f.height===h))};
+    const versions=!!group?.versions || files.filter(f=>f.height).length>heights.length;
+    return {info:{...info,heights},playerMax,best:files[0],versions,alias:files.find(f=>f.playerAlias)?.url,
+      alternates:versions?files.slice(1):heights.slice(1).map(h=>files.find(f=>f.height===h))};
   });
   const soloBlob=blob && activePlayers===1 && !playlists.size && groups.size<=1;
   if(blob && playback){
@@ -1245,7 +1246,8 @@ function syncSettings(cfg) {
 }
 async function flush() {
   clearTimeout(saveTimer);
-  if(writing) await writing;
+  // Several controls can be waiting on the same save. Recheck after each wakeup.
+  while(writing) await writing;
   if(!dirty.size) return;
   const changes=Object.fromEntries([...dirty].map(k=>[k,value(k)]));
   writing=send({op:"settings",...changes}).then(reply=>{
@@ -1410,13 +1412,13 @@ function applyHlsSetting(key,value){
 for(const key of ["autoHls","retryHls"]){
   const input=$(key);
   applyHlsSetting(key,GM_getValue(key,true));
-  function changed(value){
+  const changed=value=>{
     applyHlsSetting(key,value);
     clearOrigin();
     autoChecked=false;
     logChoice("hls_settings",{autoHls:autoEnabled(),retryHls:retryEnabled()});
     selection();
-  }
+  };
   input.onclick=evt=>{
     if(!evt.isTrusted) return evt.preventDefault();
     GM_setValue(key,input.checked);
@@ -2266,7 +2268,7 @@ function renderQueue(){
     const text="#"+blocked.number+" · "+blocked.spaceError+". Resolve the issue, then resume the queue.";
     if($("spaceError").textContent!==text) $("spaceError").textContent=text;
   }
-  const count=Object.keys(snapshot.seen).length;
+  const count=snapshot.seenCount ?? Object.keys(snapshot.seen).length;
   $("historyCount").textContent=count+" unique video"+(count===1?"":"s")+" remembered";
   $("forget").disabled=!count;
   $("clear").textContent=page==="jobs"?"Clear queue ▾":"Clear completed";
@@ -2473,7 +2475,10 @@ async function status() {
   polling=true;
   const seq=sequence;
   try {
-    const reply=await send({op:"status",reviewing:busy});
+    const previous=snapshot;
+    const reply=await send({op:"status",reviewing:busy,seenVersion:previous?.seenVersion});
+    if(reply.seen===null && previous?.seenVersion && reply.seenVersion===previous.seenVersion)
+      reply.seen=previous.seen;
     if(seq===sequence) jobs(reply);
   } catch(err) {
     if(seq!==sequence) return;
@@ -2629,7 +2634,7 @@ function closePage(token,report){
     report?.("stayed_open");
     note("Tab stayed open. Check Tampermonkey’s window.close permission or close it manually.");
   },750);
-  try{window.close();}catch{} // The delayed notice also covers a rejected request.
+  try{window.close();}catch{ /* The delayed notice also covers a rejected request. */ }
 }
 function watch(ticket,completed=false){
   if(watchTicket===ticket && !(completed && awaitingSave) || !/^[a-f0-9]{16}$/.test(ticket)) return;
@@ -2980,7 +2985,8 @@ async function loadedVideos(){
     // Two copies can offer the same file while only one has a loaded player.
     const playerMax=Math.max(old?.playerMax||0,row.playerMax||0);
     if(!old || (row.best?.height||0)>(old.best?.height||0))
-      list.set(id,{info:row.info,best:row.best,alternates:row.alternates,playerMax,checked:true,sources,sourceTab:row.token});
+      list.set(id,{info:row.info,best:row.best,alternates:row.alternates,versions:row.versions,
+        previousIds:row.previousIds,playerMax,checked:true,sources,sourceTab:row.token});
     else old.playerMax=playerMax;
   }
   return list;
@@ -3156,7 +3162,8 @@ const mediaNodes="video,source,script,meta,base[href],a[href],"+controls+","+con
 new MutationObserver(changes=>{
   if(suspended) return;
   if(current!==location.href || changes.some(m=>
-      m.type==="attributes" || m.target.matches("title,script,"+controls) ||
+      m.type==="attributes" ? (m.attributeName!=="src" || m.target.matches("script,video,video source")) :
+      m.target.matches("title,script,"+controls) ||
       [...m.addedNodes,...m.removedNodes].some(n=>n.nodeType===1 && (n.matches(mediaNodes)||n.querySelector(mediaNodes))))) refreshSoon();
 }).observe(document.documentElement,{childList:true,subtree:true,attributes:true,
   attributeFilter:["src","data-src","data-sources","data-setup","data-media-definitions","data-hls","data-hls-url","href","rel","as","type","data-quality","data-resolution","data-res","res","label","content","data-height","data-size-bytes","data-file-size","data-filesize"]});
@@ -3176,12 +3183,26 @@ function members(doc, href) {
   }
   return [...found.values()];
 }
+async function readHtml(response){
+  // Count decoded characters even when Content-Length is absent or compressed.
+  const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let html="";
+  try{
+    for(;;){
+      const {value,done}=await reader.read();
+      if(done) return html;
+      if(html.length+value.length>8000000) throw new Error("Oversized page");
+      html+=value;
+    }
+  }finally{
+    await reader.cancel().catch(()=>{});
+  }
+}
 async function readOne(item,signal) {
   const response=await fetch(item.url,{credentials:"omit",referrerPolicy:"no-referrer",redirect:"error",signal});
   if(!response.ok) throw new Error("HTTP "+response.status);
   if(!response.headers.get("content-type")?.includes("text/html")) throw new Error("Expected HTML");
-  const html=await response.text();
-  if(html.length>8000000) throw new Error("Oversized page");
+  const html=await readHtml(response);
   const doc=document.implementation.createHTMLDocument("");
   doc.documentElement.innerHTML=html;
   const {videos}=inspectPage(doc,item.url);

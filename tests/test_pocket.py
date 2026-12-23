@@ -445,6 +445,19 @@ class Checks(unittest.TestCase):
         self.assertIn('…',long_name)
         self.assertEqual(app.safe_title('CON'),'_CON')
 
+    def test_shared_bandwidth_per_video(self):
+        for kib in (1,2048):
+            for readers in (1,2,10):
+                limiter=app.Pacer(lambda:0.)
+                limiter.set_rate(kib)
+                direct,_=limiter.reserve(65536)
+                slices=[limiter.reserve(65536,readers) for _ in range(readers)]
+                media=sum(n for n,_ in slices)
+                self.assertLess(abs(direct-media),readers)
+                self.assertAlmostEqual(slices[-1][1],(direct+media)/(1024*kib))
+                limiter.set_rate(0)
+                self.assertEqual(limiter.reserve(65536,readers),(65536,0))
+
     def test_pacing(self):
         fake = [0.]
         limiter = app.Pacer(lambda:fake[0])
@@ -1247,6 +1260,84 @@ pocket.main('activated')
                 self.assertTrue(video.exists() and source.is_file())
                 self.assertIn(key,q.records)
                 self.assertEqual(q.history[0]['ticket'],item['ticket'])
+
+    def test_cleanup_failure_releases_worker(self):
+        q=app.Queue(self.lib,Mock(side_effect=app.Problem('Interrupted')))
+        with patch.object(q,'pump') as pump:
+            q.action(batch('a','b'))
+            job=q.waiting.popleft()
+            q.active['a']=job
+            directory=Mock()
+            directory.name=str(self.base)
+            directory.cleanup.side_effect=PermissionError
+            job['partial']=directory
+            pump.reset_mock()
+            with patch('sys.stderr') as errors:
+                q.run(job)
+            errors.write.assert_any_call(directory.name)
+            self.assertFalse(q.active)
+            self.assertIn('cleanup failed',q.failed['a']['state'])
+            self.assertNotIn('partial',job)
+            pump.assert_called_once_with()
+            self.assertEqual(q.waiting[0]['id'],'b')
+
+    def test_clear_failed_cleanup_never_resumes_damaged_data(self):
+        q=app.Queue(self.lib)
+        q.action(dict(op='pause',paused=True))
+        q.action(batch('a'))
+        job=q.waiting[0]
+        directory=Mock()
+        directory.cleanup.side_effect=OSError
+        job.update(partial=directory,received=4,total=8,etag='v1')
+        request=dict(op='clearPartials',tickets=[job['ticket']],approved=True)
+        with patch('sys.stderr'),self.assertRaisesRegex(app.Problem,'cleanup failed'):
+            q.action(request)
+        self.assertNotIn('partial',job)
+        self.assertNotIn('etag',job)
+        self.assertEqual(q.action(request)['jobs'][0]['received'],0)
+
+    def test_container_matches_reviewed_extension(self):
+        for ext,codec,wrong in [('mp4','mpeg4','webm'),('webm','libvpx','mp4')]:
+            path=self.base/('sample.'+ext)
+            subprocess.run(['/usr/bin/ffmpeg','-v','error','-f','lavfi','-i',
+                            'color=blue:s=128x72:r=1','-t','1','-c:v',codec,path],check=True)
+            self.assertIn(ext,app.verify(path,0,ext=ext)['container'])
+            with self.assertRaisesRegex(app.Problem,'container'):
+                app.verify(path,0,ext=wrong)
+            if ext=='mp4':
+                app.verify(path,0,ext='m4v')
+                q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(path,d))
+                item=row()
+                item['best'].update(ext='webm',url='https://media.sb-cd.com/video.webm')
+                with patch.object(q,'pump'):
+                    q.action(batch(rows=[item]))
+                    job=q.waiting.popleft()
+                    q.active['a']=job
+                    q.run(job)
+                self.assertIn('container',q.failed['a']['state'])
+                self.assertFalse(q.records)
+                self.assertFalse(list(self.lib.glob('*.webm')))
+
+    def test_status_reuses_only_current_history(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+        def poll(previous=None):
+            return q.action(dict(op='status',seenVersion=previous))
+        empty=poll()['seenVersion']
+        self.assertIsNone(poll(empty)['seen'])
+        self.assertEqual(app.Queue(self.lib).action(dict(op='status',seenVersion=empty))['seen'],{})
+        item=self.complete(q,batch('a'))
+        full=poll(empty)
+        self.assertEqual(full['seen'],{'a':item['savedAt']})
+        self.assertIsNone(poll(full['seenVersion'])['seen'])
+        self.assertEqual(q.action(dict(op='status'))['seen'],full['seen'])
+        q.action(dict(op='deleteSaved',ticket=item['ticket'],approved=True))
+        self.assertEqual(poll(full['seenVersion'])['seen'],{})
+        self.complete(q,batch('b'))
+        before=poll()['seenVersion']
+        q.action(dict(op='clearHistory',period='all'))
+        self.assertEqual(poll(before)['seen'],{})
 
     def test_history(self):
         source=self.base/'sample.mp4'

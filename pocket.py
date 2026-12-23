@@ -1,7 +1,8 @@
 #!/usr/bin/python3
 """Private TubePocket helper. Standard library, FFprobe and optional FFmpeg."""
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from functools import partial
 import base64
 import configparser
 import datetime
@@ -378,11 +379,12 @@ class Pacer:
                 self.rate = kib * 1024
                 self.next_time = self.clock()
 
-    def reserve(self, remaining):
+    def reserve(self, remaining, readers=1):
         with self.lock:
             if not self.rate:
                 return min(remaining, 65536), 0
-            chunk = min(remaining, 65536, max(1, self.rate // 20))
+            # Split one video's slice among its parallel segment readers.
+            chunk = min(remaining, max(1, min(65536, self.rate // 20) // readers))
             now = self.clock()
             self.next_time = max(now, self.next_time) + chunk / self.rate
             return chunk, self.next_time - now
@@ -392,7 +394,7 @@ class Pacer:
 QUICKTIME_KEYWORDS = 'com.apple.quicktime.keywords'
 
 
-def verify(path, minimum, keywords=None):
+def verify(path, minimum, keywords=None, *, ext=None):
     try:
         output = subprocess.check_output([
             '/usr/bin/ffprobe', '-v', 'error', '-protocol_whitelist', 'file',
@@ -401,6 +403,9 @@ def verify(path, minimum, keywords=None):
                              'format_tags=keywords,' + QUICKTIME_KEYWORDS,
             '-of', 'json', path], timeout=40, stderr=subprocess.DEVNULL)
         data = json.loads(output)
+        expected = 'mp4' if ext=='m4v' else ext
+        if expected and expected not in data['format']['format_name'].split(','):
+            raise Problem(f"Media container does not match .{ext}. Review the file choice again")
         if keywords is not None:
             tags = {k.lower():v for k,v in data['format'].get('tags', {}).items()}
             mp4 = 'mp4' in data['format']['format_name'].split(',')
@@ -452,12 +457,18 @@ def public_address(value):
     return ip not in ipaddress.ip_network('192.0.0.0/24')
 
 
+def tls_context():
+    context = ssl.create_default_context()
+    # System defaults vary. Keep a stricter configured minimum if present.
+    if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
 class DirectConnection(http.client.HTTPSConnection):
-    def __init__(self, host, *, timeout):
-        context = ssl.create_default_context()
-        # System defaults vary. Keep a stricter configured minimum if present.
-        if context.minimum_version < ssl.TLSVersion.TLSv1_2:
-            context.minimum_version = ssl.TLSVersion.TLSv1_2
+    def __init__(self, host, *, timeout, context=None):
+        if context is None:
+            context = tls_context()
         super().__init__(host,timeout=timeout,context=context)
         self.tls = context
 
@@ -897,6 +908,7 @@ class Queue:
         self.permission_epoch = 0
         self.records_path = prefs.with_name('history.json') if prefs else None
         self.records = {}
+        self.seen_version = secrets.token_hex(16)
         self.history_error = False
         if self.records_path:
             if self.records_path.exists():
@@ -963,6 +975,7 @@ class Queue:
         except OSError:
             raise Problem('Could not clear history. Check the private folder') from None
         self.records = kept
+        self.seen_version = secrets.token_hex(16)
         self.history_error = False
         self.history = deque((j for j in self.history if j['savedAt'] < cutoff), maxlen=100)
         self.prune_publications()
@@ -992,6 +1005,7 @@ class Queue:
         def commit():
             save_history(self.records_path,kept)
             self.records = kept
+            self.seen_version = secrets.token_hex(16)
             self.history.remove(item)
             del self.publications[ticket]
             self.receipts = deque((r for r in self.receipts if r[1]!=ticket),maxlen=500)
@@ -1013,7 +1027,14 @@ class Queue:
         directory = job.pop('partial', None)
         job.pop('checkpoints',None)
         if directory:
-            directory.cleanup()
+            try:
+                directory.cleanup()
+            except OSError as exc:
+                # A partially removed directory is unsafe to resume. Always
+                # release the worker slot, even on a disconnected volume.
+                job['cleanupError'] = 'Temporary file cleanup failed · '+type(exc).__name__
+                with suppress(OSError):
+                    print(job['cleanupError'], directory.name, file=sys.stderr)
 
     def clear_partials(self, data):
         tickets = data.get('tickets')
@@ -1030,6 +1051,8 @@ class Queue:
             job.update(received=0,total=None,segmentsDone=0,meter=Meter())
             job.pop('etag',None)
             job.pop('sample',None)
+            if job.get('cleanupError'):
+                raise Problem(job['cleanupError'])
             self.event(job,'Partial data cleared by user. Start from beginning')
             count += 1
         return f'Cleared partial downloads · {count}. Active downloads and saved files kept.'
@@ -1485,6 +1508,7 @@ class Queue:
                 location = self.folder(self.config)
             except Problem as exc:
                 location = dict(error=str(exc))
+            unchanged = op=='status' and data.get('seenVersion')==self.seen_version
             return dict(settings=self.config, onDemand=self.on_demand, note=note, events=list(self.events), destination=location, watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
@@ -1495,7 +1519,8 @@ class Queue:
                         jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
                              [self.summary(j) for j in reversed(self.failed.values())],
-                        completed=list(self.history), seen={k:max(v) for k,v in self.records.items()},
+                        completed=list(self.history), seenVersion=self.seen_version, seenCount=len(self.records),
+                        seen=None if unchanged else {k:max(v) for k,v in self.records.items()},
                         historyError=self.history_error, paused=self.paused)
 
     @staticmethod
@@ -1553,6 +1578,8 @@ class Queue:
         self.event(job, state + f" · {job['received']} bytes")
         if job.get('discard') or job['cancel'].is_set() or job.get('filename'):
             self.discard_partial(job)
+        if job.get('cleanupError'):
+            job['state'] += ' · '+job['cleanupError']
         if job.get('discard'):
             return
         if job.get('filename'):
@@ -1635,6 +1662,7 @@ class Queue:
             job['measuredHeight'] = measured['height']
             job['savedAt'] = self.clock()
             self.records.setdefault(job['id'], []).append(job['savedAt'])
+            self.seen_version = secrets.token_hex(16)
             try:
                 save_history(self.records_path, self.records)
                 self.history_error = False
@@ -1677,7 +1705,10 @@ class Queue:
                 self.event(job, 'Connecting')
             wait_for_transfer(job)
             if job.get('hls'):
-                client = hls.Client(DirectConnection,VERSION,gate=lambda:wait_for_transfer(job),
+                # Share loaded trust roots only within this transfer. Each
+                # request still checks DNS answers and authenticates its host.
+                connect = partial(DirectConnection,context=tls_context())
+                client = hls.Client(connect,VERSION,gate=lambda:wait_for_transfer(job),
                                     seconds=86400,origin=job['hls'].origin,retry_origin=job['hls'].retry_origin)
                 duration = hls.transfer(client,job,stage,self.pacer,
                                         reserve=reserve_video if job['preallocate'] else None)
@@ -1687,7 +1718,7 @@ class Queue:
             job['state'] = 'Checking'
             with self.guard:
                 self.event(job, 'Verifying file')
-            measured = verify(stage, job['minimum'])
+            measured = verify(stage, job['minimum'], ext=job['ext'])
             if job.get('hls'):
                 # Keep the requested height null for metadata and restart. A
                 # remux must preserve even a resolution learned after download.

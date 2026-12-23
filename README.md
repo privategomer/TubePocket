@@ -51,7 +51,15 @@ The private restart list in `private/pending.json` holds only video IDs and chos
 
 ### Updating and troubleshooting
 
-**Upgrading to 0.9.0** Finish transfers and wanted retries, close activated tabs and stop the helper before updating the entire project in place, including `hls.py`. Preserve `private/`. With the socket already enabled, run `/usr/bin/python3 pocket.py prepare` to regenerate the script. Manual users can run **start**. Replace the existing Tampermonkey entry with the generated copy. Keep one enabled copy. The panel version should match [VERSION](VERSION). From 0.7.0, review the expanded HTTPS access and use **Open TubePocket** to activate the panel.
+**Upgrading to 1.0.0** Update both the helper and userscript. From 0.9.0, your pairing, settings and history carry over. There are no new permissions or settings.
+
+- Choose between files at the same resolution from one player. **Collect loaded tabs** keeps those choices and recognizes earlier saves that match a known file address
+- If the downloaded container family disagrees with the selected extension, the queue now reports a failure before saving. Review the page and select another file
+- Parallel HLS downloads share the speed limit more evenly with direct downloads. Reserving disk space no longer counts an in-flight reservation twice
+- Open panels reuse unchanged history. Long playlists with a shared directory use less memory, and oversized review pages stop loading once they exceed the limit
+- Rapid settings changes save in order. If temporary file cleanup fails, the queue can continue. Check the helper output for the staging folder and verify the disk is available before retrying
+
+**Update steps** Finish transfers and wanted retries, close activated tabs and stop the helper before updating the entire project in place, including `hls.py`. Preserve `private/`. With the socket already enabled, run `/usr/bin/python3 pocket.py prepare` to regenerate the script. Manual users can run **start**. Replace the existing Tampermonkey entry with the generated copy. Keep one enabled copy. The panel version should match [VERSION](VERSION). From 0.7.0, review the expanded HTTPS access and use **Open TubePocket** to activate the panel.
 
 Since 0.8.0, you can dismiss sticky mode for a whole hostname. **Expand** opens the details and shows the playback summary. TubePocket filters linked preview cards and lets you check skipped direct files individually. An optional troubleshooting log stays on your computer and starts off. No new userscript permissions are required. Before returning to 0.8.0, finish or forget pending HLS and unknown-height choices, then restore the matching helper and script while idle.
 
@@ -133,7 +141,7 @@ The separate manual **Share** checkbox starts off. When available, it sends the 
 
 #### Download speed and disk space
 
-The helper rechecks the playlists before fetching media. One queue entry covers both tracks. **Queue** shows the transfer rate, segment progress and the limit in effect. Concurrent requests can reduce time spent waiting for a response. At a shared limit of 2048 KiB/s, two equally fast videos can each use about 1024 KiB/s regardless of segment count.
+The helper rechecks the playlists before fetching media. One queue entry covers both tracks. **Queue** shows the transfer rate, segment progress and the limit in effect. Concurrent requests can reduce time spent waiting for a response. At a shared limit of 2048 KiB/s, two equally fast videos can each use about 1024 KiB/s. Shares vary with response times, segment boundaries and how many requests are still active.
 
 With **Reserve disk space before each download** on, the helper reserves space for each initialization file and segment as the server reports its size. Allow additional space for the assembled MP4. The progress bar counts complete segments across both tracks. Assembly and verification still have to finish after 100%.
 
