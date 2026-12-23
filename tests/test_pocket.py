@@ -795,6 +795,36 @@ pocket.main('activated')
             with self.assertRaisesRegex(app.Problem,'pending'):
                 app.Queue(self.lib,prefs=self.base/'limits.json')
 
+    def test_forget_pending_choice(self):
+        prefs=self.base/'limits.json'
+        q=app.Queue(self.lib,Mock(),prefs)
+        q.action(dict(op='pause',paused=True))
+        q.action(batch('waiting'))
+        choices={f'choice{i}':720 for i in range(42)}
+        q.replace_pending(choices.copy())
+        q.pending_titles={'choice26':'Known title'}
+        q.checkpoint()
+        pending=q.action(dict(op='status'))['pending']
+        choice=pending[26]
+        request=dict(op='forgetPending',approved=True,pending=pending,choice=choice)
+        with self.assertRaisesRegex(app.Problem,'Confirm one'):
+            q.action(dict(request,approved=False))
+        self.assertEqual(q.action(dict(request,pending=pending[:-1]))['pending'],pending)
+        self.assertEqual(q.pending,choices)
+        with self.assertRaisesRegex(app.Problem,'Confirm one'):
+            q.action(dict(request,choice=dict(choice,height=True)))
+        reply=q.action(request)
+        del choices['choice26']
+        self.assertEqual(q.pending,choices)
+        self.assertEqual(len(reply['pending']),41)
+        self.assertTrue(reply['canForgetPending'])
+        self.assertEqual([j['id'] for j in q.waiting],['waiting'])
+        q.fetch.assert_not_called()
+        again=app.Queue(self.lib,Mock(),prefs)
+        self.assertEqual(again.pending,dict(waiting=720,**choices))
+        self.assertNotIn('choice26',again.pending_titles)
+        self.assertEqual(q.action(request)['pending'],reply['pending'])
+
     def test_stop_denied(self):
         done=threading.Event()
         def deny(job, path, pacer):

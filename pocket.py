@@ -2033,6 +2033,21 @@ class Queue:
                     note = 'Saved review list cleared. Current jobs kept.'
                 else:
                     note = 'Saved list changed. Check it again.'
+            elif op == 'forgetPending':
+                choice = data.get('choice')
+                if (data.get('approved') is not True or not isinstance(choice,dict)
+                        or set(choice)!={'id','height'} or not isinstance(choice['id'],str)
+                        or not re.fullmatch('[a-zA-Z0-9]{1,64}',choice['id'])
+                        or (choice['height'] is not None and
+                            (type(choice['height']) is not int or not 1<=choice['height']<=8640))):
+                    raise Problem('Confirm one saved choice to forget')
+                if choice in self.review_list() and data.get('pending')==self.review_list():
+                    self.replace_pending({k:h for k,h in self.pending.items() if k!=choice['id']})
+                    note = 'Saved choice forgotten. Current jobs and files kept.'
+                elif choice['id'] in self.pending:
+                    note = 'Saved list changed. Check it again.'
+                else:
+                    note = 'Saved choice already absent.'
             elif op == 'clearHistory':
                 self.clear_history(data.get('period'))
                 note = 'History cleared for the selected period. Files kept.'
@@ -2070,7 +2085,7 @@ class Queue:
             self.pump()
             if op not in ('status','settings','comparisonFolder'):
                 self.checkpoint()
-                if self.session_error and op in ('clearPending','clearCompleted','clearQueue','clearInactive'):
+                if self.session_error and op in ('clearPending','forgetPending','clearCompleted','clearQueue','clearInactive'):
                     note = 'Session changes not saved. Removed entries may return after a restart.'
             config = self.config
             failure = self.folder_error
@@ -2102,7 +2117,7 @@ class Queue:
             return dict(settings=self.config, folderVersion=self.folder_version, helperVersion=VERSION,destination=location,
                         onDemand=self.on_demand, note=note, events=list(self.events), watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
-                        pendingTitles=self.pending_titles, sessionError=self.session_error,
+                        pendingTitles=self.pending_titles, canForgetPending=True, sessionError=self.session_error,
                         sessionRetry=self.session_error and self.session_path is not None,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
                         canClearInactive=True, canClearPartials=True, playbackMaster=True,

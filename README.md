@@ -45,7 +45,8 @@ The helper exits 60 seconds after the last job leaves the queue. With Firefox cl
 1. With automatic startup, open TubePocket. With manual startup, first run `/usr/bin/python3 pocket.py start` from the project folder
 2. On the original site, choose **Queue → Review saved queue**. TubePocket checks up to 250 saved choices at a time, starting with tabs where you opened the panel. With **Choose quality per video** off, you get the best available direct file. Turn it on to keep a saved resolution or choose a replacement if that resolution is gone
 3. Click **Select ready** to check eligible direct files together, or pick individual rows. Check the folder and click **Download**. Only files added to the queue leave the saved list. **Needs attention** shows items you may want to inspect
-4. For HLS, return to the original page and review the playlist and audio again. **Forget list** clears the saved choices and leaves running downloads alone
+4. For an unavailable choice, use **Open source page** when available, or identify it by its saved title and video ID. Older entries may have no recoverable title or page address. **Forget item** drops just that saved choice. **Forget list** clears the saved choices. Both leave running downloads and files alone
+5. For HLS, return to the original page and review the playlist and audio again
 
 If Firefox crashed and Queue says **awaiting review**, the choices are already saved. You can upgrade without submitting them again. A restored Firefox tab may be unloaded until you visit it. If a page is unavailable, visit that tab, open TubePocket and repeat the saved review. Review alone keeps the list intact.
 

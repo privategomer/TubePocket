@@ -401,6 +401,29 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     until(lambda:len(q.waiting)==41)
     assert q.pending=={'moved':720} and not q.active
     assert all(job['height']==1080 and job['url'].endswith('/main.mp4') and not job['tab'] for job in q.waiting)
+    unknown='web'+'f'*61
+    with q.guard:
+        q.replace_pending({'moved':720,unknown:1080})
+        q.pending_titles['moved']='Known source'
+    click('work')
+    until(lambda:js("return $('reviewPending').textContent.includes('(2)')"))
+    click('reviewPending')
+    until(lambda:js("return $('note').textContent.startsWith('Reviewed 2 of 2')"))
+    assert js("""const cards=$('results').children;
+        return cards[0].textContent.includes('Known source') &&
+        cards[0].querySelector('a').href===location.origin+'/moved/video/' &&
+        cards[1].textContent.includes('Original title and page were not retained') &&
+        cards[1].textContent.includes('Saved video ID web') && !cards[1].querySelector('a') &&
+        [...cards].every(c=>c.textContent.includes('Forget item'))""")
+    target=js("return $('results').lastChild.querySelector('button')")
+    request('/element/'+next(iter(target.values()))+'/click',{})
+    request('/alert/dismiss',{})
+    assert q.pending=={'moved':720,unknown:1080}
+    request('/element/'+next(iter(target.values()))+'/click',{})
+    request('/alert/accept',{})
+    until(lambda:q.pending=={'moved':720})
+    until(lambda:js("return $('results').children.length===1 && $('results').textContent.includes('Known source')"))
+    assert len(q.waiting)==41 and not q.active
     js("""document.cookie='example=;path=/;Max-Age=0';
         for(const id of window.testTabIds) localStorage.removeItem('mockTab-'+id)""")
     web.queue=original
@@ -530,6 +553,7 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     click('dismiss')
     assert js("return $('panelState').textContent.includes('paused') && $('exitPolicy').textContent.includes('Finish active')")
     click('exitSettings')
+    assert js("return !!($('comparisonAdd').compareDocumentPosition($('comparisonList')) & Node.DOCUMENT_POSITION_FOLLOWING)")
     js("$('comparePath').value="+json.dumps(str(archive)))
     click('addFolder')
     until(lambda:js("return !$('skipMatches').hidden"))
@@ -540,14 +564,27 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     child.mkdir()
     (child/'Renamed.mp4').write_bytes(b'video')
     (child/'Renamed.json').write_text(pocket.sidecar(dict(info=info,height=720),dict(bytes=5)))
+    # An idle on-demand helper can exit while this Settings page is open.
+    web.queue=q=pocket.Queue(directory/'library',prefs=prefs)
+    q.action(dict(op='pause',paused=True))
     js("window.previousFolder=root.querySelector('#comparisonList input')")
     clickNode('#comparisonList input[aria-label^="Include subfolders"]')
     until(lambda:js("""return !window.previousFolder.isConnected && $('folderState').textContent.startsWith('Last check') &&
         root.querySelector('#comparisonList input:checked')!==null"""))
     assert js("return $('results').firstChild.querySelector('.match').hidden")
+    web.queue=q=pocket.Queue(directory/'library',prefs=prefs)
+    q.action(dict(op='pause',paused=True))
     clickNode('#comparisonList input[aria-label^="Check metadata"]')
     until(lambda:js("return $('results').firstChild.querySelector('.match').textContent.includes('Same site and video ID')"))
     assert js("return $('save').textContent==='Download 2'")
+    # An actual scope change in another tab must be shown before applying the edit.
+    q.action(dict(op='comparisonFolder',path=str(archive),approved=True,option='subfolders',
+                  enabled=False,folderVersion=q.folder_version))
+    clickNode('#comparisonList input[aria-label^="Check metadata"]')
+    until(lambda:js("return $('note').textContent.includes('Check the updated settings')"))
+    assert q.config['compareOptions']=={str(archive):dict(metadata=True)}
+    clickNode('#comparisonList input[aria-label^="Include subfolders"]')
+    until(lambda:js("return $('results').firstChild.querySelector('.match').textContent.includes('Same site and video ID')"))
     clickNode('#comparisonList input[aria-label^="Check metadata"]')
     until(lambda:js("return $('results').firstChild.querySelector('.match').hidden && !$('skipMatches').hidden"))
     share=tmp/'Share'
@@ -604,6 +641,7 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     # A late scan cannot revive an advisory for a folder the user just removed.
     click('settings')
     assert js("return !window.scans && !$('refreshFolders').disabled")
+    web.queue=pocket.Queue(directory/'library',prefs=prefs)
     js("""const send=window.GM_xmlhttpRequest;
         window.GM_xmlhttpRequest=opts=>JSON.parse(opts.data).op==='compareNames'
           ?send({...opts,onload:reply=>{window.delayedScan=()=>opts.onload(reply)}}):send(opts)""")

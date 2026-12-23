@@ -674,6 +674,8 @@ nav button{flex:1 0 auto;padding-inline:4px}
 #comparePath{width:100%;background:#0c1017;color:inherit;border:1px solid #52627b;padding:8px;border-radius:7px}
 #comparisonList .item{font-size:12px;margin:8px 0}
 #comparisonList>div{border-top:1px solid #374150;padding:4px 0}
+#comparisonAdd{margin:12px 0}
+#comparisonList{margin-top:12px}
 #comparisonList span{min-width:0;overflow-wrap:anywhere;flex:1}
 #comparisonList .problem{color:var(--fill)}
 #entries .item.transferRow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 6px}
@@ -829,9 +831,11 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <hr><strong>Check for duplicates in</strong>
 <small>Similar filenames are flagged. You decide which files to download. Skipped folders don’t block downloads.</small>
 <small id="comparisonHelp">Include subfolders for nested libraries. Check metadata to find renamed videos using matching TubePocket JSON files.</small>
-<div id="comparisonList"></div>
+<div id="comparisonAdd">
 <input id="comparePath" type="text" placeholder="~/Videos/Archive" aria-label="Folder to check" autocomplete="off" spellcheck="false">
 <div class="line"><button id="addFolder" disabled>+ Add folder</button><button id="refreshFolders" disabled>Refresh</button></div>
+</div>
+<div id="comparisonList"></div>
 <small id="folderState" role="status"></small><hr>
 <label class="item"><input type="checkbox" id="preallocate">Reserve disk space before each download</label>
 <small>Reserve the remaining space for a direct file or one segment at a time for HLS. A failed reservation pauses the queue. Assembling an MP4 and embedding tags can need extra space.</small>
@@ -1909,6 +1913,10 @@ function selection() {
   $("clearPending").disabled=busy || !online;
   for(const btn of $("results").querySelectorAll(".loadDetails"))
     btn.disabled=busy || !online || !$("rights").checked || !snapshot?.settings.rights;
+  for(const row of rows) if(row.forget){
+    row.forget.hidden=!snapshot?.canForgetPending || !snapshot.pending.some(item=>item.id===row.recovery.id && item.height===row.recovery.height);
+    row.forget.disabled=busy || !online;
+  }
   showCleanup();
   const known=stream?[]:chosen.filter(row=>chosenFile(row).sizeBytes>0);
   const unknown=(stream?1:chosen.length)-known.length;
@@ -1988,9 +1996,40 @@ function folderStatus(state){
   const partial=state.startsWith("partial-");
   return (partial?"Partial check":"Skipped")+" · "+(labels[state.replace(/^partial-/,"")]||labels.unavailable);
 }
+let folderEditing=false;
+function folderScope(state){
+  return JSON.stringify([state?.settings.compareFolders,state?.settings.compareOptions]);
+}
+function folderControls(){
+  $("addFolder").disabled=folderEditing || !online || !snapshot?.folderVersion;
+  $("refreshFolders").disabled=folderEditing || !online || !snapshot?.settings.compareFolders?.length;
+  for(const control of $("comparisonList").querySelectorAll("button,input"))
+    control.disabled=folderEditing || !online;
+}
+async function editComparison(data,scope){
+  if(folderEditing) return;
+  folderEditing=true;
+  folderControls();
+  try{
+    // On-demand helpers may exit between rendering Settings and the user's click.
+    const fresh=await command({op:"status",reviewing:true});
+    if(folderScope(fresh)!==scope)
+      throw new Error("Comparison folders changed. Check the updated settings and try again.");
+    await command({...data,op:"comparisonFolder",approved:true,folderVersion:fresh.folderVersion});
+  }catch(error){
+    await status();
+    folderRows(snapshot?.settings.compareFolders||[],folderStates);
+    throw error;
+  }finally{
+    folderEditing=false;
+    folderControls();
+  }
+}
+let folderStates=[];
 function folderRows(roots,states=[]){
   const options=snapshot?.settings.compareOptions;
-  const folderVersion=snapshot?.folderVersion;
+  const scope=folderScope(snapshot);
+  folderStates=states;
   $("comparisonHelp").hidden=!options;
   $("comparisonList").replaceChildren(...roots.map(({path},i)=>{
     const group=el("div"),line=el("div"),label=el("span",path),remove=el("button","Remove");
@@ -1999,7 +2038,7 @@ function folderRows(roots,states=[]){
     if(states[i] && states[i]!=="checked") state.className="problem";
     label.append(state);
     remove.setAttribute("aria-label","Remove "+path+" from duplicate checks");
-    click(remove,()=>command({op:"comparisonFolder",path,add:false,approved:true,folderVersion}));
+    click(remove,()=>editComparison({path,add:false},scope));
     line.append(label,remove);
     group.append(line);
     if(options) for(const [option,text] of [["subfolders","Include subfolders"],["metadata","Check metadata"]]){
@@ -2008,20 +2047,13 @@ function folderRows(roots,states=[]){
       input.type="checkbox";
       input.checked=!!options[path]?.[option];
       input.setAttribute("aria-label",text+" in "+path);
-      click(input,async()=>{
-        input.disabled=true;
-        try{
-          await command({op:"comparisonFolder",approved:true,path,option,enabled:input.checked,folderVersion});
-        }catch(error){
-          input.checked=!!options[path]?.[option];
-          throw error;
-        }finally{input.disabled=false;}
-      });
+      click(input,()=>editComparison({path,option,enabled:input.checked},scope));
       field.append(input,text);
       group.append(field);
     }
     return group;
   }));
+  folderControls();
 }
 function matchLabel(row,folder,reason){
   row.match=folder;
@@ -2035,10 +2067,11 @@ function matchLabel(row,folder,reason){
 function compareReview(refresh=false){
   const roots=snapshot?.settings.compareFolders||[];
   const version=snapshot?.folderVersion;
-  $("addFolder").disabled=!online || !version;
-  $("refreshFolders").disabled=!online || !roots.length;
+  folderControls();
   if(folderListKey!==version){
     folderListKey=version;
+    clearTimeout(comparisonTimer);
+    ++comparisonRun;
     comparisonKey=null;
     folderRows(roots);
     $("folderState").textContent=!version?"Update the helper to compare filenames.":
@@ -2104,10 +2137,13 @@ function compareReview(refresh=false){
 }
 click($("addFolder"),async()=>{
   const field=$("comparePath"),path=field.value.trim();
-  await command({op:"comparisonFolder",path,add:true,approved:true,folderVersion:snapshot.folderVersion});
+  await editComparison({path,add:true},folderScope(snapshot));
   if(field.value.trim()===path) field.value="";
 });
-click($("refreshFolders"),()=>compareReview(true));
+click($("refreshFolders"),async()=>{
+  await command({op:"status",reviewing:true});
+  compareReview(true);
+});
 click($("checkDestination"),()=>command({op:"status",refresh:true}));
 const fields = ["title","author","date","quality","id","playlist","height","published",
   "site","headline","duration","tags","genre","language","views","likes","comments","categories"];
@@ -2222,6 +2258,7 @@ function appendFileDetails(card,row){
   updatePreviews([row]);
 }
 function videoCard(row){
+  delete row.forget;
   const line=el("label"); line.className="item";
   const check=el("input"); check.type="checkbox";
   row.check=check;
@@ -2260,6 +2297,25 @@ function videoCard(row){
     prior.append(dismiss);card.append(prior);
   }
   card.append(line);
+  if(row.recovery && !bulkReady(row)){
+    const {id,height,url}=row.recovery;
+    const info=el("small", "Saved video ID "+id+(height?" · "+height+"p":""));
+    card.append(info);
+    const actions=el("div");
+    actions.className="line";
+    if(url){
+      const source=el("a","Open source page");
+      source.href=url;
+      source.target="_blank";
+      source.rel="noopener noreferrer";
+      source.style.color="var(--accent)";
+      actions.append(source);
+    }
+    row.forget=el("button","Forget item");
+    click(row.forget,()=>forgetSavedChoice(row));
+    actions.append(row.forget);
+    card.append(actions);
+  }
   if(file){
     const media=new URL(file.url);
     const direct=mode==="page" && hlsSources.length?"Direct file · ":"";
@@ -2279,7 +2335,8 @@ function videoCard(row){
   }
   return card;
 }
-function appendReview(row){
+function appendReview(row,recovery){
+  if(recovery) row.recovery=recovery;
   matchHistory(row);
   rows.push(row);
   const results=$("results");
@@ -2545,12 +2602,34 @@ click($("clearPending"),async()=>{
   if(confirm("Forget "+pending.length+" saved choices? Current downloads and files stay untouched."))
     await command({op:"clearPending",pending});
 });
+async function forgetSavedChoice(row){
+  if(busy || !online || !snapshot?.canForgetPending || !rows.includes(row)) return;
+  const {id,height,url}=row.recovery;
+  const pending=snapshot.pending;
+  const choice=pending.find(item=>item.id===id && item.height===height);
+  if(!choice) return note("Saved list changed. Review it again.");
+  if(!confirm("Forget "+row.info.title+" from the saved queue? Downloads and files will stay untouched.")) return;
+  const button=row.forget;
+  button.disabled=true;
+  try{
+    const reply=await command({op:"forgetPending",approved:true,pending,choice});
+    if(!reply.pending.some(item=>item.id===id) && rows.includes(row)){
+      rows.splice(rows.indexOf(row),1);
+      row.card.remove();
+      if(url) manualLinks($("manualUrls").value.split("\n").filter(link=>link && link!==url));
+      selection();
+    }
+  }finally{
+    button.disabled=false;
+  }
+}
 click($("reviewPending"),async()=>{
   if(busy || !online || !$("rights").checked || !snapshot?.settings.rights) return;
   const start=Number($("pendingPage").value)||0;
   const list=snapshot.pending.slice(start,start+250).map(({id,height},i)=>({
     id,height,url:legacyHost && !webId(id)?location.origin+"/"+id+"/video/":null,
-    title:snapshot.pendingTitles?.[id] || "Saved item "+(start+i+1)
+    title:snapshot.pendingTitles?.[id] || "Saved item "+(start+i+1),
+    unnamed:!snapshot.pendingTitles?.[id]
   }));
   if(!list.length) return;
   const loaded=await loadedVideos();
@@ -3656,6 +3735,7 @@ async function readOne(item,signal) {
   const doc=document.implementation.createHTMLDocument("");
   doc.documentElement.innerHTML=html;
   const {videos,sources}=inspectPage(doc,href);
+  if(recover && tidy(doc.title)) item={...item,title:tidy(doc.title)};
   // A readable page can require an individual choice. Never guess a file for it.
   if(videos.length>1) return {info:item,issue:"multiple",error:"Multiple videos. Open the page to choose one."};
   if(!videos[0]?.best) return sources.length?
@@ -3738,16 +3818,18 @@ async function review(list,group=null){
       note("Reviewing "+(reviewed+1)+" of "+list.length+" videos…","videos");
       if(!group?.recovered) item.id=await pageId(item.url);
       const cached=group?.loaded.get(item.id);
+      const savedChoice=group?.recovered?item:undefined;
       if(group?.recovered && cached?.best && (item.url || webId(item.id))){
         // Recovery carries a quality choice, never a fresh tab closure request.
-        appendReview({...cached,recovered:true,quality:item.height,checked:false,sourceTab:undefined,sources:[]});
+        appendReview({...cached,recovered:true,quality:item.height,checked:false,sourceTab:undefined,sources:[]},savedChoice);
         pending.delete(item);
         reused++;reviewed++;continue;
       }
       if(group?.recovered && !item.url){
-        appendReview({info:item,checked:false,error:webId(item.id)?
-          "Open TubePocket on the original video tab and review the saved queue again.":
-          "Review this item from its original site."});
+        appendReview({info:{...item,title:cached?.info?.title||item.title},checked:false,error:
+          item.unnamed && !cached?.info?.title?
+            "Original title and page were not retained. You can forget this saved choice.":
+            "Open TubePocket on the original video tab and review the saved queue again."},savedChoice);
         reviewed++;continue;
       }
       // Pasted links lack Firefox tab/group IDs. Only link an unambiguous exact page.
@@ -3761,7 +3843,7 @@ async function review(list,group=null){
         continue;
       }
       if(Object.hasOwn(snapshot?.seen||{},item.id)){
-        appendReview({info:{id:item.id,title:item.title},deferred:item,checked:false,sourceTab,sources});
+        appendReview({info:{id:item.id,title:item.title},deferred:item,checked:false,sourceTab,sources},savedChoice);
         pending.delete(item);
         skipped++;reviewed++;
         continue;
@@ -3779,7 +3861,7 @@ async function review(list,group=null){
         const why=http?"HTTP "+http:error.name==="TimeoutError"?"Page timed out":
           known.includes(error.message)?error.message:"Could not read page";
         const help=group?.recovered && !http?". Open TubePocket on the original tab and review the saved queue again.":"";
-        appendReview({info:item,checked:false,error:why+help});
+        appendReview({info:item,checked:false,error:why+help},savedChoice);
         // Keep server refusals and rate limits terminal even for pasted links.
         if(http===404 || http===410 || (!http && (group?.pendingLinks || group?.recovered))){
           issues.missingPages++;
@@ -3794,7 +3876,7 @@ async function review(list,group=null){
       if(!group) row.info.playlist=tidy(document.title);
       if(row.issue) issues[row.issue]++;
       const supported=!row.issue && row.best?.height>0 && row.best.height<=8640;
-      appendReview({...row,checked:supported && !group?.recovered,sourceTab,sources});
+      appendReview({...row,checked:supported && !group?.recovered,sourceTab,sources},savedChoice);
       if(supported) pending.delete(item);
     }
     const summary=group?.recovered?" saved choices":group?" group links · "+reused+" reused · "+group.duplicates+" duplicate"+(group.duplicates===1?"":"s")+" · "+group.ignored+" ignored"
