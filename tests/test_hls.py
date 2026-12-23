@@ -1713,6 +1713,8 @@ class Reviews(unittest.TestCase):
         self.assertEqual((doc['selectedHeight'],doc['measured']['width'],doc['measured']['height']),(1080,1080,1920))
         saved,=self.queue.history
         self.assertEqual((saved['height'],saved['measuredWidth'],saved['measuredHeight']),(1080,1080,1920))
+        self.assertEqual(doc['verifiedQuality'],1080)
+        self.assertEqual(self.queue.quality_history()[job['id']]['highest'],1080)
         path=self.library/job['filename']
         hls.verify(path,1080,1)
         for height,width in [(720,None),(1080,1280),(1080,1080)]:

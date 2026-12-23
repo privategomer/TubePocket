@@ -22,6 +22,10 @@ from test_pocket import clip, row
 from test_hls import FakeHTTPS, MASTER, TRACK, Response
 
 def fixture(path):
+    if path in ('/web/history?id=42','/web/history?id=43'):
+        return ('<title>Saved source '+path[-2:]+'</title>'
+                '<a download href="https://media.example.org/main-1080p.mp4">1080p</a>'
+                '<script defer src="/bridge.js"></script>')
     if path=='/web/cards':
         cards=[]
         for i in range(60):
@@ -317,6 +321,10 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     q.action(dict(op='settings',rights=True))
     q.action(dict(op='pause',paused=True))
     q.replace_pending({'recovered':720,**{'tab'+str(i):720 for i in range(41)}})
+    # The fixture's loopback page simulates the short-ID host in Firefox only.
+    retained=url+'/tab0/video/title?id=42'
+    page_id='src'+hashlib.sha256((retained+'\n').encode()).hexdigest()[:61]
+    q.pending_sources['tab0']=dict(sourcePage=retained,sourceId=page_id)
     request('/url',{'url':url+'/a/video/title'})
     js("""document.cookie='example=private;path=/';
         window.testTabIds=Array.from({length:41},(_,i)=>{
@@ -327,6 +335,11 @@ def check_saved_redirects(js,click,web,request,url,tmp):
             alternates:[{height:720,url:'https://cdn.example.org/alternate.mp4',ext:'mp4'}]}});
           return id;
         })""")
+    js("""const tab=GM_getValue('mockTab-tab0');
+        const [page,sourceId]="""+json.dumps([retained,page_id])+""";
+        tab.tubePocket.page=page;
+        Object.assign(tab.tubePocket.info,{sourcePage:page,sourceId});
+        GM_setValue('mockTab-tab0',tab);""")
     click('toggle')
     click('work')
     until(lambda:js("return !$('reviewPending').disabled && !$('pendingLine').hidden"))
@@ -556,7 +569,7 @@ def check_group_review(js,click,web,request,url,tmp):
         window.batchTabs={};
         for(let i=0;i<69;i++){
             const id='ready'+i;
-            batchTabs[id]={tubePocket:{info:{id,title:id},best:{
+            batchTabs[id]={tubePocket:{page:location.origin+'/'+id+'/video/test',info:{id,title:id},best:{
                 height:1080,ext:'mp4',url:'https://media.example.org/'+id+'.mp4'}}};
         }
         const originalFetch=window.fetch;
@@ -851,13 +864,96 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     click('videos')
     before=len(web.requests)
     click('pasteGroup')
-    request('/alert/text',{'text':' '.join(url+p for p in ('/a/video/title','/a/video/two','/a/video/title?repeat'))})
+    request('/alert/text',{'text':' '.join(url+p for p in ('/a/video/title','/a/video/two','/a/video/title#repeat'))})
     request('/alert/accept',{})
     until(lambda:js("return !$('pasteGroup').disabled && $('note').textContent.includes('1 duplicate')"))
     assert web.requests[before:]==['/a/video/title','/a/video/two']
     js("localStorage.removeItem('panelPixels')")
     web.queue=original
     print('PASS · distinct generic links, 332px panel, mixed sizes, optional matches, hidden selections and restart')
+
+def check_quality_history(js,click,clickNode,web,request,url,tmp):
+    original=web.queue
+    directory=tmp/'quality-history'
+    directory.mkdir()
+    def start():
+        queue=pocket.Queue(directory/'library',lambda j,path,rate:shutil.copyfile(tmp/'test.mp4',path),
+                           prefs=directory/'settings.json')
+        queue.action(dict(op='settings',rights=True))
+        queue.action(dict(op='pause',paused=True))
+        return queue
+    first=url+'/web/history?id=42'
+    other=url+'/web/history?id=43'
+    web.queue=q=start()
+    def open_first():
+        request('/url',{'url':first})
+        click('toggle')
+        until(lambda:js("return $('online').textContent.startsWith('Connected') && $('results').firstChild?.querySelector('input')"))
+    def queued():
+        click('save')
+        until(lambda:len(q.waiting)==1)
+        return q.waiting[0]
+    def finish(job):
+        q.action(dict(op='now',id=job['id'],ticket=job['ticket']))
+        until(lambda:not q.active and not q.waiting)
+    open_first()
+    job=queued()
+    finish(job)
+    identity=job['id']
+    assert q.details[identity][0]['measuredHeight']==720
+    web.queue=q=start()
+    open_first()
+    until(lambda:js("return $('results').textContent.includes('previously saved up to 720p') && !$('save').disabled"))
+    click('collect')
+    until(lambda:js("return !$('refreshTabs').hidden && !$('save').disabled"))
+    upgraded=queued()
+    assert upgraded['decision']['mode']=='upgrade'
+    finish(upgraded)
+    assert len(q.records[identity])==1 and not upgraded.get('filename') and not q.receipts
+    open_first()
+    click('pasteGroup')
+    before=len(web.requests)
+    request('/alert/text',{'text':' '.join((first,other,other+'#again',first+'&token=private'))})
+    request('/alert/accept',{})
+    until(lambda:js("return $('note').textContent.includes('1 duplicate')"))
+    assert web.requests[before:]==['/web/history?id=43']
+    assert js("return $('results').children.length===2 && $('save').textContent==='Download 2'")
+    assert js("return $('results').textContent.includes('Saved source 42') && $('results').textContent.includes('Saved source 43')")
+    # Force a lookup for a saved ID with measured quality while neither tab is available.
+    js("window.GM_getTabs=cb=>cb({})")
+    click('pasteGroup')
+    before=len(web.requests)
+    request('/alert/text',{'text':first})
+    request('/alert/accept',{})
+    until(lambda:js("return $('note').textContent.startsWith('Reviewed 1 of 1')"))
+    assert web.requests[before:]==['/web/history?id=42']
+    assert js("return $('results').querySelector('input').checked")
+    clickNode('#results input')
+    clickNode('#results input')
+    repeated=queued()
+    assert repeated['decision']['mode']=='repeat'
+    finish(repeated)
+    assert len(q.records[identity])==2 and q.details[identity][-1]['sourcePage']==first
+    click('done')
+    until(lambda:js("return $('reopenSaved').href") == first)
+    request('/url',{'url':other})
+    click('toggle')
+    until(lambda:js("return !$('save').disabled"))
+    pending=queued()
+    assert pending['id']!=identity and pending['info']['sourcePage']==other
+    web.queue=q=start()
+    request('/url',{'url':url+'/web/empty#idle'})
+    click('toggle')
+    click('work')
+    until(lambda:js("return !$('reviewPending').disabled && !$('pendingLine').hidden"))
+    js("window.GM_getTabs=cb=>cb({})")
+    before=len(web.requests)
+    click('reviewPending')
+    until(lambda:js("return $('results').querySelector('a')?.href") == other)
+    assert web.requests[before:]==[] and not q.waiting and not q.active and not q.receipts
+    assert js("return $('save').disabled")
+    web.queue=original
+    print('PASS · restarted quality history, exact query paste and tab identities, verified upgrade refusal and individual repeat')
 
 def check_video_queue(js,click,clickNode,web,request,url,tmp,capture):
     original=web.queue
@@ -1268,10 +1364,10 @@ def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
         net.files[cdn+'high.m3u8?sig='+sig]=track
         net.files[cdn+'list.m3u8?sig='+sig]=(
             b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=1920x1080\nhigh.m3u8?sig='+sig.encode()+b'\n')
-    def open_page(kind,sig='a'):
+    def open_page(kind,sig='a',page=None):
         request('/url',{'url':url+'/web/streams'})
-        js("""const [kind,sig]="""+json.dumps([kind,sig])+""";
-            history.replaceState(null,'','?video='+kind);
+        js("""const [kind,sig,page]="""+json.dumps([kind,sig,page or kind])+""";
+            history.replaceState(null,'','?video='+(page==='direct'?'42':page));
             const script=document.querySelector('script[type="application/json"]');
             const link=document.querySelector('a');
             if(kind==='list' || kind==='old'){
@@ -1395,6 +1491,12 @@ def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
     assert not direct['hls'] and direct['id']==fingerprint()
     finish(direct)
     until(lambda:js("return window.closeCalls===1"))
+    open_page('list','b',page='direct')
+    assert js("return $('selectHls').checked && !$('save').disabled")
+    upgrade=submit()
+    assert upgrade['id']==direct['id'] and upgrade['decision']['mode']=='upgrade'
+    assert upgrade['height']==1080 and queue.quality_history()[direct['id']]['highest']==720
+    queue.action(dict(op='clearQueue',tickets=[upgrade['ticket']]))
     open_page('direct')
     assert js("return !!root.querySelector('#results .saved .prior') && $('save').disabled && !window.closeCalls")
     click('done')
@@ -2736,6 +2838,7 @@ def run(tmp):
             check_group_review(js,click,web,request,url,tmp)
             check_saved_redirects(js,click,web,request,url,tmp)
             check_batch_panel(js,click,clickNode,web,request,url,tmp)
+            check_quality_history(js,click,clickNode,web,request,url,tmp)
             check_video_queue(js,click,clickNode,web,request,url,tmp,capture)
             # Two pending saves must not both write after the first reply.
             request('/url',{'url':url+'/other/video/title'})
@@ -3310,7 +3413,7 @@ def run(tmp):
             assert js("return $('results').children.length===1 && $('save').disabled")
             assert js("return $('results').querySelector('code').textContent")=='a 1080p.mp4'
             before=len(web.requests)
-            copied=[url+'/a/video/title',url+'/z/video/unloaded?secret=1#section',url+'/z/play/alias',
+            copied=[url+'/a/video/title',url+'/z/video/unloaded#section',url+'/z/play/alias',url+'/z/video/unloaded?secret=1',
                     'https://unrelated.invalid/o/video/ignore',url+'/unrelated']
             click('pasteGroup')
             assert 'Firefox' in request('/alert/text',method='GET')
@@ -3318,7 +3421,7 @@ def run(tmp):
             request('/alert/accept',{})
             until(lambda:js("return $('note').textContent.startsWith('Reviewed')"))
             summary=js("return $('note').textContent")
-            assert summary=='Reviewed 2 of 2 group links · 1 reused · 1 duplicate · 2 ignored',summary
+            assert summary=='Reviewed 2 of 2 group links · 1 reused · 1 duplicate · 3 ignored',summary
             assert js("return $('refreshTabs').hidden && $('redetect').hidden && $('detection').hidden")
             assert js("return $('results').children.length===2 && $('save').textContent==='Download 1'")
             assert js("return $('results').textContent.includes('Unloaded video') && !$('results').textContent.includes('Fresh')")

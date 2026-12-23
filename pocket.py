@@ -9,6 +9,7 @@ import configparser
 import datetime
 import errno
 import gzip
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -27,6 +28,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from urllib.parse import urlsplit
 import hls
 from hls import Problem, Denied, ReservationError
 
@@ -346,7 +348,7 @@ def settings(data):
         limits[key] = value
     if type(data.get('metadata')) is not bool:
         raise Problem('metadata must be true or false')
-    for field in ('diagnostics','embedTags','rights','wide','preallocate'):
+    for field in ('diagnostics','embedTags','rights','wide','preallocate','exportSource'):
         value = data.get(field, False)
         if type(value) is not bool:
             raise Problem(f'{field} received {str(value)[:30]}. Use true or false')
@@ -532,6 +534,190 @@ def staging_folder(library):
 WEB_ID = re.compile(r'web[0-9a-f]{61}')
 
 
+def source_address(value):
+    """Accept a whole browser-normalized page address or omit the locator."""
+    if (not isinstance(value,str) or len(value)>2048 or not value.isascii()
+            or re.search(r'[\s\x00-\x1f\x7f\\#]',value)):
+        return None
+    try:
+        url = urlsplit(value)
+        loopback = url.scheme=='http' and url.hostname in ('127.0.0.1','localhost')
+        if (not loopback and (url.scheme!='https' or not hls.DOMAIN.fullmatch(url.netloc)
+                or url.netloc.endswith(('.local','.localhost','.internal','.home.arpa')))):
+            return None
+        if loopback and not re.fullmatch(r'(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?',url.netloc):
+            return None
+        url.port  # Reject an out-of-range port before persisting a loopback address.
+        if not value.startswith(url.scheme+'://') or not url.path.startswith('/'):
+            return None
+        path = url.path
+    except ValueError:
+        return None
+    if (not re.fullmatch(r'[A-Za-z0-9/_~.-]+',path)
+            or any(part in ('.','..') for part in path.split('/'))
+            or re.search(r'(?:^|/)(?:[A-Za-z0-9_-]{40,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?:/|$)',path)
+            or re.search(r'\.(?:mp4|m4v|webm|m3u8|mpd|ts|m4s|mov|mkv|aac|mp3|key)(?:[/\.]|$)',path,re.I)
+            or re.search(r'(?:^|/)(?:token|auth|session|signed|signature|password|bearer|apikey|secret)(?:[/_.-]|$)',path,re.I)):
+        return None
+    # Opaque and unknown parameters can carry credentials even on HTML routes.
+    # Never strip one to manufacture a different source. Keep accepted order.
+    if '?' in value:
+        names = set()
+        for pair in url.query.split('&'):
+            name,sep,part = pair.partition('=')
+            if (not sep or name in names or
+                    not ((name in ('id','v','video','video_id','page','part','chapter','episode','season')
+                          and re.fullmatch(r'[0-9]{1,16}',part)) or
+                         (name=='lang' and re.fullmatch(r'[a-z]{2,3}(?:-[A-Za-z]{2,4})?',part)))):
+                return None
+            names.add(name)
+    return url
+
+
+def legacy_source_id(url):
+    if url.hostname=='spankbang.com' or url.hostname.endswith('.spankbang.com'):
+        match = (re.match(r'^/([a-z0-9]+)/(?:video|play|embed)(?:/|$)',url.path,re.I)
+                 or re.match(r'^/[a-z0-9]+-([a-z0-9]+)/playlist/',url.path,re.I))
+        if match:
+            return match[1]
+
+
+def source_fields(info,video_id,discriminators=()):
+    result = {'multiple':True} if info.get('multiple') is True else {}
+    if info.get('sourceWithheld') is True:
+        result['sourceWithheld'] = True
+    blocked = dict(result,sourceWithheld=True,multiple=True) if any(
+        k in info for k in ('sourcePage','sourceId','originalPage','sourceWithheld')) else result
+    if info.get('id')!=video_id:
+        return blocked
+    page = info.get('sourcePage')
+    digest = info.get('sourceId')
+    if page is None and isinstance(video_id,str) and WEB_ID.fullmatch(video_id) and digest=='src'+video_id[3:]:
+        return dict(result,sourceId=digest,multiple=True,sourceWithheld=True)
+    if not isinstance(page,str) or len(page)>8192 or not page.isascii() or not page.isprintable() or '#' in page:
+        return blocked
+    try:
+        url = urlsplit(page)
+        if url.scheme not in ('https','http') or not url.hostname or (info.get('site') and info['site']!=url.hostname):
+            return blocked
+    except ValueError:
+        return blocked
+    identity = 'src'+hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
+    if digest!=identity:
+        return blocked
+    def web_id(suffix):
+        return 'web'+hashlib.sha256((page+'\n'+suffix).encode()).hexdigest()[:61]
+    short = legacy_source_id(url)
+    if video_id!=short and not any(video_id==web_id(s) for s in ('','hls',*discriminators)):
+        return blocked
+    if source_address(page) is None or result.get('sourceWithheld'):
+        result.update(sourceWithheld=True,multiple=True)
+        if video_id=='web'+identity[3:]:
+            result['sourceId'] = identity
+        return result
+    original = info.get('originalPage')
+    if original is not None and original!=page:
+        prior = source_address(original)
+        if (prior is None or short!=video_id or prior.netloc!=url.netloc or prior.scheme!=url.scheme
+                or prior.path!='/'+short+'/video/' or prior.query or url.query):
+            return dict(sourceId=identity,multiple=True,sourceWithheld=True)
+        result['originalPage'] = original
+    return dict(result,sourcePage=page,sourceId=identity)
+
+
+def stored_source(info,video_id):
+    # Only persisted references reproducible without an ephemeral media URL
+    # can authorize a reopen after a restart.
+    source = source_fields(info,video_id)
+    digest = info.get('sourceId')
+    if ('sourceId' not in source and info.get('id')==video_id and isinstance(digest,str)
+            and re.fullmatch('src[0-9a-f]{61}',digest)):
+        source.update(sourceId=digest,multiple=True,sourceWithheld=True)
+    return source
+
+
+def job_source(job):
+    info = job['info']
+    # validate() makes this assignment only after checking the submitted
+    # address against both IDs. Keep only the digest past that boundary.
+    verified = job.get('privateSourceId')
+    if (not info.get('sourcePage') and job.get('id')==info.get('id')
+            and isinstance(verified,str) and re.fullmatch('src[0-9a-f]{61}',verified)):
+        return dict(sourceId=verified,multiple=True,sourceWithheld=True)
+    direct = job.get('url')
+    choice = job.get('hls')
+    suffixes = ['hls\n'+url for url,_ in choice.manifests] if choice else []
+    media = {url for url,_ in choice.manifests} if choice else set()
+    if isinstance(direct,str):
+        suffixes.append(direct)
+        media.add(direct)
+    # Some servers use the same extensionless route with separate parameters
+    # for playback and authorization. Removing the query cannot prove a page.
+    paths = {address.partition('?')[0] for address in media}
+    if any(isinstance(info.get(k),str) and info[k].partition('?')[0] in paths
+           for k in ('originalPage','sourcePage')):
+        return dict(sourceWithheld=True,multiple=True)
+    return source_fields(info,job.get('id',info.get('id')),suffixes)
+
+
+def metadata_text(value,limit):
+    if not isinstance(value,str) or len(value)>limit:
+        return None
+    # A page can place a signed URL, request header or serialized state in
+    # a nominally descriptive field. Dropping that field preserves the rest.
+    if (re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]|://|//[a-z0-9.-]+/|<[/!a-z][^>]*>',value,re.I)
+            or re.search(r'\b(?:https?|ftp)(?::|%3a)(?:[/\\]|%2f)|\b[\w.-]+:[^\s@]+@[\w.-]+',value,re.I)
+            or re.search(r'\[\s*(?:[{["\x27]|-?\d+\s*,)|{\s*["\x27]?[A-Za-z0-9_ -]+["\x27]?\s*:|\b(?:blob|data|javascript):',value,re.I)
+            or re.search(r'\b(?:authorization|cookie|bearer|token|password|secret|signature|api[_-]?key|session(?:id)?)\s*[:=]|\bBearer\s+\S+',value,re.I)
+            or re.search(r'\S+[?&][^ ]+=\S+',value)):
+        return None
+    return ' '.join(value.split()) or None
+
+
+def page_metadata(info):
+    result = {}
+    ident = info.get('id')
+    if isinstance(ident,str) and re.fullmatch('[a-zA-Z0-9]{1,64}',ident):
+        result['id'] = ident
+    for key,limit in (('title',500),('headline',500),('description',4000),('author',500),
+                      ('genre',320),('language',64),('playlist',320),('duration',64),('license',320)):
+        value = metadata_text(info.get(key),limit)
+        if value:
+            result[key] = value
+    if 'title' not in result:
+        # Open Graph fallback titles can contain up to 4000 characters.
+        # Check the whole string before taking the display-sized prefix.
+        title = metadata_text(info.get('title'),4000)
+        if title:
+            result['title'] = title[:500].rstrip()
+    license_url = info.get('license')
+    if isinstance(license_url,str) and re.fullmatch(r'https?://creativecommons\.org/(?:licenses|publicdomain)/[a-z-]+/[0-9.]+/?',license_url):
+        result['license'] = license_url
+    site = info.get('site')
+    if isinstance(site,str) and len(site)<=253 and re.fullmatch(r'[A-Za-z0-9.-]+',site):
+        result['site'] = site
+    published = info.get('published')
+    if isinstance(published,str) and re.fullmatch(r'\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d{1,6})?)?(?:Z|[+-]\d\d:\d\d)?)?',published):
+        try:
+            datetime.datetime.fromisoformat(published.replace('Z','+00:00'))
+            result['published'] = published
+        except ValueError:
+            pass
+    for key,limit in (('tags',100),('categories',20)):
+        values = info.get(key)
+        if isinstance(values,list) and len(values)<=limit:
+            safe = [text for item in values if (text:=metadata_text(item,100))]
+            if safe:
+                result[key] = safe
+    heights = info.get('heights')
+    if isinstance(heights,list) and 0<len(heights)<=100 and all(type(h) is int and 1<=h<=8640 for h in heights):
+        result['heights'] = heights.copy()
+    for key in ('views','likes','comments'):
+        if type(info.get(key)) is int and 0<=info[key]<2**53:
+            result[key] = info[key]
+    return result
+
+
 def media_url(value, *, direct=False):
     if direct:
         return hls.public_url(value)
@@ -582,10 +768,16 @@ def validate(item, config, *, reviewed=False, resolve_choice=None):
     tab = item.get('tab')
     if tab is not None and (not isinstance(tab,str) or not re.fullmatch('[a-f0-9]{32}', tab)):
         raise Problem('Invalid tab reference. Reload the video page')
-    return dict(tab=tab, id=info['id'], title=title[:500], height=height, ext=best['ext'],
+    source = job_source(dict(id=info['id'],info=info,hls=choice,url=best.get('url'))) if reviewed else {}
+    info = dict(page_metadata(info),**source)
+    # A malformed title must not prevent saving an otherwise reviewed file.
+    info.setdefault('title','Video')
+    return dict(tab=tab, id=info['id'], title=info['title'], height=height, ext=best['ext'],
                 url=best.get('url'), hls=choice, info=info, minimum=minimum, allowRedirects=reviewed,
                 override=minimum<config['minimum'] or height is None, metadata=config['metadata'],
                 pattern=config['pattern'], embedTags=config['embedTags'], nameLimit=config['nameLimit'],
+                exportSource=config.get('exportSource') is True,
+                privateSourceId=source.get('sourceId') if 'sourcePage' not in source else None,
                 ticket=secrets.token_hex(8),
                 state='Queued', received=0, total=None, cancel=threading.Event(),
                 meter=Meter())
@@ -908,14 +1100,92 @@ def transfer(job, path, pacer):
                     dest.truncate(job['received'])
 
 
+def save_measurements(item):
+    result = {}
+    for key in ('received','total','elapsedMs','bytes','bps','measuredWidth'):
+        value = item.get(key)
+        if type(value) is int and 0<=value<2**63:
+            result[key] = value
+    for key in ('selectedHeight','measuredHeight'):
+        value = item.get(key)
+        if key=='selectedHeight' and value is None:
+            result[key] = None
+        elif type(value) is int and 1<=value<=8640:
+            result[key] = value
+    actual = result.get('measuredHeight')
+    width = result.get('measuredWidth')
+    quality = item.get('verifiedQuality')
+    if type(quality) is int and actual and (quality==actual or
+            (quality==width==result.get('selectedHeight') and 0<quality<actual)):
+        result['verifiedQuality'] = quality
+    filename = metadata_text(item.get('filename'),255)
+    if filename and filename==item['filename'] and Path(filename).name==filename and '\\' not in filename:
+        result['filename'] = filename
+    return result
+
+
+def verified_quality(job,measured):
+    height = measured.get('height')
+    if type(height) is not int or not 1<=height<=8640:
+        return None
+    width = measured.get('width')
+    if job.get('hls') and type(width) is int and width==job['height'] and 0<width<height:
+        # HLS verification accepts transposed dimensions for a portrait variant.
+        return width
+    return height
+
+
+def save_details(job,measured):
+    page = page_metadata(job['info'])
+    details = {key:page[key] for key in ('id','title','description','author','published') if key in page}
+    details.update(job_source(job))
+    details.update(save_measurements(dict(job,selectedHeight=job.get('height'),measuredWidth=measured.get('width'),
+                                          measuredHeight=measured.get('height'),bytes=measured.get('bytes'),
+                                          verifiedQuality=verified_quality(job,measured))))
+    stamp = job.get('savedAt')
+    if type(stamp) in (int,float) and math.isfinite(stamp):
+        details['savedAt'] = stamp
+    occurrence = job.get('occurrence')
+    if isinstance(occurrence,str) and re.fullmatch('[0-9a-f]{16}',occurrence):
+        details['occurrence'] = occurrence
+    return details
+
+
+def restored_details(item,video_id,stamp):
+    if (not isinstance(item,dict) or item.get('id')!=video_id
+            or type(item.get('savedAt')) not in (int,float) or item['savedAt']!=stamp
+            or not isinstance(item.get('occurrence'),str) or not re.fullmatch('[0-9a-f]{16}',item['occurrence'])):
+        return None
+    page = page_metadata(item)
+    result = {key:page[key] for key in ('id','title','description','author','published') if key in page}
+    result.update(save_measurements(item),**stored_source(item,video_id))
+    result.update(savedAt=stamp,occurrence=item['occurrence'])
+    return result
+
+
 def sidecar(job, video):
-    # Keep the signed media URL and all browser state out of saved metadata.
-    info = job['info']
-    doc = {k: info[k] for k in ('id','title','site','headline','description','author',
-           'published','duration','tags','genre','language','license','views','heights',
-           'likes','comments','categories','playlist') if k in info and info[k] not in ('', [], None)}
-    doc.update(selectedHeight=job['height'], measured=video,
-               savedUTC=datetime.datetime.now(datetime.timezone.utc).isoformat())
+    # Recheck the projection here even if another producer bypassed submit.
+    doc = page_metadata(job['info'])
+    details = save_details(job,video)
+    details.pop('occurrence',None)
+    details.pop('sourceWithheld',None)
+    if job.get('exportSource') is not True:
+        details.pop('sourcePage',None)
+        details.pop('originalPage',None)
+    doc.update(details)
+    measured = {}
+    for field in ('height','width','bytes'):
+        if type(video.get(field)) is int and 0<=video[field]<2**63:
+            measured[field] = video[field]
+    duration = video.get('durationSeconds')
+    if type(duration) in (float,int) and 0<duration<2**53:
+        measured['durationSeconds'] = duration
+    for key,pattern in (('codec_name','[A-Za-z0-9_]{1,32}'),('avg_frame_rate','[0-9]{1,16}/[0-9]{1,16}'),
+                        ('container','[a-z0-9,]{1,64}')):
+        if isinstance(video.get(key),str) and re.fullmatch(pattern,video[key]):
+            measured[key] = video[key]
+    saved = datetime.datetime.fromtimestamp(details['savedAt'],datetime.timezone.utc) if 'savedAt' in details else datetime.datetime.now(datetime.timezone.utc)
+    doc.update(measured=measured,savedUTC=saved.isoformat())
     return json.dumps(doc, ensure_ascii=False, indent=2) + '\n'
 
 
@@ -932,11 +1202,18 @@ def save_json(path, data):
             Path(f.name).unlink(missing_ok=True)
 
 
-def save_history(path, records):
+def save_history(path, records, details=None):
     # A stable page reference, independent of titles, playlist routes and temporary CDN tokens.
-    save_json(path, {key:({'saved':times} if WEB_ID.fullmatch(key) else
-                          {'url':f'https://spankbang.com/{key}/video/', 'saved':times})
-                     for key,times in records.items()})
+    data = {}
+    for key,times in records.items():
+        entry = data[key] = {'saved':times}
+        slots = (details or {}).get(key,())
+        if any(slots):
+            entry['details'] = slots
+        if not WEB_ID.fullmatch(key) and not any(slot and
+                (slot.get('sourceId') or slot.get('sourceWithheld')) for slot in slots):
+            entry['url'] = f'https://spankbang.com/{key}/video/'
+    save_json(path, data)
 
 
 def file_identity(info):
@@ -1143,8 +1420,12 @@ def session_row(item, completed=False):
             height is not None and (type(height) is not int or not 1<=height<=8640)):
         raise ValueError('Invalid saved selection')
     title = re.sub(r'https?://\S+', '', item.get('title',''), flags=re.I)
-    row = dict(id=key,height=height,title=' '.join(title.split())[:320])
+    row = dict(id=key,height=height,title=(metadata_text(title,500) or '')[:320])
+    row.update(stored_source(item.get('info',item),key))
     if completed:
+        occurrence = item.get('occurrence')
+        if isinstance(occurrence,str) and re.fullmatch('[0-9a-f]{16}',occurrence):
+            row['occurrence'] = occurrence
         filename = item['filename']
         saved = item['savedAt']
         if (not isinstance(filename,str) or not filename or Path(filename).name!=filename
@@ -1175,7 +1456,7 @@ def session_data(jobs, pending, completed, paused, seen):
         row = session_row(item)
         choices[row['id']] = dict(row,lastSave=seen(row['id']))
     for item in pending:
-        choices.setdefault(item['id'],session_row(item))
+        choices.setdefault(item['id'],dict(session_row(item),lastSave=seen(item['id'])))
     return dict(version=1,choices=list(choices.values()),paused=paused,
                 completed=[session_row(item,True) for item in completed])
 
@@ -1259,6 +1540,7 @@ class Queue:
         self.permission_epoch = 0
         self.records_path = prefs.with_name('history.json') if prefs else None
         self.records = {}
+        self.details = {}
         self.seen_version = secrets.token_hex(16)
         self.history_error = False
         if self.records_path:
@@ -1272,6 +1554,14 @@ class Queue:
                         or not times or not all(type(t) in (int,float) and math.isfinite(t) for t in times)
                         for key,times in self.records.items()):
                     raise Problem('Invalid private history. Check history.json before restarting')
+                for key, entry in raw.items():
+                    slots = entry.get('details')
+                    if slots is None:
+                        continue
+                    if not isinstance(slots,list) or len(slots)!=len(self.records[key]):
+                        raise Problem('Invalid private save metadata. Check history.json before restarting')
+                    self.details[key] = [restored_details(slot,key,stamp) if slot is not None else None
+                                         for slot,stamp in zip(slots,self.records[key])]
             else:
                 self.records = prior_saves(library or LIBRARY)
                 save_history(self.records_path, self.records)
@@ -1285,6 +1575,7 @@ class Queue:
         self.session_error = False
         self.last_session = None
         self.pending_titles = {}
+        self.pending_sources = {}
         if self.session_path and self.session_path.exists():
             try:
                 self.restore_session(json.loads(self.session_path.read_text()))
@@ -1295,6 +1586,80 @@ class Queue:
     def last_save(self, key):
         return max(self.records[key]) if key in self.records else None
 
+    def quality_history(self):
+        # A batch and unchanged status polls reuse the summary until a save, delete or clear.
+        if getattr(self,'quality_version',None)==self.seen_version:
+            return self.quality_snapshot
+        result = {}
+        owners = {}
+        revisions = {}
+        for key,times in self.records.items():
+            slots = self.details.get(key,())
+            known = [s for s in slots if s and s.get('verifiedQuality') is not None]
+            sources = {s['sourceId'] for s in slots if s and s.get('sourceId')}
+            for source in sources:
+                owners.setdefault(source,[]).append(key)
+            # Include occurrence IDs so equal clock readings cannot conceal replacement.
+            revision = hashlib.sha256(json.dumps([times,slots],sort_keys=True).encode()).hexdigest()
+            revisions[key] = revision
+            prior = result[key] = dict(highest=max((s['verifiedQuality'] for s in known),default=None),
+                unknown=len(known)!=len(times),revision=revision,
+                ambiguous=len(sources)>1 or any(s and s.get('multiple') for s in slots))
+            if sources:
+                # An older safe locator remains reopenable after later advisory evidence.
+                pages = {}
+                for slot in slots:
+                    if slot and slot.get('sourcePage'):
+                        source = stored_source(slot,key)
+                        if source.get('sourcePage'):
+                            pages[source['sourcePage']] = source
+                if len(sources)==1:
+                    prior['sourceId'] = next(iter(sources))
+                    if pages:
+                        prior.update(next(reversed(pages.values())))
+                else:
+                    prior['sourceIds'] = sorted(sources)
+                if len(sources)>1 and pages:
+                    prior['sourcePages'] = list(pages)
+        for source,keys in owners.items():
+            if len(keys)>1:
+                for key in keys:
+                    result[key]['ambiguous'] = True
+                    result[key]['revision'] = hashlib.sha256((result[key]['revision']+
+                        ''.join(revisions[k] for k in sorted(keys))).encode()).hexdigest()
+        self.quality_snapshot = result
+        self.quality_version = self.seen_version
+        return result
+
+    def check_decision(self,job,decision,repeat,*,actual=...):
+        error = 'Saved quality or reviewed selection changed. Review the video again.'
+        if not isinstance(decision,dict) or set(decision)-{'mode','revision','height','minimum','matchedId'}:
+            raise Problem(error)
+        key = decision.get('matchedId',job['id'])
+        if not isinstance(key,str):
+            raise Problem(error)
+        prior = self.quality_history().get(key)
+        if (not prior or decision.get('revision')!=prior['revision']
+                or type(repeat) not in (int,float) or repeat!=self.last_save(key)
+                or type(decision.get('minimum')) is not int or decision['minimum']!=self.config['minimum']
+                or 'height' not in decision or type(decision['height']) is not type(job['height'])
+                or decision['height']!=job['height']):
+            raise Problem(error)
+        mode = decision.get('mode')
+        source = job['info'].get('sourceId')
+        if key!=job['id'] and (mode!='repeat' or job['id'] in self.records or
+                               not source or (source!=prior.get('sourceId') and source not in prior.get('sourceIds',()))):
+            raise Problem(error)
+        if mode=='repeat':
+            return
+        if (mode!='upgrade' or prior['unknown'] or prior['ambiguous'] or job['info'].get('multiple')
+                or (prior.get('sourceId') and source!=prior['sourceId'])
+                or job['height'] is None or job['height']<self.config['minimum']
+                or job['height']<=prior['highest']):
+            raise Problem(error)
+        if actual is not ... and (type(actual) is not int or actual<=prior['highest'] or actual<self.config['minimum']):
+            raise Problem('Verified quality did not exceed the previous save at the current minimum. Review to repeat.')
+
     def restore_session(self, data):
         if (type(data['version']) is not int or data['version']!=1 or type(data['paused']) is not bool
                 or not isinstance(data['choices'],list) or not isinstance(data['completed'],list)
@@ -1302,6 +1667,7 @@ class Queue:
             raise ValueError('Invalid session')
         choices = {}
         titles = {}
+        sources = {}
         for item in data['choices']:
             row = session_row(item)
             key = row['id']
@@ -1309,24 +1675,38 @@ class Queue:
             if 'lastSave' in item and self.last_save(key)!=item['lastSave']:
                 continue
             choices[key] = row['height']
+            if key not in self.pending or self.pending[key]==row['height']:
+                source = stored_source(row,key)
+                if source:
+                    sources[key] = source
             if row['title']:
                 titles[key] = row['title']
         history = deque(maxlen=100)
+        used = set()
         for item in data['completed']:
             row = session_row(item,True)
-            if row['savedAt'] in self.records.get(row['id'],()):
+            key = row['id']
+            slots = self.details.get(key,())
+            # A stale checkpoint can include a deleted save with the same timestamp.
+            surviving = next((i for i,t in enumerate(self.records.get(key,())) if t==row['savedAt']
+                              and (key,i) not in used and
+                              ((slots[i].get('occurrence') if i<len(slots) and slots[i] else None)==row.get('occurrence'))),None)
+            if surviving is not None:
+                used.add((key,surviving))
                 history.append(dict(row,ticket=secrets.token_hex(8),state=row['state']+' · previous session',
                                     retry=False,idle=None,resumable=False))
         self.history = history
         self.pending = {**choices,**self.pending}
         self.pending_titles = titles
+        self.pending_sources = sources
         self.paused = data['paused'] and bool(self.pending)
 
     def checkpoint(self):
         if not self.session_path or self.stopping:
             return
         jobs = [*self.active.values(),*self.waiting,*reversed(self.failed.values())]
-        pending = [dict(item,title=self.pending_titles.get(item['id'],'')) for item in self.review_list()]
+        pending = [dict(item,title=self.pending_titles.get(item['id'],''),**self.pending_sources.get(item['id'],{}))
+                   for item in self.review_list()]
         try:
             data = session_data((j for j in jobs if not j.get('discard')),pending,
                                 self.history,self.paused,self.last_save)
@@ -1429,15 +1809,18 @@ class Queue:
             raise Problem(f'History range received {str(period)[:30]}. Choose hour, day or all')
         cutoff = self.clock() - spans[period] if spans[period] else -math.inf
         kept = {}
+        details = {}
         for key,times in self.records.items():
             older = [t for t in times if t < cutoff]
             if older:
                 kept[key] = older
+                if key in self.details:
+                    details[key] = [slot for slot,t in zip(self.details[key],times) if t<cutoff]
         try:
-            save_history(self.records_path, kept)
+            save_history(self.records_path, kept, details)
         except OSError:
             raise Problem('Could not clear history. Check the private folder') from None
-        self.records = kept
+        self.records, self.details = kept, details
         self.seen_version = secrets.token_hex(16)
         self.history_error = False
         self.history = deque((j for j in self.history if j['savedAt'] < cutoff), maxlen=100)
@@ -1461,13 +1844,23 @@ class Queue:
             raise Problem('Cannot identify this save. Check the original download folder.')
         kept = dict(self.records)
         kept[key] = kept[key].copy()
-        kept[key].remove(stamp)
+        details = dict(self.details)
+        slots = list(details.get(key,()))
+        index = next((i for i,slot in enumerate(slots) if slot and slot['occurrence']==item.get('occurrence')),None)
+        if index is None or kept[key][index]!=stamp:
+            raise Problem('Cannot identify this save. Files kept.')
+        slots.pop(index)
+        kept[key].pop(index)
+        if slots:
+            details[key] = slots
+        else:
+            details.pop(key,None)
         if not kept[key]:
             del kept[key]
 
         def commit():
-            save_history(self.records_path,kept)
-            self.records = kept
+            save_history(self.records_path,kept,details)
+            self.records, self.details = kept, details
             self.seen_version = secrets.token_hex(16)
             self.history.remove(item)
             del self.publications[ticket]
@@ -1550,6 +1943,7 @@ class Queue:
                 self.pending_error = True
                 raise Problem('Cannot save the review list. Check the private folder') from None
             self.pending = items
+            self.pending_sources = {k:v for k,v in self.pending_sources.items() if k in items}
             self.pending_titles = {k:v for k,v in self.pending_titles.items() if k in items}
         self.pending_error = False
 
@@ -1648,6 +2042,8 @@ class Queue:
         if prior:
             self.discard_partial(prior)
         self.waiting.append(job)
+        if job.get('decision'):
+            self.event(job,'Reviewed quality upgrade' if job['decision']['mode']=='upgrade' else 'Individual repeat')
         self.event(job, 'Queued with individual height override' if job['override'] else 'Queued')
 
     def expire_choices(self):
@@ -1888,6 +2284,12 @@ class Queue:
                     prior = self.records.get(key)
                     # A second click from an old tab must not repeat a newer save.
                     repeat = row.get('repeat')
+                    if 'decision' in row:
+                        if data.get('version')!=3:
+                            raise Problem('Quality decisions require a reviewed submission')
+                        self.check_decision(job,row['decision'],repeat)
+                        job['decision'] = dict(row['decision'])
+                        job['repeat'] = repeat
                     if key in seen or (prior and (type(repeat) not in (int,float) or repeat != max(prior))):
                         continue
                     fresh.append(job)
@@ -2037,6 +2439,9 @@ class Queue:
                                    reviewed=True,resolve_choice=lambda token,key:prior['hls'])
                     if prior.get('hls'):
                         job.update(expires=prior['expires'],epoch=prior['epoch'])
+                    if 'decision' in prior:
+                        self.check_decision(job,prior['decision'],prior['repeat'])
+                        job.update(decision=prior['decision'],repeat=prior['repeat'])
                     job['location'] = prior['location']
                     job['allowRedirects'] = prior.get('allowRedirects',False) and data.get('version')==3
                     if prior.get('tab') and data.get('closeSaved') is True:
@@ -2122,6 +2527,8 @@ class Queue:
                 self.checkpoint()
                 if self.session_error and op in ('clearPending','forgetPending','clearCompleted','clearQueue','clearInactive'):
                     note = 'Session changes not saved. Removed entries may return after a restart.'
+                if self.session_error and op in ('deleteSaved','clearHistory'):
+                    note += ' The private session file could not be refreshed. Check storage and retry the checkpoint.'
             config = self.config
             failure = self.folder_error
         if prepared and prepared['source']!='Previous script':
@@ -2152,7 +2559,7 @@ class Queue:
             return dict(settings=self.config, folderVersion=self.folder_version, helperVersion=VERSION,destination=location,
                         onDemand=self.on_demand, note=note, events=list(self.events), watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
-                        pendingTitles=self.pending_titles, canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
+                        pendingTitles=self.pending_titles, pendingSources=self.pending_sources, canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
                         sessionRetry=self.session_error and self.session_path is not None,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
                         canClearInactive=True, canClearPartials=True, playbackMaster=True,
@@ -2164,6 +2571,7 @@ class Queue:
                              [self.summary(j) for j in reversed(self.failed.values())],
                         completed=list(self.history), seenVersion=self.seen_version, seenCount=len(self.records),
                         seen=None if unchanged else {k:max(v) for k,v in self.records.items()},
+                        qualityHistory=None if unchanged else self.quality_history(),
                         historyError=self.history_error, paused=self.paused)
 
     @staticmethod
@@ -2227,7 +2635,9 @@ class Queue:
             return
         if job.get('filename'):
             self.batch_saved += 1
-            completed = dict(self.summary(job), savedAt=job['savedAt'])
+            completed = dict(self.summary(job),savedAt=job['savedAt'])
+            if 'occurrence' in job:
+                completed['occurrence'] = job['occurrence']
             if 'elapsedMs' in job:
                 completed['elapsedMs'] = job['elapsedMs']
                 if job.get('resuming'):
@@ -2298,6 +2708,8 @@ class Queue:
             os.close(fd)
 
     def publish_in(self,job,stage,measured,library,fd,folder):
+        if 'decision' in job:
+            self.check_decision(job,job['decision'],job['repeat'],actual=verified_quality(job,measured))
         maximum = os.fpathconf(fd,'PC_NAME_MAX')
         video = file_identity(stage.stat())
         extension = max(len(job['ext'])+1, 5 if job['metadata'] else 0)
@@ -2320,17 +2732,22 @@ class Queue:
             job['savedAt'] = self.clock()
             if 'started' in job:
                 job['elapsedMs'] = max(0,round(1000*(self.monotonic()-job['started'])))
-            self.records.setdefault(job['id'], []).append(job['savedAt'])
+            times = self.records.setdefault(job['id'], [])
+            slots = self.details.setdefault(job['id'],[None]*len(times))
+            job['occurrence'] = secrets.token_hex(8)
+            slots.append(save_details(job,measured))
+            times.append(job['savedAt'])
             self.seen_version = secrets.token_hex(16)
             try:
-                save_history(self.records_path, self.records)
+                save_history(self.records_path, self.records, self.details)
                 self.history_error = False
             except OSError:
                 self.history_error = True
             if job['metadata']:
                 try:
                     with open(f'{stem}.json','x',encoding='utf8',opener=lambda name,flags:os.open(name,flags,dir_fd=fd)) as out:
-                        out.write(sidecar(job, measured))
+                        export = job.get('exportSource') is True and self.config.get('exportSource') is True
+                        out.write(sidecar(dict(job,exportSource=export), measured))
                         out.flush()
                         identity = file_identity(os.fstat(out.fileno()))
                     files[f'{stem}.json'] = identity
