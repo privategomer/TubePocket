@@ -235,6 +235,26 @@ class Checks(unittest.TestCase):
             client=app.DirectConnection('cdn.example.org',timeout=30)
             self.assertEqual(client.tls.minimum_version,app.ssl.TLSVersion.TLSv1_3)
 
+    def test_direct_410_reports_stage_without_request_details(self):
+        q=app.Queue(self.lib)
+        q.action(dict(op='pause',paused=True))
+        q.action(batch('a'))
+        job=q.waiting.popleft()
+        q.active['a']=job
+        with patch.object(app,'DirectConnection') as ctor:
+            client=ctor.return_value
+            client.getresponse.return_value.status=410
+            q.run(job)
+            self.assertEqual(client.request.call_count,1)
+            self.assertEqual(set(client.request.call_args.kwargs['headers']),{'User-Agent','Accept-Encoding'})
+        row,=q.action(dict(op='status'))['jobs']
+        self.assertIn('HTTP 410',row['state'])
+        self.assertIn('gone',row['state'])
+        self.assertEqual(row['directFailure'],dict(status=410,stage='direct_file',reason='http_error'))
+        log=app.log_entry(dict(event='transfer_direct',result='failed',**row['directFailure']),0)
+        self.assertNotIn('secret',log.decode()+json.dumps(row))
+        self.assertFalse(q.receipts or q.records or self.lib.exists())
+
     def test_direct_transfer_and_history(self):
         identity='web'+'b'*61
         item=row(identity)

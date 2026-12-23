@@ -345,6 +345,7 @@ class Client:
         self.shared_hosts = set()
         self.retries = 0
         self.transferring = False
+        self.reviewed_media = ()
         self.connection = connection
         self.version = version
         self.gate = gate
@@ -355,9 +356,16 @@ class Client:
         if time.monotonic()>=self.deadline:
             raise Problem('HLS request timed out',reason='request_timeout')
 
+    def site_for(self, host):
+        return self.origin or (self.retry_origin if host in self.shared_hosts else None)
+
+    def includes_gone(self, gone):
+        return bool(gone) and any((url,self.site_for(urlsplit(url).hostname)) in gone
+                                  for url in self.reviewed_media)
+
     def get(self, value, *, playlist=False, consume=None, stage=None, parent=None, segment=None):
         url = public_url(value,playlist=playlist)
-        site = self.origin or (self.retry_origin if url.hostname in self.shared_hosts else None)
+        site = self.site_for(url.hostname)
         try:
             try:
                 return self.request(url, value, playlist, consume, site)
@@ -373,9 +381,17 @@ class Client:
                                  hasQuery=bool(url.query),playlistQuery=bool(source.query))
                 if segment is not None:
                     exc.issue['segment'] = segment
-                if exc.issue.get('status')==404:
+                status = exc.issue.get('status')
+                if status in (404,410):
                     label = REQUEST_STAGES[stage]+(f' {segment}' if segment is not None else '')
-                    raise Problem(f'HTTP 404 · {label} not found',**exc.issue) from None
+                    if status==404:
+                        raise Problem(f'HTTP 404 · {label} not found',**exc.issue) from None
+                    gone = Problem(f'HTTP 410 · {label} link is gone',**exc.issue)
+                    if not playlist:
+                        # Keep this only on the failed job. Never send the
+                        # address, signature or origin to the UI or log.
+                        gone.media = (value,site)
+                    raise gone from None
             if (not self.retry_origin or site or not playlist or self.transferring
                     or exc.issue.get('status')!=412):
                 raise
@@ -402,6 +418,9 @@ class Client:
             if status==412:
                 raise Problem('HTTP 412 · Precondition failed. The server rejected this stream request. '
                               'Choose another source.',reason='http_error',status=status)
+            if status==410:
+                raise Problem('HTTP 410 · Link is gone. Reload the video page for a fresh link.',
+                              reason='http_error',status=status)
             if 300<=status<400:
                 raise Problem(f'HTTP {status}. HLS redirects are unsupported',reason='redirect',status=status)
             if status==206 or response.getheader('Content-Range') is not None:
@@ -451,6 +470,7 @@ class Client:
 
     def review(self, video_id, url, height, *, master_id=None):
         self.shared_hosts.clear()
+        self.reviewed_media = ()
         if height is not None and (type(height) is not int or not 1<=height<=8640):
             raise Problem('HLS height must be an integer from 1 to 8640 or null',reason='no_height')
         result, ref = self.get(url,playlist=True)
@@ -458,7 +478,7 @@ class Client:
             # A standalone playlist can omit resolution. Submission then needs
             # the same individual approval as an unlabeled direct file.
             variant = Variant(height,'Included',(url,))
-            return [confirmed(video_id,variant,(ref,),[result],self.sharing())]
+            return [self.confirmed(video_id,variant,(ref,),[result])]
         # Only a declared master can represent the single player's
         # qualities. A standalone playback hint keeps its exact identity.
         return [Choice(master_id or video_id,v,(ref,),hosts(v.urls),**self.sharing()) for v in result]
@@ -473,7 +493,16 @@ class Client:
                 raise Problem('Nested HLS masters are unsupported',reason='nested_master')
             refs.append(ref)
             tracks.append(track)
-        return confirmed(choice.video_id,choice.variant,tuple(refs),tracks,self.sharing())
+        return self.confirmed(choice.video_id,choice.variant,tuple(refs),tracks)
+
+    def confirmed(self, video_id, variant, refs, tracks):
+        if len(tracks)==2 and abs(tracks[0].duration-tracks[1].duration)>.25:
+            raise Problem('HLS audio and video lengths differ',reason='track_mismatch')
+        self.reviewed_media = [url for track in tracks for url in (track.init,*track.segments) if url]
+        if set(self.reviewed_media).intersection(url for url,_ in refs):
+            raise Problem('Recursive HLS resource',reason='recursive_reference')
+        return Choice(video_id,variant,refs,hosts(self.reviewed_media),sum(len(t.segments) for t in tracks),
+                      **self.sharing())
 
     def recheck(self, choice):
         self.restore(choice)
@@ -491,19 +520,22 @@ class Client:
         return tracks
 
 
-def confirmed(video_id, variant, refs, tracks, sharing):
-    if len(tracks)==2 and abs(tracks[0].duration-tracks[1].duration)>.25:
-        raise Problem('HLS audio and video lengths differ',reason='track_mismatch')
-    resources = [url for track in tracks for url in (track.init,*track.segments) if url]
-    if set(resources).intersection(url for url,_ in refs):
-        raise Problem('Recursive HLS resource',reason='recursive_reference')
-    return Choice(video_id,variant,refs,hosts(resources),sum(len(t.segments) for t in tracks),**sharing)
-
-
 def capacity(path, required):
     disk = os.statvfs(path.parent)
     if required>disk.f_bavail*disk.f_frsize:
         raise ReservationError('HLS needs space for the source tracks and assembled MP4')
+
+
+def track_format(path, track):
+    if not track.init:
+        return 'mpegts'
+    # An EXT-X-MAP can also contain the TS program tables (RFC 8216
+    # section 3.2). Check the sync bytes without enabling format guessing.
+    with path.open('rb') as src:
+        header = src.read(377)
+    if header[4:8]!=b'ftyp' and header[::188]==b'\x47'*3:
+        return 'mpegts'
+    return 'mov'
 
 
 def sample_segment(path, fmt):
@@ -553,7 +585,7 @@ def interrupted(issue):
             or issue.get('status')==408 or 500<=issue.get('status',0)<600)
 
 
-def download_track(client, job, stage, pacer, reserve, track, path, fmt, track_index):
+def download_track(client, job, stage, pacer, reserve, track, path, track_index):
     # Only allocating a file range needs playlist order. Each worker writes
     # its own range, even when later requests finish first.
     changed = threading.Condition()
@@ -657,7 +689,7 @@ def download_track(client, job, stage, pacer, reserve, track, path, fmt, track_i
         if job['height'] is None and not job['segmentsDone']:
             fetch(*next(pending))
             client.check()
-            job['sample'] = sample_segment(path,fmt)
+            job['sample'] = sample_segment(path,track_format(path,track))
         # Keep a fixed number of readers, not one queued task per segment.
         readers = min(job['hlsParallel'],len(track.segments)-turn)
         threads = []
@@ -686,6 +718,69 @@ def download_track(client, job, stage, pacer, reserve, track, path, fmt, track_i
             raise failure
 
 
+ASSEMBLY_ERRORS = {
+    'missing_audio':'no audio track found. Choose a stream with audio',
+    'missing_video':'no video track found. Choose a video playlist',
+    'format':'FFmpeg could not read the downloaded media. Try another stream',
+    'timing':'invalid packet timestamps. Try another quality',
+    'corrupt':'FFmpeg reported damaged media. Try another stream',
+    'codec':'FFmpeg could not copy this codec into MP4. Try another quality',
+    'space':'insufficient storage for the MP4. Free space before restarting',
+    'access':'FFmpeg could not access the temporary files. Check folder permissions',
+    'launch':'could not start FFmpeg. Check /usr/bin/ffmpeg',
+    'timeout':'FFmpeg exceeded the 10 minute assembly limit',
+    'unknown':'FFmpeg failed. Try another quality or stream',
+}
+
+
+def assembly_error(stderr):
+    # FFmpeg diagnostics can contain paths, addresses and embedded metadata.
+    # Only report categories from this fixed vocabulary.
+    text = (stderr or b'').lower()
+    if b'matches no streams' in text:
+        if b'0:v' in text:
+            return 'missing_video'
+        if b'0:a' in text or b'1:a' in text:
+            return 'missing_audio'
+    for kind,patterns in (
+        ('space',(b'no space left',b'disk quota exceeded')),
+        ('access',(b'permission denied',b'read-only file system')),
+        ('timing',(b'non-monoton',b'non monoton',b'invalid dts',b'invalid pts',b'timestamps are unset')),
+        ('corrupt',(b'packet corrupt',b'corrupt input packet',b'corrupt decoded frame')),
+        ('codec',(b'codec not currently supported',b'could not find tag for codec',b'malformed aac')),
+        ('format',(b'invalid data found',b'moov atom not found',b'could not find codec parameters')),
+    ):
+        if any(p in text for p in patterns):
+            return kind
+    return 'unknown'
+
+
+def run_assembly(args):
+    # Drain stderr without accumulating an unbounded error log or putting
+    # the raw text on disk. Keep the beginning and the final error.
+    with subprocess.Popen(args,stderr=subprocess.PIPE) as proc:
+        def expire():
+            expired.set()
+            proc.kill()
+        expired = threading.Event()
+        timer = threading.Timer(600,expire)
+        try:
+            timer.start()
+            head = proc.stderr.read(8192)
+            tail = b''
+            while block := proc.stderr.read(8192):
+                tail = (tail+block)[-8192:]
+            code = proc.wait()
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+        if expired.is_set():
+            raise subprocess.TimeoutExpired(args,600)
+        if code:
+            raise subprocess.CalledProcessError(code,args,stderr=head+tail)
+
+
 def transfer(client, job, stage, pacer, *, reserve):
     if not job.get('checkpoints'):
         job.update(received=0,segmentsDone=0)
@@ -693,11 +788,12 @@ def transfer(client, job, stage, pacer, *, reserve):
     job['state'] = 'Downloading'
     job['meter'].begin(job['received'])
 
-    inputs = []
+    inputs, formats = [], {}
     for index, track in enumerate(tracks):
         path = stage.with_name('track'+str(index))
-        fmt = 'mov' if track.init else 'mpegts'
-        download_track(client,job,stage,pacer,reserve,track,path,fmt,index)
+        download_track(client,job,stage,pacer,reserve,track,path,index)
+        fmt = track_format(path,track)
+        formats['audioFormat' if index else 'videoFormat'] = fmt
         inputs.extend(['-protocol_whitelist','file','-format_whitelist',fmt,'-f',fmt,'-i',path])
     client.check()
     if not tracks or job['segmentsDone']!=job['hls'].segments:
@@ -707,12 +803,17 @@ def transfer(client, job, stage, pacer, *, reserve):
     try:
         # Shift both tracks together. Resetting each input's start would mask
         # a missing lead-in on one track and move the audio out of sync.
-        subprocess.run(['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror','-n','-copyts',
-                        *inputs,'-map','0:V','-map',f'{len(tracks)-1}:a','-c','copy',
-                        '-avoid_negative_ts','make_zero','-map_metadata','-1','-map_chapters','-1','-f','mp4',stage],
-                       timeout=600,stderr=subprocess.DEVNULL,check=True)
-    except (OSError,subprocess.SubprocessError):
-        raise Problem('Could not assemble HLS video and audio with FFmpeg',reason='assembly_failed') from None
+        run_assembly(['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror','-n','-copyts',
+                      *inputs,'-map','0:V','-map',f'{len(tracks)-1}:a','-c','copy',
+                      '-avoid_negative_ts','make_zero','-map_metadata','-1','-map_chapters','-1','-f','mp4',stage])
+    except (OSError,subprocess.SubprocessError) as exc:
+        if isinstance(exc,subprocess.CalledProcessError):
+            kind = assembly_error(exc.stderr)
+            formats['ffmpegExit'] = exc.returncode
+        else:
+            kind = 'timeout' if isinstance(exc,subprocess.TimeoutExpired) else 'launch'
+        raise Problem('Could not assemble HLS · '+ASSEMBLY_ERRORS[kind],
+                      reason='assembly_failed',assembly=kind,**formats) from None
     return tracks[0].duration
 
 

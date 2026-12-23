@@ -343,7 +343,7 @@ class Reviews(unittest.TestCase):
             self.net.files[f'https://{host}.example.org/segment.m4s']=b'segment'
         self.net.files['https://cdn.example.org/watch/start.mp4']=b'init'
         self.net.files['https://audio.example.org/start.mp4']=b'init'
-        with patch.object(hls.subprocess,'run',side_effect=subprocess.CalledProcessError(1,'ffmpeg')):
+        with patch.object(hls,'run_assembly',side_effect=subprocess.CalledProcessError(1,'ffmpeg')):
             job=self.run_next()
         self.assertIn('assemble',job['state'])
         self.assertEqual(self.net.requests[3:],[ROOT,self.mid,self.audio,
@@ -761,6 +761,39 @@ class Reviews(unittest.TestCase):
                     self.assertNotIn(private,log.decode()+job['state'])
                 self.assertFalse(self.queue.history or self.queue.receipts or self.library.exists())
 
+    def test_gone_segment_survives_playlist_alias_but_not_a_new_address(self):
+        url=self.mid.replace('mid.m3u8','clip.ts?sig=one')
+        self.net.files[self.mid]=b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nclip.ts?sig=one\n#EXT-X-ENDLIST\n'
+        self.net.files[self.mid.replace('mid.m3u8','a.ts')]=b'a'
+        self.net.files[url]=lambda:Response(b'gone',410)
+        self.source.update(url=self.mid,height=720,retryOrigin='https://page.example.org')
+        self.queue.action(dict(op='settings',hlsParallel=1))
+        self.queue.action(self.submit(self.select(0)))
+        failed=self.run_next()
+        self.assertIn('HTTP 410',failed['state'])
+        self.assertIn('Video segment 2',failed['state'])
+        self.assertEqual(self.net.requests.count(url),1)
+        issue=self.queue.summary(failed)['hlsFailure']
+        self.assertEqual((issue['status'],issue['segment'],issue['sentOrigin']),(410,2,False))
+        self.assertFalse(self.queue.records or self.queue.receipts or self.library.exists())
+        self.net.requests.clear()
+        self.source.update(url=self.mid+'?new=1')
+        self.net.files[self.source['url']]=self.net.files[self.mid]
+        same=self.select(0)
+        self.assertTrue(same.get('gone'))
+        self.assertNotIn('sig=',json.dumps([same,self.queue.summary(failed)]))
+        self.net.origin=self.source.pop('retryOrigin')
+        self.source.update(pageOrigin=self.net.origin)
+        self.assertFalse(self.select(0).get('gone'))
+        self.net.origin=None
+        self.source.pop('pageOrigin')
+        self.net.files[self.source['url']]=self.net.files[self.mid].replace(b'sig=one',b'sig=two')
+        self.assertFalse(self.select(0).get('gone'))
+        self.queue.action(dict(op='clearInactive',tickets=[failed['ticket']]))
+        self.net.files[self.source['url']]=self.net.files[self.mid]
+        self.assertFalse(self.select(0).get('gone'))
+        self.assertEqual(self.net.requests,[self.source['url']]*4)
+
     def test_parallel_404_preserves_failing_segment_and_origin_scope(self):
         self.source.update(url=self.mid,height=720,pageOrigin='https://watch.example.org')
         self.net.origin=self.source['pageOrigin']
@@ -829,7 +862,7 @@ class Reviews(unittest.TestCase):
         self.assertFalse(self.queue.records or self.queue.receipts or self.library.exists())
         self.queue.action(dict(op='settings',preallocate=False))
         with patch.object(hls.os,'posix_fallocate') as allocate,patch.object(
-                hls.subprocess,'run',side_effect=OSError) as assemble:
+                hls,'run_assembly',side_effect=OSError) as assemble:
             job = self.run_next()
         allocate.assert_not_called()
         assemble.assert_called_once()
@@ -880,7 +913,7 @@ class Reviews(unittest.TestCase):
                 self.queue.action(dict(op='settings',hlsParallel=workers,preallocate=True))
                 with patch.object(hls.threading,'Thread',wraps=threading.Thread) as threads, \
                         patch.object(pocket,'reserve_video',lambda f,start,end:allocations.append((start,end))), \
-                        patch.object(hls.subprocess,'run',side_effect=inspect):
+                        patch.object(hls,'run_assembly',side_effect=inspect):
                     job=self.run_next()
                 self.assertEqual(threads.call_count,workers-1)
                 self.assertIn('assemble',job['state'])
@@ -925,7 +958,7 @@ class Reviews(unittest.TestCase):
         def inspect(args,**kwargs):
             self.assertEqual((folder/'track0').read_bytes(),b'firstsecondthirdfour')
             raise OSError('stop at assembly')
-        with patch.object(hls.subprocess,'run',side_effect=inspect) as assemble:
+        with patch.object(hls,'run_assembly',side_effect=inspect) as assemble:
             self.run_next()
             assemble.assert_called_once()
         self.assertCountEqual(self.net.requests,[self.mid,*urls[1:]])
@@ -960,7 +993,7 @@ class Reviews(unittest.TestCase):
             ready=job['ready']=Ready()
             ready.set()
             thread=threading.Thread(target=self.run_next)
-            with self.subTest(cancel=cancel),patch.object(hls.subprocess,'run',side_effect=OSError) as assemble:
+            with self.subTest(cancel=cancel),patch.object(hls,'run_assembly',side_effect=OSError) as assemble:
                 thread.start()
                 try:
                     arrived.wait()
@@ -1044,7 +1077,7 @@ class Reviews(unittest.TestCase):
         def inspect(args,**kwargs):
             self.assertEqual(Path(args[args.index('-i')+1]).read_bytes(),raw)
             raise OSError('stop before assembly')
-        with patch.object(job['cancel'],'wait',wait),patch.object(hls.subprocess,'run',side_effect=inspect):
+        with patch.object(job['cancel'],'wait',wait),patch.object(hls,'run_assembly',side_effect=inspect):
             result=self.run_next()
         self.assertIn('assemble',result['state'])
         self.assertEqual(result['received'],len(raw))
@@ -1064,7 +1097,7 @@ class Reviews(unittest.TestCase):
         self.assertEqual(job['received'],4)
         for limit in (7,8,9):
             self.net.requests.clear()
-            with patch.object(hls,'MAX_MEDIA',limit),patch.object(hls.subprocess,'run',
+            with patch.object(hls,'MAX_MEDIA',limit),patch.object(hls,'run_assembly',
                     side_effect=OSError) as assemble,patch.object(self.queue.pacer,'reserve',
                     wraps=self.queue.pacer.reserve) as reserve:
                 job = self.run_next()
@@ -1266,6 +1299,65 @@ class Reviews(unittest.TestCase):
         with patch.object(subprocess,'check_output',return_value=b'{"streams":[{"codec_type":"video","height":0}]}'):
             self.assertIsNone(hls.sample_segment(path,'mpegts'))
 
+    def test_assembly_diagnostics_are_bounded_and_private(self):
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            hls.run_assembly(['/usr/bin/python3','-c',
+                "import sys; sys.stderr.buffer.write(b'first'+b'x'*1048576+b'No space left on device'); sys.exit(17)"])
+        error=caught.exception
+        self.assertEqual(error.returncode,17)
+        self.assertLessEqual(len(error.stderr),16384)
+        self.assertTrue(error.stderr.startswith(b'first'))
+        self.assertEqual(hls.assembly_error(error.stderr),'space')
+        for message,reason in [(b"Stream map '0:V' matches no streams.",'missing_video'),
+                               (b"Stream map '1:a' matches no streams.",'missing_audio'),
+                               (b'Permission denied','access'),(b'Invalid DTS','timing'),
+                               (b'Packet corrupt','corrupt'),(b'Could not find tag for codec','codec'),
+                               (b'moov atom not found','format'),(b'private','unknown')]:
+            with self.subTest(reason=reason):
+                self.assertEqual(hls.assembly_error(message),reason)
+        url,=self.segment_fixture(1)
+        self.net.files[url]=b'content'
+        for failure,kind,code in [(subprocess.TimeoutExpired('private',600),'timeout',None),
+                                  (OSError('private'),'launch',None),
+                                  (subprocess.CalledProcessError(5,'private',stderr=b'/private/file.mp4'),'unknown',5),
+                                  (error,'space',17)]:
+            self.queue.action(self.submit(self.select(0)))
+            with self.subTest(kind=kind),patch.object(hls,'run_assembly',side_effect=failure):
+                job=self.run_next()
+                issue=self.queue.summary(job)['hlsFailure']
+                self.assertEqual((issue['stage'],issue['assembly'],issue['videoFormat']),('assembly',kind,'mpegts'))
+                self.assertEqual(issue.get('ffmpegExit'),code)
+                record=pocket.log_entry(dict(event='transfer_hls',result='failed',**issue),0)
+                self.assertNotIn('private',record.decode()+job['state'])
+                self.assertFalse(self.queue.records or self.queue.receipts or self.library.exists())
+        for key,value in [('assembly','private'),('videoFormat','private'),('audioFormat','private'),
+                          ('ffmpegExit',256),('ffmpegExit',True),('gone',1)]:
+            with self.subTest(key=key),self.assertRaises(pocket.Problem):
+                pocket.log_entry({'event':'transfer_hls',key:value},0)
+
+    def test_transport_stream_with_initialization_tables(self):
+        self.fixtures()
+        high=self.mid.replace('mid.m3u8','hi.m3u8')
+        first=high.replace('hi.m3u8','hi0.ts')
+        data=self.net.files[first]
+        self.assertEqual([data[i] for i in (0,188,376,564)],[0x47]*4)
+        # FFmpeg places an SDT before the PAT and PMT. Put the two
+        # initialization packets in a map and keep all PES packets.
+        self.assertEqual(data[189:191],b'\x40\x00')
+        self.net.files[high.replace('hi.m3u8','tables.bin')]=data[188:564]
+        self.net.files[first]=data[564:]
+        self.net.files[high]=self.net.files[high].replace(b'#EXTINF:',b'#EXT-X-MAP:URI="tables.bin"\n#EXTINF:',1)
+        self.queue.action(self.submit(self.select(0)))
+        job=self.run_next()
+        self.assertIn('filename',job,job['state'])
+        saved=self.library/job['filename']
+        self.assertEqual(pocket.verify(saved,1)['height'],1080)
+        for params in [('-map','0:v:0','-f','framemd5'),('-map','0:a:0','-c','copy','-f','adts')]:
+            def payload(path):
+                raw=self.ffmpeg('-i',path,*params,'-')
+                return raw if params[-1]=='adts' else [s.split(b',')[-1] for s in raw.splitlines() if not s.startswith(b'#')]
+            self.assertEqual(payload(saved),payload(self.directory/'1080.mp4'))
+
     def test_assembly(self):
         self.fixtures()
         high=self.mid.replace('mid.m3u8','hi.m3u8')
@@ -1410,6 +1502,10 @@ class Reviews(unittest.TestCase):
                 issue=pocket.Queue.summary(job)['hlsFailure']
                 self.assertEqual(issue['stage'],{'no audio':'assembly','wrong height':'verification',
                     'gap':'verification','early EOF':'video_segment','denial':'video_segment'}[failure])
+                if failure=='no audio':
+                    self.assertEqual(issue['assembly'],'missing_audio')
+                    self.assertEqual(issue['videoFormat'],'mov')
+                    self.assertIn('no audio',job['state'])
                 if failure=='wrong height':
                     self.assertEqual(issue['reason'],'height_mismatch')
                     self.assertEqual(issue['measuredHeight'],720)

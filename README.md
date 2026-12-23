@@ -26,7 +26,9 @@ You need Firefox with [Tampermonkey](https://addons.mozilla.org/firefox/addon/ta
 
 The script matches all HTTPS sites. By default it registers the menu command and checks the sticky panel preference. It waits for **Open TubePocket** before scanning the page, adding a launcher, sharing tab details or contacting Python. Once opened, TubePocket follows changes in that document and shows a launcher when minimized. A reload or new document requires the menu again unless you enable sticky mode.
 
-**Settings → Sticky panel across windows** opens TubePocket automatically as you visit HTTPS tabs. Use this only if you want those pages scanned and available for tab collection. It can wake Python. Open or minimize the panel, drag a grip or choose a section to update other tabs using the same userscript storage. Each window fits the shared dimensions to the available space. Video selections remain local to each review. Turning sticky mode off removes panels opened only by that setting and restores menu activation for new pages.
+**Settings → Sticky panel across windows** opens new HTTPS pages on **Videos**, even if other panels are minimized. Those panels stay minimized. Leave one tab on Settings, open another on Videos and return to find Settings where you left it. Reloading a page starts a fresh review. Resizing, minimizing and restoring still affect existing panels across windows. Each window fits the shared size to the available space.
+
+Use sticky mode only if you want those pages scanned and available for tab collection. It can wake Python. Video selections remain local to each review. Turning sticky mode off removes panels opened only by that setting and restores menu activation for new pages.
 
 With sticky mode on, open **Dismiss** beside the tagline to hide the panel and launcher.
 
@@ -76,7 +78,7 @@ Group entries by `session`, a random number for one recording, then read `step` 
 
 Start recording **before** clicking Download or retrying from this page. Keep the panel open until Queue shows the result. The log includes player counts and up to 16 direct choices with row number, source type, height, codec hint and selection. Match `transfer_direct` or `transfer_hls` to the submission or retry by `attempt`. For tab closure look for `tabLink` on submission and `tab_close` afterward. A request to close a tab can be refused by the browser.
 
-For a batch of files, `attempt` on submission is the first number and `added` gives the count. A failed transfer records whether it can resume. An HLS failure can identify the stage, HTTP status, track, segment number, whether the request sent the site name, whether the host changed, whether each address had a query, or the property that failed verification. Only results observed during the recording are available. Closing the page ends recording.
+For a batch of files, `attempt` on submission is the first number and `added` gives the count. A failed transfer records whether it can resume and the HTTP error status if available. An HLS failure can identify the stage, track, segment number, whether the request sent the site name, whether the host changed, whether each address had a query, or the property that failed verification. A playlist check can flag a known unavailable media link with `gone`. Assembly failures include the input formats, an error category and the FFmpeg exit code when available. Raw FFmpeg output stays out of the log. Only results observed during the recording are available. Closing the page ends recording.
 
 The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values, playlist contents and credentials. Nothing from the log is uploaded. Keep it private because timestamps can reveal activity. Only your user account has file permissions. At 64 KiB recording stops until you clear the file and turn it back on.
 
@@ -133,9 +135,11 @@ This trial accepts complete on-demand H.264, HEVC, AV1 and VP9 video with includ
 
 **Resume** appears after a connection interruption, short segment, HTTP 408 or server error when the helper kept complete segments. It keeps only the consecutive segments before the first gap in each track. For example, if segment 2 fails after segment 3 completes, Resume starts with 2. The helper rechecks all original playlists and verifies the retained bytes before appending. Changed playlists or partial files prevent reuse. Resuming a retained attempt can outlast the ten-minute initial choice, but temporary links can expire and a change in permission requires another review.
 
-**Restart** starts over using the original addresses. Recheck the stream if the choice has expired. **HTTP 404** means the host did not serve a requested file. Queue identifies the playlist, initialization file or numbered segment. In the original tab, click **Choose stream** to look for updated links and recent playback options locally. Select another source or reload the page for fresh links. A 404 never turns on site sharing.
+**Restart** starts over using the original addresses. Recheck the stream if the choice has expired. For **HTTP 404** or **HTTP 410**, Queue identifies the direct file, playlist, initialization file or numbered segment when available. Neither status triggers site sharing.
 
-All segments can arrive and the assembled file can still fail verification. Check the reported height, codec or timing problem. Try a different quality or audio choice. Only verified saves appear in Completed.
+**HTTP 410** means the host reports that a link is gone. A playlist can still load while a segment it lists is unavailable. Reload the video page and start playback for fresh links, or choose another version. In the original tab, **Review in Videos** looks for available options on the page. For HLS with automatic checks enabled, **Recheck in Videos** can fetch the original playlist again and check its best quality. A known unavailable media link stays unchecked. You can still select it manually. Checking a playlist never downloads segments.
+
+If all segments arrive but assembly fails, check Queue for the FFmpeg error category. For missing audio, choose another stream with audio. For insufficient space, free space for both tracks and the output MP4 before restarting. Once assembled, the file must also pass the height, codec and timing checks before it appears in Completed.
 
 Limits include 2 MiB per playlist both before and after gzip decompression, 8192 characters per address, 64 choices, 16 media hosts, 10000 segments and 12 hours per track, and 32 GiB of downloaded media. Only playlists can use gzip. Review has a 40-second budget and transfer has a 24-hour budget, checked between reads. The queue also applies the shared speed limit.
 

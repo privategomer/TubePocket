@@ -508,8 +508,11 @@ def transfer(job, path, pacer):
         wait_for_transfer(job)
         client.request('GET', target, headers=headers)
         response = client.getresponse()
+        job['httpStatus'] = response.status
         if response.status in (401, 403, 429):
             raise Denied(f'HTTP {response.status}. Stopped the queue')
+        if response.status==410:
+            raise Problem('HTTP 410 · Direct file link is gone')
         if response.status == 416 and offset:
             job.pop('etag', None)
             raise Problem('Range rejected. Retry from the beginning')
@@ -692,8 +695,11 @@ LOG_CHOICES = {
                 'requested','stayed_open','no_receipt','check_failed','skipped'),
     'trigger': ('automatic','button','menu','playback','quality'),
     'result': ('failed','ready','qualities','queued','skipped','saved'),
-    'stage': (*hls.REQUEST_STAGES,'queue','preparation','recheck','media','assembly','verification','publication'),
+    'stage': (*hls.REQUEST_STAGES,'queue','preparation','recheck','media','assembly','verification','publication','direct_file'),
     'track': ('video','audio'),
+    'videoFormat': ('mov','mpegts'),
+    'audioFormat': ('mov','mpegts'),
+    'assembly': tuple(hls.ASSEMBLY_ERRORS),
     'codec': tuple(hls.CODECS),
     'reason': ('denied','redirect','http_error','partial','encoding','invalid_gzip','size_limit',
                'encrypted','unsupported_tag','incomplete_vod','no_variant','no_height',
@@ -719,7 +725,7 @@ LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
               'session':(0,2**32-1),'step':(1,65536),'variant':(1,hls.MAX_VARIANTS),
               'retries412':(0,3),'elapsedMs':(0,86400000),'attempt':(1,65536),
               'segment':(1,hls.MAX_SEGMENTS),'segmentsDone':(0,2*hls.MAX_SEGMENTS),'hlsParallel':(1,10),
-              'deltaMs':(-1000*hls.MAX_SECONDS,1000*hls.MAX_SECONDS)}
+              'ffmpegExit':(-255,255),'deltaMs':(-1000*hls.MAX_SECONDS,1000*hls.MAX_SECONDS)}
 
 
 def log_entry(data, now):
@@ -751,7 +757,7 @@ def log_entry(data, now):
         elif key=='directChoices':
             valid = isinstance(value,list) and len(value)<=16 and all(map(direct,value))
         elif key in ('playback','preload','shareOrigin','reserveDisk','autoHls','retryHls','selected','override',
-                    'sentOrigin','otherHost','hasQuery','playlistQuery','resumable'):
+                    'sentOrigin','otherHost','hasQuery','playlistQuery','resumable','gone'):
             valid = type(value) is bool
         else:
             raise Problem('Unknown troubleshooting field')
@@ -1145,6 +1151,12 @@ class Queue:
             options = ([client.confirm(choice)] if choice else
                        client.review(video_id,data.get('url'),data.get('height'),master_id=data.get('masterId')))
             with self.guard:
+                gone = {j['goneMedia'] for j in self.failed.values() if 'goneMedia' in j}
+            # Compare full signed addresses outside the queue lock. Only a
+            # boolean crosses the bridge, even when a different playlist
+            # references exactly the same unavailable segment.
+            repeats_gone = client.includes_gone(gone)
+            with self.guard:
                 check()
                 self.expire_choices()
                 display = []
@@ -1154,6 +1166,8 @@ class Queue:
                     token = secrets.token_hex(16)
                     self.choices[token] = (self.clock()+hls.REVIEW_SECONDS,option)
                     display.append(option.display(token))
+                    if repeats_gone and option.segments:
+                        display[-1]['gone'] = True
                 return dict(options=display,retries412=client.retries)
         except Problem as exc:
             if client and client.retries:
@@ -1445,6 +1459,10 @@ class Queue:
                 data['hlsCodec'] = job['hlsCodec']
             if job.get('sample') and not job.get('filename'):
                 data['sample'] = job['sample']
+        elif job.get('retry') and job.get('httpStatus',0)>=300:
+            status = job['httpStatus']
+            reason = 'denied' if status in (401,403,429) else 'redirect' if status<400 else 'http_error'
+            data['directFailure'] = dict(status=status,stage='direct_file',reason=reason)
         if job.get('spaceError'):
             data['spaceError'] = job['spaceError']
         speed, idle = job['meter'].read(data['received'])
@@ -1648,6 +1666,8 @@ class Queue:
             state = str(exc)
             if job.get('hls'):
                 job['hlsFailure'] = exc.issue
+                if hasattr(exc,'media'):
+                    job['goneMedia'] = exc.media
         except TimeoutError:
             state = 'Network timeout'
         except (OSError, http.client.HTTPException, ValueError) as exc:

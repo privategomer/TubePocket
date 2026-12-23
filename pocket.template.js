@@ -31,16 +31,16 @@ function preference(){
   const value=GM_getValue("stickyPanel",null);
   return typeof value?.open==="boolean" && ["videos","settings","jobs","completed"].includes(value.section)?value:null;
 }
-async function activate(requested=false){
+async function activate(requested=false,syncOpen=false){
   if(requested) manual=true;
   if(!ready && !requested && (document.hidden || hostDismissed() || !preference())) return;
   ready??=initialize();
   const apply=await ready;
-  apply?.(preference(),requested);
+  apply?.(preference(),requested,syncOpen);
 }
 GM_registerMenuCommand("Open TubePocket",()=>activate(true));
 for(const name of ["stickyPanel",hostKey]) GM_addValueChangeListener(name,(_key,_old,_value,remote)=>{
-  if(remote) activate();
+  if(remote) activate(false,name==="stickyPanel");
 });
 document.addEventListener("visibilitychange",()=>{
   if(!document.hidden && preference()) activate();
@@ -664,7 +664,7 @@ section>*{flex:none}
 <label class="item"><input type="checkbox" id="closeSaved">Close video tabs after a verified save</label>
 <small>Keep linked tabs loaded. Tampermonkey may leave the last tab in a window open.</small>
 <label class="item"><input type="checkbox" id="sticky">Sticky panel across windows</label>
-<small>Open on HTTPS tabs except dismissed domains. Share size, section and minimized state. Pages can be scanned, join tab collection and wake the helper. Use the Tampermonkey menu to restore a dismissed domain.</small>
+<small>New HTTPS pages open on Videos except on dismissed domains. Each tab keeps its section. Resize, minimize and restore affect open panels. Pages can be scanned, join tab collection and wake the helper. Use the Tampermonkey menu to restore a dismissed domain.</small>
 <label id="closeLabel">When Firefox closes
 <select id="closePolicy">
 <option value="keep">Keep running</option>
@@ -767,7 +767,7 @@ let debugSession,debugSnapshot={},debugCounts={},debugWrites=Promise.resolve(),c
 // Tickets stay in this document. A matching title or height could belong
 // to a different tab, or to an earlier attempt at the same download.
 const pageTransfers=new Map();
-function trackTransfer(reply,session,context,direct=false){
+function trackTransfer(reply,session,context,direct=false,selected=[],previous){
   if(!reply.hlsOutcomes || (direct && !reply.tabDiagnostics)) return;
   for(const ticket of reply.added||[]){
     const fields={...context};
@@ -777,7 +777,11 @@ function trackTransfer(reply,session,context,direct=false){
       if(ticket===reply.added[0]) context.attempt=fields.attempt;
       if(reply.tabDiagnostics && reply.watch?.[pageToken]===ticket) session.links.set(ticket,fields.attempt);
     }
-    pageTransfers.set(ticket,{session,context:fields,direct});
+    // The source stays in this document, outside all log fields. A queue
+    // action can then recheck exactly the submitted stream on this page.
+    const job=reply.jobs.find(j=>j.ticket===ticket);
+    const address=previous?.address || (direct?selected.find(row=>row.info.id===job?.id)?.best.url:hlsSource()?.url);
+    pageTransfers.set(ticket,{session,context:fields,direct,address});
   }
 }
 function observeTransfers(reply){
@@ -788,13 +792,15 @@ function observeTransfers(reply){
     if(!item || item.filename) pageTransfers.delete(ticket);
     if(!item || entry.finished || (!item.retry && !item.filename)) continue;
     entry.finished=true;
+    entry.gone=item.directFailure?.status===410;
     if(item.retry){
       const message="Download #"+item.number+" failed · "+item.state;
       note(message,"jobs");
       note(message,"videos");
     }
     if(entry.session && entry.session===debugSession){
-      recordDebug(entry.session,entry.direct?"transfer_direct":"transfer_hls",{...entry.context,codec:item.hlsCodec,...item.hlsFailure,
+      recordDebug(entry.session,entry.direct?"transfer_direct":"transfer_hls",{...entry.context,codec:item.hlsCodec,
+        ...item.directFailure,...item.hlsFailure,
         result:item.filename?"saved":"failed",segments:item.segments,segmentsDone:item.segmentsDone,
         resumable:reply.tabDiagnostics && item.retry?item.resumable:undefined,
         hlsParallel:item.hlsParallel,measuredHeight:item.filename?item.height:item.hlsFailure?.measuredHeight});
@@ -1309,10 +1315,16 @@ function selectable(row){
 }
 function exceptionKey(row){
   const file=chosenFile(row);
-  return JSON.stringify([file?.url,file?.height,$("minimum").value]);
+  return JSON.stringify([file?.url,file?.height,$("minimum").value,goneFile(file)]);
+}
+function goneFile(file){
+  if(mode!=="page" || !file) return false;
+  for(const entry of pageTransfers.values()) if(entry.gone && entry.address===file.url) return true;
+  return false;
 }
 function eligible(row) {
-  return selectable(row) && (meetsMinimum(chosenFile(row)) || row.override===exceptionKey(row));
+  const file=chosenFile(row);
+  return selectable(row) && ((meetsMinimum(file) && !goneFile(file)) || row.override===exceptionKey(row));
 }
 function autoEnabled(){
   return snapshot?.hlsRetry===true && $("autoHls").checked;
@@ -1482,7 +1494,7 @@ function showHls(local){
   $("reviewHls").disabled=$("checkHls").disabled=disabled || !online || (!hlsReady && !!block);
   $("reviewHls").textContent=hlsReady || hlsOptions.length?"Recheck stream":
     source.height?"Check "+source.height+"p":"Find qualities";
-  const simple=automatic && !hlsError;
+  const simple=automatic && !hlsError && !hlsReady?.gone;
   $("hlsSource").hidden=simple && hlsSources.length===1;
   $("reviewHls").hidden=simple && (disabled || !!hlsReady || !!hlsOptions.length);
   $("hlsVariants").hidden=!hlsOptions.length || (simple && hlsOptions.length===1 && !!hlsReady);
@@ -1521,7 +1533,7 @@ function showHls(local){
     if(key!==hlsException){
       const direct=rows.filter(row=>eligible(row) && row.checked);
       const best=!direct.length || (rows.length===1 && option.height>chosenFile(direct[0]).height);
-      $("selectHls").checked=!block && !override && repeat==null && !directTouched && best;
+      $("selectHls").checked=!block && !override && !option.gone && repeat==null && !directTouched && best;
     }
     hlsException=key;
     if(streamPicked()) selectStream();
@@ -1529,6 +1541,7 @@ function showHls(local){
     message=[option.height && option.height+"p","HLS","MP4",option.codec,
       option.height?audio:"Resolution and audio checked after download",option.hosts.join(", ")].filter(Boolean).join(" · ");
     if(override) message+="\n"+(option.height?"Below minimum":"Unknown resolution")+" · Check to allow";
+    if(option.gone) message+="\nThis playlist still uses a link that returned HTTP 410. Reload the page and start playback for fresh links. Check to try this one again.";
     if(!automatic && $("preallocate").checked) message+=" · Reserves space for each segment";
   }else if(option){
     $("checkHls").textContent="Check "+option.height+"p";
@@ -1597,7 +1610,7 @@ async function reviewHls(variant,trigger="button"){
   try{
     const {options,retries412}=await send(request);
     if(hlsRequest!==request || location.href!==href || suspended || !$("rights").checked) return;
-    checked({result:options[0].segments?"ready":"qualities",
+    checked({result:options[0].segments?"ready":"qualities",gone:options[0].gone,
       heights:[...new Set(options.map(o=>o.height).filter(h=>h!=null))],segments:options[0].segments||undefined},retries412);
     if(masterId){
       playbackMaster=options[0].segments?"":source.url;
@@ -1805,7 +1818,7 @@ function videoCard(row){
     if(!evt.isTrusted) return;
     if(mode==="page") chooseDirect();
     row.checked=check.checked;
-    row.override=check.checked && !meetsMinimum(chosenFile(row))?exceptionKey(row):undefined;
+    row.override=check.checked && (!meetsMinimum(chosenFile(row)) || goneFile(chosenFile(row)))?exceptionKey(row):undefined;
     selection();
     logDirect();
   };
@@ -1816,7 +1829,7 @@ function videoCard(row){
     row.quality && !file?"Quality unavailable. Choose again.":!file?"No direct MP4, M4V or WebM found":
     !h?"Unknown height":h+"p · "+file.ext.toUpperCase()+(h<$("minimum").valueAsNumber?" · below minimum":""));
   const hint=!check.disabled && !meetsMinimum(file)?" · Check to override":"";
-  name.append(el("small",why+(row.queued?" · Already queued":hint)));
+  name.append(el("small",why+(row.queued?" · Already queued":goneFile(file)?" · HTTP 410 · Check to retry the same link":hint)));
   const card=el("article");
   line.append(check,name);
   if(row.saved!=null){
@@ -2043,22 +2056,39 @@ async function retry(item){
   const reply=await command({version:3,closeSaved:autoClose(),op:"retry",id:item.id,ticket:item.ticket});
   if(prior && href===location.href && href===current && !suspended && reply.added?.length){
     const context={...prior.context};
-    trackTransfer(reply,session,context,prior.direct);
+    trackTransfer(reply,session,context,prior.direct,[],prior);
     recordDebug(session,prior.direct?"retry_direct":"retry_hls",{...context,result:"queued"});
     observeTransfers(reply);
   }
 }
-async function findStream(item){
-  if(!pageTransfers.has(item.ticket) || current!==location.href || busy || mode!=="page" || autoStarted) return;
-  // The queue's Retry uses the original choice. Look for new addresses
-  // locally and leave the next network request to an explicit selection.
+async function reviewFailed(item,recheck){
+  const prior=pageTransfers.get(item.ticket);
+  if(!prior || current!==location.href || busy || mode!=="page" || autoStarted) return;
   autoChecked=true;
+  submitted="";
   const href=current;
   switchPanel("videos");
-  recordDebug(debugSession,"find_stream");
+  if(!prior.direct) recordDebug(debugSession,"find_stream");
   await inspectSingle(true,true);
   if(href!==location.href || current!==href || suspended || page!=="videos") return;
+  if(prior.direct){
+    const match=rows.find(row=>row.info.id===item.id);
+    if(!match) return note("Direct file no longer listed. Reload the video page for fresh links.");
+    note(goneFile(chosenFile(match))?"This file link returned HTTP 410. Reload the video page or choose a different version.":
+      "Review the current direct file before downloading.");
+    match.check?.scrollIntoView({block:"nearest"});
+    return;
+  }
   if(!hlsSources.length) return note("No stream found. Reload the video page and try again.");
+  // Only the explicit recheck may contact the same playlist. Never probe
+  // other playback candidates or submit a download on a queue action.
+  const original=hlsSources.findIndex(source=>source.url===prior.address);
+  if(recheck && original>=0 && autoEnabled() && visibleReview() && !hlsRequest && !busy){
+    $("hlsSource").selectedIndex=original;
+    $("hls").scrollIntoView({block:"nearest"});
+    note("Review the stream below. Only Download selected starts a transfer.");
+    return reviewHls(false);
+  }
   if(!hlsReady && !hlsRequest){
     const index=hlsSource()?.info.id===item.id?-1:hlsSources.findIndex(source=>source.info.id===item.id);
     if(index>=0) $("hlsSource").selectedIndex=index;
@@ -2194,11 +2224,14 @@ function renderQueue(){
     }
     const stats=progress(item);
     if(stats) title.append(el("small",stats));
-    if(item.hlsFailure && !["denied","cancelled"].includes(item.hlsFailure.reason) &&
+    const gone=(item.hlsFailure || item.directFailure)?.status===410;
+    if(gone) title.append(el("small","Reload the video page for fresh links. Retrying uses the same address."));
+    if((gone || (item.hlsFailure && !["denied","cancelled"].includes(item.hlsFailure.reason))) &&
        pageTransfers.has(item.ticket) && mode==="page" && !autoStarted){
-      const choose=el("button","Choose stream");
+      const recheck=gone && item.hlsFailure && autoEnabled();
+      const choose=el("button",recheck?"Recheck in Videos":"Review in Videos");
       choose.className="chooseStream";
-      click(choose,()=>findStream(item));
+      click(choose,()=>reviewFailed(item,recheck));
       title.append(choose);
     }else if(item.hlsFailure?.status===404){
       title.append(el("small","Reopen the video page to check for new streams."));
@@ -2262,7 +2295,7 @@ function renderQueue(){
   $("events").textContent=events.join("\n")||"No recent events";
 }
 for(const [id,name] of Object.entries({videos:"videos",work:"jobs",done:"completed",settings:"settings"}))
-  click($(id),()=>{switchPanel(name);sharePanel();});
+  click($(id),()=>switchPanel(name));
 click($("pause"),()=>command({op:"pause",paused:!snapshot.paused}));
 click($("forget"),async()=>{
   const select=$("period");
@@ -2362,7 +2395,7 @@ function show(){
   startPolling();
   previewPoster();
 }
-let suspended=false,dismissed="",hostVisit="";
+let firstView=true,newVisit=false,suspended=false,dismissed="",hostVisit="";
 for(const id of ["dismiss","clear"]) $(id+"Actions").onbeforetoggle=e=>{
   if(e.newState!=="open") return;
   const rect=$(id).getBoundingClientRect(),style=$(id+"Actions").style;
@@ -2382,8 +2415,10 @@ function stickyControls(enabled){
   $("close").setAttribute("aria-label",$("close").title);
 }
 function sharePanel(enabling=false){
+  // Older tabs expect a section. Flip change so a second Minimize still
+  // reaches tabs opened since the first one, even if storage deduplicates writes.
   if($("sticky").checked && (enabling || !hostDismissed()))
-    GM_setValue("stickyPanel",{open:!panel.hidden,section:page});
+    GM_setValue("stickyPanel",{open:!panel.hidden,section:"videos",change:!preference()?.change});
 }
 click($("toggle"),()=>{show();sharePanel();});
 function minimize(){
@@ -2435,7 +2470,7 @@ $("sticky").onchange=e=>{
   else GM_setValue("stickyPanel",null);
 };
 function autoPick(row){
-  return !row.recovered && row.saved==null && meetsMinimum(chosenFile(row));
+  return !row.recovered && row.saved==null && meetsMinimum(chosenFile(row)) && !goneFile(chosenFile(row));
 }
 $("all").onchange=()=>{
   if(mode==="page") chooseDirect();
@@ -2689,11 +2724,21 @@ async function inspectSingle(force=false,includePlayback=false){
     setSources([]);
     playback=[];playbackMaster="";soloBlob=false;
     monitorPlayback(false);
-    if(current) pageStart=performance.now();
+    if(current){
+      pageStart=performance.now();
+      if(new URL(current).pathname!==location.pathname) newVisit=true;
+    }
     resetTab();pageToken=newPageToken();lastTab=undefined;
     current=location.href;
     mode="page";autoStarted=false;submitted="";singleId="";
     rows=[];draw();registerTab(null);
+  }
+  if(newVisit && !document.hidden){
+    newVisit=false;
+    if($("sticky").checked && !hostDismissed()){
+      if(page!=="videos") switchPanel("videos");
+      if(panel.hidden) return show();
+    }
   }
   const seq=++inspection,href=current,session=debugSession;
   let videos,player,facts,decoded,sources,activePlayers,playerNumber,directFiles;
@@ -2966,6 +3011,7 @@ async function refreshBadge(){
 }
 document.addEventListener("visibilitychange",()=>{
   if(document.hidden){monitorPlayback(false);return stopBadge();}
+  if(newVisit) inspectSingle();
   pageControls();
   if(singleId && autoClose()) status();
   refreshBadge();
@@ -2978,6 +3024,7 @@ for(const event of ["loadedmetadata","resize","playing","emptied","canplay"])
 // position updates must never undo a dismissal in the current entry.
 function navigate(evt){
   const path=dismissed || hostVisit;
+  if(evt.isTrusted && evt.navigationType==="push" && current!==location.href) newVisit=true;
   if(path && evt.isTrusted && (path!==location.pathname ||
       evt.type!=="currententrychange" || ["push","traverse"].includes(evt.navigationType))){
     dismissed=hostVisit="";
@@ -3147,7 +3194,7 @@ async function submit(stream){
   if(location.href!==current) return note("Page changed. Review again.");
   const selectedFiles=()=>stream?hlsSelection():selection().map(row=>({
     info:row.info,best:{...chosenFile(row),height:chosenFile(row).height||null},
-    override:!!row.override,repeat:row.saved,tab:autoClose()?row.sourceTab:undefined
+    override:!!row.override && !meetsMinimum(chosenFile(row)),repeat:row.saved,tab:autoClose()?row.sourceTab:undefined
   }));
   const selected=selectedFiles();
   if(!selected.length) return;
@@ -3169,7 +3216,7 @@ async function submit(stream){
       return note("Selection or settings changed. Review again.");
     }
     const reply=await send({op:"submit",version:3,approved:true,destination,...reviewed,rows:selected});
-    if(current===location.href && !suspended) trackTransfer(reply,session,context,!stream);
+    if(current===location.href && !suspended) trackTransfer(reply,session,context,!stream,selected);
     const result=reply.added?.length?"queued":"skipped";
     const link=reply.tabDiagnostics?{tabLink:Object.keys(reply.watch).length?"linked":result==="skipped"?"skipped":linkState()}:{};
     recordDebug(session,event,{...context,...link,result,added:reply.added?.length||0});
@@ -3191,7 +3238,7 @@ async function submit(stream){
     if(location.href!==current) inspectSingle();
   }
 }
-return (shared,requested)=>{
+return (shared,requested,syncOpen)=>{
   const blocked=hostDismissed();
   // Only the menu can open an exception. Sticky broadcasts must neither
   // reopen a dismissed tab nor take over a one-page manual visit.
@@ -3206,18 +3253,22 @@ return (shared,requested)=>{
   dismissed="";
   stickyControls(!!shared);
   if(!shared && !manual) return suspendPanel();
+  const fresh=firstView || (suspended && !requested);
+  firstView=false;
   if(suspended){suspended=false;document.documentElement.append(box);}
   if(shared){
     loadSizes();
-    if(page!==shared.section) switchPanel(shared.section);
     placePanel();
-    if(!requested && !shared.open){
-      if(!panel.hidden) minimize();
-      return;
-    }
+    // Focus is not a restore command. Only a new visibility action can
+    // change an existing page's panel, and its section stays local.
+    if(fresh && page!=="videos") switchPanel("videos");
+    if(!fresh && syncOpen && !shared.open && !panel.hidden) minimize();
   }
-  if(requested || shared?.open) show();
-  if(requested){sharePanel();autoReview();}
+  if(requested || (shared && (fresh || (syncOpen && shared.open)))) show();
+  if(requested){
+    if(!fresh) sharePanel();
+    autoReview();
+  }
 };
 }
 })();
