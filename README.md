@@ -51,10 +51,14 @@ The private restart list in `private/pending.json` holds only video IDs and chos
 
 ### Updating and troubleshooting
 
+**Upgrading to 1.0.1** Update the helper and replace the paired userscript while idle. Your settings, pairing and history carry over from 1.0.0.
+
+- **Paste group links** and playlist reviews keep going when a page has multiple videos or only a stream. Open those pages individually to choose a video
+- **Collect loaded tabs** reports HLS-only tabs separately. The optional troubleshooting log records review counts and reasons for early stops
+
 **Upgrading to 1.0.0** Update both the helper and userscript. From 0.9.0, your pairing, settings and history carry over. There are no new permissions or settings.
 
 - Choose between files at the same resolution from one player. **Collect loaded tabs** keeps those choices and recognizes earlier saves that match a known file address
-- **Paste group links** and playlist reviews keep going when a page has multiple videos or only a stream. Open those pages individually to choose a video. **Collect loaded tabs** reports HLS-only tabs separately
 - If the downloaded container family disagrees with the selected extension, the queue now reports a failure before saving. Review the page and select another file
 - Parallel HLS downloads share the speed limit more evenly with direct downloads. Reserving disk space no longer counts an in-flight reservation twice
 - Open panels reuse unchanged history. Long playlists with a shared directory use less memory, and oversized review pages stop loading once they exceed the limit
