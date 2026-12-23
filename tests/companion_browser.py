@@ -117,6 +117,16 @@ def firefox(tmp, proxy_port):
 
 
 def exercise(request, web, tmp):
+    submissions = []
+    dispatch = web.queue.action
+
+    def observe(message):
+        if message.get('op') == 'submit':
+            submissions.append(message)
+        return dispatch(message)
+
+    web.queue.action = observe
+
     def js(script, *args):
         return request('/execute/sync', {'script': script, 'args': args})
 
@@ -277,10 +287,12 @@ def exercise(request, web, tmp):
     wait(lambda: js('return '+root+".getElementById('save').textContent==='Download 2'"))
     assert js('return '+root+".getElementById('results').textContent.includes('Saved source 42') && "
               +root+".getElementById('results').textContent.includes('Saved source 43')")
-    assert not web.queue.waiting
+    assert not submissions and not web.queue.waiting
     click(review('#results input'))
     click(review('#save'))
     wait(lambda: len(web.queue.waiting) == 1)
+    assert len(submissions) == 1 and submissions[0]['approved'] is True
+    assert [item['info']['sourcePage'] for item in submissions[0]['rows']] == [SECOND]
     assert web.queue.waiting[0]['info']['sourcePage'] == SECOND
     request('/window', method='DELETE')
     back()
