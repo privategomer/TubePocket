@@ -61,14 +61,49 @@ if(!/^[a-f0-9]{64}$/.test(key)){
 // Only the 0.7 history and saved queue use short provider IDs.
 const legacyHost = /(^|\.)spankbang\.com$/.test(location.hostname);
 const webId=id=>/^web[a-f0-9]{61}$/.test(id);
-async function pageId(href,file="",short=legacyHost){
+async function digest(value){
+  const hash=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value)));
+  return Array.from(hash,b=>b.toString(16).padStart(2,"0")).join("");
+}
+function safeRecoveryPage(value){
+  try{
+    const u=new URL(value);
+    const local=u.protocol==="http:" && u.origin===location.origin && ["localhost","127.0.0.1","[::1]"].includes(u.hostname);
+    if((u.protocol!=="https:" && !local) || u.username || u.password || (!local && u.port) ||
+       value.length>2048 || !/^[A-Za-z0-9/_.~-]*$/.test(u.pathname) ||
+       /\.(?:m3u8|mp4|m4v|webm|mpd|ts|m4s|aac|key|mov|mkv|mp3)(?:[/.]|$)/i.test(u.pathname)) return null;
+    if(!local && (!u.hostname.includes(".") || /(?:\.local|\.localhost|\.internal|\.home\.arpa|\.\d+)$/.test(u.hostname))) return null;
+    if(/(?:^|\/)(?:token|auth|session|signed|signature|password|bearer|apikey|secret)(?:[/_.-]|$)/i.test(u.pathname)) return null;
+    if(u.pathname.split("/").some(part=>/^[A-Za-z0-9_-]{40,}$|^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./.test(part))) return null;
+    const keys=new Set();
+    if(u.href.split("#")[0].includes("?")) for(const pair of u.search.slice(1).split("&")){
+      if(!/^(?:(?:id|v|video|video_id|page|part|chapter|episode|season)=[0-9]{1,16}|lang=[a-z]{2,3}(?:-[A-Za-z]{2,4})?)$/.test(pair)) return null;
+      const name=pair.split("=")[0];
+      if(keys.has(name)) return null;
+      keys.add(name);
+    }
+    u.hash="";
+    return u.href;
+  }catch{return null;}
+}
+async function sourceFields(href,original=href){
+  const sourcePage=safeRecoveryPage(href);
+  const page=new URL(href);
+  page.hash="";
+  const sourceId="src"+(await digest(page.href+"\n")).slice(0,61);
+  if(!sourcePage) return {sourceId,sourceWithheld:true};
+  const originalPage=safeRecoveryPage(original);
+  if(!originalPage) return {sourceId,sourceWithheld:true};
+  return {sourcePage,sourceId,
+    ...(originalPage && originalPage!==sourcePage?{originalPage}:{})};
+}
+async function pageId(href,file="",short){
   const url=new URL(href);
   const old=videoId(url.pathname);
+  if(short===undefined) short=url.origin===location.origin?legacyHost:/(^|\.)spankbang\.com$/.test(url.hostname);
   if(!file && short && old) return old;
   url.hash="";
-  const bytes=new TextEncoder().encode(url.href+"\n"+file);
-  const hash=new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
-  return "web"+Array.from(hash,b=>b.toString(16).padStart(2,"0")).join("").slice(0,61);
+  return "web"+(await digest(url.href+"\n"+file)).slice(0,61);
 }
 
 function send(data) {
@@ -844,6 +879,7 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <button id="clearPartials" disabled>Clear partial downloads…</button>
 <hr>
 <label class="item"><input type="checkbox" id="metadata" checked>Save matching metadata JSON</label>
+<label class="item"><input type="checkbox" id="exportSource">Include the source page URL in saved JSON</label>
 <label class="item"><input type="checkbox" id="embedTags">Embed detected tags in the video</label>
 <small>Writes Keywords without re-encoding. Tags travel with the file and can be visible to anyone you share it with.</small>
 <hr>
@@ -875,6 +911,7 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <details id="log" hidden><summary>Recent helper events</summary><pre id="events"></pre></details>
 <div id="historyControls" hidden>
 <strong>Download history</strong><small id="historyCount"></small>
+<div class="line" id="savedSources" hidden><select id="sourceList" aria-label="Previously saved source page"></select><a id="reopenSaved" target="_blank" rel="noopener noreferrer">Open source page</a></div>
 <div class="line"><select id="period" aria-label="Clear history for"><option value="hour">Last hour</option><option value="day">Last 24 hours</option><option value="all">All time</option></select>
 <button id="forget">Clear history</button></div>
 <small>Clears duplicate detection for this period. Saved files stay on disk.</small>
@@ -888,7 +925,7 @@ shadow.innerHTML=await new Response(stream.pipeThrough(new DecompressionStream("
 document.documentElement.append(box);
 const $ = id=>shadow.getElementById(id);
 const panel=shadow.querySelector("section");
-let hlsSources=[],hlsOptions=[],hlsReady,hlsRequest,hlsException,hlsError="",hlsRow;
+let hlsManual=false,hlsSources=[],hlsOptions=[],hlsReady,hlsRequest,hlsException,hlsError="",hlsRow;
 let autoChecked=false,directTouched=false,lastCheck=null;
 const pageOrigin=location.origin;
 let sharedPage="";
@@ -1137,7 +1174,7 @@ click($("artShortcut"),()=>{
   $("poster").open=true;
 });
 
-const inputs=["closePolicy","minimum","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embedTags","rights","wide","folder","nameLimit","dock","preallocate"];
+const inputs=["closePolicy","minimum","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embedTags","exportSource","rights","wide","folder","nameLimit","dock","preallocate"];
 let rows=[], current="", busy=false, timer, scanning, online=false, polling=false;
 let dirty=new Set(), writing=null, saveTimer, page="videos", snapshot, sequence=0;
 let openingFolder=false;
@@ -1350,6 +1387,7 @@ function config(){
   return Object.fromEntries(inputs.map(k=>[k,value(k)]));
 }
 function syncSettings(cfg) {
+  $("exportSource").disabled=typeof cfg.exportSource!=="boolean";
   $("hlsParallel").disabled=!Number.isInteger(cfg.hlsParallel);
   let changed=false;
   for(const k of inputs){
@@ -1458,6 +1496,7 @@ function qualityControl(row){
     row.quality=exact?.height || Number(select.value)||undefined;
     row.fileChoice=exact?.url;
     const card=label.closest("article");
+    matchHistory(row);
     const fresh=videoCard(row);
     card.replaceWith(fresh);
     fresh.querySelector("select")?.focus({preventScroll:true});
@@ -1480,20 +1519,49 @@ function savedAt(id){
   }
   return latest;
 }
-function priorText(stamp,enabled){
+function priorText(stamp,enabled,highest){
+  if(highest) return "Higher quality available · previously saved up to "+highest+"p";
   return "Downloaded before · "+new Date(stamp*1000).toLocaleDateString()+(enabled?" · Check to download again":"");
+}
+let bySource=new Map(),sourceHistory;
+function priorFor(info){
+  const history=snapshot?.qualityHistory;
+  if(sourceHistory!==history){
+    bySource=new Map();
+    for(const [id,item] of Object.entries(history||{}))
+      for(const key of item.sourceIds || [item.sourceId]) if(key && !bySource.has(key)) bySource.set(key,id);
+    sourceHistory=history;
+  }
+  const id=Object.hasOwn(history||{},info.id)?info.id:bySource.get(info.sourceId);
+  return id?{...history[id],id}:null;
+}
+function qualityUpgrade(info,file,prior){
+  return prior?.id===info.id && !prior.unknown && !prior.ambiguous && !info.multiple &&
+    (!prior.sourceId || info.sourceId===prior.sourceId) && Number.isInteger(prior.highest) &&
+    meetsMinimum(file) && file.height>prior.highest && !goneFile(file);
+}
+function qualityDecision(info,file,manual,prior){
+  if(!prior) return;
+  return {mode:manual?"repeat":"upgrade",revision:prior.revision,
+    height:file?.height||null,minimum:$("minimum").valueAsNumber,...(prior.id!==info.id?{matchedId:prior.id}:{})};
 }
 function matchHistory(row){
   const id=row.info.id;
-  let stamp=savedAt(id);
+  const prior=priorFor(row.info),file=chosenFile(row);
+  let stamp=savedAt(prior?.id||id);
   for(const key of row.previousIds||[]){
     const previous=snapshot?.seen?.[key];
     if(previous!=null && (stamp==null || previous>stamp)) stamp=previous;
   }
   const queued=inQueue.has(id);
-  if(row.saved===stamp && row.queued===queued) return false;
-  if(stamp!=null || queued) row.checked=false;
+  const upgrade=!row.conflict && qualityUpgrade(row.info,file,prior) && !(row.previousIds||[]).some(key=>savedAt(key)!=null);
+  const comparison=prior?JSON.stringify([prior.revision,file?.url,file?.height,$("minimum").value,upgrade]):null;
+  if(row.saved===stamp && row.queued===queued && (row.comparison??null)===comparison) return false;
+  if(stamp!=null || queued || row.conflict) row.checked=!!upgrade && !queued;
   else if(row.saved!=null || row.queued) row.checked=!row.recovered;
+  row.explicitRepeat=false;
+  row.upgrade=upgrade;
+  row.comparison=comparison;
   row.saved=stamp;
   row.queued=queued;
   return true;
@@ -1566,6 +1634,7 @@ function selectStream(){
 $("selectHls").onchange=evt=>{
   if(!evt.isTrusted || !hlsReady) return;
   directTouched=!$("selectHls").checked;
+  hlsManual=$("selectHls").checked;
   if($("selectHls").checked) selectStream();
   const {repeat,override}=hlsExceptionFor(hlsSource().info.id);
   logChoice("select_hls",{selected:$("selectHls").checked,override:override || repeat!=null});
@@ -1643,11 +1712,12 @@ function hlsSelection(){
   const {repeat,override}=hlsExceptionFor(info.id);
   if(!streamPicked()) return [];
   const {choice,height}=hlsReady;
-  return [{info,best:{kind:"hls",choice,height,ext:"mp4"},override,repeat,
+  const decision=qualityDecision(info,hlsReady,hlsManual,priorFor(info));
+  return [{info,best:{kind:"hls",choice,height,ext:"mp4"},override,repeat,decision,
     tab:autoClose()?tabFor(info.id):undefined}];
 }
 function hlsExceptionFor(id){
-  return {repeat:savedAt(id),override:!meetsMinimum(hlsReady)};
+  return {repeat:savedAt(priorFor(hlsSource()?.info||{id})?.id||id),override:!meetsMinimum(hlsReady)};
 }
 function showHlsDetails(source,height){
   if(hlsRow?.info===source.info && hlsRow.best.height===height) return;
@@ -1701,7 +1771,9 @@ function showHls(local){
   stream.classList.toggle("saved",repeat!=null);
   $("hlsPrior").classList.toggle("prior",repeat!=null);
   $("hlsPrior").hidden=repeat==null;
-  $("hlsPrior").textContent=repeat==null?"":priorText(repeat,!$("selectHls").disabled);
+  const prior=priorFor(source.info);
+  const upgrade=qualityUpgrade(source.info,hlsReady,prior);
+  $("hlsPrior").textContent=repeat==null?"":priorText(repeat,!$("selectHls").disabled,upgrade && prior.highest);
   $("streamName").textContent=source.info.title || "Untitled";
   const option=selectedOption();
   $("originControl").hidden=!canShareOrigin() || (simple && !sharedPage);
@@ -1721,11 +1793,13 @@ function showHls(local){
   showHlsDetails(source,option?option.height:source.height||null);
   let message="Check availability on "+new URL(source.url).hostname+" without saving video.";
   if(hlsReady){
-    const key=JSON.stringify([option.choice,repeat,$("minimum").value]);
+    const key=JSON.stringify([option.choice,repeat,prior?.revision,upgrade,$("minimum").value]);
     if(key!==hlsException){
       const direct=rows.filter(row=>eligible(row) && row.checked);
       const best=!direct.length || (rows.length===1 && option.height>chosenFile(direct[0]).height);
-      $("selectHls").checked=!block && !override && !option.gone && repeat==null && !directTouched && best;
+      hlsManual=false;
+      $("selectHls").checked=!block && !override && !option.gone &&
+        (repeat==null || upgrade) && !directTouched && best;
     }
     hlsException=key;
     if(streamPicked()) selectStream();
@@ -1900,7 +1974,7 @@ function selection() {
   $("all").disabled=!fresh.length;
   $("all").checked=fresh.length>0 && fresh.every(r=>r.checked);
   $("all").indeterminate=!$("all").checked && fresh.some(r=>r.checked);
-  $("allLabel").textContent=savedReview?"Select ready ("+fresh.length+")":hasStream?"Select direct files":"Select new";
+  $("allLabel").textContent=savedReview?"Select ready ("+fresh.length+")":hasStream?"Select direct files":fresh.some(row=>row.upgrade)?"Select new and upgrades":"Select new";
   const queued=!chosen.length && !stream && pageJob();
   queuedButton(queued);
   $("save").hidden=!!queued || (!rows.length && !hasStream);
@@ -2297,6 +2371,7 @@ function videoCard(row){
     if(!evt.isTrusted) return;
     if(mode==="page") chooseDirect();
     row.checked=check.checked;
+    row.explicitRepeat=check.checked && row.saved!=null;
     row.override=check.checked && (!meetsMinimum(chosenFile(row)) || goneFile(chosenFile(row)))?exceptionKey(row):undefined;
     selection();
     logDirect();
@@ -2318,7 +2393,7 @@ function videoCard(row){
   line.append(check,name);
   if(row.saved!=null){
     card.className="saved";
-    const prior=el("small",priorText(row.saved,!check.disabled));
+    const prior=el("small",priorText(row.saved,!check.disabled,row.upgrade && priorFor(row.info).highest));
     prior.className="prior";
     const dismiss=el("button","Dismiss");
     click(dismiss,()=>{
@@ -2329,7 +2404,7 @@ function videoCard(row){
     prior.append(dismiss);card.append(prior);
   }
   card.append(line);
-  if(row.recovery && !bulkReady(row)){
+  if(row.recovery && (!bulkReady(row) || row.recovery.url)){
     const {id,height,url}=row.recovery;
     const info=el("small", (webId(id)?"Saved reference ":"Video ID ")+id+(height?" · "+height+"p":""));
     card.append(info);
@@ -2673,7 +2748,7 @@ click($("reviewPending"),async()=>{
   if(busy || !online || !$("rights").checked || !snapshot?.settings.rights) return;
   const start=Number($("pendingPage").value)||0;
   const list=snapshot.pending.slice(start,start+250).map(({id,height},i)=>({
-    id,height,url:legacyHost && !webId(id)?location.origin+"/"+id+"/video/":null,
+    id,height,url:!snapshot?.pendingSources?.[id] && legacyHost && !webId(id)?location.origin+"/"+id+"/video/":null,
     title:snapshot.pendingTitles?.[id] || "Saved item "+(start+i+1),
     unnamed:!snapshot.pendingTitles?.[id]
   }));
@@ -2731,6 +2806,16 @@ function renderQueue(){
   }
   const count=snapshot.seenCount ?? Object.keys(snapshot.seen).length;
   $("historyCount").textContent=count+" unique video"+(count===1?"":"s")+" remembered";
+  if(page==="completed" && $("sourceList").dataset.revision!==snapshot.seenVersion){
+    const list=$("sourceList"),previous=list.value;
+    const pages=[...new Set(Object.values(snapshot.qualityHistory||{}).flatMap(item=>item.sourcePages||[item.sourcePage]).map(safeRecoveryPage).filter(Boolean))];
+    list.replaceChildren(...pages.map(url=>new Option(url,url)));
+    if(pages.includes(previous)) list.value=previous;
+    list.onchange=()=>{if(list.value) $("reopenSaved").href=list.value;else $("reopenSaved").removeAttribute("href");};
+    list.onchange();
+    $("savedSources").hidden=!pages.length;
+    list.dataset.revision=snapshot.seenVersion;
+  }
   $("forget").disabled=!count;
   $("clear").textContent=page==="jobs"?"Clear queue ▾":"Clear completed";
   $("keepActive").disabled=!snapshot.canClearInactive || !work.some(inactive);
@@ -2987,8 +3072,10 @@ async function status() {
   try {
     const previous=snapshot;
     const reply=await send({op:"status",reviewing:busy,seenVersion:previous?.seenVersion});
-    if(reply.seen===null && previous?.seenVersion && reply.seenVersion===previous.seenVersion)
+    if(reply.seen===null && previous?.seenVersion && reply.seenVersion===previous.seenVersion){
       reply.seen=previous.seen;
+      reply.qualityHistory=previous.qualityHistory;
+    }
     if(seq===sequence) jobs(reply);
   } catch(err) {
     if(seq!==sequence) return;
@@ -3114,7 +3201,7 @@ $("sticky").onchange=e=>{
 };
 function bulkReady(row){
   const file=chosenFile(row);
-  return row.saved==null && selectable(row) && meetsMinimum(file) && !goneFile(file);
+  return !row.conflict && (row.saved==null || row.upgrade) && selectable(row) && meetsMinimum(file) && !goneFile(file);
 }
 $("all").onchange=()=>{
   if(mode==="page") chooseDirect();
@@ -3313,9 +3400,10 @@ function registerTab(fresh,streamOnly=false){
   const signature=JSON.stringify(fresh?[fresh,token]:streamOnly || null);
   if(signature===lastTab) return;
   lastTab=signature;
-  if(streamOnly) GM_saveTab({streamOnly:true,page:location.origin+location.pathname});
-  else if(Array.isArray(fresh)) GM_saveTab({directVideos:fresh,page:location.origin+location.pathname});
-  else GM_saveTab(fresh?{tubePocket:{...fresh,token,page:location.origin+location.pathname}}:{});
+  const page=safeRecoveryPage(location.href);
+  if(streamOnly) GM_saveTab({streamOnly:true,page});
+  else if(Array.isArray(fresh)) GM_saveTab({directVideos:fresh,page});
+  else GM_saveTab(fresh?{tubePocket:{...fresh,token,page}}:{});
 }
 let inspection=0,singleId="",playback=[],pageStart=0,soloBlob=false,playbackMaster="",observing=false,observer;
 function mayDiscover(){
@@ -3396,6 +3484,9 @@ async function inspectSingle(force=false,includePlayback=false){
     }));
     if(!sources.some(source=>source.observed)) playback=[];
     const page=await pageId(href);
+    const fields=await sourceFields(href);
+    if(videos.length>1 || sources.some(s=>s.scope==="source")) fields.multiple=true;
+    for(const item of [...videos,...sources]) Object.assign(item.info,fields);
     await Promise.all(videos.map(async row=>{
       row.info.id=videos.length>1?await pageId(href,row.best.url):page;
       if(row.versions || row.alias){
@@ -3495,18 +3586,14 @@ async function inspectSingle(force=false,includePlayback=false){
   note(sources.length?playbackNote || (autoEnabled()?"":"Review the available videos below."):
     force?"Updated sources. Check your selection.":"Review the selected videos and their sources before downloading.","videos");
 }
-function safeRecoveryPage(value){
-  try{
-    const url=new URL(value);
-    if((url.protocol==="https:" || (url.protocol==="http:" && url.origin===location.origin)) &&
-        !url.username && !url.password && !url.search && !url.hash) return url.href;
-  }catch{}
-  return null;
-}
 async function knownRecoveryPage(item,cached){
-  if(item.url) return item.url;
+  if(item.url && !snapshot?.pendingSources?.[item.id]) return item.url;
+  const retained=snapshot?.pendingSources?.[item.id];
+  if(retained?.sourceWithheld) return null;
+  const known=safeRecoveryPage(retained?.sourcePage);
+  if(known && retained.sourceId==="src"+(await digest(known+"\n")).slice(0,61)) return known;
   const page=safeRecoveryPage(cached?.recoveryPage);
-  if(!page || !webId(item.id)) return null;
+  if(!page || cached?.conflict || !webId(item.id)) return null;
   if(await pageId(page,"",false)===item.id ||
       (cached.streamOnly && await pageId(page,"hls",false)===item.id) ||
       (cached.best?.url && await pageId(page,cached.best.url,false)===item.id)) return page;
@@ -3535,15 +3622,19 @@ async function loadedVideos(counts,recover=false){
     const id=row?.info?.id;
     if(!id) continue;
     if(counts && row.page && !row.best?.height) counts.pages.push(row.page);
-    const old=list.get(id);
+    const first=list.get(id);
+    const conflict=first?.info.sourceId && row.info.sourceId && first.info.sourceId!==row.info.sourceId;
+    const key=conflict?id+"\n"+row.info.sourceId:id;
+    if(conflict) Object.assign(first,{info:{...first.info,multiple:true},conflict:true,checked:false,sourceTab:undefined,sources:[]});
+    const old=list.get(key);
     const sources=old?.sources||[];
-    if(/^[a-f0-9]{32}$/.test(row.token) && !sources.some(s=>s.token===row.token))
+    if(!conflict && !old?.conflict && /^[a-f0-9]{32}$/.test(row.token) && !sources.some(s=>s.token===row.token))
       sources.push({token:row.token,page:row.page});
     // Two copies can offer the same file while only one has a loaded player.
     const playerMax=Math.max(old?.playerMax||0,row.playerMax||0);
     if(!old || (row.best?.height||0)>(old.best?.height||0))
-      list.set(id,{info:row.info,best:row.best,alternates:row.alternates,versions:row.versions,
-        previousIds:row.previousIds,playerMax,checked:true,sources,sourceTab:row.token,recoveryPage:row.page});
+      list.set(key,{info:conflict||old?.conflict?{...row.info,multiple:true}:row.info,best:row.best,alternates:row.alternates,versions:row.versions,
+        previousIds:row.previousIds,playerMax,conflict:!!(conflict||old?.conflict),checked:!conflict && !old?.conflict,sources,sourceTab:conflict||old?.conflict?undefined:row.token,recoveryPage:row.page});
     else old.playerMax=playerMax;
   }
   return list;
@@ -3570,11 +3661,12 @@ async function collectTabs(refresh){
     // Keep review decisions in order, but never reuse stale file URLs or tab tokens.
     rows=[];
     for(const old of previous){
-      const fresh=list.get(old.info.id);
+      const key=old.info.id+"\n"+old.info.sourceId;
+      const fresh=list.get(key)||list.get(old.info.id);
       if(!fresh) continue;
-      list.delete(old.info.id);
-      const {checked,quality,fileChoice,saved,queued,expanded,showName,override}=old;
-      rows.push({...fresh,checked,quality,fileChoice,saved,queued,expanded,showName,override});
+      list.delete(list.has(key)?key:old.info.id);
+      const {checked,quality,fileChoice,saved,queued,expanded,showName,override,comparison,explicitRepeat,upgrade}=old;
+      rows.push({...fresh,checked,quality,fileChoice,saved,queued,expanded,showName,override,comparison,explicitRepeat,upgrade});
     }
     for(const fresh of list.values()){
       if(!dismissedTabs.has(fresh.info.id)) rows.push({...fresh,checked:false});
@@ -3619,9 +3711,9 @@ click($("copyUrls"),async()=>{
     $("copyStatus").textContent="Press Ctrl+C to copy the selected URLs.";
   }
 });
-// Keep originals separate from the query-free request and submission data.
-function listIdentity(link,id,pasted=false){
-  return legacyHost?id:link.origin+link.pathname+(pasted?"":link.search);
+// Legacy playlist aliases identify the same video unless a query qualifies the page.
+function listIdentity(link,id){
+  return legacyHost && !link.search?id:link.origin+link.pathname+link.search;
 }
 function groupLinks(text){
   const unique=new Map(),pendingLinks=new Map();
@@ -3632,14 +3724,14 @@ function groupLinks(text){
     try{link=new URL(token);}catch{ignored++;continue;}
     const id=videoId(link.pathname);
     if(!/^https?:$/.test(link.protocol) || link.username || link.password){ignored++;continue;}
-    if(!id || link.origin!==location.origin){
+    if((legacyHost && !id) || link.origin!==location.origin || !safeRecoveryPage(link.href)){
       pendingLinks.set(link.href,link.href);
       ignored++;
       continue;
     }
-    const key=listIdentity(link,id,true);
+    const key=listIdentity(link,id);
     if(unique.has(key)){duplicates++;continue;}
-    const item={id,url:link.origin+link.pathname,title:"Group video "+(unique.size+1)};
+    const item={id,url:safeRecoveryPage(link.href),title:"Group video "+(unique.size+1)};
     unique.set(key,item);
     pendingLinks.set(item,link.href);
     if(unique.size>250) throw new Error("More than 250 unique videos. Copy a smaller selection.");
@@ -3839,7 +3931,7 @@ async function readOne(item,signal) {
     {info:item,issue:"streamOnly",error:"Review HLS on the original page."}:
     {info:item,issue:"noFile",error:"No direct file found. Open the page to check playback."};
   const row=videos[0];
-  row.info.id=id;
+  Object.assign(row.info,{id},await sourceFields(href,item.url));
   if("height" in item){
     row.recovered=true;
     row.quality=item.height;
@@ -3914,9 +4006,15 @@ async function review(list,group=null){
       if(scanning.signal.aborted || !$("rights").checked || location.href!==current) break;
       note("Reviewing "+(reviewed+1)+" of "+list.length+" videos…","videos");
       if(!group?.recovered) item.id=await pageId(item.url);
-      const cached=group?.loaded.get(item.id);
+      const expectedPage=item.url||snapshot?.pendingSources?.[item.id]?.sourcePage;
+      let cached=group?.loaded.get(item.id);
+      if(cached?.conflict) cached=[...group.loaded.values()].find(row=>row.info.id===item.id && row.recoveryPage===expectedPage);
       const savedChoice=group?.recovered?{...item,url:await knownRecoveryPage(item,cached)}:undefined;
-      if(group?.recovered && cached?.best && (item.url || webId(item.id))){
+      const retained=group?.recovered && snapshot.pendingSources?.[item.id];
+      const exactRetained=retained?.sourcePage && retained.sourcePage===cached?.recoveryPage &&
+        retained.sourceId===cached.info.sourceId;
+      if(group?.recovered && cached?.best && (item.url || webId(item.id) || exactRetained) &&
+          (!retained?.sourceId || retained.sourceId===cached.info.sourceId)){
         // Recovery carries a quality choice, never a fresh tab closure request.
         appendReview({...cached,recovered:true,quality:item.height,checked:false,sourceTab:undefined,sources:[]},savedChoice);
         pending.delete(item);
@@ -3932,15 +4030,17 @@ async function review(list,group=null){
       }
       // Pasted links lack Firefox tab/group IDs. Only link an unambiguous exact page.
       const matches=cached?.sources.filter(s=>s.page===item.url)||[];
-      const sources=matches.length===1?matches:[];
+      const exact=cached?.recoveryPage===item.url && (!cached?.info.sourcePage || cached.info.sourcePage===item.url);
+      const sources=exact && matches.length===1 && matches[0].token===cached.sourceTab?matches:[];
       const sourceTab=sources[0]?.token;
-      if(cached?.best?.height){
+      if(cached?.best?.height && (!group?.pendingLinks || exact)){
         appendReview({...cached,sourceTab,sources});
         pending.delete(item);
         reused++;reviewed++;
         continue;
       }
-      if(Object.hasOwn(snapshot?.seen||{},item.id)){
+      const prior=snapshot?.qualityHistory?.[item.id];
+      if(Object.hasOwn(snapshot?.seen||{},item.id) && (!Number.isInteger(prior?.highest) || prior.unknown || prior.ambiguous)){
         appendReview({info:{id:item.id,title:item.title},deferred:item,checked:false,sourceTab,sources},savedChoice);
         pending.delete(item);
         skipped++;reviewed++;
@@ -4001,6 +4101,7 @@ async function submit(stream){
   if(location.href!==current) return note("Page changed. Review again.");
   const selectedFiles=()=>stream?hlsSelection():selection().map(row=>({
     info:row.info,best:{...chosenFile(row),height:chosenFile(row).height||null},
+    decision:qualityDecision(row.info,chosenFile(row),row.explicitRepeat,priorFor(row.info)),
     override:!!row.override && !meetsMinimum(chosenFile(row)),repeat:row.saved,tab:autoClose()?row.sourceTab:undefined
   }));
   const selected=selectedFiles();

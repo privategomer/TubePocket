@@ -1,4 +1,5 @@
 import http.client
+import hashlib
 import base64
 import errno
 import json
@@ -1293,6 +1294,35 @@ pocket.main('activated')
         self.assertFalse(final.history or final.pending)
         self.assertTrue((self.lib/done['filename']).exists())
 
+    def test_pending_page_survives_restart_and_respects_authoritative_height(self):
+        page = 'https://clips.example.org/watch?lang=en&id=42'
+        digest = hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
+        key = 'web'+digest
+        item = row(key)
+        item['info'].update(sourceId='src'+digest,sourcePage=page,site='clips.example.org')
+        prefs = self.base/'limits.json'
+        fetch = Mock()
+        q = app.Queue(self.lib,fetch,prefs)
+        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='pause',paused=True))
+        q.action(dict(op='submit',version=3,approved=True,destination=str(self.lib),rows=[item]))
+        session = json.loads(q.session_path.read_text())
+        self.assertEqual(session['version'],1)
+        self.assertEqual(session['choices'][0]['lastSave'],None)
+        self.assertEqual(session['choices'][0]['sourcePage'],page)
+        self.assertNotIn('secret',q.session_path.read_text())
+        restored = app.Queue(self.lib,fetch,prefs)
+        snapshot = restored.action(dict(op='status'))
+        self.assertEqual(snapshot['pendingSources'][key]['sourcePage'],page)
+        self.assertEqual(snapshot['pending'],[dict(id=key,height=720)])
+        self.assertFalse(snapshot['jobs'] or restored.receipts)
+        # A different authoritative legacy pending choice takes precedence over session metadata.
+        app.save_json(q.pending_path,{key:480})
+        restored = app.Queue(self.lib,fetch,prefs)
+        self.assertEqual(restored.pending,{key:480})
+        self.assertNotIn(key,restored.pending_sources)
+        fetch.assert_not_called()
+
     def test_capture_older_helper(self):
         self.addCleanup(os.umask,os.umask(0o077))
         q=app.Queue(self.lib,Mock())
@@ -1414,7 +1444,10 @@ pocket.main('activated')
         q.fetch=lambda j,p,r:shutil.copyfile(source,p)
         item=self.complete(q,batch('zero'))
         self.assertEqual(item['elapsedMs'],0)
-        self.assertNotIn('elapsedMs',json.loads((self.lib/item['filename']).with_suffix('.json').read_text()))
+        exported = json.loads((self.lib/item['filename']).with_suffix('.json').read_text())
+        self.assertEqual(exported['elapsedMs'],0)
+        self.assertEqual(q.details['time'][0]['elapsedMs'],252000)
+        self.assertEqual(q.details['zero'][0]['elapsedMs'],0)
 
     def test_shared_preferences(self):
         prefs=self.base/'limits.json'
@@ -1966,9 +1999,10 @@ pocket.main('activated')
         path=self.base/'history.json'
         self.assertEqual(path.stat().st_mode & 0o077,0)
         stored=json.loads(path.read_text())
-        self.assertEqual(stored['a'],dict(url='https://spankbang.com/a/video/',saved=[100000.,190002.]))
+        self.assertEqual(stored['a']['url'],'https://spankbang.com/a/video/')
+        self.assertEqual([slot['savedAt'] for slot in stored['a']['details']],[100000.,190002.])
         self.assertNotIn('secret',path.read_text())
-        self.assertNotIn('Same',path.read_text())
+        self.assertEqual(stored['a']['details'][0]['title'],row('a')['info']['title'])
         self.assertEqual({k:v['saved'] for k,v in stored.items()},{'a':[100000.,190002.], 'b':[186401.], 'c':[190012.]})
         with self.assertRaisesRegex(app.Problem,'range'):
             q.action(dict(op='clearHistory',period='everything'))
