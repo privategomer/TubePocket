@@ -83,6 +83,8 @@ def fixture(path):
         <a download href="https://cdn.example.org/a.mp4">Part A 720p</a>
         <a download href="https://cdn.example.org/b.mp4">Part B 1080p</a>
         <script defer src="/bridge.js"></script>"""
+    if path=='/web/empty':
+        return '<title>Empty page</title><script defer src="/bridge.js"></script>'
     if path=='/web/stream':
         return """<title>Stream</title><video src="https://cdn.example.org/stream.mpd"></video>
         <script defer src="/bridge.js"></script>"""
@@ -147,7 +149,8 @@ class Fixture(pocket.LocalHandler):
             # Only the synthetic provider paths simulate the original host.
             script=script.replace('.test(location.hostname)', '''.test(location.pathname.startsWith('/web/')?
                 location.hostname:'spankbang.com')''')
-            script=script.replace('async function readHtml(response)', 'window.testHtml=readHtml; async function readHtml(response)')
+            script=script.replace('async function readHtml(response)',
+                'window.testHtml=readHtml; window.testMembers=members; async function readHtml(response)')
             # Share the mock userscript storage across two synthetic hostnames.
             script=script.replace('const panelHost=location.hostname',
                 "const panelHost=(location.pathname.startsWith('/web/')?'docs.example.org':'example.org')")
@@ -200,6 +203,7 @@ class Fixture(pocket.LocalHandler):
             }
             if(location.hash==='#idle'){
                 window.statusCalls=0;
+                window.scans=0;
                 window.badgeReplies=0;
                 window.badgeTimers=0;
                 const schedule=setTimeout;
@@ -218,6 +222,7 @@ class Fixture(pocket.LocalHandler):
                 }
                 if(op==='poster') window.posterCalls++;
                 if(location.hash==='#idle' && op==='status') window.statusCalls++;
+                if(location.hash==='#idle' && op==='compareNames') window.scans++;
                 fetch(location.origin+'/queue',{method:'POST',headers:opts.headers,body:opts.data})
                   .then(async r=>{
                     const reply={status:r.status,responseText:await r.text()};
@@ -374,6 +379,89 @@ def check_group_review(js,click,web,request,url,tmp):
     web.queue=original
     print('PASS · partial group review, HLS tab count, denial stops and private summaries')
 
+def check_batch_panel(js,click,clickNode,web,request,url,tmp):
+    original=web.queue
+    archive=tmp/'Archive'
+    archive.mkdir()
+    (archive/'Downloads [1080p] (2).mkv').write_bytes(b'sample')
+    directory=tmp/'session'
+    directory.mkdir()
+    prefs=directory/'limits.json'
+    web.queue=q=pocket.Queue(directory/'library',prefs=prefs)
+    q.action(dict(op='settings',rights=True,dock='right',pattern='{title} [{quality}]',closePolicy='finish'))
+    q.action(dict(op='pause',paused=True))
+    request('/url',{'url':url+'/web/links#idle'})
+    js("""GM_setValue('panelPixels',{pinned:332});
+        document.querySelector('a').dataset.sizeBytes='1572864';""")
+    click('toggle')
+    until(lambda:js("return !$('save').disabled"))
+    js("""const doc=new DOMParser().parseFromString('<div class="playlist-videos">'+
+          '<a href="/a/video/title"></a><a href="/a/video/two"></a><a href="/a/video/title#again"></a></div>','text/html');
+        window.members=testMembers(doc,location.origin+'/p/playlist/list')""")
+    assert js("return window.members.map(m=>m.url)")==[url+'/a/video/title',url+'/a/video/two']
+    assert js("return $('batchSize').textContent")=='Est. 1.5 MiB + 1 unknown'
+    assert js("return root.querySelector('section').offsetWidth===332")
+    def one_line(ids):
+        assert js("return new Set("+json.dumps(ids)+".map(id=>$(id).offsetTop)).size===1")
+    one_line(['videos','work','done','settings'])
+    one_line(['pasteGroup','collect','redetect'])
+    click('dismiss')
+    assert js("return $('panelState').textContent.includes('paused') && $('exitPolicy').textContent.includes('Finish active')")
+    click('exitSettings')
+    js("$('comparePath').value="+json.dumps(str(archive)))
+    click('addFolder')
+    until(lambda:js("return !$('skipMatches').hidden"))
+    click('videos')
+    assert js("return $('save').textContent==='Download 2' && $('results').lastChild.querySelector('.match').textContent.includes('Archive')")
+    click('filterExceptions')
+    assert js("return $('results').firstChild.hidden && !$('results').lastChild.hidden")
+    click('skipMatches')
+    assert js("return $('save').textContent==='Download 1' && !$('results').lastChild.querySelector('input').checked")
+    click('undoMatches')
+    assert js("return $('save').textContent==='Download 2'")
+    click('save')
+    until(lambda:len(q.waiting)==2)
+    click('work')
+    until(lambda:js("return !$('jumpRecent').hidden"))
+    one_line(['pause','clear','jumpRecent'])
+    web.queue=pocket.Queue(directory/'library',prefs=prefs)
+    js("window.pollNow()")
+    until(lambda:js("return $('pendingItems').children.length===2"))
+    assert js("return $('pendingItems').textContent.includes('Downloads · 720p') && $('queueState').textContent.includes('2 to review')")
+    assert not web.queue.waiting and not web.queue.active
+    request('/url',{'url':url+'/web/empty#idle'})
+    until(lambda:js("return document.title==='Empty page' && typeof window.openPocket==='function'"))
+    click('toggle')
+    until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+    assert js("""const before=window.statusCalls;
+        Object.defineProperty(document,'hidden',{value:true,configurable:true});
+        for(let i=0;i<75;i++) window.pollNow();
+        delete document.hidden;
+        return window.statusCalls===before""")
+    # A late scan cannot revive an advisory for a folder the user just removed.
+    click('settings')
+    assert js("return !window.scans && !$('refreshFolders').disabled")
+    js("""const send=window.GM_xmlhttpRequest;
+        window.GM_xmlhttpRequest=opts=>JSON.parse(opts.data).op==='compareNames'
+          ?send({...opts,onload:reply=>{window.delayedScan=()=>opts.onload(reply)}}):send(opts)""")
+    click('refreshFolders')
+    until(lambda:js("return !!window.delayedScan"))
+    assert js("return window.scans===1")
+    clickNode('#comparisonList button')
+    until(lambda:js("return !$('comparisonList').children.length"))
+    js("window.delayedScan()")
+    assert js("return !$('comparisonList').children.length && !$('folderState').textContent.includes('Last check')")
+    click('videos')
+    before=len(web.requests)
+    click('pasteGroup')
+    request('/alert/text',{'text':' '.join(url+p for p in ('/a/video/title','/a/video/two','/a/video/title?repeat'))})
+    request('/alert/accept',{})
+    until(lambda:js("return !$('pasteGroup').disabled && $('note').textContent.includes('1 duplicate')"))
+    assert web.requests[before:]==['/a/video/title','/a/video/two']
+    js("localStorage.removeItem('panelPixels')")
+    web.queue=original
+    print('PASS · distinct generic links, 332px panel, mixed sizes, optional matches, hidden selections and restart')
+
 def check_video_queue(js,click,clickNode,web,request,url,tmp,capture):
     original=web.queue
     release=threading.Event()
@@ -478,7 +566,7 @@ def check_video_queue(js,click,clickNode,web,request,url,tmp,capture):
 
 def check_domain_dismissal(js,click,request,url,first,remote):
     pref=js("return localStorage.stickyPanel")
-    assert js("return $('dismissDomain')?.textContent==='Dismiss for example.org'"),'Missing hostname action'
+    assert js("return $('dismissDomain')?.textContent==='Hide on example.org'"),'Missing hostname action'
     js("localStorage.removeItem('hiddenUnregistered');$('dismissDomain').click()")
     assert js("return !!root && !GM_getValue('dismissedHost:example.org',false)")
     click('dismiss')
@@ -494,12 +582,12 @@ def check_domain_dismissal(js,click,request,url,first,remote):
     assert js("return !root && !window.helperCalls && !window.divsBuilt && !!window.openPocket")
     request('/window',{'handle':first})
     request('/url',{'url':url+'/web/players'})
-    until(lambda:js("return root && !$('reviewPanel').hidden && $('dismissDomain').textContent==='Dismiss for docs.example.org'"))
+    until(lambda:js("return root && !$('reviewPanel').hidden && $('dismissDomain').textContent==='Hide on docs.example.org'"))
     click('settings')
     request('/window',{'handle':remote})
     assert js("return !root && !window.helperCalls")
     click('toggle')
-    until(lambda:js("return root && $('dismissDomain').textContent==='Restore on example.org'"))
+    until(lambda:js("return root && $('dismissDomain').textContent==='Allow auto-open on example.org'"))
     click('videos')
     assert js("return GM_getValue('dismissedHost:example.org') && localStorage.stickyPanel")==pref
     js("history.pushState(null,'','/other/video/title')")
@@ -517,7 +605,7 @@ def check_domain_dismissal(js,click,request,url,first,remote):
     assert js("return GM_getValue('stickyPanel').open && GM_getValue('dismissedHost:example.org')")
     click('dismiss')
     click('dismissDomain')
-    until(lambda:js("return $('dismissDomain').textContent==='Dismiss for example.org'"))
+    until(lambda:js("return $('dismissDomain').textContent==='Hide on example.org'"))
     assert js("return !$('dismissActions').matches(':popover-open')")
     assert js("return GM_getValue('dismissedHost:example.org')===false")
     request('/window',{'handle':first})
@@ -879,9 +967,11 @@ def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
     assert second['id']==fingerprint('hls'), 'Unrelated file link borrowed the stream history'
     finish(second)
     until(lambda:js("return window.closeCalls===1"))
-    # The ledger survives a helper restart. Recent rows and receipts do not.
+    # Display rows survive a helper restart without tab or file capabilities.
     web.queue=queue=helper()
-    assert set(queue.records)=={first['id'],second['id']} and not queue.history and not queue.receipts
+    assert set(queue.records)=={first['id'],second['id']} and not queue.receipts
+    assert [j['id'] for j in queue.history]==[second['id'],first['id']]
+    assert not any(j.get('canDelete') for j in queue.history)
     assert 'sig=' not in queue.records_path.read_text()
     open_page('preload','b')
     saved()
@@ -921,8 +1011,12 @@ def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
     clickNode('#entries .deleteSaved')
     until(lambda:direct['id'] not in queue.records)
     assert not video.exists() and not metadata.exists()
-    until(lambda:js("return $('done').textContent==='Completed (1)'"))
+    until(lambda:js("return $('done').textContent==='Completed (3)'"))
     clickNode('#entries .remove')
+    until(lambda:len(queue.history)==2)
+    until(lambda:js("return $('done').textContent==='Completed (2)' && !root.querySelector('.deleteSaved')"))
+    assert js("return $('entries').textContent.includes('Saved in') && $('entries').textContent.includes('previous session')")
+    click('clear')
     until(lambda:not queue.history)
     assert third['id'] in queue.records and (directory/'library'/third['filename']).exists()
     def entries():
@@ -2093,12 +2187,16 @@ def run(tmp):
     def js(body):
         return request('/execute/sync',dict(script="const root=document.documentElement.lastElementChild.shadowRoot;const $=id=>root.getElementById(id);"+body,args=[]))
     def click(key):
+        if key=='close':
+            click('dismiss')
         if key=='toggle' and js("return !root"):
             js("return window.openPocket()")
             return
         target=js("return $('jobs').querySelector('.queueActions button:last-child')" if key=='jobAction' else "return $('"+key+"');")
         request('/element/'+next(iter(target.values()))+'/click',{})
     def clickNode(selector):
+        if selector.startswith('button[data-dock'):
+            click('positionMenu')
         target=js("return root.querySelector("+json.dumps(selector)+")")
         request('/element/'+next(iter(target.values()))+'/click',{})
     def frame():
@@ -2111,10 +2209,12 @@ def run(tmp):
         for name in ('work','done','settings','videos'):
             click(name)
             assert frame()==before, (name,before,frame())
+            click('positionMenu')
             assert js('''return [...root.querySelectorAll('button[data-dock]')].every(btn=>{
                 const b=btn.getBoundingClientRect();
                 return b.width>0 && b.height>0 && b.x>=0 && b.y>=0 && b.right<=innerWidth && b.bottom<=innerHeight;
             })''')
+            click('positionMenu')
     def dock(side):
         clickNode('button[data-dock="'+side+'"]')
         assert js("return root.querySelector('[data-dock][aria-pressed=true]').dataset.dock")==side
@@ -2206,6 +2306,7 @@ def run(tmp):
             assert js("return window.helperCalls") == 0
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
             check_group_review(js,click,web,request,url,tmp)
+            check_batch_panel(js,click,clickNode,web,request,url,tmp)
             check_video_queue(js,click,clickNode,web,request,url,tmp,capture)
             # Two pending saves must not both write after the first reply.
             request('/url',{'url':url+'/other/video/title'})
@@ -2270,7 +2371,7 @@ def run(tmp):
             until(lambda:js("return $('pause').textContent==='Pause queue'"))
             # Sticky mode spans already activated tabs, new pages and minimization.
             click('settings')
-            assert js("return !$('sticky').checked && $('dismiss').hidden && $('dismissHere').hidden && $('dismissDomain').hidden")
+            assert js("return !$('sticky').checked && !$('dismiss').hidden && !$('dismissHere').hidden && $('dismissDomain').hidden")
             click('sticky')
             assert js("return !$('dismissHere').hidden && $('close').title==='Minimize across windows'")
             assert js("return !$('dismiss').hidden && !$('dismissHere').getClientRects().length && !$('dismissDomain').getClientRects().length")
@@ -2278,6 +2379,7 @@ def run(tmp):
             click('dismiss')
             assert js("return $('dismissActions').matches(':popover-open') && $('dismissHere').offsetWidth && $('dismissDomain').offsetWidth")
             assert frame()==before
+            click('dismiss')
             click('work')
             assert js("return !$('dismissActions').matches(':popover-open')")
             drag('resizeX',45)
@@ -2316,7 +2418,7 @@ def run(tmp):
             request('/window',{'handle':remote})
             assert js("return !$('preferences').hidden")
             request('/window',{'handle':first})
-            assert js("return $('dismissHere').textContent")=='Dismiss for this page'
+            assert js("return $('dismissHere').textContent")=='Close on this page'
             clickNode('button[data-dock="float"]')
             until(lambda:web.queue.config['dock']=='float')
             assert js("return root.querySelector('section').offsetWidth")==width

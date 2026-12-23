@@ -819,6 +819,230 @@ pocket.main('activated')
         self.assertEqual(again.config['parallel'],1)
         self.assertFalse(again.config['metadata'])
 
+    def test_filename_advice(self):
+        prefs=self.base/'limits.json'
+        folder=self.base/'Archive'
+        folder.mkdir()
+        for name in ['Café (2).mp4','Part 2.WebM','.hidden.mp4','a.part.mp4','text.txt','Same.mkv']:
+            (folder/name).write_bytes(b'synthetic')
+        (folder/'empty.mp4').touch()
+        (folder/'link.mp4').symlink_to(folder/'Same.mkv')
+        (folder/'nested').mkdir()
+        (folder/'nested'/'inside.mp4').write_bytes(b'test')
+        q=app.Queue(self.lib,prefs=prefs)
+        self.assertEqual(q.action(dict(op='status'))['settings']['compareFolders'],[])
+        add=dict(op='comparisonFolder',path=str(folder),add=True,approved=True)
+        with self.assertRaises(app.Problem):
+            q.action(dict(add,approved=False))
+        with self.assertRaisesRegex(app.Problem,'compareFolders'):
+            q.action(dict(add,path='relative'))
+        for _ in range(2):
+            reply=q.action(add)
+            self.assertEqual(len(reply['settings']['compareFolders']),1)
+        q.action(dict(op='settings',kib=7))
+        q=app.Queue(self.lib,prefs=prefs)
+        names=[['CAFE\u0301'],['Part 2'],['Part'],['empty'],['link'],['inside'],['a.part'],['text'],['.hidden'],['Other','Same']]
+        def check(**extra):
+            return q.action(dict(op='compareNames',names=names,**extra))
+        report=check()
+        self.assertEqual(report['matches'],[0,0,None,None,None,None,None,None,None,0])
+        self.assertEqual(report['states'],['checked'])
+        self.assertNotIn('Café',json.dumps(report,ensure_ascii=False))
+        with patch.object(app.os,'scandir',side_effect=AssertionError):
+            q.action(dict(op='status'))
+            self.assertEqual(check(),report)
+        with patch.object(app,'SCAN_LIMIT',1):
+            self.assertEqual(check(refresh=True)['states'],['incomplete'])
+        folder.rename(self.base/'old')
+        self.assertEqual(check(refresh=True)['states'],['unavailable'])
+        folder.mkdir()
+        (folder/'Part 2.webm').write_bytes(b'new')
+        self.assertEqual(check(refresh=True)['states'],['changed'])
+        self.assertFalse(any(v is not None for v in check()['matches']))
+        for _ in range(2):
+            q.action(dict(add,add=False))
+        self.assertFalse(check()['states'])
+        self.assertEqual((self.base/'old'/'Café (2).mp4').read_bytes(),b'synthetic')
+        self.assertFalse(q.records or q.waiting or q.active)
+        self.assertEqual(q.config['kib'],7)
+
+    def test_concurrent_comparison_refresh(self):
+        folder=self.base/'archive'
+        folder.mkdir()
+        q=app.Queue(self.lib,monotonic=lambda:0)
+        q.action(dict(op='comparisonFolder',path=str(folder),add=True,approved=True))
+        data=dict(op='compareNames',names=[['Clip']],refresh=True)
+        self.assertEqual(q.action(data)['matches'],[None])
+        (folder/'Clip.mp4').write_bytes(b'video')
+        lock=q.scan_guard
+        def overlapping_refresh(**kwargs):
+            with patch.object(q,'scan_guard',lock):
+                self.assertEqual(q.action(data)['matches'],[0])
+            return True
+        with patch.object(q,'scan_guard') as guard,patch.object(app,'scan_names',wraps=app.scan_names) as scan:
+            guard.acquire.side_effect=overlapping_refresh
+            self.assertEqual(q.action(data)['matches'],[0])
+            scan.assert_called_once()
+            guard.acquire.side_effect=None
+            guard.acquire.return_value=False
+            with self.assertRaisesRegex(app.Problem,'still running'):
+                q.action(data)
+            self.assertFalse(q.action(dict(op='status'))['jobs'])
+
+    def test_session_upgrade(self):
+        prefs=self.base/'limits.json'
+        source=self.base/'sample.mp4'
+        clip(source)
+        q=app.Queue(self.lib,lambda j,p,r:shutil.copyfile(source,p),prefs)
+        done=self.complete(q,batch('done'))
+        q.action(dict(op='pause',paused=True))
+        q.action(batch('two','one'))
+        path=self.base/'session.json'
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        for text in ('secret','https:',done['ticket'],'canDelete'):
+            self.assertNotIn(text,path.read_text())
+        again=app.Queue(self.lib,Mock(),prefs)
+        restored=again.action(dict(op='status'))
+        self.assertEqual([j['id'] for j in restored['pending']],['two','one'])
+        self.assertEqual(restored['pendingTitles']['two'],'Same: title')
+        self.assertTrue(restored['paused'])
+        self.assertEqual(again.action(dict(op='badge'))['pending'],2)
+        self.assertFalse(restored['jobs'] or again.receipts or again.publications)
+        again.fetch.assert_not_called()
+        saved,=restored['completed']
+        for key in ('elapsedMs','savedAt','filename','height','id','number'):
+            self.assertEqual(saved[key],done[key])
+        self.assertNotEqual(saved['ticket'],done['ticket'])
+        self.assertFalse(saved.get('canDelete'))
+        again.action(dict(op='clearPending',pending=restored['pending']))
+        again.action(dict(op='clearCompleted',tickets=[saved['ticket']]))
+        final=app.Queue(self.lib,Mock(),prefs)
+        self.assertFalse(final.history or final.pending)
+        self.assertTrue((self.lib/done['filename']).exists())
+
+    def test_capture_older_helper(self):
+        self.addCleanup(os.umask,os.umask(0o077))
+        q=app.Queue(self.lib,Mock())
+        q.action(dict(op='pause',paused=True))
+        status=q.action(batch('a','b','c'))
+        status.pop('helperVersion')
+        status['completed']=[dict(id='done',height=1080,savedAt=10,number=4,filename='Trail.mp4',
+                                  received=1200,bps=40,state='Saved · tags embedded',ticket='old',canDelete=True)]
+        app.save_history(self.base/'history.json',{'done':[10]})
+        status['jobs'][-1].update(retry=True,title='Clip https://hidden.test/?token=secret')
+        status['pending']=[dict(id='d',height=None)]
+        with patch.object(app,'PRIVATE',self.base),patch.object(app,'pairing_key',return_value='test'), \
+                patch.object(app,'client',return_value=status) as request,patch.object(app,'prepare') as prepare:
+            for _ in range(2):
+                app.main('save-session')
+            request.assert_called_with('test','status')
+            prepare.assert_not_called()
+            status['jobs'].clear()
+            with self.assertRaisesRegex(app.Problem,'different'):
+                app.main('save-session')
+        self.assertNotIn('secret',(self.base/'session.json').read_text())
+        again=app.Queue(self.lib,Mock(),self.base/'limits.json')
+        self.assertEqual(list(again.pending),['a','b','c','d'])
+        self.assertEqual(again.history[0]['filename'],'Trail.mp4')
+        self.assertEqual(again.history[0]['bps'],40)
+        self.assertEqual(again.history[0]['state'],'Saved · tags embedded · previous session')
+        self.assertNotIn('elapsedMs',again.history[0])
+        self.assertNotIn('canDelete',again.history[0])
+        again.fetch.assert_not_called()
+        # A file saved after the capture should not be offered again.
+        app.save_history(self.base/'history.json',{'a':[11],'done':[10]})
+        final=app.Queue(self.lib,Mock(),self.base/'limits.json')
+        self.assertEqual(list(final.pending),['b','c','d'])
+
+    def test_session_errors(self):
+        path=self.base/'session.json'
+        prefs=self.base/'limits.json'
+        q=app.Queue(self.lib,Mock(),prefs)
+        with patch.object(app,'save_json',side_effect=OSError):
+            self.assertTrue(q.action(dict(op='pause',paused=True))['sessionError'])
+        self.assertFalse(q.action(batch('x'))['sessionError'])
+        path.write_text('{"version":2}')
+        again=app.Queue(self.lib,Mock(),prefs)
+        self.assertTrue(again.action(dict(op='pause',paused=True))['sessionError'])
+        self.assertEqual(path.read_text(),'{"version":2}')
+
+    def test_checkpoint_retries_before_idle_exit(self):
+        prefs=self.base/'limits.json'
+        source=self.base/'sample.mp4'
+        clip(source)
+        q=app.Queue(self.lib,lambda j,p,r:shutil.copyfile(source,p),prefs,browser=lambda:False)
+        write=app.save_json
+        def fail_session(path,data):
+            if path==q.session_path:
+                raise OSError('full')
+            write(path,data)
+        with patch.object(app,'save_json',side_effect=fail_session):
+            saved=self.complete(q,batch('new'))
+            self.assertTrue(q.session_error)
+            q.tick(0)
+            q.tick(61)
+            self.assertFalse(q.stopping)
+        q.tick(62)
+        self.assertTrue(q.stopping)
+        self.assertEqual(app.Queue(self.lib,prefs=prefs).history[0]['filename'],saved['filename'])
+
+    def test_checkpoint_forget_and_idempotence(self):
+        prefs=self.base/'limits.json'
+        q=app.Queue(self.lib,Mock(),prefs,browser=lambda:False)
+        q.replace_pending({'old':720})
+        with patch.object(app,'save_json',wraps=app.save_json) as write:
+            for _ in range(3):
+                q.action(dict(op='pause',paused=True))
+                q.action(dict(op='status'))
+            self.assertEqual(write.call_count,1)
+        write=app.save_json
+        def fail_session(path,data):
+            if path==q.session_path:
+                raise OSError('full')
+            write(path,data)
+        with patch.object(app,'save_json',side_effect=fail_session):
+            state=q.action(dict(op='clearPending',pending=q.review_list()))
+            self.assertTrue(state['sessionError'])
+            self.assertIn('not saved',state['note'])
+        q.tick(0)
+        q.tick(61)
+        self.assertTrue(q.stopping)
+        self.assertFalse(app.Queue(self.lib,prefs=prefs).pending)
+
+    def test_session_status(self):
+        self.addCleanup(os.umask,os.umask(0o077))
+        (self.base/'key').write_text('a'*64)
+        status=dict(jobs=[dict(state=state,retry=state=='Failed') for state in
+                          ('Paused','Queued','Downloading','Failed')],paused=True,
+                    pending=[{}],completed=[{},{}],settings=dict(closePolicy='finish'))
+        with patch.object(app,'PRIVATE',self.base), patch.object(app,'client',return_value=status), \
+                patch('builtins.print') as output:
+            app.main('status')
+        self.assertIn('1 active · 1 held · 1 waiting · 1 failed',str(output.call_args_list))
+        self.assertIn('1 awaiting review · 2 completed',str(output.call_args_list))
+        self.assertIn('finish active downloads',str(output.call_args_list))
+        with patch.object(app,'PRIVATE',self.base),patch.object(app,'client',return_value=dict(status,helperVersion=app.VERSION)), \
+                patch('builtins.print') as message:
+            app.main('save-session')
+        self.assertIn('No older session captured',str(message.call_args_list))
+        self.assertIn('1 awaiting review · 2 completed',str(message.call_args_list))
+        self.assertFalse((self.base/'session.json').exists())
+
+    def test_elapsed_save(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        now=[600.]
+        def transfer(job,path,rate):
+            now[0]+=252
+            shutil.copyfile(source,path)
+        q=app.Queue(self.lib,transfer,clock=lambda:10,monotonic=lambda:now[0])
+        self.assertEqual(self.complete(q,batch('time'))['elapsedMs'],252000)
+        now[0]+=600
+        q.fetch=lambda j,p,r:shutil.copyfile(source,p)
+        item=self.complete(q,batch('zero'))
+        self.assertEqual(item['elapsedMs'],0)
+        self.assertNotIn('elapsedMs',json.loads((self.lib/item['filename']).with_suffix('.json').read_text()))
+
     def test_shared_preferences(self):
         prefs=self.base/'limits.json'
         prefs.write_text(json.dumps(dict(kib=1727,parallel=2,minimum=720,metadata=True)))
@@ -1065,7 +1289,8 @@ pocket.main('activated')
         data=path.read_bytes()
         split=len(data)//2
         done=threading.Event()
-        q=app.Queue(self.lib)
+        clock=iter([0,600,852])
+        q=app.Queue(self.lib,monotonic=lambda:next(clock))
         finish=q.finish
         def signal(j,state):
             finish(j,state)
@@ -1099,6 +1324,8 @@ pocket.main('activated')
             self.assertEqual(client.request.call_count,2)
             self.assertEqual((self.lib/'Same_ title.mp4').read_bytes(),data)
             self.assertEqual(q.history[0]['received'],len(data))
+            self.assertTrue(q.history[0]['resumed'])
+            self.assertEqual(q.history[0]['elapsedMs'],252000)
             self.assertFalse(list(self.base.glob('.tube-stage-*')))
 
     def test_resume_validation(self):
@@ -1373,7 +1600,8 @@ pocket.main('activated')
         with self.assertRaisesRegex(app.Problem,'range'):
             q.action(dict(op='clearHistory',period='everything'))
         q.action(dict(op='clearHistory',period='hour'))
-        self.assertEqual([j['id'] for j in q.history],['b'])
+        self.assertEqual([j['id'] for j in q.history],['b','a'])
+        self.assertEqual([j['id'] for j in start().history],['b','a'])
         self.assertEqual(start().records,{'a':[100000.],'b':[186401.]})
         q.action(dict(op='clearHistory',period='day'))
         self.assertEqual(start().records,{'a':[100000.]})

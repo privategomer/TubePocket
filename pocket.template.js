@@ -503,8 +503,8 @@ header,.line,.buttons,.item{display:flex;align-items:center;gap:9px}header,.line
 #jobs #entries .nextUp{color:var(--accent);font-weight:700}
 #jobs #entries .item.recent{background:#202c39;box-shadow:inset 3px 0 var(--accent);padding-inline:10px;border-radius:6px}
 #jobs #entries .item[aria-current=true]{outline:2px solid var(--fill);outline-offset:-2px;border-radius:7px;padding-inline:10px}
-#recentLine{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 6px}
-#recentLine button,#resumeOthers{padding:5px 9px;font-size:12px;color:var(--accent);white-space:nowrap}
+#queueSummary{display:flex;align-items:center;justify-content:space-between;gap:2px 8px;flex-wrap:wrap;margin-bottom:6px}
+#resumeOthers{padding:5px 9px;font-size:12px;color:var(--accent);white-space:nowrap}
 #recentText{color:var(--accent)}
 #closePolicy{display:block;width:100%;font-size:13px;margin:6px 0}
 #closeLabel{display:block;font-size:13px;margin:12px 0}
@@ -526,9 +526,10 @@ section:not(.wide) .queueTitle{display:-webkit-box;-webkit-line-clamp:2;-webkit-
 #entries [data-drop]{position:relative}
 #entries [data-drop]::after{content:"";position:absolute;inset:0 0 auto;height:3px;background:var(--accent)}
 #entries [data-drop=end]::after{top:auto;bottom:0}
-#rowMenu,#dismissActions,#clearActions{margin:0;inset:auto;padding:5px;border:1px solid #52627b;border-radius:10px;background:#141922;box-shadow:0 6px 20px #0009}
-:is(#rowMenu,#dismissActions,#clearActions) button{display:block;text-align:left;width:100%;background:transparent;font-size:13px}
-:is(#rowMenu,#dismissActions,#clearActions) button:is(:hover,:focus-visible){background:#30394a}
+[popover]{margin:0;inset:auto;padding:5px;border:1px solid #52627b;border-radius:10px;background:#141922;color:#eff4fc;box-shadow:0 6px 20px #0009;max-width:min(310px,96vw);max-height:45vh;overflow:auto}
+[popover] button{display:block;text-align:left;width:100%;background:transparent;font-size:13px;overflow-wrap:anywhere}
+[popover] button:is(:hover,:focus-visible),[popover] button[aria-pressed=true]{background:#30394a}
+[popover] small{padding:4px 8px}
 #rowMenu button:last-child,#clearAllJobs,.deleteSaved{color:#ffb4bf}
 #entries .hold{color:var(--accent)}
 #jobs .item .queueActions{flex:none}
@@ -546,7 +547,6 @@ header strong{display:flex;align-items:center;font-size:16px;white-space:nowrap}
 #prune{font-size:12px;padding:5px 9px}
 #unreachable{flex:1;min-width:128px}
 #artTitle{font-size:14px}
-#close{padding:3px 9px;background:transparent;font-size:20px}
 .row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:9px;margin:15px 0 6px}
 .row label{font-size:12px;color:#c5d1e3}
 input[type=number]{display:block;width:100%;min-width:0;padding:8px;margin-top:5px;background:#0c1017;border:1px solid #384356;border-radius:8px}
@@ -609,11 +609,9 @@ header .item{gap:5px;margin:0;color:#d3deef}
 #tagline{font-style:italic;color:#c3cfe4}
 #subtitle{display:flex;align-items:center;gap:6px;justify-content:space-between}
 #dismiss{font-size:12px;color:var(--accent);padding:4px 8px;white-space:nowrap}
-#dismissActions,#clearActions{max-width:min(310px,96vw);max-height:45vh;overflow:auto}
-#dismissActions button{overflow-wrap:anywhere}
 #debugActive{color:var(--fill);font-size:12px}
 #debugStatus{margin:6px 0}
-#online{margin:0;max-width:78%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#online{margin:0}
 #wide{position:absolute;opacity:0;width:1px;height:1px}
 #sizing{font-size:12px;background:#30394a;padding:5px 10px;border-radius:8px}
 #wide:focus-visible+span{outline:2px solid var(--fill)}
@@ -657,13 +655,51 @@ section>*{flex:none}
 #events{margin-bottom:0}
 .buttons,.line{flex-wrap:wrap}
 #online,#saved{font-size:12px}
+section{padding:12px}
+#subtitle{flex-wrap:wrap;margin-top:3px}
+#subtitle label{margin:1px 0}
+#sizing{background:transparent;color:var(--accent);font-weight:600;padding:4px 0}
+#position button:first-of-type{border-radius:6px 0 0 6px}
+#position button:last-of-type{border-radius:0 6px 6px 0;min-width:25px}
+#position button{padding-inline:6px}
+nav{margin:9px 0;flex-wrap:wrap}
+nav button{flex:1 0 auto;padding-inline:4px}
+.toolbar{gap:5px;margin:4px 0 7px}
+.toolbar button{flex:1 0 auto;padding-inline:6px;min-height:30px}
+#jumpRecent,#batchSize,#helperState,#panelState,.elapsed{color:var(--accent)}
+#pendingItems{width:100%;max-height:110px;overflow:auto}
+#pendingItems small{padding:3px 0;border-bottom:1px solid #30394a}
+#dismissActions{width:min(300px,94vw);max-height:60vh}
+#warning,#compareNote,.match,#exitPolicy{color:var(--fill)}
+#warning,#compareNote{margin:4px 0}
+#batchInfo{display:flex;gap:3px 9px;align-items:center;justify-content:space-between}
+#batchSize{flex:none;max-width:100%}
+#batchInfo+.buttons{margin-top:7px}
+#destination{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#batchInfo small{min-width:0}
+#comparePath{width:100%;background:#0c1017;color:inherit;border:1px solid #52627b;padding:8px;border-radius:7px}
+#comparisonList .item{font-size:12px;margin:8px 0}
+#entries .item.transferRow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 6px}
+.transferRow .queueActions{flex-direction:row}
+.transferRow .full{grid-column:1/-1}
+#jobs .figures{display:flex;gap:3px 8px;justify-content:space-between;flex-wrap:wrap}
+.figures span{white-space:nowrap}
+.figures .extra{flex-basis:100%}
+#entries .transferRow .transfer{margin:4px 0}
+#jobs .elapsed{color:var(--accent)}
 @container (max-width:415px){
-  header strong{width:100%}header>.item{width:100%;justify-content:space-between;flex-wrap:wrap}
+  nav span{display:none}
+  .row{grid-template-columns:1fr 1fr}
+  #jobs #entries .item:is(.recent,[aria-current=true]){padding-inline:5px}
+  #entries .hold,#entries .queueActions button{padding-inline:6px}
+}
+@container (max-width:290px){
   nav button{font-size:11px;padding-inline:2px}
 }
-@container (max-width:337px){
-  nav{display:grid;grid-template-columns:1fr 1fr}.row{grid-template-columns:1fr 1fr}
-  #position button{padding-inline:4px}
+@container (max-width:255px){
+  nav{display:grid;grid-template-columns:1fr 1fr}
+  #entries .item.transferRow{grid-template-columns:minmax(0,1fr)}
+  .figures span{white-space:normal}
 }
 </style>
 <button id="toggle"><canvas id="launcherIcon" width="48" height="48"></canvas>TubePocket<span id="badge" hidden></span></button>
@@ -671,25 +707,33 @@ section>*{flex:none}
 <header><strong><button id="artShortcut" title="Artwork and poster" aria-label="Artwork and poster"><canvas id="brandIcon" width="48" height="48"></canvas></button>TubePocket<small id="version" style="display:inline">v__VERSION__</small></strong>
 <div class="item"><div id="position" role="group" aria-label="Panel position">
 <input id="dock" type="hidden" value="float">
+<button id="place">Pin right</button><button id="positionMenu" popovertarget="positionMenuActions" aria-label="Choose position">▾</button>
+</div><button id="dismiss" popovertarget="dismissActions">Panel ▾</button></div></header>
+<div id="positionMenuActions" popover role="group" aria-label="Panel position">
 <button data-dock="left">Pin left</button><button data-dock="float">Float</button><button data-dock="right">Pin right</button>
-</div><label class="item"><input id="wide" type="checkbox" aria-label="Expand all details"><span id="sizing">Expand</span></label>
-<button id="close" aria-label="Minimize" title="Minimize">×</button></div></header>
-<div id="subtitle"><small id="tagline">is that a tube in your pocket, or ...?</small>
-<button id="dismiss" popovertarget="dismissActions" hidden>Dismiss ▾</button></div>
+</div>
+<div id="subtitle"><small id="tagline">is that a tube in your pocket, or …?</small>
+<label class="item"><input id="wide" type="checkbox" aria-label="Show all details"><span id="sizing">Show details</span></label></div>
 <div id="dismissActions" popover role="group" aria-label="Panel visibility">
-<button id="dismissHere" hidden title="Hide until you navigate, reload or reopen from Tampermonkey">Dismiss for this page</button>
-<button id="dismissDomain" hidden></button></div>
-<div class="line"><small id="online">Connecting to local queue…</small><small id="saved" aria-live="polite">Auto-save</small></div>
+<small id="panelState" role="status"></small>
+<small>Hiding the panel doesn’t stop downloads. Pause them in Queue.</small>
+<small id="exitPolicy"></small>
+<button id="close">Minimize to launcher</button>
+<button id="dismissHere">Close on this page</button>
+<button id="dismissDomain" hidden></button>
+<small id="panelHelp">Close removes the launcher and stops scanning here. Reopen from Tampermonkey → Open TubePocket.</small>
+<button id="exitSettings">Firefox exit settings</button></div>
 <button id="debugActive" hidden>Logging this page · Stop</button>
 <nav aria-label="TubePocket panels">
 <button id="videos">Videos</button><button id="work">Queue</button><button id="done">Completed</button><button id="settings">Settings</button>
 </nav>
+<small id="warning" role="alert" hidden></small>
 <div id="note" role="status">Open a video or a playlist to start.</div>
 <label class="item" id="permission"><input type="checkbox" id="rights" disabled><span>I have permission for automated access and saving the files I choose.<small>Remember on this helper. Reset in Settings.</small></span></label>
 <div id="reviewPanel">
 <div id="videoList">
 <small id="player" hidden></small>
-<div class="line"><button id="redetect" title="Check the page and recent playback for stream addresses without fetching media">Redetect</button><button id="collect">Collect loaded tabs</button><button id="refreshTabs" hidden>Refresh open tabs</button><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste group links</button><button id="scan" hidden>Review again</button></div>
+<div class="line toolbar"><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste links</button><button id="collect">Collect tabs</button><button id="refreshTabs" hidden>Refresh</button><button id="redetect" title="Check the page and recent playback for stream addresses without fetching media">Redetect</button><button id="scan" hidden>Review again</button></div>
 <details id="detection"><summary>Detection details</summary><small id="report"></small>
 <small>Playback options can come from menus or streams. A link may be separate from the player.</small></details>
 <small id="tabHelp" hidden>Choose Open TubePocket from Tampermonkey in each tab you want to collect.</small>
@@ -707,6 +751,9 @@ section>*{flex:none}
 <small>{id} {date} {published} {height} {playlist} {site} {headline} {duration} {tags} {genre} {language} {views} {likes} {comments} {categories}</small>
 </details>
 <div id="pick" class="line" hidden><label class="item"><input id="all" type="checkbox"><span id="allLabel">Select new</span></label><small id="count"></small></div>
+<small id="compareNote" role="status" hidden></small>
+<div id="exceptions" class="line" hidden><button id="filterExceptions" aria-pressed="false">Review exceptions</button><button id="skipMatches" hidden>Uncheck matches</button><button id="undoMatches" hidden>Undo</button></div>
+<small id="exceptionSummary" hidden></small>
 <div id="cleanup" hidden><button id="prune">Close ineligible</button><small id="unreachable"></small></div>
 <article id="hls" hidden>
 <small id="hlsPrior" hidden></small>
@@ -722,12 +769,16 @@ section>*{flex:none}
 </article>
 <div id="results" aria-label="Video choices"></div>
 </div>
+<div id="batchInfo"><small id="batchSize" hidden></small><small id="destination" hidden></small></div>
 <div class="buttons">
 <button id="save" disabled>Download selected</button>
 <button id="viewQueued" hidden><span><span id="queuedLabel"></span><small id="queuedSize" hidden></small></span><span>View in Queue</span></button>
 </div>
 </div>
 <div id="preferences" hidden>
+<strong>Helper and queue</strong>
+<small id="helperState"></small><small id="online">Connecting to local queue…</small>
+<small id="saved" aria-live="polite">Auto-save</small><hr>
 <strong id="artTitle">Artwork</strong>
 <div id="artChoices" role="group" aria-label="Artwork"></div>
 <details id="poster"><summary>View poster</summary><small id="posterMessage"></small><canvas width="560" height="512" id="posterImage" hidden></canvas></details>
@@ -735,7 +786,7 @@ section>*{flex:none}
 <label class="item"><input type="checkbox" id="closeSaved">Close video tabs after a verified save</label>
 <small>Keep linked tabs loaded. Tampermonkey may leave the last tab in a window open.</small>
 <label class="item"><input type="checkbox" id="sticky">Sticky panel across windows</label>
-<small>New HTTPS pages open on Videos except on dismissed domains. Each tab keeps its section. Resize, minimize and restore affect open panels. Pages can be scanned, join tab collection and wake the helper. Use the Tampermonkey menu to restore a dismissed domain.</small>
+<small>New HTTPS pages open on Videos unless hidden for that host. Open panels share size and minimization. These pages can be scanned, join tab collection and wake the helper.</small>
 <label id="closeLabel">When Firefox closes
 <select id="closePolicy">
 <option value="keep">Keep running</option>
@@ -765,6 +816,12 @@ section>*{flex:none}
 <label>Download folder<input type="text" id="folder" placeholder="Follow Firefox" maxlength="4096" autocomplete="off" spellcheck="false"></label>
 <small id="location"></small>
 <small>Use an existing writable path or clear this field to follow Firefox. Queued items keep their folder.</small>
+<hr><strong>Check filenames in</strong>
+<small>Flag similar video names in these folders before downloading. Subfolders are excluded. Matches stay selectable. No files will be changed.</small>
+<div id="comparisonList"></div>
+<input id="comparePath" type="text" placeholder="~/Videos/Archive" aria-label="Folder to check" autocomplete="off" spellcheck="false">
+<div class="line"><button id="addFolder" disabled>+ Add folder</button><button id="refreshFolders" disabled>Refresh</button></div>
+<small id="folderState" role="status"></small><hr>
 <label class="item"><input type="checkbox" id="preallocate">Reserve disk space before each download</label>
 <small>Reserve the remaining space for a direct file or one segment at a time for HLS. A failed reservation pauses the queue. Assembling an MP4 and embedding tags can need extra space.</small>
 <small id="partialSize"></small>
@@ -783,7 +840,8 @@ section>*{flex:none}
 <button id="clearDebug" disabled>Clear troubleshooting log</button>
 </div>
 <div id="queue" hidden>
-<div class="line"><button id="pause">Pause queue</button><button id="clear" disabled>Clear queue</button></div>
+<div class="line toolbar"><button id="pause">Pause queue</button><button id="clear" disabled>Clear queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button></div>
+<div id="queueSummary"><small id="queueState"></small><small id="recentText" hidden></small></div>
 <div id="clearActions" popover role="group" aria-label="Clear queue">
 <button id="keepActive">Keep active downloads</button>
 <button id="clearAllJobs">Cancel active downloads too</button>
@@ -792,8 +850,8 @@ section>*{flex:none}
 <div id="pendingLine" class="line" hidden>
 <button id="reviewPending">Review saved queue</button><select id="pendingPage" aria-label="Saved queue batch" hidden></select>
 <button id="clearPending">Forget list</button>
-<small>Check direct files again. For HLS, reopen the original video and check the stream again.</small></div>
-<div id="recentLine" hidden><small id="recentText"></small><button id="jumpRecent">Show</button></div>
+<small>Waiting for review. Reopen source tabs for other sites and recheck streams on their original pages. Transfers start over.</small>
+<div id="pendingItems"></div></div>
 <button id="resumeOthers" hidden>Resume others</button>
 <div id="jobs"><div id="entries"></div><div id="queueArt" aria-hidden="true"></div></div>
 <div id="rowMenu" popover="manual" role="group" aria-label="Queue actions"></div>
@@ -996,7 +1054,7 @@ async function paint(canvas,png,stillCurrent=()=>true){
 }
 async function previewPoster(){
   const settings=page==="settings" && $("poster").open;
-  const spare=(page==="jobs" || page==="completed") && $("queueArt").clientHeight>=160;
+  const spare=(page==="jobs" || page==="completed") && $("queueArt").clientHeight>=100;
   const canvas=$("posterImage");
   if(panel.hidden || (!settings && !spare)){
     canvas.hidden=true;
@@ -1108,16 +1166,23 @@ function storeSizes(){
 const widthKey=()=>$("dock").value==="float"?"floating":"pinned";
 const clamp=(n,low,high)=>Math.max(low,Math.min(n,high));
 const choices=shadow.querySelectorAll("button[data-dock]");
-for(const button of choices) click(button,()=>{
-  $("dock").value=button.dataset.dock;
+let pinSide="right";
+function setDock(side){
+  $("positionMenuActions").hidePopover();
+  $("dock").value=side;
   autosave("dock");
-});
+}
+for(const button of choices) click(button,()=>setDock(button.dataset.dock));
+click($("place"),()=>setDock($("dock").value==="float"?pinSide:"float"));
 function placePanel(){
   if(!box.isConnected || !document.defaultView) return;
   const dock=$("dock").value;
   const pinned=dock!=="float" && !panel.hidden;
   const edge=pinned?"0px":"18px";
   for(const btn of choices) btn.setAttribute("aria-pressed",btn.dataset.dock===dock);
+  if(dock!=="float") pinSide=dock;
+  $("place").textContent=dock==="float"?"Pin "+pinSide:"Float";
+  $("positionMenu").title=dock==="float"?"Floating":"Pinned "+dock;
   panel.classList.toggle("pinned",pinned);
   box.style.setProperty("left",dock==="left"?edge:"auto","important");
   box.style.setProperty("right",dock==="left"?"auto":edge,"important");
@@ -1185,6 +1250,32 @@ function enableDrag(grip,axis){
 }
 enableDrag($("resizeX"),"x");
 enableDrag($("resizeY"),"y");
+function displayState(){
+  const state=online && snapshot;
+  const jobs=state?.jobs||[],counts=new Map();
+  function count(key,n=1){if(n) counts.set(key,(counts.get(key)||0)+n);}
+  for(const job of jobs) count(job.retry?"failed":job.state==="Paused"?"paused":
+    job.state==="Queued"?"waiting":"active");
+  count("to review",state?.pending?.length);
+  const summary=Array.from(counts,([label,n])=>n+" "+label).join(" · ");
+  const status=state?(state.paused?"Queue paused · ":"")+(summary||"Queue idle"):$("online").textContent;
+  $("panelState").textContent=$("queueState").textContent=status;
+  $("queueState").hidden=page!=="jobs" || !state;
+  const helper=state?.onDemand && !jobs.length?"On demand · helper can sleep when idle":"Helper running";
+  $("helperState").textContent=state?helper+" · "+status:"Helper status unknown";
+  const exit={keep:"Keep downloading until the queue drains.",pause:"Pause transfers and hold waiting items.",
+    finish:"Finish active transfers and hold waiting items."};
+  $("exitPolicy").textContent=state?"Quit Firefox · "+exit[state.settings.closePolicy]+
+    " Idle helper exits after 60s. Unfinished jobs then need review.":"Firefox exit behavior unknown.";
+  const problems=state?[state.sessionError && "Session not saved · Check private/session.json",
+    state.pendingError && "Queue choices not saved",state.historyError && "History not saved",
+    state.destination.error && "Check folder in Settings",
+    state.browserHold && "Waiting for Firefox",state.paused && page!=="jobs" && "Queue paused",
+    $("saved").textContent==="Unsaved" && "Unsaved settings"]:[status];
+  const message=problems.filter(Boolean).join(" · ");
+  if($("warning").textContent!==message) $("warning").textContent=message;
+  $("warning").hidden=!message;
+}
 function panelState() {
   placePanel();
   pageControls();
@@ -1197,7 +1288,8 @@ function panelState() {
     }
     for(const details of panel.querySelectorAll("details")) details.open=expanded;
   }
-  $("sizing").textContent=expanded?"Compact":"Expand";
+  $("sizing").textContent=expanded?"Hide details":"Show details";
+  displayState();
   $("permission").hidden=page!=="settings" && ($("rights").checked || page!=="videos");
   $("rights").disabled=!online;
   debugControls();
@@ -1223,6 +1315,7 @@ function switchPanel(name,ticket){
   panelState();
   renderQueue();
   panel.scrollTop=0;
+  if(name==="videos" || name==="settings") compareReview();
   if(name==="videos") autoReview();
   previewPoster();
 }
@@ -1262,6 +1355,7 @@ async function flush() {
     ++sequence;
     jobs(reply);
     $("saved").textContent=dirty.size?"Editing…":"Saved";
+    displayState();
     if(!dirty.size && notices[page]?.startsWith("Unsaved · ")) note("");
   }).finally(()=>{writing=null;});
   await writing;
@@ -1275,9 +1369,9 @@ function autosave(name){
     if(!$("rights").checked){scanning?.abort();autoStarted=false;}
     selection();
   }
-  if(["pattern","metadata","nameLimit"].includes(name)) updatePreviews();
+  if(["pattern","metadata","nameLimit"].includes(name)){updatePreviews();compareReview();}
   clearTimeout(saveTimer);
-  const commit=()=>flush().catch(err=>{$("saved").textContent="Unsaved";note("Unsaved · "+err.message);});
+  const commit=()=>flush().catch(err=>{$("saved").textContent="Unsaved";displayState();note("Unsaved · "+err.message);});
   if(name==="dock" || $(name).type==="checkbox" || $(name).tagName==="SELECT") commit();
   else saveTimer=setTimeout(commit,300);
 }
@@ -1795,7 +1889,8 @@ function selection() {
     !$("rights").checked || !snapshot?.settings.rights;
   $("collect").disabled=busy;
   $("collect").hidden=!tabSupport && mode==="page";
-  $("collect").textContent=mode==="page"?"Collect loaded tabs":"Back to page";
+  $("collect").textContent=mode==="page"?"Collect tabs":"Back to page";
+  $("collect").title=mode==="page"?"Collect loaded tabs":"End this review";
   $("refreshTabs").hidden=mode!=="tabs";
   $("refreshTabs").disabled=busy;
   $("tabHelp").hidden=mode==="page";
@@ -1805,8 +1900,150 @@ function selection() {
   for(const btn of $("results").querySelectorAll(".loadDetails"))
     btn.disabled=busy || !online || !$("rights").checked || !snapshot?.settings.rights;
   showCleanup();
+  const known=stream?[]:chosen.filter(row=>chosenFile(row).sizeBytes>0);
+  const unknown=(stream?1:chosen.length)-known.length;
+  const size=known.reduce((sum,row)=>sum+chosenFile(row).sizeBytes,0);
+  $("batchSize").hidden=$("save").hidden || (!unknown && !known.length);
+  $("batchSize").textContent=[known.length && "Est. "+units(size),
+    unknown && unknown+(known.length?" unknown":unknown===1?" size unknown":" sizes unknown")].filter(Boolean).join(" + ");
+  $("destination").hidden=$("batchSize").hidden || !snapshot?.destination.path;
+  const folder=snapshot?.destination.path||"";
+  $("destination").title=folder;
+  $("destination").textContent="Save to "+(folder.split("/").pop()||folder);
+  compareReview();
+  showExceptions();
   return chosen;
 }
+
+let filtering=false,undo=[],reviewRows,comparisonKey="",comparisonTimer,comparisonRun=0,folderListKey;
+let comparedRows=[];
+function showExceptions(){
+  if(reviewRows!==rows){reviewRows=rows;filtering=false;undo=[];}
+  const counts=new Map();
+  let exceptions=0,checked=0;
+  for(const row of rows){
+    const reason=row.match?"Similar name":row.queued?"Queued":row.saved!=null?"Downloaded before":
+      row.error || !chosenFile(row)?"Unavailable":row.recovered?"Restored choice":
+      !autoPick(row)?"Check quality or link":"";
+    if(reason){
+      counts.set(reason,(counts.get(reason)||0)+1);
+      exceptions++;
+    }
+    if(row.check?.checked) checked++;
+    row.exception=!!reason;
+  }
+  const available=rows.length>1 && exceptions>0;
+  if(!available) filtering=false;
+  for(const row of rows) if(row.card) row.card.hidden=filtering && !row.exception;
+  $("exceptions").hidden=!available && !undo.length;
+  $("filterExceptions").hidden=!available;
+  $("filterExceptions").textContent=filtering?"Show all":"Review exceptions ("+exceptions+")";
+  $("filterExceptions").setAttribute("aria-pressed",filtering);
+  $("skipMatches").hidden=!rows.some(r=>r.match && r.check?.checked && r.saved==null);
+  $("undoMatches").hidden=!undo.length || streamPicked();
+  $("exceptionSummary").hidden=!filtering;
+  if(filtering) $("exceptionSummary").textContent=[...counts].map(([k,n])=>k+" "+n).join(" · ")+
+    ". Download includes all "+checked+" checked files, including hidden rows.";
+}
+click($("filterExceptions"),()=>{filtering=!filtering;showExceptions();});
+click($("skipMatches"),()=>{
+  undo=rows.filter(r=>r.match && r.check?.checked && r.saved==null).map(row=>[row,exceptionKey(row)]);
+  for(const [row] of undo) row.checked=row.check.checked=false;
+  selection();
+});
+click($("undoMatches"),()=>{
+  for(const [row,key] of undo){
+    if(!streamPicked() && rows.includes(row) && eligible(row) && exceptionKey(row)===key && row.saved==null)
+      row.checked=row.check.checked=true;
+  }
+  undo=[];
+  selection();
+});
+
+function folderRows(roots,states=[]){
+  const labels={checked:"Checked",incomplete:"Partial check",changed:"Folder changed · remove and add again",
+    unavailable:"Unavailable · check access"};
+  $("comparisonList").replaceChildren(...roots.map(({path},i)=>{
+    const line=el("div"),label=el("span",path),remove=el("button","Remove");
+    line.className="item";
+    label.append(el("small",labels[states[i]]||"Not checked"));
+    remove.setAttribute("aria-label","Remove "+path+" from filename checks");
+    click(remove,()=>command({op:"comparisonFolder",path,add:false,approved:true}));
+    line.append(label,remove);
+    return line;
+  }));
+}
+function matchLabel(row,folder){
+  row.match=folder;
+  if(!row.hint) return;
+  row.hint.hidden=!folder;
+  row.hint.textContent=folder?"Similar filename in "+(folder.split("/").pop()||folder)+" · Contents not checked":"";
+  row.hint.title=folder||"";
+}
+function compareReview(refresh=false){
+  const roots=snapshot?.settings.compareFolders||[];
+  const version=snapshot?.folderVersion;
+  $("addFolder").disabled=!online || !version;
+  $("refreshFolders").disabled=!online || !roots.length;
+  if(folderListKey!==version){
+    folderListKey=version;
+    comparisonKey=null;
+    folderRows(roots);
+    $("folderState").textContent=version?"":"Update the helper to compare filenames.";
+  }
+  if(busy && !refresh){
+    clearTimeout(comparisonTimer);
+    ++comparisonRun;
+    comparisonKey=null;
+    return;
+  }
+  const candidates=roots.length?displayedRows().filter(row=>row.names?.length):[];
+  const names=candidates.map(row=>row.names);
+  const key=roots.length && online && names.length?JSON.stringify([version,names]):"";
+  if(!refresh && key===comparisonKey && (!key || candidates.every((r,i)=>r===comparedRows[i]))) return;
+  comparedRows=candidates;
+  clearTimeout(comparisonTimer);
+  const run=++comparisonRun;
+  comparisonKey=key;
+  for(const row of displayedRows()) matchLabel(row,null);
+  const hint=$("compareNote");
+  hint.hidden=!roots.length || !names.length;
+  if(!key && !(refresh && roots.length && online)){
+    if(roots.length && !online) hint.textContent="Filename check offline";
+    return;
+  }
+  hint.textContent="Checking filenames…";
+  comparisonTimer=setTimeout(async()=>{
+    if(run!==comparisonRun) return;
+    if(suspended || panel.hidden){comparisonKey=null;return;}
+    try{
+      const reply=await send({op:"compareNames",names,refresh});
+      if(run!==comparisonRun || suspended || panel.hidden) return;
+      if(reply.folderVersion!==version){
+        comparisonKey="";
+        return status();
+      }
+      const incomplete=reply.states.some(s=>s!=="checked");
+      hint.hidden=!incomplete || !names.length;
+      hint.textContent=incomplete?"Some folders unchecked · See Settings":"";
+      folderRows(roots,reply.states);
+      $("folderState").textContent="Last check · "+new Date(reply.checkedAt*1000).toLocaleTimeString();
+      candidates.forEach((row,i)=>matchLabel(row,roots[reply.matches[i]]?.path));
+      showExceptions();
+    }catch{
+      if(run!==comparisonRun) return;
+      hint.hidden=!names.length;
+      folderRows(roots);
+      $("folderState").textContent=hint.textContent="Filename check failed · Refresh in Settings";
+    }
+  },refresh?0:180);
+}
+click($("addFolder"),async()=>{
+  const field=$("comparePath"),path=field.value.trim();
+  await command({op:"comparisonFolder",path,add:true,approved:true});
+  if(field.value.trim()===path) field.value="";
+});
+click($("refreshFolders"),()=>compareReview(true));
 const fields = ["title","author","date","quality","id","playlist","height","published",
   "site","headline","duration","tags","genre","language","views","likes","comments","categories"];
 function metadata(row) {
@@ -1858,6 +2095,8 @@ function updatePreviews(items=displayedRows()){
   for(const row of items){
     if(!row.output) continue;
     const result=preview(row,$("pattern").value);
+    const original=row.info.title?.replace(/[<>:"/\\|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]/g,"_").trim();
+    row.names=row.error?[]:[result?.filename?.replace(/\.[^.]+$/,""),original].filter(s=>s && s.length<=1024);
     row.output.hidden=!result;
     row.output.replaceChildren();
     if(!result) continue;
@@ -1905,6 +2144,10 @@ function showMetadata(row) {
   return details;
 }
 function appendFileDetails(card,row){
+  row.hint=el("small");
+  row.hint.className="match";
+  matchLabel(row,row.match);
+  card.append(row.hint);
   row.output=el("details");
   row.output.open=row.showName??$("wide").checked;
   row.output.ontoggle=()=>{row.showName=row.output.open;};
@@ -1937,6 +2180,7 @@ function videoCard(row){
   const size=file?.sizeBytes?" · Listed size "+units(file.sizeBytes):"";
   name.append(el("small",why+size+(row.queued?" · Already queued":goneFile(file)?" · HTTP 410 · Check to retry the same link":hint)));
   const card=el("article");
+  row.card=card;
   line.append(check,name);
   if(row.saved!=null){
     card.className="saved";
@@ -2000,21 +2244,29 @@ function eta(item) {
   const h=Math.floor(seconds/3600),m=Math.floor(seconds/60)%60;
   return "ETA "+(h?h+"h "+m+"m":(m?m+"m ":"")+seconds%60+"s");
 }
-function progress(item){
-  if(!item.segments && item.state==="Connecting") return "Waiting for file size…";
-  if(!item.segments && !item.total) return "";
-  const parts=item.segments?["HLS",item.segmentsDone+"/"+item.segments+" segments",units(item.received)]:
+function elapsed(ms){
+  if(ms<1000) return "<1s";
+  const seconds=Math.floor(ms/1000),minutes=Math.floor(seconds/60);
+  return [minutes>=60 && Math.floor(minutes/60)+"h",minutes && minutes%60+"m",seconds%60+"s"].filter(Boolean).join(" ");
+}
+function progress(item,compact){
+  if(item.filename) return [item.received!=null && units(item.received),
+    item.bps!=null && units(item.bps)+"/s avg",
+    item.elapsedMs!=null && "Saved in "+elapsed(item.elapsedMs)+(item.resumed?" after resume":"")].filter(Boolean);
+  if(!item.segments && item.state==="Connecting") return ["Waiting for file size…"];
+  if(!item.segments && !item.total) return [];
+  const parts=item.segments?["HLS "+item.segmentsDone+"/"+item.segments,units(item.received)]:
     [units(item.received)+" / "+units(item.total)];
-  if(item.bps!=null) parts.push(units(item.bps)+"/s"+(item.filename?" avg":""));
-  if(item.segments && item.state==="Downloading"){
-    if(item.hlsParallel) parts.push("Up to "+item.hlsParallel+" at a time");
-    if(item.idle>=5) parts.push("No new data for "+item.idle+"s");
+  if(!item.segments && compact){
+    const [received,unit]=units(item.received).split(" ");
+    const total=units(item.total);
+    if(total.endsWith(" "+unit)) parts[0]=received+" / "+total;
   }
+  if(item.bps!=null) parts.push(units(item.bps)+"/s");
   if(!item.retry && !item.filename && !["Queued","Paused"].includes(item.state) && item.total>item.received){
     parts.push(eta(item));
-    if(item.idle>=5) parts.push("No new data for "+item.idle+"s");
   }
-  return parts.join(" · ");
+  return parts;
 }
 function reveal(ticket){
   if(!ticket || page!=="jobs") return;
@@ -2232,7 +2484,8 @@ click($("reviewPending"),async()=>{
   if(busy || !online || !$("rights").checked || !snapshot?.settings.rights) return;
   const start=Number($("pendingPage").value)||0;
   const list=snapshot.pending.slice(start,start+250).map(({id,height},i)=>({
-    id,height,url:legacyHost && !webId(id)?location.origin+"/"+id+"/video/":null,title:"Saved item "+(start+i+1)
+    id,height,url:legacyHost && !webId(id)?location.origin+"/"+id+"/video/":null,
+    title:snapshot.pendingTitles?.[id] || "Saved item "+(start+i+1)
   }));
   if(!list.length) return;
   const loaded=list.some(item=>webId(item.id))?await loadedVideos():new Map();
@@ -2245,7 +2498,11 @@ function renderQueue(){
   if(!snapshot) return;
   const {jobs:work,completed,events}=snapshot;
   const pending=snapshot.pending||[];
-  $("work").textContent="Queue ("+(work.length+pending.length)+")";
+  for(const [id,label,n] of [["work","Queue",work.length+pending.length],["done","Completed",completed.length]]){
+    const suffix=" ("+n+")";
+    if($(id).textContent!==label+suffix) $(id).replaceChildren(label,el("span",suffix));
+    $(id).setAttribute("aria-label",label+suffix);
+  }
   $("pendingLine").hidden=page!=="jobs" || !pending.length;
   if(!$("pendingLine").hidden){
     $("reviewPending").textContent="Review saved queue ("+pending.length+")";
@@ -2257,8 +2514,17 @@ function renderQueue(){
       for(let n=0;n<pending.length;n+=250)
         pages.add(new Option((n+1)+" to "+Math.min(n+250,pending.length),String(n)));
     }
+    const start=Number(pages.value)||0;
+    const labels=pending.slice(start,start+250).map(({id,height},i)=>
+      (start+i+1)+". "+(snapshot.pendingTitles?.[id]||"Saved item")+(height?" · "+height+"p":""));
+    const list=$("pendingItems");
+    const stamp=JSON.stringify(labels);
+    if(list.stamp!==stamp){
+      list.stamp=stamp;
+      list.replaceChildren(...labels.map(text=>el("small",text)));
+      list.scrollTop=0;
+    }
   }
-  $("done").textContent="Completed ("+completed.length+")";
   const bytes=work.reduce((sum,item)=>sum+(item.partialBytes||0),0);
   $("clearPartials").disabled=!online || !bytes || !snapshot.canClearPartials;
   $("partialSize").textContent=snapshot.canClearPartials?
@@ -2280,13 +2546,15 @@ function renderQueue(){
   $("keepActive").disabled=!snapshot.canClearInactive || !work.some(inactive);
   $("clear").disabled=!snapshot[page].length;
   const target=$("entries");
+  const compact=!$("wide").checked && panel.clientWidth<=415;
   const previous=$("jobs").scrollTop;
   const first=work.find(j=>j.state==="Queued");
   const attempts=[...inQueue.values()];
   const recent=attempts.filter(j=>j.recent);
-  $("recentLine").hidden=page!=="jobs" || !recent.length;
-  if(!$("recentLine").hidden){
-    const label=recent.length===1?"Latest · #"+recent[0].number:"Latest batch · "+recent.length+" left";
+  $("queueSummary").hidden=page!=="jobs";
+  $("jumpRecent").hidden=$("recentText").hidden=page!=="jobs" || !recent.length;
+  if(!$("recentText").hidden){
+    const label=recent.length===1?"Latest · #"+recent[0].number:"Latest "+recent.length;
     $("recentText").textContent=label+" · "+(attempts.indexOf(recent[0])+1)+" of "+attempts.length;
   }
   $("resumeOthers").hidden=page!=="jobs" || !snapshot.solo;
@@ -2336,8 +2604,21 @@ function renderQueue(){
       const number=el("span",text); number.className="percent";
       bar.append(fill); wrap.append(bar,number); title.append(wrap);
     }
-    const stats=progress(item);
-    if(stats) title.append(el("small",stats));
+    const stats=progress(item,compact);
+    if(stats.length){
+      const figures=el("small");
+      figures.className="figures"+(item.filename?" elapsed":"");
+      figures.append(...stats.map(text=>el("span",text)));
+      if(item.state==="Downloading" && item.segments && item.hlsParallel){
+        const value=el("span","Up to "+item.hlsParallel+" at a time");
+        value.className="extra";
+        value.hidden=!$("wide").checked;
+        figures.append(value);
+      }
+      if(item.state==="Downloading" && item.idle>=5)
+        figures.append(el("span","No new data for "+item.idle+"s"));
+      title.append(figures);
+    }
     if(item.retried410) title.append(el("small","Retried with the site name on the playlist host after HTTP 410."));
     if(item.timingRetry) title.append(el("small",item.filename?"Corrected packet timestamps.":"Tried local timestamp correction."));
     const gone=(item.hlsFailure || item.directFailure)?.status===410;
@@ -2399,6 +2680,13 @@ function renderQueue(){
       queueTools(line,item,queued,nextUp);
     }
     line.append(controls);
+    if(!queued && !item.retry && page==="jobs"){
+      line.classList.add("transferRow");
+      for(const detail of title.querySelectorAll(".transfer,.figures")){
+        detail.classList.add("full");
+        line.append(detail);
+      }
+    }
     list.push(line);
   }
   const retained=new Set(list);
@@ -2473,7 +2761,8 @@ function jobs(reply) {
   selection();
   autoReview();
 }
-let statusPending=false;
+$("pendingPage").onchange=renderQueue;
+let statusPending=false,deferredPoll=false;
 async function status() {
   if(suspended) return;
   if(polling){statusPending=true;return;}
@@ -2499,12 +2788,18 @@ async function status() {
     }
   }
 }
+function requestStatus(){
+  // A linked background page has its own small, ticket-specific receipt check.
+  if(document.hidden && !busy) deferredPoll=true;
+  else status();
+}
 function startPolling(){
   clearInterval(timer);
   status();
   timer=setInterval(()=>{
     // An idle poll would start a new Python process after every idle exit.
-    if(!online || !snapshot?.onDemand || snapshot.jobs.length || busy) status();
+    if(!online || !snapshot?.onDemand || snapshot.jobs.length || busy || snapshot.sessionRetry)
+      requestStatus();
   },1000);
 }
 function show(){
@@ -2519,7 +2814,7 @@ function show(){
   previewPoster();
 }
 let firstView=true,newVisit=false,suspended=false,dismissed="",hostVisit="";
-for(const id of ["dismiss","clear"]) $(id+"Actions").onbeforetoggle=e=>{
+for(const id of ["dismiss","clear","positionMenu"]) $(id+"Actions").onbeforetoggle=e=>{
   if(e.newState!=="open") return;
   const rect=$(id).getBoundingClientRect(),style=$(id+"Actions").style;
   style.right=Math.max(4,Math.min(innerWidth-rect.right,innerWidth-314))+"px";
@@ -2528,15 +2823,20 @@ for(const id of ["dismiss","clear"]) $(id+"Actions").onbeforetoggle=e=>{
 function stickyControls(enabled){
   const blocked=hostDismissed();
   $("sticky").checked=enabled;
-  for(const id of ["dismiss","dismissHere","dismissDomain"]) $(id).hidden=!enabled && !blocked;
-  if($("dismiss").hidden) $("dismissActions").hidePopover();
-  $("dismiss").textContent=blocked?"Restore ▾":"Dismiss ▾";
-  $("dismissDomain").textContent=(blocked?"Restore on ":"Dismiss for ")+panelHost;
+  $("dismissDomain").hidden=!enabled && !blocked;
+  $("dismissDomain").textContent=(blocked?"Allow auto-open on ":"Hide on ")+panelHost;
+  $("panelHelp").textContent=blocked?"Open for this visit only. Auto-open stays off for this site.":
+    "Close removes the launcher and stops scanning here. Reopen from Tampermonkey → Open TubePocket.";
   $("dismissDomain").title=blocked?"Allow sticky mode on this hostname again":
     "Hide across tabs and reloads. Reopen from Tampermonkey to restore.";
   $("close").title=enabled && !blocked?"Minimize across windows":"Minimize";
-  $("close").setAttribute("aria-label",$("close").title);
+  $("close").textContent=enabled && !blocked?"Minimize to launcher in all windows":"Minimize to launcher";
 }
+click($("exitSettings"),()=>{
+  $("dismissActions").hidePopover();
+  switchPanel("settings");
+  $("closePolicy").focus();
+});
 function sharePanel(enabling=false){
   // Older tabs expect a section. Flip change so a second Minimize still
   // reaches tabs opened since the first one, even if storage deduplicates writes.
@@ -2545,6 +2845,10 @@ function sharePanel(enabling=false){
 }
 click($("toggle"),()=>{show();sharePanel();});
 function minimize(){
+  clearTimeout(comparisonTimer);
+  comparisonKey=null;
+  ++comparisonRun;
+  $("positionMenuActions").hidePopover();
   menu.hidePopover();
   monitorPlayback(false);
   $("clearActions").hidePopover();
@@ -2571,7 +2875,6 @@ function suspendPanel(){
   resetTab();registerTab(null);stopBadge();minimize();box.remove();
 }
 click($("dismissHere"),async()=>{
-  if(!$("sticky").checked && !hostVisit) return;
   hostVisit="";
   dismissed=location.pathname;
   manual=false;
@@ -2718,7 +3021,7 @@ if(canSignal){
   GM_addValueChangeListener("queueChanged",(_key,_before,_value,remote)=>{
     if(!remote) return;
     if(panel.hidden) refreshBadge();
-    else status();
+    else requestStatus();
   });
   GM_addValueChangeListener("tabSignal",(_key,_before,msg,remote)=>{
     if(remote) handleSignal(msg).catch(()=>{});
@@ -3076,6 +3379,9 @@ click($("copyUrls"),async()=>{
   }
 });
 // Keep originals separate from the query-free request and submission data.
+function listIdentity(link,id,pasted=false){
+  return legacyHost?id:link.origin+link.pathname+(pasted?"":link.search);
+}
 function groupLinks(text){
   const unique=new Map(),pendingLinks=new Map();
   let duplicates=0,ignored=0;
@@ -3090,9 +3396,10 @@ function groupLinks(text){
       ignored++;
       continue;
     }
-    if(unique.has(id)){duplicates++;continue;}
+    const key=listIdentity(link,id,true);
+    if(unique.has(key)){duplicates++;continue;}
     const item={id,url:link.origin+link.pathname,title:"Group video "+(unique.size+1)};
-    unique.set(id,item);
+    unique.set(key,item);
     pendingLinks.set(item,link.href);
     if(unique.size>250) throw new Error("More than 250 unique videos. Copy a smaller selection.");
   }
@@ -3162,13 +3469,16 @@ async function refreshBadge(){
       if(seq!==badgeSequence) return;
       observeTransfers(reply);
     }
-    const total=b.saved+b.active+b.waiting;
-    badge.hidden=!total && !b.paused;
+    const total=b.saved+b.active+b.waiting+(b.held||0);
+    badge.hidden=false;
     const parts=[];
     if(b.paused) parts.push("Paused");
     if(b.active) parts.push(b.active+" active");
     if(b.held) parts.push(b.held+" held");
     if(b.waiting) parts.push(b.waiting+" waiting");
+    if(b.failed) parts.push(b.failed+" failed");
+    if(b.pending) parts.push(b.pending+" to review");
+    if(!parts.length) parts.push("Queue idle");
     if(total) parts.push(b.percent==null?b.saved+"/"+total+" saved":b.percent+"%");
     badge.textContent=parts.join(" · ");
     badge.title="Queue progress by file, including partial transfers";
@@ -3176,7 +3486,9 @@ async function refreshBadge(){
     if(b.active || b.held) delay=2000;
   }catch{
     if(seq!==badgeSequence) return;
-    badge.hidden=true;
+    badge.hidden=false;
+    badge.textContent="Helper offline";
+    badge.title="Queue status unknown";
     delay=15000;
   }
   badgeTimer=setTimeout(refreshBadge,delay);
@@ -3185,7 +3497,8 @@ document.addEventListener("visibilitychange",()=>{
   if(document.hidden){monitorPlayback(false);return stopBadge();}
   if(newVisit) inspectSingle();
   pageControls();
-  if(singleId && autoClose()) status();
+  if((singleId && autoClose()) || (deferredPoll && !panel.hidden)) status();
+  deferredPoll=false;
   refreshBadge();
 });
 new ResizeObserver(previewPoster).observe($("queueArt"));
@@ -3228,7 +3541,8 @@ function members(doc, href) {
     if(!vid || link.origin!==base.origin || link.username || link.password) continue;
     if(!link.pathname.startsWith("/"+id+"-") &&
        !a.closest('[data-playlist-id], .playlist-videos, [data-testid="playlist-videos"]')) continue;
-    if(!found.has(vid)) found.set(vid,{id:vid,url:link.href,title:tidy(a.title || a.textContent)||"Playlist item "+(found.size+1)});
+    const key=listIdentity(link,vid);
+    if(!found.has(key)) found.set(key,{id:vid,url:link.href,title:tidy(a.title || a.textContent)||"Playlist item "+(found.size+1)});
   }
   return [...found.values()];
 }

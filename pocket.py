@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import hls
 from hls import Problem, Denied, ReservationError
 
@@ -85,6 +86,71 @@ def stem_for(job, measured, limit=None):
     return safe_title(TOKEN.sub(replace, job['pattern']), limit)
 
 
+SCAN_LIMIT = 20000
+COMPARE_LIMIT = 8
+COMPARE_SECONDS = 60
+
+
+def checked_roots(roots):
+    # Persist identity so a remounted or replaced path cannot silently expand consent.
+    if not isinstance(roots,list) or len(roots)>COMPARE_LIMIT:
+        raise Problem(f'compareFolders received {str(roots)[:80]!r}. Use a list of up to {COMPARE_LIMIT} folders')
+    paths = set()
+    for root in roots:
+        if (not isinstance(root,dict) or set(root)!={'path','dev','ino'}
+                or not isinstance(root['path'],str) or not root['path'].startswith('/')
+                or '\x00' in root['path'] or '..' in Path(root['path']).parts or root['path'] in paths
+                or any(type(root[k]) is not int or root[k]<0 for k in ('dev','ino'))):
+            raise Problem(f'compareFolders received {str(root)[:80]!r}. Use distinct absolute paths with device and inode')
+        paths.add(root['path'])
+    return roots
+
+
+def comparison_root(path):
+    if isinstance(path,str) and path.startswith(('/','~/')) and len(path)<=4096 and '..' not in Path(path).parts:
+        try:
+            folder = Path(path).expanduser()
+            if folder==folder.resolve(strict=True):
+                with os.scandir(folder):
+                    info = folder.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode) and os.access(folder,os.R_OK|os.X_OK):
+                        return dict(path=str(folder),dev=info.st_dev,ino=info.st_ino)
+        except (OSError,ValueError,RuntimeError):
+            pass
+    raise Problem(f'compareFolders received {str(path)[:120]!r}. Choose a readable folder starting with / or ~/ without links or ..')
+
+
+def name_key(stem):
+    return unicodedata.normalize('NFC',stem).casefold()
+
+
+def scan_names(root):
+    names = set()
+    try:
+        fd = os.open(root['path'],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev,info.st_ino)!=(root['dev'],root['ino']):
+                return 'changed',names
+            with os.scandir(fd) as entries:
+                for index,entry in enumerate(entries):
+                    if index>=SCAN_LIMIT:
+                        return 'incomplete',names
+                    stem,ext = os.path.splitext(entry.name)
+                    if (stem.startswith('.') or ext.lower() not in ('.mp4','.m4v','.webm','.mov','.mkv','.avi')
+                            or stem.lower().endswith(('.tmp','.part','.partial','.crdownload'))
+                            or not entry.is_file(follow_symlinks=False) or not entry.stat(follow_symlinks=False).st_size):
+                        continue
+                    key = name_key(stem)
+                    names.add(key)
+                    names.add(re.sub(r' \([0-9]+\)$','',key))
+        finally:
+            os.close(fd)
+    except OSError:
+        return 'unavailable',set()
+    return 'checked',names
+
+
 def settings(data):
     if not isinstance(data, dict):
         raise Problem('Expected an object of download limits')
@@ -117,7 +183,8 @@ def settings(data):
     if (not isinstance(folder, str) or len(folder)>4096 or re.search(r'[\x00-\x1f]',folder)
             or (folder and not folder.startswith(('/', '~/'))) or '..' in Path(folder).parts):
         raise Problem(f'folder received {str(folder)[:60]!r}. Use an absolute path, ~/folder or leave blank')
-    return dict(limits, metadata=data['metadata'], pattern=validate_pattern(data.get('pattern', '{title}')),
+    return dict(limits, compareFolders=checked_roots(data.get('compareFolders',[])),
+                metadata=data['metadata'], pattern=validate_pattern(data.get('pattern', '{title}')),
                 nameLimit=limit, folder=folder)
 
 
@@ -863,9 +930,78 @@ def write_report(path, entry):
         raise Problem('Cannot access TubePocket-debug.log. Check the installation folder') from None
 
 
+def session_row(item, completed=False):
+    # Never serialize a job, a status response or a capability to act on a file.
+    key, height = item['id'], item['height']
+    if not re.fullmatch('[a-zA-Z0-9]{1,64}',key) or (
+            height is not None and (type(height) is not int or not 1<=height<=8640)):
+        raise ValueError('Invalid saved selection')
+    title = re.sub(r'https?://\S+', '', item.get('title',''), flags=re.I)
+    row = dict(id=key,height=height,title=' '.join(title.split())[:320])
+    if completed:
+        filename = item['filename']
+        saved = item['savedAt']
+        if (not isinstance(filename,str) or not filename or Path(filename).name!=filename
+                or type(saved) not in (int,float) or not math.isfinite(saved)):
+            raise ValueError('Invalid saved file')
+        row.update(filename=filename,savedAt=saved)
+        if type(item['number']) is not int or item['number']<1:
+            raise ValueError('Invalid saved queue number')
+        for field in ('number','received','total','elapsedMs','measuredWidth','measuredHeight','segments','bps'):
+            value = item.get(field)
+            if value is not None:
+                if type(value) is not int or value<0:
+                    raise ValueError('Invalid saved measurement')
+                row[field] = value
+        for flag in ('resumed','retried410','timingRetry'):
+            if item.get(flag) is True:
+                row[flag] = True
+        notes = item.get('state','').split(' · ')
+        row['state'] = ' · '.join(note for note in notes if note in (
+            'Saved','Saved video','metadata failed','tags embedded',
+            'tag embedding failed, original kept','corrected AAC rate to 48 kHz')) or 'Saved'
+    return row
+
+
+def session_data(jobs, pending, completed, paused, seen):
+    choices = {}
+    for item in jobs:
+        row = session_row(item)
+        choices[row['id']] = dict(row,lastSave=seen(row['id']))
+    for item in pending:
+        choices.setdefault(item['id'],session_row(item))
+    return dict(version=1,choices=list(choices.values()),paused=paused,
+                completed=[session_row(item,True) for item in completed])
+
+
+def capture_session():
+    status = client(pairing_key(),'status')
+    if status.get('helperVersion'):
+        if status.get('sessionError'):
+            raise Problem('Check private/session.json before upgrading')
+        print(f"Current helper {status['helperVersion']} saves automatically · "
+              f"{len(status['jobs'])} jobs · {len(status['pending'])} awaiting review · "
+              f"{len(status['completed'])} completed")
+        print('No older session captured. After the old helper exits, its in-memory display is unavailable.')
+        return
+    path = PRIVATE/'session.json'
+    data = session_data(status['jobs'],status.get('pending',[]),status['completed'],
+                        status['paused'],status['seen'].get)
+    if path.exists():
+        if json.loads(path.read_text())!=data:
+            raise Problem('A different private/session.json already exists. Keep a backup before replacing it')
+    else:
+        save_json(path,data)
+    print(f"Session saved · Queue {len(data['choices'])} · Completed {len(data['completed'])}")
+
+
 class Queue:
     def __init__(self, library=None, fetch=transfer, prefs=None, clock=time.time, browser=firefox_running,
-                 on_demand=False, debug_path=None):
+                 on_demand=False, debug_path=None, monotonic=time.monotonic):
+        self.monotonic = monotonic
+        self.scan_guard = threading.Lock()
+        self.name_cache = None
+        self.folder_version = secrets.token_hex(8)
         self.on_demand = on_demand
         self.debug_path = debug_path
         self.log_guard = threading.Lock()
@@ -934,6 +1070,68 @@ class Queue:
         if prefs and prefs.exists():
             self.config = settings(json.loads(prefs.read_text()))
             self.pacer.set_rate(self.config['kib'])
+        self.session_path = prefs.with_name('session.json') if prefs else None
+        self.session_error = False
+        self.last_session = None
+        self.pending_titles = {}
+        if self.session_path and self.session_path.exists():
+            try:
+                self.restore_session(json.loads(self.session_path.read_text()))
+            except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, AttributeError):
+                self.session_error = True
+                self.session_path = None  # Keep unreadable or newer data for recovery.
+
+    def last_save(self, key):
+        return max(self.records[key]) if key in self.records else None
+
+    def restore_session(self, data):
+        if (type(data['version']) is not int or data['version']!=1 or type(data['paused']) is not bool
+                or not isinstance(data['choices'],list) or not isinstance(data['completed'],list)
+                or len(data['completed'])>100):
+            raise ValueError('Invalid session')
+        choices = {}
+        titles = {}
+        for item in data['choices']:
+            row = session_row(item)
+            key = row['id']
+            # A save may have reached history after an upgrade capture or before a crash.
+            if 'lastSave' in item and self.last_save(key)!=item['lastSave']:
+                continue
+            choices[key] = row['height']
+            if row['title']:
+                titles[key] = row['title']
+        history = deque(maxlen=100)
+        for item in data['completed']:
+            row = session_row(item,True)
+            if row['savedAt'] in self.records.get(row['id'],()):
+                history.append(dict(row,ticket=secrets.token_hex(8),state=row['state']+' · previous session',
+                                    retry=False,idle=None,resumable=False))
+        self.history = history
+        self.pending = {**choices,**self.pending}
+        self.pending_titles = titles
+        self.paused = data['paused'] and bool(self.pending)
+
+    def checkpoint(self):
+        if not self.session_path or self.stopping:
+            return
+        jobs = [*self.active.values(),*self.waiting,*reversed(self.failed.values())]
+        pending = [dict(item,title=self.pending_titles.get(item['id'],'')) for item in self.review_list()]
+        try:
+            data = session_data((j for j in jobs if not j.get('discard')),pending,
+                                self.history,self.paused,self.last_save)
+            if data!=self.last_session or self.session_error:
+                save_json(self.session_path,data)
+                self.last_session = data
+            self.session_error = False
+        except (OSError,ValueError):
+            self.session_error = True
+
+    def retry_checkpoint(self):
+        # A transient disk error must not turn an orderly exit into lost or resurrected rows.
+        if self.session_error and self.session_path:
+            self.checkpoint()
+            if self.session_error:
+                raise Problem('Session not saved. Check free space and private/session.json before stopping')
 
     def folder(self, cfg, refresh=False):
         if cfg['folder']:
@@ -1091,6 +1289,7 @@ class Queue:
                 self.pending_error = True
                 raise Problem('Cannot save the review list. Check the private folder') from None
             self.pending = items
+            self.pending_titles = {k:v for k,v in self.pending_titles.items() if k in items}
         self.pending_error = False
 
     def tick(self, now=None):
@@ -1100,6 +1299,8 @@ class Queue:
         self.next_poll = now+1
         with self.guard:
             self.poll_browser()
+            if self.session_error and self.session_path:
+                self.checkpoint()
             # Paused sockets can close only after saving their review choices. A read,
             # verification, tag operation or publication must finish on its own.
             running = any(not self.pausable(j) or j['ready'].is_set() for j in self.active.values())
@@ -1113,7 +1314,7 @@ class Queue:
                 return
             if self.idle_since is None:
                 self.idle_since = now
-            if now-self.idle_since < IDLE_SECONDS:
+            if now-self.idle_since < IDLE_SECONDS or (self.session_error and self.session_path):
                 return
             jobs = [*self.active.values(), *self.waiting, *self.failed.values()]
             pending = {j['id']:j['height'] for j in jobs if not j.get('discard')}
@@ -1168,12 +1369,18 @@ class Queue:
             result['onDemand'] = True
         if held:
             result['held']=held
+        if self.failed:
+            result['failed']=len(self.failed)
+        if self.pending:
+            result['pending']=len(self.pending)
         return result
 
     def enqueue(self, job):
         if not self.active and not self.waiting:
             self.batch_saved = 0
         self.idle_since = None
+        if not self.serial and self.history:
+            self.serial = max(item['number'] for item in self.history)
         self.serial += 1
         job['number'] = self.serial
         prior = self.failed.pop(job['id'], None)
@@ -1260,10 +1467,47 @@ class Queue:
             with self.guard:
                 self.reviewing -= 1
 
+    def compare_names(self, data):
+        names = data.get('names')
+        if (not isinstance(names,list) or len(names)>251 or type(data.get('refresh',False)) is not bool
+                or any(not isinstance(row,list) or len(row)>2 or
+                       any(not isinstance(s,str) or len(s)>1024 for s in row) for row in names)):
+            raise Problem('Invalid names. Compare up to 251 pairs of filename stems')
+        # Slow mounts must never hold the queue lock or trigger scans from status polls.
+        with self.guard:
+            before = self.name_cache
+        if not self.scan_guard.acquire(timeout=1):
+            raise Problem('A filename check is still running. Refresh again later')
+        try:
+            with self.guard:
+                roots = self.config['compareFolders']
+                version = self.folder_version
+                cached = self.name_cache
+            if (data.get('refresh') and cached is before) or not cached or self.monotonic()>=cached[0]:
+                scans = [scan_names(root) for root in roots]
+                cached = (self.monotonic()+COMPARE_SECONDS, scans, self.clock())
+            _, scans, checked = cached
+            matches = [next((i for i,(_,files) in enumerate(scans)
+                             if any(name_key(stem) in files for stem in row)),None) for row in names]
+            with self.guard:
+                if version!=self.folder_version:
+                    raise Problem('Comparison folders changed. Refresh the check.')
+                self.name_cache = cached
+            return dict(folderVersion=version,checkedAt=checked,matches=matches,states=[s for s,_ in scans])
+        finally:
+            self.scan_guard.release()
+
     def action(self, data):
         if not isinstance(data, dict):
             raise Problem('Expected a command')
         op = data.get('op')
+        if op=='compareNames':
+            return self.compare_names(data)
+        if op=='comparisonFolder':
+            if data.get('approved') is not True or type(data.get('add')) is not bool or not isinstance(data.get('path'),str):
+                raise Problem('Confirm adding or removing a comparison folder')
+            if data['add']:
+                root = comparison_root(data['path'])
         if op in ('troubleshoot','clearTroubleshooting'):
             if not self.debug_path or data.get('approved') is not True:
                 raise Problem('Troubleshooting requires explicit approval')
@@ -1278,6 +1522,10 @@ class Queue:
         with self.guard:
             if self.stopping:
                 raise Problem('Helper is stopping. Start it again to continue.')
+            if 'compareFolders' in data:
+                if data['compareFolders']!=self.config['compareFolders']:
+                    raise Problem('compareFolders changed. Add or remove one folder in Settings')
+                data = {k:v for k,v in data.items() if k!='compareFolders'}
             if op=='settings' or (op=='status' and data.get('reviewing') is True):
                 self.idle_since = None
             signals = {}
@@ -1346,6 +1594,19 @@ class Queue:
                     if job['tab']:
                         signals[job['tab']] = job['ticket']
                 note = f'Queued {len(fresh)} · {len(jobs)-len(fresh)} already queued or saved'
+            elif op == 'comparisonFolder':
+                old = self.config['compareFolders']
+                if data['add']:
+                    if any(item['path']==root['path'] and item!=root for item in old):
+                        raise Problem('Comparison folder changed. Remove the old entry before adding it again.')
+                    roots = old if root in old else old+[root]
+                else:
+                    roots = [item for item in old if item['path']!=data['path']]
+                if roots!=old:
+                    self.update(settings(dict(self.config,compareFolders=roots)))
+                    self.name_cache = None
+                    self.folder_version = secrets.token_hex(8)
+                note = 'Comparison folders saved'
             elif op == 'settings':
                 self.update(settings({**self.config, **data}))
                 note = 'Settings saved'
@@ -1507,14 +1768,21 @@ class Queue:
             if added:
                 self.recent = set(added)
             self.pump()
+            if op not in ('status','settings','comparisonFolder'):
+                self.checkpoint()
+                if self.session_error and op in ('clearPending','clearCompleted','clearQueue','clearInactive'):
+                    note = 'Session changes not saved. Removed entries may return after a restart.'
             pending = list(self.active.values()) + list(self.waiting)
             try:
                 location = self.folder(self.config)
             except Problem as exc:
                 location = dict(error=str(exc))
             unchanged = op=='status' and data.get('seenVersion')==self.seen_version
-            return dict(settings=self.config, onDemand=self.on_demand, note=note, events=list(self.events), destination=location, watch=signals,
+            return dict(settings=self.config, folderVersion=self.folder_version, helperVersion=VERSION,
+                        onDemand=self.on_demand, note=note, events=list(self.events), destination=location, watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
+                        pendingTitles=self.pending_titles, sessionError=self.session_error,
+                        sessionRetry=self.session_error and self.session_path is not None,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
                         canClearInactive=True, canClearPartials=True, playbackMaster=True,
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
@@ -1589,6 +1857,10 @@ class Queue:
         if job.get('filename'):
             self.batch_saved += 1
             completed = dict(self.summary(job), savedAt=job['savedAt'])
+            if 'elapsedMs' in job:
+                completed['elapsedMs'] = job['elapsedMs']
+                if job.get('resuming'):
+                    completed['resumed'] = True
             if completed['height'] is None:
                 completed['height'] = job['measuredHeight']
             if 'publication' in job:
@@ -1665,6 +1937,8 @@ class Queue:
             job['publication'] = library,folder,files
             job['measuredHeight'] = measured['height']
             job['savedAt'] = self.clock()
+            if 'started' in job:
+                job['elapsedMs'] = max(0,round(1000*(self.monotonic()-job['started'])))
             self.records.setdefault(job['id'], []).append(job['savedAt'])
             self.seen_version = secrets.token_hex(16)
             try:
@@ -1685,6 +1959,8 @@ class Queue:
         raise Problem('Too many matching filenames')
 
     def run(self, job):
+        job['started'] = self.monotonic()
+        job['resuming'] = bool(job['received'])
         state = 'Transfer failed'
         reservation_failed = False
         try:
@@ -1811,6 +2087,7 @@ class Queue:
                     self.solo=None
                     self.sync_holds()
                 self.pump()
+                self.checkpoint()
 
 class LocalHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -1841,6 +2118,7 @@ class LocalHandler(BaseHTTPRequestHandler):
                 with self.server.queue.guard:
                     if self.server.queue.active or self.server.queue.waiting:
                         raise Problem('Finish or cancel jobs before stopping')
+                    self.server.queue.retry_checkpoint()
                     self.server.queue.stopping = True
                     for job in self.server.queue.failed.values():
                         self.server.queue.discard_partial(job)
@@ -1999,8 +2277,10 @@ def serve(server):
 
 def main(cmd):
     os.umask(0o077)
+    if cmd=='save-session':
+        return capture_session()
     if cmd not in ('start','stop','status','prepare','serve','activated','enable'):
-        raise Problem(f'Command {cmd!r} must be start, stop, status, prepare, serve, activated or enable')
+        raise Problem(f'Command {cmd!r} must be start, stop, status, save-session, prepare, serve, activated or enable')
     if cmd == 'enable':
         return enable_on_demand()
     if cmd in ('serve','activated'):
@@ -2040,8 +2320,18 @@ def main(cmd):
     if cmd == 'stop':
         print(reply['note'])
     else:
-        print('Helper running ·',sum(not j['retry']
-                                       for j in reply['jobs']),'pending or active')
+        jobs = reply['jobs']
+        waiting = sum(j['state']=='Queued' for j in jobs)
+        held = sum(j['state']=='Paused' for j in jobs)
+        failed = sum(j['retry'] for j in jobs)
+        active = len(jobs)-waiting-held-failed
+        policy = dict(keep='keep downloading',pause='pause',finish='finish active downloads')
+        print('Helper running', '· Queue paused' if reply['paused'] else '',
+              f"· {active} active · {held} held · {waiting} waiting · {failed} failed",
+              f"· {len(reply['pending'])} awaiting review · {len(reply['completed'])} completed")
+        print('When Firefox closes ·',policy[reply['settings']['closePolicy']])
+        if reply.get('sessionError'):
+            print('Session not saved. Check private/session.json before restarting.')
 
 
 if __name__ == '__main__':
