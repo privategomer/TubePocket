@@ -63,6 +63,8 @@ class Checks(unittest.TestCase):
                        dict(selected=0),dict(override='private'),dict(retryOrigin='https://example.org'),
                        dict(url='secret'),dict(reason='secret'),dict(encoding='secret'),
                        dict(event=[]),dict(decoded=True),dict(height=0),dict(line=-1),
+                       dict(outcome='secret'),dict(reviewed=251),dict(total=-1),dict(streamOnly=True),
+                       dict(multiple=-1),dict(noFile=251),dict(reused=251),dict(skipped=-1),dict(missingPages=251),
                        dict(heights=[720,'secret']),dict(playback=1),dict(result='secret')]:
             with self.assertRaises(app.Problem):
                 q.action(dict(event,**change))
