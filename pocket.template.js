@@ -2488,7 +2488,7 @@ click($("reviewPending"),async()=>{
     title:snapshot.pendingTitles?.[id] || "Saved item "+(start+i+1)
   }));
   if(!list.length) return;
-  const loaded=list.some(item=>webId(item.id))?await loadedVideos():new Map();
+  const loaded=await loadedVideos();
   if(busy || panel.hidden || current!==location.href || !$("rights").checked) return;
   mode="group";
   switchPanel("videos");
@@ -3565,29 +3565,37 @@ async function readHtml(response){
   }
 }
 async function readOne(item,signal) {
-  // A manual redirect exposes the refusal to follow without fetching the target.
+  // Saved short IDs lack the page slug. Let Firefox resolve it, but constrain
+  // every hop before sending the request and check the final identity below.
+  const recover="height" in item && legacyHost && !webId(item.id);
+  const policy=recover?{mode:"same-origin",redirect:"follow"}:{redirect:"manual"};
   let response;
   try{
-    response=await fetch(item.url,{credentials:"omit",referrerPolicy:"no-referrer",redirect:"manual",signal});
+    response=await fetch(item.url,{credentials:"omit",referrerPolicy:"no-referrer",...policy,signal});
   }catch(error){
     if(signal.aborted) throw signal.reason;
     throw new Error("Page request failed");
   }
   if(response.type==="opaqueredirect") throw new Error("Redirect not followed");
   if(!response.ok) throw Object.assign(new Error("HTTP "+response.status),{status:response.status});
+  const href=response.redirected?response.url:item.url;
+  const id=await pageId(href);
+  if(id!==item.id || (response.redirected && (!recover || new URL(href).origin!==location.origin))){
+    await response.body?.cancel().catch(()=>{});
+    throw new Error("Item changed");
+  }
   if(!response.headers.get("content-type")?.toLowerCase().includes("text/html")) throw new Error("Expected HTML");
   const html=await readHtml(response);
   const doc=document.implementation.createHTMLDocument("");
   doc.documentElement.innerHTML=html;
-  const {videos,sources}=inspectPage(doc,item.url);
+  const {videos,sources}=inspectPage(doc,href);
   // A readable page can require an individual choice. Never guess a file for it.
   if(videos.length>1) return {info:item,issue:"multiple",error:"Multiple videos. Open the page to choose one."};
   if(!videos[0]?.best) return sources.length?
     {info:item,issue:"streamOnly",error:"Review HLS on the original page."}:
     {info:item,issue:"noFile",error:"No direct file found. Open the page to check playback."};
   const row=videos[0];
-  row.info.id=await pageId(item.url);
-  if(row.info.id!==item.id) throw new Error("Item changed");
+  row.info.id=id;
   if("height" in item){
     row.recovered=true;
     row.quality=item.height;
@@ -3663,14 +3671,16 @@ async function review(list,group=null){
       note("Reviewing "+(reviewed+1)+" of "+list.length+" videos…","videos");
       if(!group?.recovered) item.id=await pageId(item.url);
       const cached=group?.loaded.get(item.id);
+      if(group?.recovered && cached?.best && (item.url || webId(item.id))){
+        // Recovery carries a quality choice, never a fresh tab closure request.
+        appendReview({...cached,recovered:true,quality:item.height,checked:false,sourceTab:undefined,sources:[]});
+        pending.delete(item);
+        reused++;reviewed++;continue;
+      }
       if(group?.recovered && !item.url){
-        if(webId(item.id) && cached){
-          appendReview({...cached,recovered:true,quality:item.height,checked:false});
-        }else{
-          appendReview({info:item,checked:false,error:webId(item.id)?
-            "Open TubePocket on the original video tab and review the saved queue again.":
-            "Review this item from its original site."});
-        }
+        appendReview({info:item,checked:false,error:webId(item.id)?
+          "Open TubePocket on the original video tab and review the saved queue again.":
+          "Review this item from its original site."});
         reviewed++;continue;
       }
       // Pasted links lack Firefox tab/group IDs. Only link an unambiguous exact page.
@@ -3701,9 +3711,10 @@ async function review(list,group=null){
         const known=["Page request failed","Redirect not followed","Expected HTML","Oversized page","Item changed"];
         const why=http?"HTTP "+http:error.name==="TimeoutError"?"Page timed out":
           known.includes(error.message)?error.message:"Could not read page";
-        appendReview({info:item,checked:false,error:why});
+        const help=group?.recovered && !http?". Open TubePocket on the original tab and review the saved queue again.":"";
+        appendReview({info:item,checked:false,error:why+help});
         // Keep server refusals and rate limits terminal even for pasted links.
-        if(http===404 || http===410 || (!http && group?.pendingLinks)){
+        if(http===404 || http===410 || (!http && (group?.pendingLinks || group?.recovered))){
           issues.missingPages++;
           continue;
         }
@@ -3719,7 +3730,7 @@ async function review(list,group=null){
       appendReview({...row,checked:supported && !group?.recovered,sourceTab,sources});
       if(supported) pending.delete(item);
     }
-    const summary=group?.recovered?" saved choices. Check direct files individually or repeat Review HLS on the original tab.":group?" group links · "+reused+" reused · "+group.duplicates+" duplicate"+(group.duplicates===1?"":"s")+" · "+group.ignored+" ignored"
+    const summary=group?.recovered?" saved choices · "+reused+" reused from open tabs. Check direct files individually. Review streams on the original tab.":group?" group links · "+reused+" reused · "+group.duplicates+" duplicate"+(group.duplicates===1?"":"s")+" · "+group.ignored+" ignored"
       :" loaded links. Other pages are excluded.";
     if(scanning.signal.aborted || !$("rights").checked || location.href!==current) outcome="cancelled";
     const event=group?.recovered?"review_pending":group?"review_group":"review_playlist";

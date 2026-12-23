@@ -101,7 +101,7 @@ def fixture(path):
         <a href="/p-d/playlist/four">Unknown</a>
         <a href="/else/video/foo">Not a member</a>
         <script defer src="/bridge.js"></script>"""
-    if path=='/recovered/video/':
+    if path=='/recovered/video/canonical':
         return fixture('/p-c/playlist/three')
     if path=='/missing/video/':
         return fixture('/p-a/playlist/one')
@@ -248,14 +248,23 @@ class Fixture(pocket.LocalHandler):
             }
             """ + script.replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
         raw=content.encode()
-        if self.path=='/redirect/video/test':
+        if self.path.startswith(('/recovered/video/','/moved/video/','/away/video/')):
+            assert not self.headers.get('Cookie') and not self.headers.get('Referer')
+        redirects={'/redirect/video/test':'/never/video/follow',
+                   '/recovered/video/':'/recovered/video/canonical','/moved/video/':'/z/video/unloaded'}
+        if hasattr(self.server,'other_origin'):
+            redirects['/away/video/']=self.server.other_origin+'/away/video/canonical'
+        if self.path in redirects:
             self.send_response(302)
-            self.send_header('Location','/never/video/follow')
+            self.send_header('Location',redirects[self.path])
             self.end_headers()
             return
-        self.send_response({'/deny/video/test':403,'/limited/video/test':429}.get(self.path,200))
+        self.send_response({'/deny/video/test':403,'/limited/video/test':429,'/limited/video/':429}.get(self.path,200))
         self.send_header('Content-Type','text/javascript; charset=utf-8' if self.path.endswith('.js') else 'text/html; charset=utf-8')
-        self.send_header('Content-Security-Policy',"default-src 'self'; style-src 'unsafe-inline'; media-src 'none'")
+        policy="default-src 'self'; style-src 'unsafe-inline'; media-src 'none'"
+        if hasattr(self.server,'other_origin'):
+            policy+="; connect-src 'self' "+self.server.other_origin
+        self.send_header('Content-Security-Policy',policy)
         self.send_header('Content-Length',str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -273,12 +282,17 @@ def check_extension_reader(js,request,url,tmp):
     # Use the generated reader and detector in an isolated extension on loopback.
     script=pocket.render_script('a'*64)
     detector=script[script.index('const legacyHost'):script.index('const box =')]
+    detector=detector.replace('const legacyHost =','let legacyHost =')
     reader=script[script.index('async function readHtml('):script.index('function autoReview(')]
     probe="""
     (async()=>{
         const url=location.origin+'/z/video/unloaded';
         const row=await readOne({url,id:await pageId(url)},AbortSignal.timeout(10000));
-        document.body.dataset.result=JSON.stringify([row.info.title,row.best.height]);
+        legacyHost=true;
+        const recovered=await readOne({url:location.origin+'/recovered/video/',id:'recovered',height:720},
+                                      AbortSignal.timeout(10000));
+        document.body.dataset.result=JSON.stringify([row.info.title,row.best.height,
+            recovered.info.title,recovered.info.id,recovered.quality]);
     })().catch(e=>{document.body.dataset.result=JSON.stringify([e.name,e.message])});
     """
     package=tmp/'reader.xpi'
@@ -291,10 +305,71 @@ def check_extension_reader(js,request,url,tmp):
         request('/url',{'url':url+'/reader'})
         until(lambda:js("return document.body.dataset.result"))
         result=json.loads(js("return document.body.dataset.result"))
-        assert result==['Unloaded video',1080],result
+        assert result==['Unloaded video',1080,'Third','recovered',720],result
     finally:
         request('/moz/addon/uninstall',dict(id=addon))
     print('PASS · fetched page detection inside a Firefox extension')
+
+def check_saved_redirects(js,click,web,request,url,tmp):
+    original=web.queue
+    web.queue=q=pocket.Queue(tmp/'redirect-review')
+    q.action(dict(op='settings',rights=True))
+    q.action(dict(op='pause',paused=True))
+    q.replace_pending({'recovered':720,**{'tab'+str(i):720 for i in range(41)}})
+    request('/url',{'url':url+'/a/video/title'})
+    js("""document.cookie='example=private;path=/';
+        window.testTabIds=Array.from({length:41},(_,i)=>{
+          const id='tab'+i;
+          GM_setValue('mockTab-'+id,{tubePocket:{page:location.origin+'/'+id+'/video/title',
+            token:'a'.repeat(32),info:{id,title:'Open '+i,heights:[1080,720]},
+            best:{height:1080,url:'https://cdn.example.org/main.mp4',ext:'mp4'},
+            alternates:[{height:720,url:'https://cdn.example.org/alternate.mp4',ext:'mp4'}]}});
+          return id;
+        })""")
+    click('toggle')
+    click('work')
+    until(lambda:js("return !$('reviewPending').disabled && !$('pendingLine').hidden"))
+    start=len(web.requests)
+    click('reviewPending')
+    until(lambda:js("return $('note').textContent.startsWith('Reviewed ')"))
+    summary=js("return $('note').textContent")
+    assert '42 of 42' in summary and '41 reused' in summary,summary
+    assert web.requests[start:]==['/recovered/video/','/recovered/video/canonical']
+    assert js("""return $('save').disabled && $('all').disabled && $('manualLinks').hidden &&
+        $('results').children.length===42 && $('results').firstChild.textContent.includes('Third') &&
+        $('results').lastChild.textContent.includes('Open 40') && !$('results').querySelector('input:checked') &&
+        [...$('results').querySelectorAll('article')].every(a=>a.querySelector('select').value==='720')""")
+    assert len(q.pending)==42 and not q.waiting and not q.active
+    with pocket.ThreadingHTTPServer(('127.0.0.1',0),Fixture) as other:
+        other.requests=[]
+        web.other_origin='http://%s:%d'%other.server_address
+        threading.Thread(target=other.serve_forever,daemon=True).start()
+        try:
+            with q.guard:
+                q.replace_pending(dict(away=720,moved=720,tab1=720,limited=720,missing=720))
+            # Allow both origins in this fixture's CSP. The reader itself must block the second.
+            request('/url',{'url':url+'/other/video/title'})
+            until(lambda:js("return location.pathname==='/other/video/title' && typeof window.openPocket==='function'"))
+            js("window.testTabIds=Array.from({length:41},(_,i)=>'tab'+i)")
+            click('toggle')
+            click('work')
+            until(lambda:js("return $('pendingItems').children.length===5"))
+            start=len(web.requests)
+            click('reviewPending')
+            until(lambda:js("return $('note').textContent.includes('Stopped at 4 of 5 (HTTP 429)')"))
+            assert web.requests[start:]==['/away/video/','/moved/video/','/z/video/unloaded','/limited/video/']
+            assert not other.requests
+            assert js("""return $('results').children.length===4 && $('results').textContent.includes('Item changed') &&
+                $('results').textContent.includes('Open 1') && !$('results').textContent.includes('Unloaded video') &&
+                $('manualUrls').value.split('\\n').length===4 && $('save').disabled && !window.closeCalls""")
+            assert not q.waiting and not q.active and len(q.pending)==5
+        finally:
+            other.shutdown()
+            del web.other_origin
+    js("""document.cookie='example=;path=/;Max-Age=0';
+        for(const id of window.testTabIds) localStorage.removeItem('mockTab-'+id)""")
+    web.queue=original
+    print('PASS · saved queue canonical pages, activated tabs, changed identity, off-site block and rate limit')
 
 def check_group_review(js,click,web,request,url,tmp):
     original=web.queue
@@ -391,6 +466,7 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     q.action(dict(op='settings',rights=True,dock='right',pattern='{title} [{quality}]',closePolicy='finish'))
     q.action(dict(op='pause',paused=True))
     request('/url',{'url':url+'/web/links#idle'})
+    until(lambda:js("return location.pathname==='/web/links' && typeof window.openPocket==='function'"))
     js("""GM_setValue('panelPixels',{pinned:332});
         document.querySelector('a').dataset.sizeBytes='1572864';""")
     click('toggle')
@@ -2306,6 +2382,7 @@ def run(tmp):
             assert js("return window.helperCalls") == 0
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
             check_group_review(js,click,web,request,url,tmp)
+            check_saved_redirects(js,click,web,request,url,tmp)
             check_batch_panel(js,click,clickNode,web,request,url,tmp)
             check_video_queue(js,click,clickNode,web,request,url,tmp,capture)
             # Two pending saves must not both write after the first reply.
@@ -3143,9 +3220,10 @@ def run(tmp):
             click('work')
             until(lambda:js("return !$('pendingLine').hidden && !$('reviewPending').disabled"))
             prior=len(calls)
-            assert '/recovered/video/' not in web.requests
+            lookups=web.requests.count('/recovered/video/')
             click('reviewPending')
             until(lambda:js("return $('results').children.length===2 && $('save').disabled && $('all').disabled"))
+            assert web.requests.count('/recovered/video/')==lookups+1
             clickNode('#results article input')
             assert js("return $('results').textContent.includes('Quality unavailable') && $('save').textContent==='Download 1'")
             assert js("return $('refreshTabs').hidden")
