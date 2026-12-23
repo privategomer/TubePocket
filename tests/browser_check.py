@@ -184,7 +184,7 @@ class Fixture(pocket.LocalHandler):
                 if(tab.tubePocket) localStorage.setItem('mockTab-'+tab.tubePocket.info.id,JSON.stringify(tab));
             }
             function GM_getTabs(cb){
-              if(location.pathname==='/streamonly/video/test') return cb({one:tabData});
+              if(location.pathname==='/streamonly/video/test') return cb({one:tabData,...window.batchTabs});
               if(location.pathname.startsWith('/web/')) return cb({one:tabData,two:tabData});
               if(window.testTabIds){
                 cb(Object.fromEntries(window.testTabIds.map(id=>[id,GM_getValue('mockTab-'+id,{})])));
@@ -242,6 +242,11 @@ class Fixture(pocket.LocalHandler):
             }
             """ + script.replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
         raw=content.encode()
+        if self.path=='/redirect/video/test':
+            self.send_response(302)
+            self.send_header('Location','/never/video/follow')
+            self.end_headers()
+            return
         self.send_response({'/deny/video/test':403,'/limited/video/test':429}.get(self.path,200))
         self.send_header('Content-Type','text/javascript; charset=utf-8' if self.path.endswith('.js') else 'text/html; charset=utf-8')
         self.send_header('Content-Security-Policy',"default-src 'self'; style-src 'unsafe-inline'; media-src 'none'")
@@ -263,7 +268,7 @@ def check_group_review(js,click,web,request,url,tmp):
     web.queue=q=pocket.Queue(tmp/'groups',debug_path=path)
     q.action(dict(op='settings',rights=True))
     js("localStorage.setItem('autoHls','false')")
-    request('/url',{'url':url+'/streamonly/video/test'})
+    request('/url',{'url':url+'/streamonly/video/test#private'})
     click('toggle')
     until(lambda:js("return $('online').textContent.startsWith('Connected')"))
     js("localStorage.removeItem('autoHls')")
@@ -273,32 +278,70 @@ def check_group_review(js,click,web,request,url,tmp):
     def paste(paths):
         before=len(web.requests)
         click('pasteGroup')
-        request('/alert/text',{'text':'\n'.join(url+p for p in paths)})
+        request('/alert/text',{'text':'\n'.join(url+p if p.startswith('/') else p for p in paths)})
         request('/alert/accept',{})
         until(lambda:js("return !$('pasteGroup').disabled && !$('note').textContent.startsWith('Reviewing')"))
         return web.requests[before:],js("return $('note').textContent")
     paths=['/streamonly/video/test','/multiple/video/test','/z/video/unloaded']
     requests,note=paste(paths)
     assert requests==paths and note.startswith('Reviewed 3 of 3'),(requests,note)
+    def manual():
+        return js("return $('manualUrls').value").splitlines()
+    assert manual()==[url+p for p in paths[:2]]
+    js("""Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text}}});
+        $('manualLinks').open=true""")
+    click('copyUrls')
+    assert js("return window.copied").splitlines()==manual()
     assert js("""return $('results').textContent.includes('Review HLS') &&
         $('results').textContent.includes('Multiple videos') && $('save').textContent==='Download 1' &&
         [...$('results').children].slice(0,2).every(c=>c.querySelector('input:disabled:not(:checked)'))""")
     click('collect')
+    assert not manual() and js("return $('manualLinks').hidden")
     click('collect')
     until(lambda:js("return $('note').textContent.includes('1 HLS')"))
+    assert manual()==[url+paths[0]]
+    assert js("let data; GM_getTabs(t=>data=t.one);return Object.keys(data).sort()")==['page','streamOnly']
+    js("""
+        window.batchTabs={};
+        for(let i=0;i<69;i++){
+            const id='ready'+i;
+            batchTabs[id]={tubePocket:{info:{id,title:id},best:{
+                height:1080,ext:'mp4',url:'https://media.example.org/'+id+'.mp4'}}};
+        }
+        const originalFetch=window.fetch;
+        window.fetch=(url,options)=>String(url).endsWith('/broken/video/test')?
+            Promise.reject(new TypeError('private network error')):originalFetch(url,options);
+    """)
+    ready=[f'/ready{i}/video/test' for i in range(69)]
+    other='https://other.invalid/watch?private=1#time'
+    requests,note=paste([ready[0],'/broken/video/test',other,'/redirect/video/test',*ready[1:],paths[-1]])
+    assert manual()==[url+'/broken/video/test',other,url+'/redirect/video/test'],manual()
+    assert note.startswith('Reviewed 72 of 72 group links · 69 reused'),note
+    assert requests==['/redirect/video/test',paths[-1]],requests
+    assert js("""return $('save').textContent==='Download 70' &&
+        $('results').textContent.includes('Page request failed') && $('results').textContent.includes('Redirect') &&
+        $('results').lastElementChild.textContent.includes('Unloaded video') &&
+        [...$('results').children].slice(1,3).every(c=>c.querySelector('input:disabled:not(:checked)'))""")
+    until(lambda:path.read_text().count('"event":"review_group"')==2)
     for key,status in [('deny',403),('limited',429)]:
         before_reports=path.read_text().count('"event":"review_group"')
         first='/'+key+'/video/test'
         requests,note=paste([first,paths[-1]])
         until(lambda:path.read_text().count('"event":"review_group"')>before_reports)
         assert requests==[first] and f'Stopped at 1 of 2 (HTTP {status})' in note,(requests,note)
+        assert manual()==[url+first,url+paths[-1]]
+    requests,note=paste([other,other,'https://user:pass@other.invalid/login','/unrecognized'])
+    assert not requests and manual()==[other,url+'/unrecognized']
+    assert js("return $('save').disabled && !$('results').children.length")
     until(lambda:path.exists() and '"status":429' in path.read_text())
     reports=[json.loads(line) for line in path.read_text().splitlines()]
     groups=[r for r in reports if r['event']=='review_group']
-    assert [(r['reviewed'],r['total'],r['outcome']) for r in groups]==[(3,3,'complete'),(1,2,'http_error'),(1,2,'http_error')]
+    assert [(r['reviewed'],r['total'],r['outcome']) for r in groups]==[
+        (3,3,'complete'),(72,72,'complete'),(1,2,'http_error'),(1,2,'http_error')]
+    assert groups[1]['missingPages']==2 and groups[1]['reused']==69
     assert groups[0]['multiple']==groups[0]['streamOnly']==1
     assert any(r['event']=='collect_tabs' and r['streamOnly']==1 and r['total']==0 for r in reports)
-    assert all(s not in path.read_text() for s in ('example.org','streamonly','/video/','Unloaded video'))
+    assert all(s not in path.read_text() for s in ('example.org','streamonly','/video/','Unloaded video','private network error','other.invalid','private='))
     web.queue=original
     print('PASS · partial group review, HLS tab count, denial stops and private summaries')
 
