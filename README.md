@@ -6,7 +6,7 @@ TubePocket is a Tampermonkey userscript with a local Linux helper. Review videos
 
 **Use only with permission for automated access, downloading and retention.** Provider permission is unverified. Leave review and transfers on hold until you have permission. The acknowledgement is a reminder. This independent project has been tested offline with synthetic pages and generated video.
 
-[Illustrated guide](docs/guide.md) · [Keep your queue when updating](#upgrading-to-110) · [Restart a session](#restarting-a-session)
+[Illustrated guide](docs/guide.md) · [Keep your queue when updating](#upgrading-to-120) · [Restart a session](#restarting-a-session)
 
 ## Install
 
@@ -53,6 +53,28 @@ If Firefox crashed and Queue says **awaiting review**, the choices are already s
 **Completed** keeps the latest 100 saved results across helper restarts. Restored results are labeled **previous session**. Removing them leaves files and history intact. The queue keeps unfinished jobs as choices for review. It never starts them automatically after a helper restart.
 
 Keep `private/` secure. The session file can contain titles, filenames, resolutions, sizes, times and video IDs. The restart list in `pending.json` holds IDs and chosen heights. Temporary media addresses, partial transfer progress, unsent selections, tab links and recent diagnostic events do not carry over. If you see **Session not saved**, check free space and permissions and keep a backup of `private/session.json` before restarting. A forced shutdown can still lose the latest change.
+
+### Upgrading to 1.2.0
+
+From 1.1.0, the queue and Completed already persist automatically. The one-time capture below is only for a running 1.0.1 helper.
+
+1. Finish transfers whose progress you want to keep, or pause the queue and let active verification and saving settle. Check for individually resumed transfers. Note the displayed pending or unfinished choice count, Completed count and unique remembered history count before quitting Firefox. Quit Firefox and allow the idle helper to exit. If no work remains, use `/usr/bin/python3 pocket.py stop`
+2. Back up the entire installation, including `private/` and the paired userscript, in secure storage while stopped
+3. Update the project files together, preserving `private/`. For automatic startup run `/usr/bin/python3 pocket.py prepare`. For manual startup run `/usr/bin/python3 pocket.py start`
+4. Replace the existing Tampermonkey entry with the new paired script, keep one enabled copy and reload relevant tabs. Check the version, connection, destination, settings and counts. Use [Restarting a session](#restarting-a-session) to review unfinished choices before submitting them
+5. Optionally enable embedded-tag comparisons for selected folders. Existing comparison folders keep their options
+
+**Returning to 1.1.0** While idle, turn off **Check embedded tags** in every comparison folder, wait for **Comparison folders saved** and confirm the boxes remain off, then stop the helper. The 1.1.0 helper rejects settings containing the enabled embedded option. Archive the entire newer installation privately. Restore the matching 1.1.0 helper and script with the idle pre-upgrade backup, or retain current private state after disabling the option if you accept that older writers can discard newer history details, source locators and settings. Keep both backup generations. Reconcile downloads made since the backup before restoring or upgrading again. Check queue, Completed, history, destination and pairing before resuming.
+
+#### Changes since 1.1.0
+
+- Scroll through long Queue and Completed lists to see the full proportional artwork at the end. Open the current validated download folder from Completed
+- See selected videos first and yellow reasons for exclusions during review
+- Retain individual save details privately until history is cleared, including older saves outside the latest 100 Completed entries. Safe remembered source pages can be reopened during review. Legacy save quality remains unknown
+- Automatically select a higher quality when it exceeds the highest verified prior save and meets the minimum. Equal, lower, unknown and conflicting matches need individual selection. Automatic upgrades must verify at a higher quality before saving
+- Keep distinct meaningful page queries in tab and pasted link reviews. Opaque or sensitive queries withhold retained addresses
+- Choose Detailed metadata, Keywords only or Off. Detailed is the default for an unset preference. Earlier explicit on/off settings migrate to Keywords only or Off. The effective setting at embedding time applies to waiting and recovered work too. Source URL export starts off
+- Enable embedded-tag comparisons per folder to identify renamed videos and see quality suggestions. Basic filename and JSON checks still appear first. Large folders may stay partial, and helper restart rebuilds the in-memory probe cache. Use smaller roots and refresh as needed
 
 ### Upgrading to 1.1.0
 
@@ -158,14 +180,6 @@ The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values,
 - Check the selection and click **Download** to submit. The helper checks file length, positive duration and height with FFprobe before saving. With an exception, the selected lower height becomes the floor. Unlabeled files still need a measurable positive height. Existing files are kept and collisions numbered
 - TubePocket looks for direct MP4, WebM and M4V files and HLS playlists in the top page’s video elements, links and metadata. The helper requires an HTTPS hostname on port 443 with public addresses. Private networks, embedded frames, blob URLs, encrypted streams, DASH, HLS redirects, required logins and missing media lengths are unsupported. Respect denials and rate limits
 - Direct downloads follow up to three validated HTTPS redirects. Each destination can see your IP address and the link supplied by the preceding server. TubePocket sends no browser cookies, credentials or page headers. The optional troubleshooting log records the redirect count and whether the host changed. Partial downloads resume only at the exact final address with a matching validator. A new link requires the full file
-
-### Optional Firefox tab companion
-
-For a temporary unsigned install, run `python3 companion/build.py` from the checkout. In Firefox open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the generated `companion/TubePocket-companion.zip`. Open **TubePocket Tab Companion** from the extensions menu. Firefox removes temporary add-ons on restart.
-
-Choose **Allow tab access** to list loaded and discarded pages under numbered windows and groups. Private windows, direct media links and addresses with credentials or unrecognized query fields are omitted. Select individual pages, a group or a window, then **Copy selected links**. In TubePocket on the same site, confirm download permission, choose **Paste links**, review the selection and click **Download** when ready. If Firefox declines the clipboard write, copy the selected text manually.
-
-**Focus** activates the listed tab and can load a discarded page. **Reopen if missing** opens its known address in the companion's window only if the exact address is absent. Refresh after a tab moves or navigates. Close the companion page to discard its list, or revoke tab access in Firefox Add-ons Manager. Links already copied can remain on the system clipboard.
 
 ### Download an unencrypted HLS video
 

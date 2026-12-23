@@ -1,9 +1,0 @@
-{
-  "manifest_version": 2,
-  "name": "TubePocket Tab Companion",
-  "description": "Choose open pages to copy into TubePocket.",
-  "incognito": "not_allowed",
-  "optional_permissions": ["tabs"],
-  "browser_action": {"default_title": "Open TubePocket Tab Companion"},
-  "background": {"scripts": ["toolbar.js"], "persistent": false}
-}

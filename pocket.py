@@ -1881,10 +1881,10 @@ class Queue:
                     prior['sourcePages'] = list(pages)
         for source,keys in owners.items():
             if len(keys)>1:
+                membership = hashlib.sha256(''.join(revisions[k] for k in sorted(keys)).encode()).hexdigest()
                 for key in keys:
                     result[key]['ambiguous'] = True
-                    result[key]['revision'] = hashlib.sha256((result[key]['revision']+
-                        ''.join(revisions[k] for k in sorted(keys))).encode()).hexdigest()
+                    result[key]['revision'] = hashlib.sha256((result[key]['revision']+membership).encode()).hexdigest()
         self.quality_snapshot = result
         self.quality_version = self.seen_version
         return result
