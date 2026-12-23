@@ -115,25 +115,51 @@ const streamAddress=/^(?:(?:https:)?\/\/|\.{0,2}\/|[^\s?#"']+\.m3u8(?:[?#]|$))/i
 function bestFirst(a,b){
   return (b.height||0)-(a.height||0);
 }
+function qualityFiles(map){
+  // One player can put each height under a separate key. A playlist
+  // labeled "auto" has no height of its own.
+  const files=[];
+  for(const [label,items] of Object.entries(map)){
+    if(!Array.isArray(items) || !/^(?:auto|\d{3,4}p?|[48]k)$/i.test(label)) continue;
+    for(const item of items){
+      if(item && typeof item==="object") files.push({...item,label:item.label||heightOf(label)});
+    }
+  }
+  return files;
+}
+function videoAssets(assets){
+  // Media libraries also list thumbnails, audio-only renditions and
+  // transcodes that aren't ready yet. Keep only identified videos.
+  const excluded=/^(?:ads?|audio|preview|storyboard|thumb(?:nail)?)(?:\b|_)/i;
+  return assets.filter(a=>a && !a.remote && (a.status==null || a.status===2) &&
+    typeof a.type==="string" && /^(?:original|[\w-]+_video)$/i.test(a.type) &&
+    !excluded.test(a.type) && !excluded.test(a.display_name))
+    .map(a=>({url:a.url,height:a.height,label:a.display_name,sizeBytes:a.size}));
+}
 // Keep each list in its parent context. Scanning a parsed object again for
 // arrays would turn recommendations and ads into additional main videos.
 function playerSettings(text,add,addFiles,facts){
-  if(!text || text.length>2000000 || !/\b(?:sources|mediaDefinitions|progressive|hls(?:Url|Src)?)\b/i.test(text)) return;
+  if(!text || text.length>2000000 || !/\b(?:sources|mediaDefinitions|progressive|hls(?:Url|Src)?|encodings|qualities|assets)\b/i.test(text)) return;
   const literal=text.trim().replace(/;$/,"");
   const assignment=literal.match(/^(?:(?:var|let|const)\s+)?([\w$.]+)\s*=\s*/);
   let root;
   try{root=JSON.parse(assignment?literal.slice(assignment[0].length):literal);}
   catch{
     // In mixed scripts read only literal arrays. Never run player code.
-    for(const match of text.matchAll(/\b(?:mediaDefinitions|sources)["']?\s*[:=]\s*(\[(?:[^\[\]]|\[[^\[\]]*\])*\])/g)){
-      let files;
-      try{files=JSON.parse(match[1]);}catch{facts.add("Unreadable source list");continue;}
-      addFiles(files);
+    function readLists(pattern,encodings){
+      for(const match of text.matchAll(pattern)){
+        let files;
+        try{files=JSON.parse(match[1]);}catch{facts.add("Unreadable source list");continue;}
+        addFiles(files,encodings);
+      }
     }
+    readLists(/\b(?:mediaDefinitions|sources)["']?\s*[:=]\s*(\[(?:[^\[\]]|\[[^\[\]]*\])*\])/g,false);
+    readLists(/^[ \t]*(?:(?:var|const|let)\s+)?(?:window\.)?[Ee]ncodings\s*=\s*(\[(?:[^\[\]]|\[[^\[\]]*\])*\])\s*(?:;|$)/gm,true);
     return;
   }
   const field=assignment?.[1].split(".").pop();
-  if(field==="sources" || field==="mediaDefinitions") root={[field]:root};
+  if(field==="sources" || field==="mediaDefinitions" || /^(?:window\.)?(?:[Ee]ncodings|qualities|media)$/.test(assignment?.[1]))
+    root={[field]:root};
   let remaining=3000;
   function visit(node,depth,stream=false,hint,parent){
     if(depth>12 || !node || typeof node!=="object" || node.remote) return;
@@ -141,6 +167,13 @@ function playerSettings(text,add,addFiles,facts){
     for(const [key,value] of Object.entries(node)){
       if(--remaining<0) break;
       if(/^(ads?|related|recommendations|previews?|thumbs?|thumbnails?|fallbackUrls|av1|hevc|h265)$/i.test(key)) continue;
+      if(/^[Ee]ncodings$/.test(key) && Array.isArray(value)) addFiles(value,true);
+      if(key==="qualities" && value && !value.remote && typeof value==="object" && !Array.isArray(value))
+        addFiles(qualityFiles(value));
+      if(parent==="media" && key==="assets" && Array.isArray(value)){
+        addFiles(videoAssets(value));
+        continue;
+      }
       const fileList=key==="sources" || key==="mediaDefinitions" || (parent==="files" && key==="progressive");
       if(fileList && Array.isArray(value)) addFiles(value);
       if(key==="mediaDefinitions") continue;
@@ -349,13 +382,13 @@ function inspectPage(doc, href, playback){
     const explicit=data.hlsUrl||data.hls;
     if(explicit && streamAddress.test(explicit))
       add(explicit,data.height||data.quality,"hls",el,"Player settings");
-    function addFiles(files){
+    function addFiles(files,encodings=false){
       const owners=new Set(),list={owner:el.closest("video")};
       for(const f of files){
         if(!f || typeof f!=="object") continue;
-        const label=f.height||f.quality||f.label;
+        const label=f.height||f.quality||f.label||(encodings && f.name);
         const type=f.format||f.type;
-        const src=f.videoUrl||f.file||f.src||f.url;
+        const src=f.videoUrl||f.file||f.src||f.url||(encodings && f.filename);
         if(!f.remote && /hls|mpegurl/i.test(type)){
           facts.add("HLS");
           for(const q of [].concat(label)) option(q);

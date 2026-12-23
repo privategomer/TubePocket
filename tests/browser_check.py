@@ -1375,6 +1375,46 @@ def check_player_lists(js,click,clickNode,net):
     until(lambda:js("return $('results').textContent.includes('assigned.mp4') && $('hls').hidden"))
     print('PASS · related JSON exclusion, relative media, file lists, codec maps, mirrors and typed preload')
 
+def check_player_formats(js,net):
+    before=net.requests.copy()
+    cdn='https://cdn.example.org/'
+    def show(settings,filename,heights):
+        literal=settings if isinstance(settings,str) else json.dumps(settings)
+        js("""document.querySelector('script[type="application/json"]').textContent="""+json.dumps(literal))
+        until(lambda:js("return $('results').textContent.includes("+json.dumps(filename)+")"))
+        row=js("let row;GM_getTabs(t=>row=t.one.tubePocket);return row")
+        assert row and row['info']['heights']==heights,row
+        assert js("return root.querySelectorAll('#results article:not(#hls)').length===1 && !root.textContent.includes('sig=private')")
+        return row
+    choices=[dict(filename=cdn+'small.mp4',name='480p'),dict(filename=cdn+'main.mp4?sig=private',quality=1080),
+             dict(filename=cdn+'list.m3u8',name='720p'),dict(filename=cdn+'remote.mp4',quality=2160,remote=True)]
+    row=show('var Encodings = '+json.dumps(choices)+';\nwindow.executed=true;', 'main.mp4',[1080,480])
+    assert row['best']['url']==cdn+'main.mp4?sig=private'
+    assert js("return !window.executed && $('hlsSource').options.length===1 && $('hlsSource').options[0].text.startsWith('720p')")
+    clip=dict(url=cdn+'unrelated.mp4',height=2160)
+    show('window.encodings = '+json.dumps([dict(filename=cdn+'assigned.m4v',name='1080p')])+';',
+         'assigned.m4v',[1080])
+    show(dict(related=dict(encodings=choices),player=dict(encodings=[dict(url=cdn+'nested.webm',name='720p')])),
+         'nested.webm',[720])
+    assert js("return $('hls').hidden")
+    tracks={'auto':[dict(type='application/x-mpegURL',url=cdn+'manifest?sig=private')],
+            '720':[dict(url=cdn+'medium.mp4')],'1080p':[dict(type='video/mp4',url=cdn+'large.mp4')],
+            '480':[dict(height=360,url=cdn+'low.mp4')],'ads':[clip],'4320':[None,dict(clip,remote=True)]}
+    row=show(dict(qualities=tracks),'large.mp4',[1080,720,360])
+    assert row['token'] and js("""return $('hlsSource').options.length===1 &&
+        $('hlsSource').options[0].text.startsWith('Unknown quality')""")
+    asset=dict(type='hd_mp4_video',status=2,url=cdn+'feature.mp4',height=1080,size=1572864)
+    assets=[asset,dict(type='original',url=cdn+'original.m4v',display_name='720p'),
+            dict(asset,**clip,status=1),dict(asset,**clip,display_name='Audio'),
+            dict(asset,**clip,type='preview_video'),dict(asset,**clip,remote=True),
+            dict(clip,type='preview'),dict(clip,type='storyboard'),dict(clip,type='still_image'),
+            dict(asset,url=cdn+'ignore.bin',height=4320)]
+    row=show(dict(assets=[dict(asset,**clip)],media=dict(assets=assets)),'feature.mp4',[1080,720])
+    assert row['best']['sizeBytes']==1572864 and js("return $('results').textContent.includes('Listed size 1.5 MiB') && $('hls').hidden")
+    show('const media = '+json.dumps(dict(assets=[dict(asset,url=cdn+'solo.mp4')]))+';', 'solo.mp4',[1080])
+    assert net.requests==before
+    print('PASS · encoding lists, quality maps and ready video assets, grouping, sizes and manual HLS privacy')
+
 def check_origin(js,click,clickNode,queue,net):
     start=len(net.requests)
     listed='https://cdn.example.org/high.m3u8'
@@ -2224,6 +2264,7 @@ def run(tmp):
             check_playback_sources(js,click,clickNode,net)
             request('/url',{'url':url+'/web/streams'})
             check_player_lists(js,click,clickNode,net)
+            check_player_formats(js,net)
             request('/url',{'url':url+'/web/streams'})
             js("history.replaceState(null,'','/web/streams?private=1#fragment')")
             check_origin(js,click,clickNode,web.queue,net)
