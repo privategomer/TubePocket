@@ -854,7 +854,7 @@ pocket.main('activated')
         with patch.object(app,'SCAN_LIMIT',1):
             self.assertEqual(check(refresh=True)['states'],['incomplete'])
         folder.rename(self.base/'old')
-        self.assertEqual(check(refresh=True)['states'],['unavailable'])
+        self.assertEqual(check(refresh=True)['states'],['missing'])
         folder.mkdir()
         (folder/'Part 2.webm').write_bytes(b'new')
         self.assertEqual(check(refresh=True)['states'],['changed'])
@@ -865,6 +865,210 @@ pocket.main('activated')
         self.assertEqual((self.base/'old'/'Café (2).mp4').read_bytes(),b'synthetic')
         self.assertFalse(q.records or q.waiting or q.active)
         self.assertEqual(q.config['kib'],7)
+
+    def test_comparison_scope_and_metadata(self):
+        prefs=self.base/'limits.json'
+        root=self.base/'archive'
+        child=root/'one'/'two'
+        child.mkdir(parents=True)
+        outside=self.base/'outside'
+        outside.mkdir()
+        (outside/'Outside.mp4').write_bytes(b'clip')
+        (root/'link').symlink_to(outside)
+        (child/'Renamed.mp4').write_bytes(b'clip')
+        info=dict(site='example.org',id='item',title='Field Notes',author='A Writer')
+        doc=app.sidecar(dict(info=info,height=720),dict(bytes=4))
+        (child/'Renamed.json').write_text(doc)
+        (child/'Orphan.json').write_text(doc)
+        (root/'bad.mp4').write_bytes(b'clip')
+        (root/'bad.json').write_text('{')
+        (root/'changed.mp4').write_bytes(b'bigger')
+        (root/'changed.json').write_text(doc)
+        (root/'alias.mp4').write_bytes(b'clip')
+        (root/'alias.json').symlink_to(child/'Renamed.json')
+        (root/'other.mp4').write_bytes(b'clip')
+        (root/'other.json').write_text(json.dumps(dict(info,selectedHeight=720,measured=dict(bytes=4))))
+        for ext in ('mp4','mkv'):
+            (root/('Ambiguous.'+ext)).write_bytes(b'clip')
+        (root/'Ambiguous.json').write_text(doc)
+        q=app.Queue(self.lib,prefs=prefs)
+        base=dict(op='comparisonFolder',path=str(root),approved=True)
+        q.action(dict(base,add=True))
+        request=dict(op='compareNames',names=[['Renamed'],['Outside'],['New'],['Different'],['Unknown']],
+                     details=[{}, {},dict(site='EXAMPLE.org',id='item'),dict(title='field notes',author='a writer'),
+                              dict(site='other.org',id='item',title='Field Notes')])
+        def option(key,value):
+            return dict(base,option=key,enabled=value,folderVersion=q.folder_version)
+        self.assertEqual(q.action(request)['matches'],[None]*5)
+        with self.assertRaisesRegex(app.Problem,'enabled'):
+            q.action(option('metadata',1))
+        with self.assertRaisesRegex(app.Problem,'compareOptions'):
+            q.action(dict(op='settings',compareOptions={str(root):dict(metadata=True)}))
+        with self.assertRaisesRegex(app.Problem,'compareOptions'):
+            app.settings(dict(q.config,compareOptions={str(root):dict(subfolders='yes')}))
+        with self.assertRaisesRegex(app.Problem,'details'):
+            q.action(dict(request,details=[dict(title=1)]*5))
+        action=option('metadata',True)
+        q.action(action)
+        q.action(action)
+        self.assertEqual(q.action(request)['matches'],[None]*5)
+        q.action(option('subfolders',True))
+        q=app.Queue(self.lib,prefs=prefs)
+        reply=q.action(request)
+        self.assertEqual(reply['matches'],[0,None,0,0,None])
+        self.assertEqual(reply['reasons'],['name',None,'source','title',None])
+        self.assertNotIn('Field Notes',json.dumps(reply))
+        self.assertNotIn('A Writer',json.dumps(reply))
+        (child/'Renamed.json').unlink()
+        self.assertEqual(q.action(dict(request,refresh=True))['matches'],[0,None,None,None,None])
+        (child/'Renamed.json').write_text(doc)
+        q.action(option('metadata',False))
+        self.assertEqual(q.action(request)['matches'],[0,None,None,None,None])
+        with self.assertRaisesRegex(app.Problem,'changed'):
+            q.action(action)
+        q.action(option('subfolders',False))
+        self.assertEqual(q.action(request)['matches'],[None]*5)
+        q.action(option('subfolders',True))
+        remove=dict(base,add=False,folderVersion=q.folder_version)
+        add=dict(base,add=True,folderVersion=q.folder_version)
+        q.action(dict(base,add=False))
+        self.assertFalse(q.config['compareOptions'])
+        with self.assertRaisesRegex(app.Problem,'changed'):
+            q.action(add)
+        q.action(dict(base,add=True))
+        with self.assertRaisesRegex(app.Problem,'changed'):
+            q.action(remove)
+        self.assertEqual(q.action(request)['matches'],[None]*5)
+
+    def test_comparison_mounts(self):
+        q=app.Queue(self.lib)
+        for name in ['cold','denied','down','slow','ok']:
+            path=self.base/name
+            path.mkdir()
+            (path/(name+'.mp4')).write_bytes(b'x')
+            q.action(dict(op='comparisonFolder',path=str(path),approved=True,add=True))
+        request=dict(op='compareNames',names=[['cold'],['denied'],['down'],['slow'],['ok']],refresh=True)
+        scan=app.scan_names
+        calls=[]
+        def simulate(root,*args):
+            name=Path(root['path']).name
+            calls.append(name)
+            if name=='cold' and calls.count('cold')==1:
+                raise FileNotFoundError(errno.ENOENT,'Mount starting')
+            if name=='denied':
+                raise PermissionError(errno.EACCES,'No access')
+            if name=='down':
+                raise OSError(errno.ENETUNREACH,'No route')
+            if name=='slow':
+                raise TimeoutError()
+            return scan(root,*args)
+        with patch.object(app,'scan_names',side_effect=simulate),patch.object(app,'MOUNT_RETRY_SECONDS',0):
+            report=q.action(request)
+        self.assertEqual(report['states'],['checked','permission','network','timeout','checked'])
+        self.assertEqual(report['matches'],[0,None,None,None,4])
+        self.assertEqual(calls.count('cold'),2)
+        self.assertEqual(calls.count('denied'),1)
+        self.assertEqual(q.action(request)['states'],['checked']*5)
+
+    def test_folder_deadline(self):
+        checks=app.FolderChecks()
+        release=threading.Event()
+        started=threading.Event()
+        def slow(deadline):
+            started.set()
+            release.wait(5)
+            return 'late'
+        clock=Mock()
+        clock.monotonic.return_value=0
+        with patch.object(app,'time',clock):
+            try:
+                task=checks.start('slow',slow)
+                self.assertTrue(started.wait(2))
+                fast=checks.start('fast',lambda deadline:'checked')
+                self.assertEqual(checks.result(fast),'checked')
+                clock.monotonic.return_value=app.FOLDER_SECONDS+1
+                self.assertIs(checks.start('slow',slow),task)
+                self.assertIsNone(checks.start('slow',slow,scope=threading.Event()))
+                self.assertEqual(checks.result(checks.start('healthy',lambda deadline:'ok')),'ok')
+                with self.assertRaises(TimeoutError):
+                    checks.result(task)
+            finally:
+                release.set()
+            with self.assertRaises(TimeoutError):
+                task[0].result(timeout=2)
+            self.assertTrue(task[0].done())
+
+    def test_download_folder_unavailable(self):
+        folder=self.base/'mount'
+        folder.mkdir()
+        q=app.Queue(self.lib,monotonic=Mock(return_value=0))
+        q.action(dict(op='settings',folder=str(folder)))
+        folder.rename(self.base/'offline')
+        with patch.object(app,'MOUNT_RETRY_SECONDS',0):
+            reply=q.action(dict(op='status'))
+            self.assertIn('not found',reply['destination']['error'])
+            with self.assertRaisesRegex(app.Problem,'not found'):
+                q.action(batch('a'))
+        self.assertFalse(q.waiting or q.active or self.lib.exists())
+        (self.base/'offline').rename(folder)
+        with patch.object(q,'check_destination',side_effect=AssertionError):
+            self.assertIn('not found',q.action(dict(op='status'))['destination']['error'])
+        q.monotonic.return_value=4
+        self.assertEqual(q.action(dict(op='status'))['destination']['path'],str(folder))
+
+    def test_download_folder_replaced(self):
+        folder=self.base/'mount'
+        folder.mkdir()
+        q=app.Queue(self.lib,Mock())
+        place=q.action(dict(op='settings',rights=True,folder=str(folder)))['destination']
+        q.action(dict(op='pause',paused=True))
+        submit=batch('a',version=3,destination=str(folder),folderId=place['folderId'])
+        with self.assertRaisesRegex(app.Problem,'folder changed'):
+            q.action(dict(submit,folderId='0:0'))
+        q.action(submit)
+        job=q.waiting.popleft()
+        q.active['a']=job
+        folder.rename(self.base/'share')
+        folder.mkdir()
+        self.assertIn('folder changed',q.action(dict(op='status'))['destination']['error'])
+        with self.assertRaisesRegex(app.Problem,'folder changed'):
+            q.action(submit)
+        with self.assertRaisesRegex(app.Problem,'folder changed'):
+            q.publish(job,self.base/'test.mp4',{})
+        q.run(job)
+        q.fetch.assert_not_called()
+        self.assertIn('folder changed',q.failed['a']['state'])
+        self.assertFalse(list(folder.iterdir()))
+
+    def test_delayed_destination_snapshot(self):
+        slow=self.base/'slow'
+        fast=self.base/'fast'
+        for path in (slow,fast):
+            path.mkdir()
+        q=app.Queue(self.lib)
+        q.action(dict(op='settings',folder=str(slow)))
+        started=threading.Event()
+        release=threading.Event()
+        original=q.check_destination
+        def delayed(path,source):
+            if path==slow:
+                started.set()
+                release.wait(5)
+            return original(path,source)
+        results=[]
+        with patch.object(q,'check_destination',side_effect=delayed):
+            worker=threading.Thread(target=lambda:results.append(q.action(dict(op='status'))))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertTrue(q.guard.acquire(blocking=False))
+                q.guard.release()
+                q.action(dict(op='settings',folder=str(fast)))
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertEqual(results[0]['destination']['path'],str(fast))
+        self.assertEqual(results[0]['settings']['folder'],str(fast))
 
     def test_concurrent_comparison_refresh(self):
         folder=self.base/'archive'
@@ -2023,7 +2227,11 @@ pocket.main('activated')
                          'user_pref("browser.download.dir", '+json.dumps(str(self.lib))+');')
         self.assertEqual(app.firefox_folder(self.base)[0],self.lib)
         with patch.object(app,'firefox_folder',return_value=(self.lib,'Firefox custom folder')):
-            q=app.Queue()
+            q=app.Queue(monotonic=Mock(return_value=0))
+            with patch.object(app,'MOUNT_RETRY_SECONDS',0):
+                self.assertIn('not found',q.action(dict(op='status'))['destination']['error'])
+            self.lib.mkdir()
+            q.monotonic.return_value=4
             self.assertEqual(q.action(dict(op='status'))['destination']['path'],str(self.lib))
         other=profile.parent/'other'
         other.mkdir()

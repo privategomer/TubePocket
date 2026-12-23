@@ -70,7 +70,8 @@ Keep `private/` secure. The session file can contain titles, filenames, resoluti
 
 #### Changes since 1.0.1
 
-- Check selected folders for similar video filenames. Use **Needs attention** and the batch estimate to inspect a selection without an extra confirmation
+- Check selected folders for similar video filenames. Each folder can include subfolders and compare TubePocket JSON metadata for renamed videos. **Needs attention** shows possible matches without an extra confirmation
+- See why a slow or disconnected library was skipped. An unavailable download folder blocks new downloads to that location. Custom destinations in TubePocket or Firefox must already exist
 - Keep distinct video links that used to collapse into one entry on some sites
 - Recover older video IDs from open tabs first. A saved page can redirect to its full address on the same origin. **Select ready** checks the available new files that meet your minimum, even when other pages need attention
 - See the current panel position in the header and open its menu to change it. The **Panel** menu, minimized badge and `pocket.py status` show queue activity
@@ -214,7 +215,7 @@ Some 1080p streams use portrait video at 1080 × 1920. TubePocket accepts this w
 
 Settings save automatically. Reset the acknowledgement in Settings to stop future reviews. Use **Clear queue** to cancel outstanding work.
 
-Use the illustrated guide to [choose quality and bandwidth](docs/guide.md#quality-and-bandwidth), [manage storage](docs/guide.md#folder-and-storage), [check filenames](docs/guide.md#check-filenames), [adjust panel and tab behavior](docs/guide.md#panel-and-tabs) and [decide what keeps running when Firefox closes](docs/guide.md#when-firefox-closes).
+Use the illustrated guide to [choose quality and bandwidth](docs/guide.md#quality-and-bandwidth), [manage storage](docs/guide.md#folder-and-storage), [check for duplicates](docs/guide.md#check-for-duplicates), [adjust panel and tab behavior](docs/guide.md#panel-and-tabs) and [decide what keeps running when Firefox closes](docs/guide.md#when-firefox-closes).
 
 **Videos → Filename pattern** defaults to `{title}`. Try `{date} - {author} - {title} [{quality}]`. Click a field in Metadata to insert it. Missing values become Unknown. Expand Filename to see the whole preview. Filesystem maximum reserves bytes for extensions and collision numbers. Optional shorter limits are 64, 128 or 220 UTF-8 bytes. The `{quality}` field uses the verified HLS label when available and the measured height otherwise.
 

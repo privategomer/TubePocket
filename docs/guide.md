@@ -1,6 +1,6 @@
 # Using TubePocket
 
-[Install or update](../README.md) · [Review a batch](#review-a-batch) · [Check filenames](#check-filenames) · [Close the panel](#close-the-panel) · [Choose settings](#choose-settings) · [Find a download](#find-a-download)
+[Install or update](../README.md) · [Review a batch](#review-a-batch) · [Check for duplicates](#check-for-duplicates) · [Close the panel](#close-the-panel) · [Choose settings](#choose-settings) · [Find a download](#find-a-download)
 
 ## Review a batch
 
@@ -22,15 +22,19 @@ Open **Queue → Review saved queue** on the original site. The review starts wi
 
 If a link is unavailable, visit its original tab, open TubePocket there and repeat the review. For a stream, check the playlist and audio on that tab. Leave **Forget list** alone while you still need the remaining choices.
 
-## Check filenames
+## Check for duplicates
 
-Under **Settings → Check filenames in**, enter an existing folder such as `~/Videos/Archive` and choose **+ Add folder**. Add up to eight folders. Select **Refresh** after moving files or connecting a drive. If a folder changed, check which drive is mounted before removing and adding it again.
+Under **Settings → Check for duplicates in**, enter an existing folder such as `~/Videos/Archive` and choose **+ Add folder**. You can add up to eight folders. Each starts with filename checks at the top level. A file named `Trail report [1080p] (2).mkv` can flag `Trail report [1080p].mp4`.
 
-Once you add a folder, activated panels automatically check candidate names, including in sticky mode. Titles and proposed names go to the paired local helper. The comparison makes no external requests. Keep folder paths and filenames private.
+![Archive includes subfolders and metadata. A second folder was skipped because its path could not be found](folders.png)
 
-A file named `Trail report [1080p] (2).mkv` can flag `Trail report [1080p].mp4`. TubePocket compares the page title and proposed name, ignoring case and common video extensions. It checks the top level only. A large folder can give a partial result. Check **Settings** for the last check time and any missing or incomplete folders.
+- **Include subfolders** checks nested libraries. Hidden entries and symbolic links are excluded. Add separately mounted filesystems as their own folders. Very large libraries can show a partial check after 20,000 entries or 24 levels
+- **Check metadata** can flag a renamed video by its site and video ID, or by its original title and author. Keep the matching TubePocket JSON beside the video and rename both together. For example, use `Hike.mp4` and `Hike.json`. The recorded size must match the video. Multiple videos with the same base name, missing JSON or a companion over 64 KiB leave filename checks available
+- **Refresh** checks again after a move or reconnect. An on-demand share gets up to two seconds to respond. A skipped folder won’t delay the other checks or prevent downloads. Look in Settings for the reason, such as a timeout or permission problem. If a folder changed, confirm the intended share is mounted before removing and adding it again
 
-A similar name is a hint. Both cuts of a film could have the same name. Leave the match checked to save another copy or choose **Uncheck matches** to skip matching new files in bulk. **Undo** restores eligible choices. Removing a folder stops future checks and leaves its files alone. **Downloaded before** is separate and uses your saved history.
+A match is a hint. Two cuts can share a title and author. Leave the video checked to save another copy or use **Uncheck matches** to skip matching new files in bulk. **Undo** restores eligible choices. **Downloaded before** comes from saved history. Removing a folder leaves its files and your history alone.
+
+Activated panels, including sticky panels, send proposed names and titles to the paired local helper. Enabling metadata adds the available site, video ID and author. Checks can wake network drives. They read filenames and optional companion data without opening the videos or uploading a catalog.
 
 ## Close the panel
 
@@ -78,7 +82,8 @@ If you reopen Firefox before the helper exits, the browser hold lifts. Manual pa
 
 ### Folder and storage
 
-- **Download folder** follows Firefox when blank. Check the displayed fallback or enter an existing writable path. Jobs already queued keep their destination
+- **Download folder** follows Firefox when blank. Custom folders must exist and be writable. If the destination is unavailable, reconnect it and choose **Check download folder again**. Jobs already queued keep their destination
+- When using network storage, confirm the share is mounted before opening TubePocket. If the folder changes during a session, check the mount before reselecting the folder. A local folder at the same path can look valid when the helper first starts
 - **Reserve disk space before each download** starts off. Enable it to catch low space sooner. A failed reservation pauses the queue. HLS assembly and embedded tags can need additional space
 - **Clear partial downloads** frees data kept for failed or waiting items. Their rows remain and they start over next time. Active transfers and finished files stay intact
 - **Save matching metadata JSON** starts on. Leave it on to keep a companion file with details about the video. **Embed detected tags in the video** makes tags travel with a shared file. Leave it off to keep those details separate

@@ -673,6 +673,9 @@ nav button{flex:1 0 auto;padding-inline:4px}
 #batchInfo small{min-width:0}
 #comparePath{width:100%;background:#0c1017;color:inherit;border:1px solid #52627b;padding:8px;border-radius:7px}
 #comparisonList .item{font-size:12px;margin:8px 0}
+#comparisonList>div{border-top:1px solid #374150;padding:4px 0}
+#comparisonList span{min-width:0;overflow-wrap:anywhere;flex:1}
+#comparisonList .problem{color:var(--fill)}
 #entries .item.transferRow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 6px}
 .transferRow .queueActions{flex-direction:row}
 .transferRow .full{grid-column:1/-1}
@@ -815,9 +818,11 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <hr>
 <label>Download folder<input type="text" id="folder" placeholder="Follow Firefox" maxlength="4096" autocomplete="off" spellcheck="false"></label>
 <small id="location"></small>
+<button id="checkDestination" hidden>Check download folder again</button>
 <small>Use an existing writable path or clear this field to follow Firefox. Queued items keep their folder.</small>
-<hr><strong>Check filenames in</strong>
-<small>Flag similar video names in these folders before downloading. Subfolders are excluded. Matches stay selectable. No files will be changed.</small>
+<hr><strong>Check for duplicates in</strong>
+<small>Similar filenames are flagged. You decide which files to download. Skipped folders don’t block downloads.</small>
+<small id="comparisonHelp">Include subfolders for nested libraries. Check metadata to find renamed videos using matching TubePocket JSON files.</small>
 <div id="comparisonList"></div>
 <input id="comparePath" type="text" placeholder="~/Videos/Archive" aria-label="Folder to check" autocomplete="off" spellcheck="false">
 <div class="line"><button id="addFolder" disabled>+ Add folder</button><button id="refreshFolders" disabled>Refresh</button></div>
@@ -1265,7 +1270,8 @@ function displayState(){
     " Idle helper exits after 60s. Unfinished jobs then need review.":"Firefox exit behavior unknown.";
   const problems=state?[state.sessionError && "Session not saved · Check private/session.json",
     state.pendingError && "Queue choices not saved",state.historyError && "History not saved",
-    state.destination.error && "Check folder in Settings",
+    state.destination.error && (state.destination.error.startsWith("Download folder")?
+      state.destination.error:"Download folder unavailable · Check Settings"),
     state.browserHold && "Waiting for Firefox",state.paused && page!=="jobs" && "Queue paused",
     $("saved").textContent==="Unsaved" && "Unsaved settings"]:[status];
   const message=problems.filter(Boolean).join(" · ");
@@ -1922,7 +1928,8 @@ function showExceptions(){
   for(const row of rows){
     const reason=row.queued?"already queued":row.saved!=null?"downloaded before":
       row.issue?"to review on the original page":row.error || !chosenFile(row)?"unavailable":
-      !bulkReady(row)?"to check for quality or link issues":row.match?"with similar filenames":"";
+      !bulkReady(row)?"to check for quality or link issues":
+      row.match?(row.matchReason && row.matchReason!=="name"?"with matching metadata":"with similar filenames"):"";
     if(reason){
       counts.set(reason,(counts.get(reason)||0)+1);
       exceptions++;
@@ -1965,24 +1972,58 @@ click($("undoMatches"),()=>{
   selection();
 });
 
+function folderStatus(state){
+  if(!state) return "Not checked";
+  if(state==="checked") return "Checked";
+  if(state==="incomplete") return "Partial check · scan limit reached";
+  const labels={changed:"folder changed, check the mount before adding it again",missing:"not found or not mounted",
+    permission:"permission denied",network:"network unreachable",timeout:"timed out, try Refresh",
+    mount:"add nested mounts separately",stale:"stale mount",unavailable:"unavailable or I/O error"};
+  const partial=state.startsWith("partial-");
+  return (partial?"Partial check":"Skipped")+" · "+(labels[state.replace(/^partial-/,"")]||labels.unavailable);
+}
 function folderRows(roots,states=[]){
-  const labels={checked:"Checked",incomplete:"Partial check",changed:"Folder changed · remove and add again",
-    unavailable:"Unavailable · check access"};
+  const options=snapshot?.settings.compareOptions;
+  const folderVersion=snapshot?.folderVersion;
+  $("comparisonHelp").hidden=!options;
   $("comparisonList").replaceChildren(...roots.map(({path},i)=>{
-    const line=el("div"),label=el("span",path),remove=el("button","Remove");
+    const group=el("div"),line=el("div"),label=el("span",path),remove=el("button","Remove");
     line.className="item";
-    label.append(el("small",labels[states[i]]||"Not checked"));
-    remove.setAttribute("aria-label","Remove "+path+" from filename checks");
-    click(remove,()=>command({op:"comparisonFolder",path,add:false,approved:true}));
+    const state=el("small",folderStatus(states[i]));
+    if(states[i] && states[i]!=="checked") state.className="problem";
+    label.append(state);
+    remove.setAttribute("aria-label","Remove "+path+" from duplicate checks");
+    click(remove,()=>command({op:"comparisonFolder",path,add:false,approved:true,folderVersion}));
     line.append(label,remove);
-    return line;
+    group.append(line);
+    if(options) for(const [option,text] of [["subfolders","Include subfolders"],["metadata","Check metadata"]]){
+      const field=el("label"),input=el("input");
+      field.className="item";
+      input.type="checkbox";
+      input.checked=!!options[path]?.[option];
+      input.setAttribute("aria-label",text+" in "+path);
+      click(input,async()=>{
+        input.disabled=true;
+        try{
+          await command({op:"comparisonFolder",approved:true,path,option,enabled:input.checked,folderVersion});
+        }catch(error){
+          input.checked=!!options[path]?.[option];
+          throw error;
+        }finally{input.disabled=false;}
+      });
+      field.append(input,text);
+      group.append(field);
+    }
+    return group;
   }));
 }
-function matchLabel(row,folder){
+function matchLabel(row,folder,reason){
   row.match=folder;
+  row.matchReason=reason;
   if(!row.hint) return;
   row.hint.hidden=!folder;
-  row.hint.textContent=folder?"Similar filename in "+(folder.split("/").pop()||folder)+" · Contents not checked":"";
+  const match=reason==="source"?"Same site and video ID":reason==="title"?"Same title and author":"Similar filename";
+  row.hint.textContent=folder?match+" in "+(folder.split("/").pop()||folder)+" · Contents not checked":"";
   row.hint.title=folder||"";
 }
 function compareReview(refresh=false){
@@ -1994,7 +2035,8 @@ function compareReview(refresh=false){
     folderListKey=version;
     comparisonKey=null;
     folderRows(roots);
-    $("folderState").textContent=version?"":"Update the helper to compare filenames.";
+    $("folderState").textContent=!version?"Update the helper to compare filenames.":
+      snapshot.settings.compareOptions?"":"Update the helper when idle for subfolder and metadata checks.";
   }
   if(busy && !refresh){
     clearTimeout(comparisonTimer);
@@ -2004,7 +2046,16 @@ function compareReview(refresh=false){
   }
   const candidates=roots.length?displayedRows().filter(row=>row.names?.length):[];
   const names=candidates.map(row=>row.names);
-  const key=roots.length && online && names.length?JSON.stringify([version,names]):"";
+  const details=Object.values(snapshot?.settings.compareOptions||{}).some(v=>v.metadata)?
+    candidates.map(({info})=>{
+      const fields={};
+      for(const [key,limit] of [["site",255],["id",128],["title",500],["author",500]]){
+        const value=info[key];
+        if(typeof value==="string" && Array.from(value).length<=limit) fields[key]=value;
+      }
+      return fields;
+    }):undefined;
+  const key=roots.length && online && names.length?JSON.stringify([version,names,details]):"";
   if(!refresh && key===comparisonKey && (!key || candidates.every((r,i)=>r===comparedRows[i]))) return;
   comparedRows=candidates;
   clearTimeout(comparisonTimer);
@@ -2014,41 +2065,44 @@ function compareReview(refresh=false){
   const hint=$("compareNote");
   hint.hidden=!roots.length || !names.length;
   if(!key && !(refresh && roots.length && online)){
-    if(roots.length && !online) hint.textContent="Filename check offline";
+    if(roots.length && !online) hint.textContent="Duplicate check offline";
     return;
   }
-  hint.textContent="Checking filenames…";
+  hint.textContent="Checking for duplicates…";
+  $("folderState").textContent="Checking folders…";
   comparisonTimer=setTimeout(async()=>{
     if(run!==comparisonRun) return;
     if(suspended || panel.hidden){comparisonKey=null;return;}
     try{
-      const reply=await send({op:"compareNames",names,refresh});
+      const reply=await send({op:"compareNames",names,details,refresh});
       if(run!==comparisonRun || suspended || panel.hidden) return;
       if(reply.folderVersion!==version){
         comparisonKey="";
         return status();
       }
-      const incomplete=reply.states.some(s=>s!=="checked");
-      hint.hidden=!incomplete || !names.length;
-      hint.textContent=incomplete?"Some folders unchecked · See Settings":"";
+      const issues=reply.states.filter(s=>s!=="checked");
+      hint.hidden=!issues.length || !names.length;
+      hint.textContent=issues.length?"Duplicate check · "+(issues.length===1?folderStatus(issues[0]):
+        issues.length+" folders need attention")+" · See Settings":"";
       folderRows(roots,reply.states);
       $("folderState").textContent="Last check · "+new Date(reply.checkedAt*1000).toLocaleTimeString();
-      candidates.forEach((row,i)=>matchLabel(row,roots[reply.matches[i]]?.path));
+      candidates.forEach((row,i)=>matchLabel(row,roots[reply.matches[i]]?.path,reply.reasons?.[i]));
       showExceptions();
     }catch{
       if(run!==comparisonRun) return;
       hint.hidden=!names.length;
       folderRows(roots);
-      $("folderState").textContent=hint.textContent="Filename check failed · Refresh in Settings";
+      $("folderState").textContent=hint.textContent="Duplicate check failed · Refresh in Settings";
     }
   },refresh?0:180);
 }
 click($("addFolder"),async()=>{
   const field=$("comparePath"),path=field.value.trim();
-  await command({op:"comparisonFolder",path,add:true,approved:true});
+  await command({op:"comparisonFolder",path,add:true,approved:true,folderVersion:snapshot.folderVersion});
   if(field.value.trim()===path) field.value="";
 });
 click($("refreshFolders"),()=>compareReview(true));
+click($("checkDestination"),()=>command({op:"status",refresh:true}));
 const fields = ["title","author","date","quality","id","playlist","height","published",
   "site","headline","duration","tags","genre","language","views","likes","comments","categories"];
 function metadata(row) {
@@ -2151,7 +2205,7 @@ function showMetadata(row) {
 function appendFileDetails(card,row){
   row.hint=el("small");
   row.hint.className="match";
-  matchLabel(row,row.match);
+  matchLabel(row,row.match,row.matchReason);
   card.append(row.hint);
   row.output=el("details");
   row.output.open=row.showName??$("wide").checked;
@@ -2754,6 +2808,7 @@ function jobs(reply) {
   }
   $("nameLimit").options[0].textContent=location.maxBytes?"Filesystem max ("+location.maxBytes+" bytes)":"Filesystem maximum";
   $("location").textContent=location.error || location.source+" · "+location.path;
+  $("checkDestination").hidden=!location.error;
   syncSettings(reply.settings);
   if(rows.map(matchHistory).some(Boolean) || newHelper) draw();
   if(changedLimit) updatePreviews();
@@ -3774,14 +3829,14 @@ async function submit(stream){
   busy=true; $("scan").disabled=true; selection();
   try {
     const reviewed=config();
-    const destination=snapshot.destination.path;
+    const {path:destination,folderId}=snapshot.destination;
     note("Sending selection to the local queue…");
     await flush();
     if(location.href!==current || !$("rights").checked || JSON.stringify(reviewed)!==JSON.stringify(config()) ||
         JSON.stringify(selected)!==JSON.stringify(selectedFiles())) {
       return note("Selection or settings changed. Review again.");
     }
-    const reply=await send({op:"submit",version:3,approved:true,destination,...reviewed,rows:selected});
+    const reply=await send({op:"submit",version:3,approved:true,destination,folderId,...reviewed,rows:selected});
     if(current===location.href && !suspended) trackTransfer(reply,session,context,!stream,selected);
     const result=reply.added?.length?"queued":"skipped";
     const link=reply.tabDiagnostics?{tabLink:Object.keys(reply.watch).length?"linked":result==="skipped"?"skipped":linkState()}:{};
