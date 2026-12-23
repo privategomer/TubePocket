@@ -1,10 +1,12 @@
 # TubePocket for Firefox
 
-*is that a tube in your pocket, or ...?*
+*is that a tube in your pocket, or …?*
 
 TubePocket is a Tampermonkey userscript with a local Linux helper. Review videos from a page, playlist or group of tabs. Choose what to save. The helper queues, verifies and names each file, even if you close Firefox.
 
 **Use only with permission for automated access, downloading and retention.** Provider permission is unverified. Leave review and transfers on hold until you have permission. The acknowledgement is a reminder. This independent project has been tested offline with synthetic pages and generated video.
+
+[Illustrated guide](docs/guide.md) · [Keep your queue when updating](#upgrading-to-110) · [Restart a session](#restarting-a-session)
 
 ## Install
 
@@ -20,7 +22,7 @@ You need Firefox with [Tampermonkey](https://addons.mozilla.org/firefox/addon/ta
 
 2. Open the generated **`private/TubePocket.user.js`** in a text editor. Leave `pocket.template.js` in the project folder. It has no pairing key
 3. In Tampermonkey choose **Create a new script**, replace the template with the entire generated file and save with **Ctrl+S**. Review the grants for the local connection, tab information, preferences and tab closure
-4. Reload the relevant tabs. On an HTTPS page where you have permission, choose **Tampermonkey → Open TubePocket**. Check that the panel says **Connected** and shows your intended destination
+4. Reload the relevant tabs. On an HTTPS page where you have permission, choose **Tampermonkey → Open TubePocket**. Check **Settings** for **Connected** and your intended destination
 
 **Keep the entire `private/` folder and installed script private.** Each installation generates its own key. Do not sync the paired script, upload it or paste it into an issue. The helper listens only on `127.0.0.1:38647`.
 
@@ -30,12 +32,9 @@ The script matches all HTTPS sites. By default it registers the menu command and
 
 Use sticky mode only if you want those pages scanned and available for tab collection. It can wake Python. Video selections remain local to each review. Turning sticky mode off removes panels opened only by that setting and restores menu activation for new pages.
 
-With sticky mode on, open **Dismiss** beside the tagline to hide the panel and launcher.
+Open **Panel** to see queue activity and what happens when Firefox exits. **Minimize to launcher** keeps the page active. **Close on this page** removes the launcher, stops scanning and disconnects this page from tab collection and automatic closure. Both leave the queue running. Choose **Queue → Pause queue** to hold transfers.
 
-- **Dismiss for this page** lasts until you navigate, reload or choose **Tampermonkey → Open TubePocket**. Switching tabs, restoring the window or updating playback position keeps the page hidden
-- **Dismiss for example.org** applies across tabs and reloads on the exact hostname shown. Other hosts, including subdomains, keep their own settings. Choose **Tampermonkey → Open TubePocket** to open it just for the current page. Choose **Restore → Restore on example.org** to allow sticky mode there again
-
-Dismissal stops scanning, removes affected tabs from future collections and breaks their auto-close links. Queued work continues. Tampermonkey keeps a true or false preference for each hostname you dismiss or restore. This preference contains no page paths or queries. **×** still minimizes across windows except on a manually opened dismissed host, where it minimizes only that tab.
+With sticky mode on, **Hide on example.org** hides TubePocket across tabs and reloads on that exact hostname. Tampermonkey remembers this preference without page paths or queries. **Tampermonkey → Open TubePocket** brings it back for this visit. Choose **Panel → Allow auto-open on example.org** to enable future automatic opening there. Other hosts, including subdomains, keep their own settings.
 
 Automatic startup enables a [systemd user socket](https://man7.org/linux/man-pages/man5/systemd.socket.5.html) at login. Opening TubePocket connects to the socket and starts Python as needed. A local connection can wake the helper, but queue access still requires your pairing key. Empty panels and badges stop polling in automatic mode. Downloads still require approval.
 
@@ -44,12 +43,49 @@ Automatic startup enables a [systemd user socket](https://man7.org/linux/man-pag
 The helper exits 60 seconds after the last job leaves the queue. With Firefox closed it also exits after 60 seconds if nothing is running, even when paused. Active transfers under **Keep running**, verification and saving can finish first. Paused jobs and retries stay available while Firefox is open.
 
 1. With automatic startup, open TubePocket. With manual startup, first run `/usr/bin/python3 pocket.py start` from the project folder
-2. Open TubePocket on the original video tabs, then choose **Queue → Review saved queue**. TubePocket matches up to 250 saved choices to activated tabs and can look up older video IDs from their original site. It keeps the requested resolution when available and prompts for a new choice otherwise
-3. Check each restored direct file individually and confirm the current folder before clicking **Download**. For HLS, return to the original page and review the playlist and audio again. A matching height alone cannot identify the source. **Forget list** clears the saved choices and leaves running downloads alone
+2. On the original site, choose **Queue → Review saved queue**. TubePocket checks up to 250 saved choices at a time, starting with tabs where you opened the panel. With **Choose quality per video** off, you get the best available direct file. Turn it on to keep a saved resolution or choose a replacement if that resolution is gone
+3. Click **Select ready** to check eligible direct files together, or pick individual rows. Check the folder and click **Download**. Only files added to the queue leave the saved list. **Needs attention** shows items you may want to inspect
+4. For an unavailable choice, use **Open source page** when available, or identify it by its saved title and reference. A reference alone cannot reconstruct a missing page address. Opening TubePocket in a candidate tab may let it match the page on another review. **Forget item** drops just that saved choice. If an older helper has multiple saved choices, restart the updated helper when idle to enable individual removal. **Forget list** clears the saved choices. Both leave running downloads and files alone
+5. For HLS, return to the original page and review the playlist and audio again
 
-The private restart list in `private/pending.json` holds only video IDs and chosen heights. An unlabeled file or stream has a null height. Temporary download links, partial files, tab links and the recent results display expire on helper exit. Restored transfers start from the beginning. If a page needs a different link, open it manually to review it again. Keep the folder private. A crash or forced shutdown can lose current jobs.
+If Firefox crashed and Queue says **awaiting review**, the choices are already saved. You can upgrade without submitting them again. A restored Firefox tab may be unloaded until you visit it. If a page is unavailable, visit that tab, open TubePocket and repeat the saved review. Review alone keeps the list intact.
+
+**Completed** keeps the latest 100 saved results across helper restarts. Restored results are labeled **previous session**. Removing them leaves files and history intact. The queue keeps unfinished jobs as choices for review. It never starts them automatically after a helper restart.
+
+Keep `private/` secure. The session file can contain titles, filenames, resolutions, sizes, times and video IDs. The restart list in `pending.json` holds IDs and chosen heights. Temporary media addresses, partial transfer progress, unsent selections, tab links and recent diagnostic events do not carry over. If you see **Session not saved**, check free space and permissions and keep a backup of `private/session.json` before restarting. A forced shutdown can still lose the latest change.
+
+### Upgrading to 1.1.0
+
+**Before the older helper exits**, capture its visible queue and Completed list. Earlier versions keep these results in memory. You cannot recover that display from history alone after exit. This first upgrade needs a one-time step.
+
+1. Finish transfers whose progress you want to keep, or pause the queue and wait for active work to settle. Check for individually resumed transfers. Keep Firefox and the old helper open
+2. Back up your installation privately. Update the project files in place, including `pocket.py`, `hls.py` and `VERSION`. Preserve the entire `private/` folder. Leave the installed script and running helper alone for now
+3. From that installation run `/usr/bin/python3 pocket.py save-session`. Check the reported choices and completed count against the old panel. If the command fails or counts differ, keep the old helper running and investigate before continuing. Avoid further queue changes
+4. Quit Firefox. With paused work, allow at least 60 seconds for the idle helper to save and exit. If you have no work left, you can use `/usr/bin/python3 pocket.py stop`. Avoid forcing a shutdown
+5. With automatic startup, run `/usr/bin/python3 pocket.py prepare`. With manual startup, use `/usr/bin/python3 pocket.py start`. Replace the existing Tampermonkey entry with the generated copy, keep one enabled copy and reload the relevant tabs
+6. Check the version beside TubePocket, then check **Queue**, **Completed** and your download folder. Follow [Restarting a session](#restarting-a-session) for unfinished choices. Resume the queue when ready
+
+**Later upgrades** save changes to the queue and Completed automatically. Keep `private/` and update the existing Tampermonkey entry so its preferences carry over. Let wanted transfers finish first or plan to review them again after the restart.
+
+**Returning to 1.0.1** Finish outstanding work and back up the whole installation while idle. With the helper stopped, move `private/session.json` to a secure backup outside the installation before using the matching older helper and script. Older versions cannot display this file or maintain your comparison folders. If you upgrade again, repeat the one-time capture from the running older helper. Keep the archived session separate so old choices do not reappear. If capture finds a different session file, check and archive that file privately before trying again.
+
+#### Changes since 1.0.1
+
+- Keep unfinished queue choices and the last 100 Completed entries across helper restarts. Review restored choices before restarting downloads. Follow the one-time capture steps above when upgrading from 1.0.1
+- Check selected folders for similar video filenames. Each folder can include subfolders and compare TubePocket JSON metadata for renamed videos. **Needs attention** shows possible matches. The batch estimate totals known selected sizes and counts unknown sizes without adding a confirmation step
+- See why a slow or disconnected library was skipped. An unavailable download folder blocks new downloads to that location. Custom destinations in TubePocket or Firefox must already exist
+- Keep distinct video links that used to collapse into one entry on some sites
+- Recover older video IDs from open tabs first. A saved page can redirect to its full address on the same origin. **Select ready** checks the available new files that meet your minimum, even when other pages need attention
+- With **Choose quality per video** off, use the best available direct file during saved review. Turn it on to retain a saved quality or choose another
+- For an unavailable saved choice, use **Open source page** if TubePocket can identify the page, or use **Forget item** to drop that choice. Earlier helpers can forget a single remaining choice from this view
+- See the current panel position in the header and open its menu to change it. The **Panel** menu, minimized badge and `pocket.py status` show queue activity
+- See one elapsed time under Completed for new downloads. Older results have no recorded time
+- Keep the same browser permissions. Filename checks start with no folders selected
 
 ### Updating and troubleshooting
+
+<details>
+<summary>Earlier versions</summary>
 
 **Upgrading to 1.0.1** Update the helper and replace the paired userscript while idle. Your settings, pairing and history carry over from 1.0.0.
 
@@ -66,21 +102,19 @@ The private restart list in `private/pending.json` holds only video IDs and chos
 - Open panels reuse unchanged history. Long playlists with a shared directory use less memory, and oversized review pages stop loading once they exceed the limit
 - Rapid settings changes save in order. If temporary file cleanup fails, the queue can continue. Check the helper output for the staging folder and verify the disk is available before retrying
 
-**Update steps** Finish transfers and wanted retries, close activated tabs and stop the helper before updating the entire project in place, including `hls.py`. Preserve `private/`. With the socket already enabled, run `/usr/bin/python3 pocket.py prepare` to regenerate the script. Manual users can run **start**. Replace the existing Tampermonkey entry with the generated copy. Keep one enabled copy. The panel version should match [VERSION](VERSION). From 0.7.0, review the expanded HTTPS access and use **Open TubePocket** to activate the panel.
-
 Since 0.8.0, you can dismiss sticky mode for a whole hostname. **Expand** opens the details and shows the playback summary. TubePocket filters linked preview cards and lets you check skipped direct files individually. An optional troubleshooting log stays on your computer and starts off. No new userscript permissions are required. Before returning to 0.8.0, finish or forget pending HLS and unknown-height choices, then restore the matching helper and script while idle.
 
 **New network behavior in 0.9.0** After permission acknowledgement, a visible Videos panel can check the best HLS playlist automatically, including in sticky mode. The helper can retry with the site name after a playlist returns HTTP 412 or the first segment on that same host returns HTTP 410. Automatic checks and site retries start on. You can turn either off under **Settings → HLS streams**. See [which hosts receive the site name](#site-name-retries-for-http-412-and-410). Direct downloads can follow up to three public HTTPS redirects, including to another host.
 
 Videos lists direct files and HLS streams together. With one active player and no listed playlist, automatic checks can use an address seen during playback. HLS downloads request up to two segments per video at once by default. Set **HLS segments per video** to 1 for sequential requests. The speed limit covers all downloads together. Interrupted transfers can keep several GiB for **Resume** while the helper runs. Use **Settings → Clear partial downloads** to free that space.
 
-An in-place upgrade keeps the pairing, settings, duplicate history and any saved queue choices. To keep partial progress, let the current helper finish those downloads before upgrading. If you prefer to restart them later, pause the queue and let the helper exit normally after closing Firefox. Use **Review saved queue** after upgrading. Each transfer starts over. The recent Completed list clears on helper exit.
+</details>
 
 - Check automatic startup with `systemctl --user status tubepocket.socket tubepocket.service`. A listening socket with an inactive service is normal while idle. `/usr/bin/python3 pocket.py status` makes a connection and can wake Python
 - To return to manual startup, finish transfers and retries, close activated tabs and run `systemctl --user disable --now tubepocket.socket`, then `/usr/bin/python3 pocket.py stop`. Stopping Python alone leaves automatic startup enabled
 - The generated `tubepocket.service` points to this installation. Before moving or removing it, disable automatic startup as above. Move the generated `tubepocket.socket` and `tubepocket.service` out of `~/.config/systemd/user/` (or `$XDG_CONFIG_HOME/systemd/user/`) and run `systemctl --user daemon-reload`. For a move, run **enable** from the new folder. For uninstall, remove the script from Tampermonkey
 
-To reload a whole window, [right-click a Firefox tab](https://support.mozilla.org/en-US/kb/tab-context-menu), choose **Select All Tabs**, then right-click a selected tab and choose **Reload Tabs**. Save work first. This can wake unloaded tabs and breaks pending auto-close links. **Paste group links** usually avoids the need to reload.
+To reload a whole window, [right-click a Firefox tab](https://support.mozilla.org/en-US/kb/tab-context-menu), choose **Select All Tabs**, then right-click a selected tab and choose **Reload Tabs**. Save work first. This can wake unloaded tabs and breaks pending auto-close links. **Paste links** usually avoids the need to reload.
 
 ### Record a problem locally
 
@@ -103,20 +137,23 @@ The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values,
 
 ## Review and save
 
+[See a batch with a possible duplicate](docs/guide.md#review-a-batch). The estimate beside Download adds known sizes and counts unknown ones separately. **Needs attention** filters the display. Checked items stay selected even when hidden.
+
 - **Videos** picks the highest labeled file meeting your minimum for each player. Review the selected rows and media hosts. Different players can share a page title. On a recognized playlist, manually opening Videos after acknowledgement checks links already on the page. Automatically opened panels wait for **Review playlist**. Scroll to load more and choose **Review again**. No automatic pagination. Each review handles up to 250 items
 - **Videos → Redetect** checks the current page again without reloading or starting playback. TubePocket also checks the page when a player changes its source or video dimensions. It keeps checks and quality choices for matching videos
-- Links with a common filename and different resolution or codec suffixes can share one row, including a matching page metadata file. Use its picker to choose between versions at the same resolution. A codec in a link is a filename hint. If your choice disappears, choose again
+- Links with a common filename and different resolution or codec suffixes can share one row, including a matching page metadata file. Turn on **Choose quality per video** to choose between versions at the same resolution. A codec in a link is a filename hint. If your choice disappears, choose again
 - **Listed size** comes from the page for that direct file and can vary by quality. TubePocket makes no extra requests to measure it. During a download, the queue shortcut shows bytes received and the total if known. For HLS, the progress bar tracks completed segments
 - TubePocket can group versions of a video from embedded encoding lists, quality menus with file addresses and ready video assets. An automatic stream stays unlabeled until its own playlist or video provides a resolution
 - When one download on this page is queued or running and nothing else is selected, **View in Queue** replaces Download. It shows the current position among active and waiting items. Click to highlight that exact download even if you added others later
-- **Expand** shows the playback summary and opens all details, including **Detection details**, **Filename pattern** and **Metadata**. **Compact** hides the summary and closes the details. You can still open any section individually. Redetect leaves it as you set it
+- **Show details** shows the playback summary and opens all details, including **Detection details**, **Filename pattern** and **Metadata**. **Hide details** hides the summary and closes the details. You can still open any section individually. Redetect leaves it as you set it
 - **Detection details** numbers the players. A player can decode 1080p through a blob while the only direct file is a 360p MP4. Menu labels describe playback. **Metadata → Direct resolutions** lists only direct file heights
 - **Select new** skips files below your minimum, files with unknown height and previous downloads. Check any of these individually to download it. **Choose quality per video** lets you pick a lower resolution before checking it. The exception applies only to that source. A changed file or minimum needs a fresh check. Missing files, unavailable choices and active queue entries stay disabled
 - Check the source beside the filename. **Player** means a video element, **Player list** means an embedded list of files, and **Open Graph** and **JSON-LD** identify page metadata. A **Link** or **Page script** may point to a separate file. TubePocket resolves relative links using the page’s base address and skips recognizable preview cards, ads and related lists in player settings. **Close ineligible** skips low-quality cleanup when a playback label or decoded height meets the minimum
-- **Collect loaded tabs** combines [Tampermonkey snapshots](https://www.tampermonkey.net/documentation.php?locale=en&q=GM_tabs) by video ID. Open TubePocket in each tab first. Containers may limit visible tabs. **Paste group links** handles recognized video links from the current site. Paste only intended links. The clipboard may retain them
-- **Refresh open tabs** updates a loaded-tab review after you open or close tabs. It keeps the order, checks and quality choices for remaining videos, removes absent ones and adds each new video once, unchecked. If a chosen quality disappears, choose again. Refresh leaves downloads alone. **Back to page** ends this review
+- **Collect tabs** combines [Tampermonkey snapshots](https://www.tampermonkey.net/documentation.php?locale=en&q=GM_tabs) by video ID. Open TubePocket in each tab first. Containers may limit visible tabs. **Paste links** handles recognized video links from the current site. Paste only intended links. The clipboard may retain them
+- **Refresh** updates a loaded-tab review after you open or close tabs. It keeps the order, checks and quality choices for remaining videos, removes absent ones and adds each new video once, unchecked. If a chosen quality disappears, choose again. Refresh leaves downloads alone. **Back to page** ends this review
 - Playlist and pasted-link reviews request missing pages individually on the current origin without cookies. **Saved items** appear first and unchecked. Their page requests are skipped. Select **Load details** if needed, then check an item to save another copy. **Dismiss** hides it for this review
-- Pages without a single direct video stay unchecked. Review streams on their original tabs. HTTP 404 and 410 leave an unavailable row and continue. Other HTTP errors, including access denials and rate limits, stop the review. Pasted groups skip failed requests, redirects, timeouts and unreadable pages without retrying or following redirects. Playlist and saved queue reviews stop on these failures
+- Pages without a single direct video stay unchecked. Review streams on their original tabs. HTTP 404 and 410 leave an unavailable row and continue. Other HTTP errors, including access denials and rate limits, stop the review. Pasted groups skip failed requests, redirects, timeouts and unreadable pages. Playlist reviews stop on these failures
+- **Review saved queue** can look up an older short video ID on the original site without cookies or a referrer. Only this lookup follows page redirects. It stays on the same origin and requires the same video ID at the destination. A different video, a blocked redirect or an unreadable page stays unchecked and review continues
 - **Review manually** lists links in input order, including pages left after an early stop. Pasted HTTP and HTTPS links from other sites appear without being requested. Invalid text and links with embedded credentials are omitted. Copy before starting another review, returning to the page or navigating away. Original links can include private query parameters. The list stays in this tab until you copy it to the clipboard
 - Check the selection and click **Download** to submit. The helper checks file length, positive duration and height with FFprobe before saving. With an exception, the selected lower height becomes the floor. Unlabeled files still need a measurable positive height. Existing files are kept and collisions numbered
 - TubePocket looks for direct MP4, WebM and M4V files and HLS playlists in the top page’s video elements, links and metadata. The helper requires an HTTPS hostname on port 443 with public addresses. Private networks, embedded frames, blob URLs, encrypted streams, DASH, HLS redirects, required logins and missing media lengths are unsupported. Respect denials and rate limits
@@ -182,24 +219,7 @@ Some 1080p streams use portrait video at 1080 × 1920. TubePocket accepts this w
 
 Settings save automatically. Reset the acknowledgement in Settings to stop future reviews. Use **Clear queue** to cancel outstanding work.
 
-| Control | Behavior |
-| --- | --- |
-| Minimum height | 720p by default, inclusive |
-| Choose quality per video | Off by default. Enable to choose a lower direct resolution. Versions at the same resolution always have a picker |
-| Check the best stream automatically | On by default. Turn off to choose each playlist and quality before checking |
-| Retry with the site name after HTTP 412 or 410 | On by default. Turn off to prevent automatic site disclosure during playlist checks and downloads |
-| Concurrent and Global KiB/s | Two simultaneous videos by default, adjustable from 1 to 6. Use 0 for unlimited or 5120 for a shared 5 MiB/s payload cap |
-| HLS segments per video | 2 by default, adjustable from 1 to 10. Set 1 for sequential requests. The helper reads this setting when each transfer starts. Active downloads keep their current limit |
-| Download folder | Blank follows the saved Firefox preference with a labeled Linux fallback. Override with an existing writable absolute path or a path starting with `~/`. Queued jobs keep their destination |
-| Reserve disk space before each download | Off by default. The helper checks this setting when a transfer starts. It reserves the remaining bytes for direct files and each incoming segment for HLS. The rest of the queue takes no space in advance |
-| Clear partial downloads | Shows retained bytes for failed and waiting direct and HLS transfers. Confirm to discard that data and keep the rows. They start from the beginning next time. Active transfers, including paused ones, and completed files stay intact |
-| Metadata | Matching JSON is on by default. Tag embedding is optional, needs extra temporary space and retains the verified original on failure. Sharing files can share their tags |
-| Artwork | Choose Professional, Ooh la la or LOL. Click the header icon to preview the poster. It also fills spare space below short Queue and Completed lists |
-| Placement | Drag the inner edge when pinned. Drag the left or top edge when floating. Double-click a grip to reset. Expand and Compact change detail visibility without resizing the panel |
-| When Firefox closes | Keep running (default), pause immediately or finish active downloads then pause. Reopening Firefox before helper exit removes the automatic hold only. Detection looks for Firefox processes owned by your Linux account, across windows and profiles |
-| Close video tabs after a verified save | Off by default. Turn it on before submitting. Only a linked, loaded single-video tab can close after its own verified save. Turning it off cancels existing links. Multi-video pages, failures, cancellations, skipped duplicates and pages you left stay open |
-| Show private event log | Off by default. Shows the last 100 events in Queue. Turning it off clears them. This setting never enables disk logging |
-| Save troubleshooting log for this page | Off by default. [Record a problem locally](#record-a-problem-locally) to diagnose detection and download checks |
+Use the illustrated guide to [choose quality and bandwidth](docs/guide.md#quality-and-bandwidth), [manage storage](docs/guide.md#folder-and-storage), [check for duplicates](docs/guide.md#check-for-duplicates), [adjust panel and tab behavior](docs/guide.md#panel-and-tabs) and [decide what keeps running when Firefox closes](docs/guide.md#when-firefox-closes).
 
 **Videos → Filename pattern** defaults to `{title}`. Try `{date} - {author} - {title} [{quality}]`. Click a field in Metadata to insert it. Missing values become Unknown. Expand Filename to see the whole preview. Filesystem maximum reserves bytes for extensions and collision numbers. Optional shorter limits are 64, 128 or 220 UTF-8 bytes. The `{quality}` field uses the verified HLS label when available and the measured height otherwise.
 
@@ -220,7 +240,7 @@ ffprobe -v error -show_entries format_tags=keywords -of default=nw=1 "/path/to/v
 ## Queue and history
 
 - A failed reservation pauses the queue and leaves the video waiting at the front. Check the message in Queue. Free space or resolve the storage issue, then click **Resume queue**. If storage does not support reservations, turn off the setting first. An interrupted transfer releases any unwritten space. Embedding tags may still need space for a second file
-- New submissions scroll into view. **Show** jumps back to the highlighted items. The first waiting item says **Next up**
+- New submissions scroll into view. **Show new** jumps back to the highlighted items. The first waiting item says **Next up**
 - Drag a waiting row by **⠿** and release at the insertion line. Hold near the top or bottom to scroll. Click the handle or right-click a waiting row for **Move to top** and **Move to bottom**. Only waiting items move
 - Right-click a transfer to pause, resume or retry when available. **Remove from queue** asks before discarding one attempt and its partial download. Saved files stay on disk
 - **Download… → Next** moves a waiting item to the front. **Now** starts that one item even if regular slots are full or the queue is paused. It shares the speed cap. **Now + pause others** holds other transfers until this one finishes, fails or is cancelled. **Resume others** ends that hold early

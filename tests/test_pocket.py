@@ -795,6 +795,36 @@ pocket.main('activated')
             with self.assertRaisesRegex(app.Problem,'pending'):
                 app.Queue(self.lib,prefs=self.base/'limits.json')
 
+    def test_forget_pending_choice(self):
+        prefs=self.base/'limits.json'
+        q=app.Queue(self.lib,Mock(),prefs)
+        q.action(dict(op='pause',paused=True))
+        q.action(batch('waiting'))
+        choices={f'choice{i}':720 for i in range(42)}
+        q.replace_pending(choices.copy())
+        q.pending_titles={'choice26':'Known title'}
+        q.checkpoint()
+        pending=q.action(dict(op='status'))['pending']
+        choice=pending[26]
+        request=dict(op='forgetPending',approved=True,pending=pending,choice=choice)
+        with self.assertRaisesRegex(app.Problem,'Confirm one'):
+            q.action(dict(request,approved=False))
+        self.assertEqual(q.action(dict(request,pending=pending[:-1]))['pending'],pending)
+        self.assertEqual(q.pending,choices)
+        with self.assertRaisesRegex(app.Problem,'Confirm one'):
+            q.action(dict(request,choice=dict(choice,height=True)))
+        reply=q.action(request)
+        del choices['choice26']
+        self.assertEqual(q.pending,choices)
+        self.assertEqual(len(reply['pending']),41)
+        self.assertTrue(reply['canForgetPending'])
+        self.assertEqual([j['id'] for j in q.waiting],['waiting'])
+        q.fetch.assert_not_called()
+        again=app.Queue(self.lib,Mock(),prefs)
+        self.assertEqual(again.pending,dict(waiting=720,**choices))
+        self.assertNotIn('choice26',again.pending_titles)
+        self.assertEqual(q.action(request)['pending'],reply['pending'])
+
     def test_stop_denied(self):
         done=threading.Event()
         def deny(job, path, pacer):
@@ -818,6 +848,434 @@ pocket.main('activated')
         self.assertEqual(again.pacer.rate,1024000)
         self.assertEqual(again.config['parallel'],1)
         self.assertFalse(again.config['metadata'])
+
+    def test_filename_advice(self):
+        prefs=self.base/'limits.json'
+        folder=self.base/'Archive'
+        folder.mkdir()
+        for name in ['Café (2).mp4','Part 2.WebM','.hidden.mp4','a.part.mp4','text.txt','Same.mkv']:
+            (folder/name).write_bytes(b'synthetic')
+        (folder/'empty.mp4').touch()
+        (folder/'link.mp4').symlink_to(folder/'Same.mkv')
+        (folder/'nested').mkdir()
+        (folder/'nested'/'inside.mp4').write_bytes(b'test')
+        q=app.Queue(self.lib,prefs=prefs)
+        self.assertEqual(q.action(dict(op='status'))['settings']['compareFolders'],[])
+        add=dict(op='comparisonFolder',path=str(folder),add=True,approved=True)
+        with self.assertRaises(app.Problem):
+            q.action(dict(add,approved=False))
+        with self.assertRaisesRegex(app.Problem,'compareFolders'):
+            q.action(dict(add,path='relative'))
+        for _ in range(2):
+            reply=q.action(add)
+            self.assertEqual(len(reply['settings']['compareFolders']),1)
+        q.action(dict(op='settings',kib=7))
+        q=app.Queue(self.lib,prefs=prefs)
+        names=[['CAFE\u0301'],['Part 2'],['Part'],['empty'],['link'],['inside'],['a.part'],['text'],['.hidden'],['Other','Same']]
+        def check(**extra):
+            return q.action(dict(op='compareNames',names=names,**extra))
+        report=check()
+        self.assertEqual(report['matches'],[0,0,None,None,None,None,None,None,None,0])
+        self.assertEqual(report['states'],['checked'])
+        self.assertNotIn('Café',json.dumps(report,ensure_ascii=False))
+        with patch.object(app.os,'scandir',side_effect=AssertionError):
+            q.action(dict(op='status'))
+            self.assertEqual(check(),report)
+        with patch.object(app,'SCAN_LIMIT',1):
+            self.assertEqual(check(refresh=True)['states'],['incomplete'])
+        folder.rename(self.base/'old')
+        self.assertEqual(check(refresh=True)['states'],['missing'])
+        folder.mkdir()
+        (folder/'Part 2.webm').write_bytes(b'new')
+        self.assertEqual(check(refresh=True)['states'],['changed'])
+        self.assertFalse(any(v is not None for v in check()['matches']))
+        for _ in range(2):
+            q.action(dict(add,add=False))
+        self.assertFalse(check()['states'])
+        self.assertEqual((self.base/'old'/'Café (2).mp4').read_bytes(),b'synthetic')
+        self.assertFalse(q.records or q.waiting or q.active)
+        self.assertEqual(q.config['kib'],7)
+
+    def test_comparison_scope_and_metadata(self):
+        prefs=self.base/'limits.json'
+        root=self.base/'archive'
+        child=root/'one'/'two'
+        child.mkdir(parents=True)
+        outside=self.base/'outside'
+        outside.mkdir()
+        (outside/'Outside.mp4').write_bytes(b'clip')
+        (root/'link').symlink_to(outside)
+        (child/'Renamed.mp4').write_bytes(b'clip')
+        info=dict(site='example.org',id='item',title='Field Notes',author='A Writer')
+        doc=app.sidecar(dict(info=info,height=720),dict(bytes=4))
+        (child/'Renamed.json').write_text(doc)
+        (child/'Orphan.json').write_text(doc)
+        (root/'bad.mp4').write_bytes(b'clip')
+        (root/'bad.json').write_text('{')
+        (root/'changed.mp4').write_bytes(b'bigger')
+        (root/'changed.json').write_text(doc)
+        (root/'alias.mp4').write_bytes(b'clip')
+        (root/'alias.json').symlink_to(child/'Renamed.json')
+        (root/'other.mp4').write_bytes(b'clip')
+        (root/'other.json').write_text(json.dumps(dict(info,selectedHeight=720,measured=dict(bytes=4))))
+        for ext in ('mp4','mkv'):
+            (root/('Ambiguous.'+ext)).write_bytes(b'clip')
+        (root/'Ambiguous.json').write_text(doc)
+        q=app.Queue(self.lib,prefs=prefs)
+        base=dict(op='comparisonFolder',path=str(root),approved=True)
+        q.action(dict(base,add=True))
+        request=dict(op='compareNames',names=[['Renamed'],['Outside'],['New'],['Different'],['Unknown']],
+                     details=[{}, {},dict(site='EXAMPLE.org',id='item'),dict(title='field notes',author='a writer'),
+                              dict(site='other.org',id='item',title='Field Notes')])
+        def option(key,value):
+            return dict(base,option=key,enabled=value,folderVersion=q.folder_version)
+        self.assertEqual(q.action(request)['matches'],[None]*5)
+        with self.assertRaisesRegex(app.Problem,'enabled'):
+            q.action(option('metadata',1))
+        with self.assertRaisesRegex(app.Problem,'compareOptions'):
+            q.action(dict(op='settings',compareOptions={str(root):dict(metadata=True)}))
+        with self.assertRaisesRegex(app.Problem,'compareOptions'):
+            app.settings(dict(q.config,compareOptions={str(root):dict(subfolders='yes')}))
+        with self.assertRaisesRegex(app.Problem,'details'):
+            q.action(dict(request,details=[dict(title=1)]*5))
+        action=option('metadata',True)
+        q.action(action)
+        q.action(action)
+        self.assertEqual(q.action(request)['matches'],[None]*5)
+        q.action(option('subfolders',True))
+        q=app.Queue(self.lib,prefs=prefs)
+        reply=q.action(request)
+        self.assertEqual(reply['matches'],[0,None,0,0,None])
+        self.assertEqual(reply['reasons'],['name',None,'source','title',None])
+        self.assertNotIn('Field Notes',json.dumps(reply))
+        self.assertNotIn('A Writer',json.dumps(reply))
+        (child/'Renamed.json').unlink()
+        self.assertEqual(q.action(dict(request,refresh=True))['matches'],[0,None,None,None,None])
+        (child/'Renamed.json').write_text(doc)
+        q.action(option('metadata',False))
+        self.assertEqual(q.action(request)['matches'],[0,None,None,None,None])
+        with self.assertRaisesRegex(app.Problem,'changed'):
+            q.action(action)
+        q.action(option('subfolders',False))
+        self.assertEqual(q.action(request)['matches'],[None]*5)
+        q.action(option('subfolders',True))
+        remove=dict(base,add=False,folderVersion=q.folder_version)
+        add=dict(base,add=True,folderVersion=q.folder_version)
+        q.action(dict(base,add=False))
+        self.assertFalse(q.config['compareOptions'])
+        with self.assertRaisesRegex(app.Problem,'changed'):
+            q.action(add)
+        q.action(dict(base,add=True))
+        with self.assertRaisesRegex(app.Problem,'changed'):
+            q.action(remove)
+        self.assertEqual(q.action(request)['matches'],[None]*5)
+
+    def test_comparison_mounts(self):
+        q=app.Queue(self.lib)
+        for name in ['cold','denied','down','slow','ok']:
+            path=self.base/name
+            path.mkdir()
+            (path/(name+'.mp4')).write_bytes(b'x')
+            q.action(dict(op='comparisonFolder',path=str(path),approved=True,add=True))
+        request=dict(op='compareNames',names=[['cold'],['denied'],['down'],['slow'],['ok']],refresh=True)
+        scan=app.scan_names
+        calls=[]
+        def simulate(root,*args):
+            name=Path(root['path']).name
+            calls.append(name)
+            if name=='cold' and calls.count('cold')==1:
+                raise FileNotFoundError(errno.ENOENT,'Mount starting')
+            if name=='denied':
+                raise PermissionError(errno.EACCES,'No access')
+            if name=='down':
+                raise OSError(errno.ENETUNREACH,'No route')
+            if name=='slow':
+                raise TimeoutError()
+            return scan(root,*args)
+        with patch.object(app,'scan_names',side_effect=simulate),patch.object(app,'MOUNT_RETRY_SECONDS',0):
+            report=q.action(request)
+        self.assertEqual(report['states'],['checked','permission','network','timeout','checked'])
+        self.assertEqual(report['matches'],[0,None,None,None,4])
+        self.assertEqual(calls.count('cold'),2)
+        self.assertEqual(calls.count('denied'),1)
+        self.assertEqual(q.action(request)['states'],['checked']*5)
+
+    def test_folder_deadline(self):
+        checks=app.FolderChecks()
+        release=threading.Event()
+        started=threading.Event()
+        def slow(deadline):
+            started.set()
+            release.wait(5)
+            return 'late'
+        clock=Mock()
+        clock.monotonic.return_value=0
+        with patch.object(app,'time',clock):
+            try:
+                task=checks.start('slow',slow)
+                self.assertTrue(started.wait(2))
+                fast=checks.start('fast',lambda deadline:'checked')
+                self.assertEqual(checks.result(fast),'checked')
+                clock.monotonic.return_value=app.FOLDER_SECONDS+1
+                self.assertIs(checks.start('slow',slow),task)
+                self.assertIsNone(checks.start('slow',slow,scope=threading.Event()))
+                self.assertEqual(checks.result(checks.start('healthy',lambda deadline:'ok')),'ok')
+                with self.assertRaises(TimeoutError):
+                    checks.result(task)
+            finally:
+                release.set()
+            with self.assertRaises(TimeoutError):
+                task[0].result(timeout=2)
+            self.assertTrue(task[0].done())
+
+    def test_download_folder_unavailable(self):
+        folder=self.base/'mount'
+        folder.mkdir()
+        q=app.Queue(self.lib,monotonic=Mock(return_value=0))
+        q.action(dict(op='settings',folder=str(folder)))
+        folder.rename(self.base/'offline')
+        with patch.object(app,'MOUNT_RETRY_SECONDS',0):
+            reply=q.action(dict(op='status'))
+            self.assertIn('not found',reply['destination']['error'])
+            with self.assertRaisesRegex(app.Problem,'not found'):
+                q.action(batch('a'))
+        self.assertFalse(q.waiting or q.active or self.lib.exists())
+        (self.base/'offline').rename(folder)
+        with patch.object(q,'check_destination',side_effect=AssertionError):
+            self.assertIn('not found',q.action(dict(op='status'))['destination']['error'])
+        q.monotonic.return_value=4
+        self.assertEqual(q.action(dict(op='status'))['destination']['path'],str(folder))
+
+    def test_download_folder_replaced(self):
+        folder=self.base/'mount'
+        folder.mkdir()
+        q=app.Queue(self.lib,Mock())
+        place=q.action(dict(op='settings',rights=True,folder=str(folder)))['destination']
+        q.action(dict(op='pause',paused=True))
+        submit=batch('a',version=3,destination=str(folder),folderId=place['folderId'])
+        with self.assertRaisesRegex(app.Problem,'folder changed'):
+            q.action(dict(submit,folderId='0:0'))
+        q.action(submit)
+        job=q.waiting.popleft()
+        q.active['a']=job
+        folder.rename(self.base/'share')
+        folder.mkdir()
+        self.assertIn('folder changed',q.action(dict(op='status'))['destination']['error'])
+        with self.assertRaisesRegex(app.Problem,'folder changed'):
+            q.action(submit)
+        with self.assertRaisesRegex(app.Problem,'folder changed'):
+            q.publish(job,self.base/'test.mp4',{})
+        q.run(job)
+        q.fetch.assert_not_called()
+        self.assertIn('folder changed',q.failed['a']['state'])
+        self.assertFalse(list(folder.iterdir()))
+
+    def test_delayed_destination_snapshot(self):
+        slow=self.base/'slow'
+        fast=self.base/'fast'
+        for path in (slow,fast):
+            path.mkdir()
+        q=app.Queue(self.lib)
+        q.action(dict(op='settings',folder=str(slow)))
+        started=threading.Event()
+        release=threading.Event()
+        original=q.check_destination
+        def delayed(path,source):
+            if path==slow:
+                started.set()
+                release.wait(5)
+            return original(path,source)
+        results=[]
+        with patch.object(q,'check_destination',side_effect=delayed):
+            worker=threading.Thread(target=lambda:results.append(q.action(dict(op='status'))))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertTrue(q.guard.acquire(blocking=False))
+                q.guard.release()
+                q.action(dict(op='settings',folder=str(fast)))
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertEqual(results[0]['destination']['path'],str(fast))
+        self.assertEqual(results[0]['settings']['folder'],str(fast))
+
+    def test_concurrent_comparison_refresh(self):
+        folder=self.base/'archive'
+        folder.mkdir()
+        q=app.Queue(self.lib,monotonic=lambda:0)
+        q.action(dict(op='comparisonFolder',path=str(folder),add=True,approved=True))
+        data=dict(op='compareNames',names=[['Clip']],refresh=True)
+        self.assertEqual(q.action(data)['matches'],[None])
+        (folder/'Clip.mp4').write_bytes(b'video')
+        lock=q.scan_guard
+        def overlapping_refresh(**kwargs):
+            with patch.object(q,'scan_guard',lock):
+                self.assertEqual(q.action(data)['matches'],[0])
+            return True
+        with patch.object(q,'scan_guard') as guard,patch.object(app,'scan_names',wraps=app.scan_names) as scan:
+            guard.acquire.side_effect=overlapping_refresh
+            self.assertEqual(q.action(data)['matches'],[0])
+            scan.assert_called_once()
+            guard.acquire.side_effect=None
+            guard.acquire.return_value=False
+            with self.assertRaisesRegex(app.Problem,'still running'):
+                q.action(data)
+            self.assertFalse(q.action(dict(op='status'))['jobs'])
+
+    def test_session_upgrade(self):
+        prefs=self.base/'limits.json'
+        source=self.base/'sample.mp4'
+        clip(source)
+        q=app.Queue(self.lib,lambda j,p,r:shutil.copyfile(source,p),prefs)
+        done=self.complete(q,batch('done'))
+        q.action(dict(op='pause',paused=True))
+        q.action(batch('two','one'))
+        path=self.base/'session.json'
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        for text in ('secret','https:',done['ticket'],'canDelete'):
+            self.assertNotIn(text,path.read_text())
+        again=app.Queue(self.lib,Mock(),prefs)
+        restored=again.action(dict(op='status'))
+        self.assertEqual([j['id'] for j in restored['pending']],['two','one'])
+        self.assertEqual(restored['pendingTitles']['two'],'Same: title')
+        self.assertTrue(restored['paused'])
+        self.assertEqual(again.action(dict(op='badge'))['pending'],2)
+        self.assertFalse(restored['jobs'] or again.receipts or again.publications)
+        again.fetch.assert_not_called()
+        saved,=restored['completed']
+        for key in ('elapsedMs','savedAt','filename','height','id','number'):
+            self.assertEqual(saved[key],done[key])
+        self.assertNotEqual(saved['ticket'],done['ticket'])
+        self.assertFalse(saved.get('canDelete'))
+        again.action(dict(op='clearPending',pending=restored['pending']))
+        again.action(dict(op='clearCompleted',tickets=[saved['ticket']]))
+        final=app.Queue(self.lib,Mock(),prefs)
+        self.assertFalse(final.history or final.pending)
+        self.assertTrue((self.lib/done['filename']).exists())
+
+    def test_capture_older_helper(self):
+        self.addCleanup(os.umask,os.umask(0o077))
+        q=app.Queue(self.lib,Mock())
+        q.action(dict(op='pause',paused=True))
+        status=q.action(batch('a','b','c'))
+        status.pop('helperVersion')
+        status['completed']=[dict(id='done',height=1080,savedAt=10,number=4,filename='Trail.mp4',
+                                  received=1200,bps=40,state='Saved · tags embedded',ticket='old',canDelete=True)]
+        app.save_history(self.base/'history.json',{'done':[10]})
+        status['jobs'][-1].update(retry=True,title='Clip https://hidden.test/?token=secret')
+        status['pending']=[dict(id='d',height=None)]
+        with patch.object(app,'PRIVATE',self.base),patch.object(app,'pairing_key',return_value='test'), \
+                patch.object(app,'client',return_value=status) as request,patch.object(app,'prepare') as prepare:
+            for _ in range(2):
+                app.main('save-session')
+            request.assert_called_with('test','status')
+            prepare.assert_not_called()
+            status['jobs'].clear()
+            with self.assertRaisesRegex(app.Problem,'different'):
+                app.main('save-session')
+        self.assertNotIn('secret',(self.base/'session.json').read_text())
+        again=app.Queue(self.lib,Mock(),self.base/'limits.json')
+        self.assertEqual(list(again.pending),['a','b','c','d'])
+        self.assertEqual(again.history[0]['filename'],'Trail.mp4')
+        self.assertEqual(again.history[0]['bps'],40)
+        self.assertEqual(again.history[0]['state'],'Saved · tags embedded · previous session')
+        self.assertNotIn('elapsedMs',again.history[0])
+        self.assertNotIn('canDelete',again.history[0])
+        again.fetch.assert_not_called()
+        # A file saved after the capture should not be offered again.
+        app.save_history(self.base/'history.json',{'a':[11],'done':[10]})
+        final=app.Queue(self.lib,Mock(),self.base/'limits.json')
+        self.assertEqual(list(final.pending),['b','c','d'])
+
+    def test_session_errors(self):
+        path=self.base/'session.json'
+        prefs=self.base/'limits.json'
+        q=app.Queue(self.lib,Mock(),prefs)
+        with patch.object(app,'save_json',side_effect=OSError):
+            self.assertTrue(q.action(dict(op='pause',paused=True))['sessionError'])
+        self.assertFalse(q.action(batch('x'))['sessionError'])
+        path.write_text('{"version":2}')
+        again=app.Queue(self.lib,Mock(),prefs)
+        self.assertTrue(again.action(dict(op='pause',paused=True))['sessionError'])
+        self.assertEqual(path.read_text(),'{"version":2}')
+
+    def test_checkpoint_retries_before_idle_exit(self):
+        prefs=self.base/'limits.json'
+        source=self.base/'sample.mp4'
+        clip(source)
+        q=app.Queue(self.lib,lambda j,p,r:shutil.copyfile(source,p),prefs,browser=lambda:False)
+        write=app.save_json
+        def fail_session(path,data):
+            if path==q.session_path:
+                raise OSError('full')
+            write(path,data)
+        with patch.object(app,'save_json',side_effect=fail_session):
+            saved=self.complete(q,batch('new'))
+            self.assertTrue(q.session_error)
+            q.tick(0)
+            q.tick(61)
+            self.assertFalse(q.stopping)
+        q.tick(62)
+        self.assertTrue(q.stopping)
+        self.assertEqual(app.Queue(self.lib,prefs=prefs).history[0]['filename'],saved['filename'])
+
+    def test_checkpoint_forget_and_idempotence(self):
+        prefs=self.base/'limits.json'
+        q=app.Queue(self.lib,Mock(),prefs,browser=lambda:False)
+        q.replace_pending({'old':720})
+        with patch.object(app,'save_json',wraps=app.save_json) as write:
+            for _ in range(3):
+                q.action(dict(op='pause',paused=True))
+                q.action(dict(op='status'))
+            self.assertEqual(write.call_count,1)
+        write=app.save_json
+        def fail_session(path,data):
+            if path==q.session_path:
+                raise OSError('full')
+            write(path,data)
+        with patch.object(app,'save_json',side_effect=fail_session):
+            state=q.action(dict(op='clearPending',pending=q.review_list()))
+            self.assertTrue(state['sessionError'])
+            self.assertIn('not saved',state['note'])
+        q.tick(0)
+        q.tick(61)
+        self.assertTrue(q.stopping)
+        self.assertFalse(app.Queue(self.lib,prefs=prefs).pending)
+
+    def test_session_status(self):
+        self.addCleanup(os.umask,os.umask(0o077))
+        (self.base/'key').write_text('a'*64)
+        status=dict(jobs=[dict(state=state,retry=state=='Failed') for state in
+                          ('Paused','Queued','Downloading','Failed')],paused=True,
+                    pending=[{}],completed=[{},{}],settings=dict(closePolicy='finish'))
+        with patch.object(app,'PRIVATE',self.base), patch.object(app,'client',return_value=status), \
+                patch('builtins.print') as output:
+            app.main('status')
+        self.assertIn('1 active · 1 held · 1 waiting · 1 failed',str(output.call_args_list))
+        self.assertIn('1 awaiting review · 2 completed',str(output.call_args_list))
+        self.assertIn('finish active downloads',str(output.call_args_list))
+        with patch.object(app,'PRIVATE',self.base),patch.object(app,'client',return_value=dict(status,helperVersion=app.VERSION)), \
+                patch('builtins.print') as message:
+            app.main('save-session')
+        self.assertIn('No older session captured',str(message.call_args_list))
+        self.assertIn('1 awaiting review · 2 completed',str(message.call_args_list))
+        self.assertFalse((self.base/'session.json').exists())
+
+    def test_elapsed_save(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        now=[600.]
+        def transfer(job,path,rate):
+            now[0]+=252
+            shutil.copyfile(source,path)
+        q=app.Queue(self.lib,transfer,clock=lambda:10,monotonic=lambda:now[0])
+        self.assertEqual(self.complete(q,batch('time'))['elapsedMs'],252000)
+        now[0]+=600
+        q.fetch=lambda j,p,r:shutil.copyfile(source,p)
+        item=self.complete(q,batch('zero'))
+        self.assertEqual(item['elapsedMs'],0)
+        self.assertNotIn('elapsedMs',json.loads((self.lib/item['filename']).with_suffix('.json').read_text()))
 
     def test_shared_preferences(self):
         prefs=self.base/'limits.json'
@@ -1065,7 +1523,8 @@ pocket.main('activated')
         data=path.read_bytes()
         split=len(data)//2
         done=threading.Event()
-        q=app.Queue(self.lib)
+        clock=iter([0,600,852])
+        q=app.Queue(self.lib,monotonic=lambda:next(clock))
         finish=q.finish
         def signal(j,state):
             finish(j,state)
@@ -1099,6 +1558,8 @@ pocket.main('activated')
             self.assertEqual(client.request.call_count,2)
             self.assertEqual((self.lib/'Same_ title.mp4').read_bytes(),data)
             self.assertEqual(q.history[0]['received'],len(data))
+            self.assertTrue(q.history[0]['resumed'])
+            self.assertEqual(q.history[0]['elapsedMs'],252000)
             self.assertFalse(list(self.base.glob('.tube-stage-*')))
 
     def test_resume_validation(self):
@@ -1373,7 +1834,8 @@ pocket.main('activated')
         with self.assertRaisesRegex(app.Problem,'range'):
             q.action(dict(op='clearHistory',period='everything'))
         q.action(dict(op='clearHistory',period='hour'))
-        self.assertEqual([j['id'] for j in q.history],['b'])
+        self.assertEqual([j['id'] for j in q.history],['b','a'])
+        self.assertEqual([j['id'] for j in start().history],['b','a'])
         self.assertEqual(start().records,{'a':[100000.],'b':[186401.]})
         q.action(dict(op='clearHistory',period='day'))
         self.assertEqual(start().records,{'a':[100000.]})
@@ -1795,7 +2257,11 @@ pocket.main('activated')
                          'user_pref("browser.download.dir", '+json.dumps(str(self.lib))+');')
         self.assertEqual(app.firefox_folder(self.base)[0],self.lib)
         with patch.object(app,'firefox_folder',return_value=(self.lib,'Firefox custom folder')):
-            q=app.Queue()
+            q=app.Queue(monotonic=Mock(return_value=0))
+            with patch.object(app,'MOUNT_RETRY_SECONDS',0):
+                self.assertIn('not found',q.action(dict(op='status'))['destination']['error'])
+            self.lib.mkdir()
+            q.monotonic.return_value=4
             self.assertEqual(q.action(dict(op='status'))['destination']['path'],str(self.lib))
         other=profile.parent/'other'
         other.mkdir()

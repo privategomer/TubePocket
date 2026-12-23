@@ -4,4 +4,4 @@ Keep vulnerabilities and private data out of public issues, discussions and pull
 
 Include the affected version, impact and steps using synthetic data. Never attach real URLs, media, cookies, credentials, logs, personal paths or the generated userscript.
 
-The helper uses a local pairing key. Keep the installed script and `private/` off shared storage and sync services. If a key is exposed, disable the script, stop the helper, move the key and generated script out of `private/` to a secure location, then start the helper to generate a new pair. Replace the installed script and reload affected tabs. Preserve the history and settings files.
+The helper uses a local pairing key. Keep the installed script and `private/` off shared storage and sync services. If a key is exposed, disable the script, stop the helper, move the key and generated script out of `private/` to a secure location, then start the helper to generate a new pair. Replace the installed script and reload affected tabs. Preserve and protect `limits.json`, `history.json`, `pending.json` and `session.json` during pairing recovery. These files can reveal folder names, titles, filenames and past activity.

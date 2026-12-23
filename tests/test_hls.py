@@ -1982,6 +1982,8 @@ class Reviews(unittest.TestCase):
                         b'#EXTINF:1.',b'#EXTINF:2.',1).replace(b'TARGETDURATION:1',b'TARGETDURATION:2')
                     self.assertNotIn(b'mux1.m4s',self.net.files[url])
                 if failure in ('early EOF','denial'):
+                    # The resume assertion needs a complete first segment before the next read fails.
+                    self.queue.action(dict(op='settings',hlsParallel=1 if failure=='early EOF' else 2))
                     self.source.update(url=self.mid,height=720)
                     self.net.files[middle] = (lambda:Response(original[:-1],**{'Content-Length':str(len(original))})
                                               if failure=='early EOF' else Response(original,403))
