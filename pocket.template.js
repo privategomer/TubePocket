@@ -61,10 +61,10 @@ if(!/^[a-f0-9]{64}$/.test(key)){
 // Only the 0.7 history and saved queue use short provider IDs.
 const legacyHost = /(^|\.)spankbang\.com$/.test(location.hostname);
 const webId=id=>/^web[a-f0-9]{61}$/.test(id);
-async function pageId(href,file=""){
+async function pageId(href,file="",short=legacyHost){
   const url=new URL(href);
   const old=videoId(url.pathname);
-  if(!file && legacyHost && old) return old;
+  if(!file && short && old) return old;
   url.hash="";
   const bytes=new TextEncoder().encode(url.href+"\n"+file);
   const hash=new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
@@ -1914,8 +1914,13 @@ function selection() {
   for(const btn of $("results").querySelectorAll(".loadDetails"))
     btn.disabled=busy || !online || !$("rights").checked || !snapshot?.settings.rights;
   for(const row of rows) if(row.forget){
-    row.forget.hidden=!snapshot?.canForgetPending || !snapshot.pending.some(item=>item.id===row.recovery.id && item.height===row.recovery.height);
-    row.forget.disabled=busy || !online;
+    const pending=snapshot?.pending||[];
+    const present=pending.some(item=>item.id===row.recovery.id && item.height===row.recovery.height);
+    row.forget.disabled=busy || !online || !forgetOperation(row);
+    row.forgetHelp.textContent=!online?"Connect to the helper to forget this choice.":
+      !present?"This saved choice is no longer in the queue.":
+      !forgetOperation(row)?"Restart the updated helper when idle to forget one of multiple saved choices.":"";
+    row.forgetHelp.hidden=!row.forgetHelp.textContent;
   }
   showCleanup();
   const known=stream?[]:chosen.filter(row=>chosenFile(row).sizeBytes>0);
@@ -2299,7 +2304,7 @@ function videoCard(row){
   card.append(line);
   if(row.recovery && !bulkReady(row)){
     const {id,height,url}=row.recovery;
-    const info=el("small", "Saved video ID "+id+(height?" · "+height+"p":""));
+    const info=el("small", (webId(id)?"Saved reference ":"Video ID ")+id+(height?" · "+height+"p":""));
     card.append(info);
     const actions=el("div");
     actions.className="line";
@@ -2310,11 +2315,16 @@ function videoCard(row){
       source.rel="noopener noreferrer";
       source.style.color="var(--accent)";
       actions.append(source);
+    }else{
+      actions.append(el("small","Source page unavailable"));
     }
     row.forget=el("button","Forget item");
     click(row.forget,()=>forgetSavedChoice(row));
     actions.append(row.forget);
     card.append(actions);
+    row.forgetHelp=el("small");
+    row.forgetHelp.hidden=true;
+    card.append(row.forgetHelp);
   }
   if(file){
     const media=new URL(file.url);
@@ -2602,8 +2612,18 @@ click($("clearPending"),async()=>{
   if(confirm("Forget "+pending.length+" saved choices? Current downloads and files stay untouched."))
     await command({op:"clearPending",pending});
 });
+function forgetOperation(row){
+  const pending=snapshot?.pending||[];
+  if(!pending.some(item=>item.id===row.recovery.id && item.height===row.recovery.height)) return null;
+  if(snapshot.canForgetPending===true) return "forgetPending";
+  // Earlier helpers can forget the entire displayed list. With only one
+  // saved choice that is the same operation, guarded by exact list equality.
+  return pending.length===1?"clearPending":null;
+}
 async function forgetSavedChoice(row){
-  if(busy || !online || !snapshot?.canForgetPending || !rows.includes(row)) return;
+  if(busy || !online || !rows.includes(row)) return;
+  const op=forgetOperation(row);
+  if(!op) return;
   const {id,height,url}=row.recovery;
   const pending=snapshot.pending;
   const choice=pending.find(item=>item.id===id && item.height===height);
@@ -2612,7 +2632,7 @@ async function forgetSavedChoice(row){
   const button=row.forget;
   button.disabled=true;
   try{
-    const reply=await command({op:"forgetPending",approved:true,pending,choice});
+    const reply=await command(op==="forgetPending"?{op,approved:true,pending,choice}:{op,pending});
     if(!reply.pending.some(item=>item.id===id) && rows.includes(row)){
       rows.splice(rows.indexOf(row),1);
       row.card.remove();
@@ -2621,6 +2641,7 @@ async function forgetSavedChoice(row){
     }
   }finally{
     button.disabled=false;
+    if(rows.includes(row)) selection();
   }
 }
 click($("reviewPending"),async()=>{
@@ -2632,7 +2653,7 @@ click($("reviewPending"),async()=>{
     unnamed:!snapshot.pendingTitles?.[id]
   }));
   if(!list.length) return;
-  const loaded=await loadedVideos();
+  const loaded=await loadedVideos(undefined,true);
   if(busy || panel.hidden || current!==location.href || !$("rights").checked) return;
   mode="saved";
   switchPanel("videos");
@@ -3243,7 +3264,7 @@ function registerTab(fresh,streamOnly=false){
   if(signature===lastTab) return;
   lastTab=signature;
   if(streamOnly) GM_saveTab({streamOnly:true,page:location.origin+location.pathname});
-  else if(Array.isArray(fresh)) GM_saveTab({directVideos:fresh});
+  else if(Array.isArray(fresh)) GM_saveTab({directVideos:fresh,page:location.origin+location.pathname});
   else GM_saveTab(fresh?{tubePocket:{...fresh,token,page:location.origin+location.pathname}}:{});
 }
 let inspection=0,singleId="",playback=[],pageStart=0,soloBlob=false,playbackMaster="",observing=false,observer;
@@ -3424,7 +3445,24 @@ async function inspectSingle(force=false,includePlayback=false){
   note(sources.length?playbackNote || (autoEnabled()?"":"Review the available videos below."):
     force?"Updated sources. Check your selection.":"Review the selected videos and their sources before downloading.","videos");
 }
-async function loadedVideos(counts){
+function safeRecoveryPage(value){
+  try{
+    const url=new URL(value);
+    if((url.protocol==="https:" || (url.protocol==="http:" && url.origin===location.origin)) &&
+        !url.username && !url.password && !url.search && !url.hash) return url.href;
+  }catch{}
+  return null;
+}
+async function knownRecoveryPage(item,cached){
+  if(item.url) return item.url;
+  const page=safeRecoveryPage(cached?.recoveryPage);
+  if(!page || !webId(item.id)) return null;
+  if(await pageId(page,"",false)===item.id ||
+      (cached.streamOnly && await pageId(page,"hls",false)===item.id) ||
+      (cached.best?.url && await pageId(page,cached.best.url,false)===item.id)) return page;
+  return null;
+}
+async function loadedVideos(counts,recover=false){
   if(!tabSupport) return new Map();
   const tabs=await new Promise(resolve=>GM_getTabs(resolve));
   const list=new Map();
@@ -3433,8 +3471,15 @@ async function loadedVideos(counts){
       counts.streamOnly++;
       if(tab.page) counts.pages.push(tab.page);
     }
+    if(recover && tab?.streamOnly){
+      const page=safeRecoveryPage(tab.page);
+      if(page) for(const suffix of ["","hls"]){
+        const id=await pageId(page,suffix,false);
+        if(!list.has(id)) list.set(id,{info:{id},sources:[],streamOnly:true,recoveryPage:page});
+      }
+    }
     for(const direct of tab?.directVideos||[]){
-      if(webId(direct.info.id)) list.set(direct.info.id,{...direct,checked:true,sources:[]});
+      if(webId(direct.info.id)) list.set(direct.info.id,{...direct,checked:true,sources:[],recoveryPage:tab.page});
     }
     const row=tab?.tubePocket;
     const id=row?.info?.id;
@@ -3448,7 +3493,7 @@ async function loadedVideos(counts){
     const playerMax=Math.max(old?.playerMax||0,row.playerMax||0);
     if(!old || (row.best?.height||0)>(old.best?.height||0))
       list.set(id,{info:row.info,best:row.best,alternates:row.alternates,versions:row.versions,
-        previousIds:row.previousIds,playerMax,checked:true,sources,sourceTab:row.token});
+        previousIds:row.previousIds,playerMax,checked:true,sources,sourceTab:row.token,recoveryPage:row.page});
     else old.playerMax=playerMax;
   }
   return list;
@@ -3818,7 +3863,7 @@ async function review(list,group=null){
       note("Reviewing "+(reviewed+1)+" of "+list.length+" videos…","videos");
       if(!group?.recovered) item.id=await pageId(item.url);
       const cached=group?.loaded.get(item.id);
-      const savedChoice=group?.recovered?item:undefined;
+      const savedChoice=group?.recovered?{...item,url:await knownRecoveryPage(item,cached)}:undefined;
       if(group?.recovered && cached?.best && (item.url || webId(item.id))){
         // Recovery carries a quality choice, never a fresh tab closure request.
         appendReview({...cached,recovered:true,quality:item.height,checked:false,sourceTab:undefined,sources:[]},savedChoice);
@@ -3827,6 +3872,7 @@ async function review(list,group=null){
       }
       if(group?.recovered && !item.url){
         appendReview({info:{...item,title:cached?.info?.title||item.title},checked:false,error:
+          savedChoice.url?"Open the source page and review the video there.":
           item.unnamed && !cached?.info?.title?
             "Original title and page were not retained. You can forget this saved choice.":
             "Open TubePocket on the original video tab and review the saved queue again."},savedChoice);

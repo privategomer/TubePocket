@@ -413,7 +413,7 @@ def check_saved_redirects(js,click,web,request,url,tmp):
         return cards[0].textContent.includes('Known source') &&
         cards[0].querySelector('a').href===location.origin+'/moved/video/' &&
         cards[1].textContent.includes('Original title and page were not retained') &&
-        cards[1].textContent.includes('Saved video ID web') && !cards[1].querySelector('a') &&
+        cards[1].textContent.includes('Saved reference web') && !cards[1].querySelector('a') &&
         [...cards].every(c=>c.textContent.includes('Forget item'))""")
     target=js("return $('results').lastChild.querySelector('button')")
     request('/element/'+next(iter(target.values()))+'/click',{})
@@ -424,6 +424,80 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     until(lambda:q.pending=={'moved':720})
     until(lambda:js("return $('results').children.length===1 && $('results').textContent.includes('Known source')"))
     assert len(q.waiting)==41 and not q.active
+    # The updated script may still be paired to an earlier 1.1.0 helper.
+    action=q.action
+    clear_race=True
+    def older_action(data):
+        nonlocal clear_race
+        if data.get('op')=='forgetPending':
+            raise pocket.Problem('Unknown command')
+        if data.get('op')=='clearPending' and clear_race:
+            clear_race=False
+            with q.guard:
+                q.replace_pending({**q.pending,'moved':720})
+        reply=action(data)
+        reply.pop('canForgetPending',None)
+        return reply
+    q.action=older_action
+    with q.guard:
+        q.replace_pending({'moved':720,unknown:1080})
+    click('work')
+    until(lambda:js("return $('reviewPending').textContent.includes('(2)')"))
+    click('reviewPending')
+    until(lambda:js("return $('note').textContent.startsWith('Reviewed 2 of 2')"))
+    assert js("""return [...$('results').querySelectorAll('button')].every(b=>!b.hidden && b.disabled) &&
+        $('results').textContent.includes('Restart the updated helper when idle')""")
+    with q.guard:
+        q.replace_pending({unknown:1080})
+    click('work')
+    until(lambda:js("return $('reviewPending').textContent.includes('(1)') && $('pendingItems').textContent.includes('1080p')"))
+    click('reviewPending')
+    until(lambda:js("return $('note').textContent.startsWith('Reviewed 1 of 1')"))
+    assert js("""const button=$('results').querySelector('button');
+        return button.textContent==='Forget item' && !button.hidden && !button.disabled""")
+    target=js("return $('results').querySelector('button')")
+    request('/element/'+next(iter(target.values()))+'/click',{})
+    request('/alert/accept',{})
+    until(lambda:js("return $('note').textContent.includes('Saved list changed')"))
+    assert q.pending=={unknown:1080,'moved':720} and len(q.waiting)==41
+    assert js("return $('results').querySelector('button').disabled")
+    with q.guard:
+        q.replace_pending({unknown:1080})
+    click('work')
+    until(lambda:js("return $('reviewPending').textContent.includes('(1)')"))
+    click('reviewPending')
+    until(lambda:js("return $('note').textContent.startsWith('Reviewed 1 of 1')"))
+    target=js("return $('results').querySelector('button')")
+    request('/element/'+next(iter(target.values()))+'/click',{})
+    request('/alert/accept',{})
+    until(lambda:not q.pending)
+    assert len(q.waiting)==41 and not q.active
+    q.action=action
+    # A source-page-only activation can identify a generic saved reference
+    # without requesting media or inventing a URL from the hash.
+    known=url+'/web/review-source'
+    stream=url+'/streamonly/video/test'
+    known_id='web'+hashlib.sha256((known+'\n').encode()).hexdigest()[:61]
+    stream_id='web'+hashlib.sha256((stream+'\nhls').encode()).hexdigest()[:61]
+    js("""window.testTabIds.push('known-source','stream-source','unverified-source');
+        GM_setValue('mockTab-known-source',{tubePocket:{info:{id:KNOWN_ID,title:'Known activated source'},
+          page:KNOWN,token:'b'.repeat(32)}});
+        GM_setValue('mockTab-stream-source',{streamOnly:true,page:STREAM});
+        GM_setValue('mockTab-unverified-source',{tubePocket:{info:{id:UNKNOWN_ID},page:KNOWN}});"""
+        .replace('UNKNOWN_ID',json.dumps(unknown)).replace('KNOWN_ID',json.dumps(known_id))
+        .replace('KNOWN',json.dumps(known)).replace('STREAM',json.dumps(stream)))
+    with q.guard:
+        q.replace_pending({known_id:720,stream_id:1080,unknown:1080})
+    click('work')
+    until(lambda:js("return $('reviewPending').textContent.includes('(3)')"))
+    start=len(web.requests)
+    click('reviewPending')
+    until(lambda:js("return $('note').textContent.startsWith('Reviewed 3 of 3')"))
+    assert js("return [...$('results').querySelectorAll('a')].map(a=>a.href)") == [known,stream]
+    assert js("""return $('results').firstChild.textContent.includes('Known activated source') &&
+        $('results').lastChild.textContent.includes('Source page unavailable') &&
+        [...$('results').querySelectorAll('a')].every(a=>a.target==='_blank' && a.rel.includes('noopener'))""")
+    assert web.requests[start:]==[]
     js("""document.cookie='example=;path=/;Max-Age=0';
         for(const id of window.testTabIds) localStorage.removeItem('mockTab-'+id)""")
     web.queue=original

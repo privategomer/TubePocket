@@ -20,7 +20,7 @@ Open **Queue → Review saved queue** on the original site. The review starts wi
 
 ![Panel pinned left with 12 of 13 saved videos selected and one needing attention](recovery.png)
 
-If a link is unavailable, use **Open source page** when offered, or find the tab by its saved title. Open TubePocket there and repeat the review. Older entries may contain only a video ID and quality. Use **Forget item** to remove one unwanted saved choice. For a stream, check the playlist and audio on its original tab. Leave **Forget list** alone while you still need the remaining choices.
+If a link is unavailable, use **Open source page** when offered, or find the tab by its saved title. Open TubePocket there and repeat the review. When the original page address is missing and no activated tab matches the saved reference, TubePocket cannot open that page. Use **Forget item** to remove one unwanted saved choice. For a stream, check the playlist and audio on its original tab. Update and restart older helpers when idle if individual removal is disabled. Leave **Forget list** alone while you still need the remaining choices.
 
 ## Check for duplicates
 
