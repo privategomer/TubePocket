@@ -1070,6 +1070,145 @@ pocket.main('activated')
         self.assertIn('folder changed',q.failed['a']['state'])
         self.assertFalse(list(folder.iterdir()))
 
+    def test_open_download_folder_authenticated(self):
+        first=self.base/"A; $(echo example) 'quoted'"
+        second=self.base/'B'
+        first.mkdir()
+        second.mkdir()
+        with app.ThreadingHTTPServer(('127.0.0.1',0),app.LocalHandler) as srv:
+            srv.key='dummy'
+            srv.queue=q=app.Queue()
+            host='%s:%d'%srv.server_address
+            def send(data,key='dummy'):
+                conn=http.client.HTTPConnection(*srv.server_address,timeout=5)
+                try:
+                    conn.request('POST','/queue',json.dumps(data),{'X-Pocket-Key':key})
+                    response=conn.getresponse()
+                    return response.status,json.load(response)
+                finally:
+                    conn.close()
+            def displayed(reply):
+                self.assertTrue(reply['canOpenFolder'])
+                place=reply['destination']
+                return dict(op='openFolder',folder=reply['settings']['folder'],
+                            destination=place['path'],folderId=place['folderId'])
+            with patch.object(app,'HOST',host),patch.object(app,'firefox_folder',return_value=(first,'Firefox custom folder')), \
+                    patch.object(app.subprocess,'Popen') as opener,patch.object(app,'MOUNT_RETRY_SECONDS',0):
+                opener.return_value.wait.return_value=0
+                worker=threading.Thread(target=srv.serve_forever,daemon=True)
+                worker.start()
+                try:
+                    default=displayed(send(dict(op='status'))[1])
+                    self.assertEqual(default['folder'],'')
+                    self.assertEqual(send(default,'wrong')[0],403)
+                    opener.assert_not_called()
+                    self.assertEqual(send(default)[0],200)
+                    opener.assert_called_once_with(['/usr/bin/xdg-open',str(first)],stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+                    opener.reset_mock()
+                    custom=displayed(send(dict(op='settings',folder=str(first)))[1])
+                    self.assertEqual(send(custom)[0],200)
+                    opener.assert_called_once_with(['/usr/bin/xdg-open',str(first)],stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+                    opener.reset_mock()
+                    for invalid in (dict(custom,destination=str(second)),dict(custom,path=str(second)),dict(custom,folderId=None),
+                                    dict(custom,folderId='0:0'),dict(custom,folder=str(second)),dict(op='openFolder')):
+                        self.assertEqual(send(invalid)[0],400,invalid)
+                    self.assertEqual(send(dict(op='settings',folder=str(second)))[0],200)
+                    self.assertEqual(send(custom)[0],400)
+                    opener.assert_not_called()
+                    custom=displayed(send(dict(op='settings',folder=str(first)))[1])
+                    first.rename(self.base/'offline')
+                    self.assertEqual(send(custom)[0],400)
+                    first.mkdir()
+                    self.assertEqual(send(custom)[0],400)
+                    # Even an updated page-supplied identity cannot approve a replacement.
+                    replaced=dict(custom,folderId=app.folder_identity(first.stat()))
+                    self.assertEqual(send(replaced)[0],400)
+                    opener.assert_not_called()
+                    self.assertEqual(q.config['folder'],str(first))
+                finally:
+                    srv.shutdown()
+                    worker.join()
+
+    def test_open_download_folder_rechecks_default_and_config_changes(self):
+        first=self.base/'A'
+        second=self.base/'B'
+        first.mkdir()
+        second.mkdir()
+        q=app.Queue()
+        with patch.object(app,'firefox_folder',return_value=(first,'Firefox custom folder')) as default, \
+                patch.object(app.subprocess,'Popen') as opener:
+            place=q.action(dict(op='status'))['destination']
+            command=dict(op='openFolder',folder='',destination=place['path'],folderId=place['folderId'])
+            default.return_value=(second,'Firefox custom folder')
+            with self.assertRaisesRegex(app.Problem,'Refresh Completed'):
+                q.action(command)
+            default.return_value=(self.base/'absent','Linux Downloads fallback')
+            with self.assertRaisesRegex(app.Problem,'Refresh Completed'):
+                q.action(command)
+            with self.assertRaisesRegex(app.Problem,'Refresh Completed'):
+                q.action(dict(command,destination=str(self.base/'absent'),folderId=None))
+            default.return_value=(first,'Firefox custom folder')
+            original=q.folder
+            def changed(cfg,refresh=False,scope=None):
+                result=original(cfg,refresh,scope)
+                with q.guard:
+                    q.update(app.settings(dict(q.config,folder=str(second))))
+                    q.update(app.settings(dict(q.config,folder='')))
+                return result
+            with patch.object(q,'folder',side_effect=changed):
+                with self.assertRaisesRegex(app.Problem,'Refresh Completed'):
+                    q.action(command)
+            opener.assert_not_called()
+            opener.side_effect=FileNotFoundError()
+            with self.assertRaisesRegex(app.Problem,'desktop folder opener'):
+                q.action(command)
+            opener.assert_called_once()
+            opener.reset_mock(side_effect=True)
+            opener.return_value.wait.return_value=1
+            with self.assertRaisesRegex(app.Problem,'desktop file manager'):
+                q.action(command)
+            opener.assert_called_once()
+
+    def test_open_download_folder_does_not_reuse_old_probe(self):
+        first=self.base/'A'
+        first.mkdir()
+        q=app.Queue()
+        place=q.action(dict(op='settings',folder=str(first)))['destination']
+        command=dict(op='openFolder',folder=str(first),destination=place['path'],folderId=place['folderId'])
+        started=threading.Event()
+        release=threading.Event()
+        destination=app.destination
+        start=q.delivery_checks.start
+        def delayed(path,source,deadline=None):
+            result=destination(path,source,deadline)
+            if not started.is_set():
+                started.set()
+                release.wait(5)
+            return result
+        def release_old(*args,**kwargs):
+            running=started.is_set()
+            task=start(*args,**kwargs)
+            if running:
+                release.set()
+            return task
+        with patch.object(app,'destination',side_effect=delayed), \
+                patch.object(q.delivery_checks,'start',side_effect=release_old), \
+                patch.object(app.subprocess,'Popen') as opener:
+            worker=threading.Thread(target=lambda:q.action(dict(op='status')))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(1))
+                first.rename(self.base/'offline')
+                first.mkdir()
+                with self.assertRaisesRegex(app.Problem,'Refresh Completed'):
+                    q.action(command)
+                opener.assert_not_called()
+            finally:
+                release.set()
+                worker.join(3)
+
     def test_delayed_destination_snapshot(self):
         slow=self.base/'slow'
         fast=self.base/'fast'
@@ -1080,11 +1219,11 @@ pocket.main('activated')
         started=threading.Event()
         release=threading.Event()
         original=q.check_destination
-        def delayed(path,source):
+        def delayed(path,source,scope=None):
             if path==slow:
                 started.set()
                 release.wait(5)
-            return original(path,source)
+            return original(path,source,scope)
         results=[]
         with patch.object(q,'check_destination',side_effect=delayed):
             worker=threading.Thread(target=lambda:results.append(q.action(dict(op='status'))))

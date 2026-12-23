@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import pocket
 from test_pocket import clip, row
@@ -391,7 +392,9 @@ def check_saved_redirects(js,click,web,request,url,tmp):
         $('exceptionSummary').textContent==='1 unavailable. Nothing selected.'""")
     click('all')
     assert js("""return $('save').textContent==='Download 41' && $('results').querySelectorAll('input:checked').length===41 &&
-        $('exceptionSummary').textContent.includes('41 selected files hidden')""")
+        $('exceptionSummary').textContent.includes('41 selected files hidden') &&
+        [...$('results').children].slice(0,41).every(c=>c.hidden && c.querySelector('input:checked')) &&
+        !$('results').lastChild.hidden && $('results').lastChild.querySelector('.exclusion')""")
     click('filterExceptions')
     click('all')
     assert js("return $('save').disabled && !$('results').querySelector('input:checked')")
@@ -535,7 +538,14 @@ def check_group_review(js,click,web,request,url,tmp):
     assert js("return window.copied").splitlines()==manual()
     assert js("""return $('results').textContent.includes('Review HLS') &&
         $('results').textContent.includes('Multiple videos') && $('save').textContent==='Download 1' &&
-        [...$('results').children].slice(0,2).every(c=>c.querySelector('input:disabled:not(:checked)'))""")
+        $('results').firstChild.textContent.includes('Unloaded video') &&
+        [...$('results').children].slice(1).every(c=>c.querySelector('input:disabled:not(:checked)') &&
+            getComputedStyle(c.querySelector('.exclusion')).color==='rgb(255, 218, 83)')""")
+    target=js("window.pastedCheck=$('results').firstChild.querySelector('input');return pastedCheck")
+    request('/element/'+next(iter(target.values()))+'/click',{})
+    assert js("return $('save').disabled && $('results').lastChild.contains(pastedCheck) && root.activeElement===pastedCheck")
+    request('/element/'+next(iter(target.values()))+'/click',{})
+    assert js("return $('save').textContent==='Download 1' && $('results').firstChild.contains(pastedCheck) && root.activeElement===pastedCheck")
     click('collect')
     assert not manual() and js("return $('manualLinks').hidden")
     click('collect')
@@ -561,8 +571,8 @@ def check_group_review(js,click,web,request,url,tmp):
     assert requests==['/redirect/video/test',paths[-1]],requests
     assert js("""return $('save').textContent==='Download 70' &&
         $('results').textContent.includes('Page request failed') && $('results').textContent.includes('Redirect') &&
-        $('results').lastElementChild.textContent.includes('Unloaded video') &&
-        [...$('results').children].slice(1,3).every(c=>c.querySelector('input:disabled:not(:checked)'))""")
+        $('results').children[69].textContent.includes('Unloaded video') &&
+        [...$('results').children].slice(70).every(c=>c.querySelector('input:disabled:not(:checked)'))""")
     until(lambda:path.read_text().count('"event":"review_group"')==2)
     for key,status in [('deny',403),('limited',429)]:
         before_reports=path.read_text().count('"event":"review_group"')
@@ -585,6 +595,109 @@ def check_group_review(js,click,web,request,url,tmp):
     assert all(s not in path.read_text() for s in ('example.org','streamonly','/video/','Unloaded video','private network error','other.invalid','private='))
     web.queue=original
     print('PASS · partial group review, HLS tab count, denial stops and private summaries')
+
+def check_presentation(js,click,clickNode,web,request,url,tmp):
+    original=web.queue
+    default=tmp/'presentation'
+    custom=tmp/"Custom; $(echo test) 'folder'"
+    for path in (default,custom):
+        path.mkdir()
+    web.queue=q=pocket.Queue(default)
+    q.action(dict(op='settings',rights=True,dock='left'))
+    q.action(dict(op='pause',paused=True))
+    request('/url',{'url':url+'/web/empty#idle'})
+    until(lambda:js("return typeof window.openPocket==='function'"))
+    js("GM_setValue('panelPixels',{pinned:332,floating:332,height:450})")
+    click('toggle')
+    until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+    def poster(long=False):
+        until(lambda:js("return !$('posterImage').hidden && $('queueArt').contains($('posterImage'))"))
+        bounds=js("""const j=$('jobs'),p=$('posterImage'),last=$('entries').lastElementChild;
+            j.scrollTop=j.scrollHeight;
+            const v=j.getBoundingClientRect(),a=p.getBoundingClientRect(),r=last.getBoundingClientRect();
+            return {scroll:j.scrollTop,after:a.top-r.bottom,width:a.width,height:a.height,
+              viewportWidth:j.clientWidth,viewportHeight:j.clientHeight,
+              left:a.left-v.left,right:v.left+j.clientWidth-a.right,
+              top:a.top-v.top,bottom:v.top+j.clientHeight-a.bottom};""")
+        assert bounds['scroll']>100 if long else bounds['scroll']<=1,bounds
+        assert bounds['after']>=0 and bounds['width']>0 and bounds['height']>0,bounds
+        assert abs(bounds['width']/bounds['height']-560/512)<.015,bounds
+        assert min(bounds[k] for k in ('left','right','top','bottom'))>=-1,bounds
+        if long:
+            maximum=min(410,bounds['viewportWidth']-5,(bounds['viewportHeight']-12)*560/512)
+            assert abs(bounds['width']-maximum)<2,bounds
+    def poll():
+        js('window.pollNow()')
+    def add_jobs(start,end):
+        q.action(dict(op='submit',approved=True,rows=[row('art'+str(i)) for i in range(start,end)]))
+    def add_completed(start,end):
+        with q.guard:
+            for i in range(start,end):
+                q.history.append(dict(id='done'+str(i),ticket='done'+str(i),number=i+1,
+                    filename='Example '+str(i)+'.mp4',height=720,state='Saved',received=1024))
+    for section in ('work','done'):
+        click(section)
+        poster()
+    with patch.object(pocket.subprocess,'Popen') as opener:
+        opener.return_value.wait.return_value=0
+        assert js("return !$('openFolder').hidden && !$('openFolder').disabled && $('openFolderPath').textContent")==str(default)
+        click('openFolder')
+        until(lambda:js("return $('note').textContent.includes('Requested opening')"))
+        opener.assert_called_once_with(['/usr/bin/xdg-open',str(default)],stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        opener.reset_mock()
+        q.action(dict(op='settings',folder=str(custom)))
+        assert js("return $('openFolderPath').textContent")==str(default)
+        click('openFolder')
+        until(lambda:js("return $('note').textContent.includes('Refresh Completed') && !$('openFolder').disabled"))
+        opener.assert_not_called()
+        until(lambda:js("return $('openFolderPath').textContent")==str(custom))
+        click('openFolder')
+        until(lambda:js("return $('note').textContent.includes('Requested opening')"))
+        opener.assert_called_once_with(['/usr/bin/xdg-open',str(custom)],stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        opener.reset_mock()
+        action=q.action
+        def older(data):
+            reply=action(data)
+            reply.pop('canOpenFolder',None)
+            return reply
+        with patch.object(q,'action',side_effect=older):
+            poll()
+            until(lambda:js("return $('openFolder').hidden && $('openFolderPath').hidden"))
+            js("$('openFolder').click()")
+            opener.assert_not_called()
+        poll()
+        until(lambda:js("return !$('openFolder').hidden"))
+    add_jobs(0,1)
+    add_completed(0,1)
+    poll()
+    until(lambda:js("return $('work').textContent==='Queue (1)' && $('done').textContent==='Completed (1)'"))
+    click('work')
+    poster()
+    click('done')
+    poster()
+    add_jobs(1,40)
+    add_completed(1,40)
+    poll()
+    until(lambda:js("return $('work').textContent==='Queue (40)' && $('done').textContent==='Completed (40)'"))
+    for side in ('left','right','float'):
+        clickNode('button[data-dock="'+side+'"]')
+        until(lambda:q.config['dock']==side)
+        assert js("return root.querySelector('section').offsetWidth===332")
+        for section in ('work','done'):
+            click(section)
+            poster(long=True)
+    add_jobs(40,41)
+    add_completed(40,41)
+    poll()
+    until(lambda:js("return $('work').textContent==='Queue (41)' && $('done').textContent==='Completed (41)'"))
+    for section in ('done','work'):
+        click(section)
+        poster(long=True)
+    js("localStorage.removeItem('panelPixels')")
+    web.queue=original
+    print('PASS · live Queue and Completed artwork after long lists, proportional 332px pinned and floating fit, authenticated folder opening and stale capability')
 
 def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     original=web.queue
@@ -685,6 +798,15 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     js("window.pollNow()")
     until(lambda:js("return !$('location').textContent.includes('Share') && !$('save').disabled"))
     click('videos')
+    assert js("return $('save').textContent==='Download 2' && $('results').lastChild.querySelector('.match').textContent.includes('Archive')")
+    clickNode('#results article:first-child input')
+    assert js("return $('results').firstChild.querySelector('.match').textContent.includes('Archive') && $('save').textContent==='Download 1'")
+    click('settings')
+    click('refreshFolders')
+    until(lambda:js("return $('folderState').textContent.startsWith('Last check')"))
+    click('videos')
+    assert js("return $('results').firstChild.querySelector('input').checked && getComputedStyle($('results').firstChild.querySelector('.match')).color==='rgb(255, 218, 83)'")
+    clickNode('#results article:last-child input')
     assert js("return $('save').textContent==='Download 2' && $('results').lastChild.querySelector('.match').textContent.includes('Archive')")
     click('filterExceptions')
     assert js("return $('results').firstChild.hidden && !$('results').lastChild.hidden")
@@ -2376,7 +2498,8 @@ def check_tab_refresh(js, click, clickNode):
       window.testTabIds=['one','two','skip'];
       for (const [key,id] of [['one','a'],['two','b'],['skip','d'],['three','c'],['copy','c']]) {
         const best={height:1080,ext:'mp4',url:'https://video.sb-cd.com/high.mp4'};
-        const alternates=id==='a'?[{...best,height:720,url:'https://video.sb-cd.com/alt.mp4'}]:[];
+        const alternates=id==='a'?[{...best,height:720,url:'https://video.sb-cd.com/alt.mp4'},
+            {...best,height:480,url:'https://video.sb-cd.com/low.mp4'}]:[];
         GM_setValue('mockTab-'+key,{tubePocket:{
           token:(key==='copy'?'f':id).repeat(32),page:location.origin+'/'+id+'/video/title',
           info:{id,title:id},best,alternates
@@ -2391,6 +2514,20 @@ def check_tab_refresh(js, click, clickNode):
     click('collect')
     clickNode('.quality option[value="720"]')
     clickNode('#results article:last-child input')
+    assert cards()==[['a',True,'720'],['b',True,''],['d',False,'']],cards()
+    js("window.firstCheck=$('results').firstChild.querySelector('input');window.firstCheck.focus()")
+    clickNode('#results article:first-child input')
+    assert cards()==[['b',True,''],['a',False,'720'],['d',False,'']],cards()
+    assert js("return root.activeElement===window.firstCheck && firstCheck.isConnected")
+    clickNode('#results article:nth-child(2) input')
+    assert cards()==[['a',True,'720'],['b',True,''],['d',False,'']],cards()
+    assert js("return root.activeElement===window.firstCheck && firstCheck.isConnected")
+    clickNode('.quality option[value="480"]')
+    assert cards()==[['b',True,''],['a',False,'480'],['d',False,'']],cards()
+    assert js("return root.activeElement===$('results').children[1].querySelector('select') && getComputedStyle($('results').children[1].querySelector('.exclusion')).color==='rgb(255, 218, 83)'")
+    clickNode('#results article:nth-child(2) input')
+    assert cards()==[['a',True,'480'],['b',True,''],['d',False,'']],cards()
+    clickNode('.quality option[value="720"]')
     assert cards()==[['a',True,'720'],['b',True,''],['d',False,'']],cards()
     js("window.testTabIds=['three','skip','one','copy']")
     expected=[['a',True,'720'],['d',False,''],['c',False,'']]
@@ -2595,6 +2732,7 @@ def run(tmp):
             js("window.openPocket()")
             assert js("return window.helperCalls") == 0
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
+            check_presentation(js,click,clickNode,web,request,url,tmp)
             check_group_review(js,click,web,request,url,tmp)
             check_saved_redirects(js,click,web,request,url,tmp)
             check_batch_panel(js,click,clickNode,web,request,url,tmp)
@@ -2878,7 +3016,7 @@ def run(tmp):
             js("""document.querySelector('meta[name=author]').content='Second'""")
             until(lambda:all(item['author']=='Second' for item in link_info()))
             assert [item['id'] for item in link_info()]==ids
-            assert js("return $('save').textContent==='Download 1' && !$('results').querySelector('input').checked")
+            assert js("return $('save').textContent==='Download 1' && $('results').firstChild.querySelector('input').checked && !$('results').lastChild.querySelector('input').checked")
             request('/url',{'url':url+'/web/stream'})
             click('toggle')
             until(lambda:js("return $('note').textContent.includes('No direct video')"))
@@ -2922,7 +3060,7 @@ def run(tmp):
             assert js('return window.posterCalls===3')
             capture('queue-art')
             js("return $('entries').style.minHeight='1000px'")
-            until(lambda:js("return $('posterImage').hidden && $('queueArt').clientHeight===0"))
+            until(lambda:js("return !$('posterImage').hidden && $('queueArt').clientHeight>0"))
             js("return $('entries').style.minHeight=''")
             click('done')
             until(lambda:js("return !$('posterImage').hidden && !$('historyControls').hidden"))
@@ -3233,8 +3371,8 @@ def run(tmp):
             js("document.body.insertAdjacentHTML('afterbegin','<a href=/p-g/playlist/five>Fresh</a>')")
             click('toggle')
             until(lambda:js("return $('note').textContent.startsWith('Reviewed 5')"))
-            assert js("return Array.from($('results').children, n=>n.className)") == ['saved','saved','','','']
-            assert js("return Array.from($('results').querySelectorAll('input'), n=>n.checked)") == [False,False,True,False,False]
+            assert js("return Array.from($('results').children, n=>n.className)") == ['','saved','saved','','']
+            assert js("return Array.from($('results').querySelectorAll('input'), n=>n.checked)") == [True,False,False,False,False]
             click('all')
             assert js("return $('save').disabled")
             click('all')
