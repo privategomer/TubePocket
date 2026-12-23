@@ -745,7 +745,9 @@ def prior_saves(library):
 LOG_CHOICES = {
     'event': ('start','redetect','check_source','check_quality','submit_hls','submit_direct',
               'choose_source','choose_quality','site_sharing','select_hls','hls_settings',
-              'transfer_hls','retry_hls','find_stream','select_direct','transfer_direct','retry_direct','tab_close'),
+              'transfer_hls','retry_hls','find_stream','select_direct','transfer_direct','retry_direct','tab_close',
+              'collect_tabs','review_group','review_playlist','review_pending'),
+    'outcome': ('complete','cancelled','http_error','unavailable','timeout','too_many'),
     'tabLink': ('off','unavailable','unlinked','linked','ambiguous','unconfirmed','changed',
                 'requested','stayed_open','no_receipt','check_failed','skipped'),
     'trigger': ('automatic','button','menu','playback','quality'),
@@ -775,6 +777,8 @@ LOG_CHOICES = {
     'encoding': ('br','deflate','zstd','gzip','unknown')
 }
 LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
+              'total':(0,250),'reviewed':(0,250),'streamOnly':(0,65535),'multiple':(0,250),
+              'noFile':(0,250),'reused':(0,250),'skipped':(0,250),'missingPages':(0,250),
               'redirects':(1,MAX_DIRECT_REDIRECTS),'measuredWidth':(1,99999),
               'directRows':(0,250),'directFiles':(0,250),'playbackSources':(0,16),
               'activePlayers':(0,250),'players':(0,250),
@@ -1515,7 +1519,7 @@ class Queue:
                         canClearInactive=True, canClearPartials=True, playbackMaster=True,
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
                         troubleshooting=self.debug_path is not None, hlsRetry=True, hlsRetry410=True,
-                        hlsOutcomes=True, tabDiagnostics=True,
+                        hlsOutcomes=True, tabDiagnostics=True, reviewDiagnostics=True,
                         jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
                              [self.summary(j) for j in reversed(self.failed.values())],

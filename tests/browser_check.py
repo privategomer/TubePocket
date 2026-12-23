@@ -117,6 +117,10 @@ def fixture(path):
         <script>stream_url_1080p="https://video.sb-cd.com/file.mp4"</script>"""
     if path=='/z/video/unloaded':
         return '<title>Unloaded video</title><a download href="https://video.sb-cd.com/1080p.mp4">1080p</a>'
+    if path=='/streamonly/video/test':
+        return '<video src="https://media.example.org/mid.m3u8"></video><script defer src="/bridge.js"></script>'
+    if path=='/multiple/video/test':
+        return '<video src="https://media.example.org/a-720p.mp4"></video><video src="https://media.example.org/b-720p.mp4"></video>'
     if path.startswith('/p-g/'):
         return '<title>Fresh</title><a download href="https://video.sb-cd.com/1080p.mp4">1080p</a>'
     if path.startswith('/p-d/'):
@@ -180,6 +184,7 @@ class Fixture(pocket.LocalHandler):
                 if(tab.tubePocket) localStorage.setItem('mockTab-'+tab.tubePocket.info.id,JSON.stringify(tab));
             }
             function GM_getTabs(cb){
+              if(location.pathname==='/streamonly/video/test') return cb({one:tabData});
               if(location.pathname.startsWith('/web/')) return cb({one:tabData,two:tabData});
               if(window.testTabIds){
                 cb(Object.fromEntries(window.testTabIds.map(id=>[id,GM_getValue('mockTab-'+id,{})])));
@@ -237,7 +242,7 @@ class Fixture(pocket.LocalHandler):
             }
             """ + script.replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
         raw=content.encode()
-        self.send_response(200)
+        self.send_response({'/deny/video/test':403,'/limited/video/test':429}.get(self.path,200))
         self.send_header('Content-Type','text/javascript; charset=utf-8' if self.path.endswith('.js') else 'text/html; charset=utf-8')
         self.send_header('Content-Security-Policy',"default-src 'self'; style-src 'unsafe-inline'; media-src 'none'")
         self.send_header('Content-Length',str(len(raw)))
@@ -251,6 +256,51 @@ def until(fn, seconds=15):
             return
         time.sleep(.1)
     raise AssertionError('Timed out waiting for browser or queue')
+
+def check_group_review(js,click,web,request,url,tmp):
+    original=web.queue
+    path=tmp/'groups.log'
+    web.queue=q=pocket.Queue(tmp/'groups',debug_path=path)
+    q.action(dict(op='settings',rights=True))
+    js("localStorage.setItem('autoHls','false')")
+    request('/url',{'url':url+'/streamonly/video/test'})
+    click('toggle')
+    until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+    js("localStorage.removeItem('autoHls')")
+    click('settings')
+    click('debug')
+    click('videos')
+    def paste(paths):
+        before=len(web.requests)
+        click('pasteGroup')
+        request('/alert/text',{'text':'\n'.join(url+p for p in paths)})
+        request('/alert/accept',{})
+        until(lambda:js("return !$('pasteGroup').disabled && !$('note').textContent.startsWith('Reviewing')"))
+        return web.requests[before:],js("return $('note').textContent")
+    paths=['/streamonly/video/test','/multiple/video/test','/z/video/unloaded']
+    requests,note=paste(paths)
+    assert requests==paths and note.startswith('Reviewed 3 of 3'),(requests,note)
+    assert js("""return $('results').textContent.includes('Review HLS') &&
+        $('results').textContent.includes('Multiple videos') && $('save').textContent==='Download 1' &&
+        [...$('results').children].slice(0,2).every(c=>c.querySelector('input:disabled:not(:checked)'))""")
+    click('collect')
+    click('collect')
+    until(lambda:js("return $('note').textContent.includes('1 HLS')"))
+    for key,status in [('deny',403),('limited',429)]:
+        before_reports=path.read_text().count('"event":"review_group"')
+        first='/'+key+'/video/test'
+        requests,note=paste([first,paths[-1]])
+        until(lambda:path.read_text().count('"event":"review_group"')>before_reports)
+        assert requests==[first] and f'Stopped at 1 of 2 (HTTP {status})' in note,(requests,note)
+    until(lambda:path.exists() and '"status":429' in path.read_text())
+    reports=[json.loads(line) for line in path.read_text().splitlines()]
+    groups=[r for r in reports if r['event']=='review_group']
+    assert [(r['reviewed'],r['total'],r['outcome']) for r in groups]==[(3,3,'complete'),(1,2,'http_error'),(1,2,'http_error')]
+    assert groups[0]['multiple']==groups[0]['streamOnly']==1
+    assert any(r['event']=='collect_tabs' and r['streamOnly']==1 and r['total']==0 for r in reports)
+    assert all(s not in path.read_text() for s in ('example.org','streamonly','/video/','Unloaded video'))
+    web.queue=original
+    print('PASS · partial group review, HLS tab count, denial stops and private summaries')
 
 def check_video_queue(js,click,clickNode,web,request,url,tmp,capture):
     original=web.queue
@@ -2082,6 +2132,7 @@ def run(tmp):
             js("window.openPocket()")
             assert js("return window.helperCalls") == 0
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
+            check_group_review(js,click,web,request,url,tmp)
             check_video_queue(js,click,clickNode,web,request,url,tmp,capture)
             # Two pending saves must not both write after the first reply.
             request('/url',{'url':url+'/other/video/title'})
