@@ -690,11 +690,17 @@ nav button{flex:1 0 auto;padding-inline:4px}
   #jobs #entries .item:is(.recent,[aria-current=true]){padding-inline:5px}
   #entries .hold,#entries .queueActions button{padding-inline:6px}
 }
-@container (max-width:320px){
+@container (max-width:355px){
   header strong{font-size:14px}
+  header .item{gap:3px}
+  #artShortcut{margin-right:3px}
   #brandIcon{width:21px;height:21px}
-  #version{margin-left:4px}
-  #positionMenu,#dismiss{padding-inline:5px}
+  #version{font-size:10px;margin-left:3px}
+  #positionMenu,#dismiss{font-size:11px;padding-inline:4px}
+}
+@container (max-width:300px){
+  header strong{font-size:13px}
+  #brandIcon{width:19px;height:19px}
 }
 @container (max-width:290px){
   nav button{font-size:11px;padding-inline:2px}

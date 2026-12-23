@@ -513,9 +513,16 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     assert js("return window.members.map(m=>m.url)")==[url+'/a/video/title',url+'/a/video/two']
     assert js("return $('batchSize').textContent")=='Est. 1.5 MiB + 1 unknown'
     assert js("return root.querySelector('section').offsetWidth===332")
-    assert js("""return $('positionMenu').textContent.includes('Pinned right') &&
-        root.querySelector('header strong').getBoundingClientRect().right<=$('positionMenu').getBoundingClientRect().left &&
-        root.querySelector('header').offsetHeight<45""")
+    for font in ('system-ui','DejaVu Sans'):
+        layout=js("""const h=root.querySelector('header'),style=document.createElement('style');
+            style.textContent='header,header *{font-family:FONT}';
+            root.append(style);
+            const size=[h,h.querySelector('strong'),$('positionMenu'),$('dismiss')].map(n=>n.getBoundingClientRect());
+            style.remove();
+            return size""".replace('FONT',font))
+        header,brand,position,menu=layout
+        assert js("return $('positionMenu').textContent.includes('Pinned right')")
+        assert brand['right']<=position['left'] and menu['right']<=header['right']+1 and header['height']<45,(font,layout)
     def one_line(ids):
         assert js("return new Set("+json.dumps(ids)+".map(id=>$(id).offsetTop)).size===1")
     one_line(['videos','work','done','settings'])
