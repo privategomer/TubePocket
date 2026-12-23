@@ -28,7 +28,8 @@ class SaveMetadata(unittest.TestCase):
 
     def test_default_and_explicit_output_with_exact_page_identity(self):
         for page in (self.source,'https://page.example/watch?lang=en&id=42',
-                     'https://page.example/watch?id=43&lang=en'):
+                     'https://page.example/watch?id=43&lang=en',
+                     'https://page.example/abc12/video/sample+video+title'):
             item = self.item(page)
             for opt_in in (True,False):
                 with self.subTest(page=page,export=opt_in):

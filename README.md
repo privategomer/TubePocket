@@ -54,6 +54,13 @@ If Firefox crashed and Queue says **awaiting review**, the choices are already s
 
 Keep `private/` secure. The session file can contain titles, filenames, resolutions, sizes, times and video IDs. The restart list in `pending.json` holds IDs and chosen heights. Temporary media addresses, partial transfer progress, unsent selections, tab links and recent diagnostic events do not carry over. If you see **Session not saved**, check free space and permissions and keep a backup of `private/session.json` before restarting. A forced shutdown can still lose the latest change.
 
+### Upgrading to 1.2.1
+
+From 1.2.0, follow the same idle backup and paired-script replacement steps below. No data migration is required.
+
+- Restore pasted-link review for video paths containing literal plus signs. The helper also preserves these source addresses for later review
+- Show counts and reasons when pasted inputs are excluded from review
+
 ### Upgrading to 1.2.0
 
 From 1.1.0, the queue and Completed already persist automatically. The one-time capture below is only for a running 1.0.1 helper.
@@ -176,7 +183,7 @@ The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values,
 - Playlist and pasted-link reviews request missing pages individually on the current origin without cookies. Selected files appear first. When private history has verified quality, review checks for an upgrade. Unknown or ambiguous history can leave a saved row unchecked with a **Load details** action. **Dismiss** hides it for this review
 - Pages without a single direct video stay unchecked. Review streams on their original tabs. HTTP 404 and 410 leave an unavailable row and continue. Other HTTP errors, including access denials and rate limits, stop the review. Pasted groups skip failed requests, redirects, timeouts and unreadable pages. Playlist reviews stop on these failures
 - **Review saved queue** can look up an older short video ID on the original site without cookies or a referrer. Only this lookup follows page redirects. It stays on the same origin and requires the same video ID at the destination. A different video, a blocked redirect or an unreadable page stays unchecked and review continues
-- **Review manually** lists links in input order, including pages left after an early stop. Pasted HTTP and HTTPS links from other sites appear without being requested. Invalid text and links with embedded credentials are omitted. Copy before starting another review, returning to the page or navigating away. Original links can include private query parameters. The list stays in this tab until you copy it to the clipboard
+- **Review manually** lists links in input order, including pages left after an early stop. The review summary gives counts and reasons for ignored inputs. Video paths with literal plus signs are accepted. Pasted HTTP and HTTPS links from other sites appear without being requested. Invalid text and links with embedded credentials are omitted. Copy before starting another review, returning to the page or navigating away. Original links can include private query parameters. The list stays in this tab until you copy it to the clipboard
 - Check the selection and click **Download** to submit. The helper checks file length, positive duration and height with FFprobe before saving. With an exception, the selected lower height becomes the floor. Unlabeled files still need a measurable positive height. Existing files are kept and collisions numbered
 - TubePocket looks for direct MP4, WebM and M4V files and HLS playlists in the top page’s video elements, links and metadata. The helper requires an HTTPS hostname on port 443 with public addresses. Private networks, embedded frames, blob URLs, encrypted streams, DASH, HLS redirects, required logins and missing media lengths are unsupported. Respect denials and rate limits
 - Direct downloads follow up to three validated HTTPS redirects. Each destination can see your IP address and the link supplied by the preceding server. TubePocket sends no browser cookies, credentials or page headers. The optional troubleshooting log records the redirect count and whether the host changed. Partial downloads resume only at the exact final address with a matching validator. A new link requires the full file
