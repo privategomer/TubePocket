@@ -8,7 +8,7 @@ Open **Tampermonkey → Open TubePocket** on a page you have permission to save.
 
 For several pages, use **Collect tabs** after opening TubePocket in each tab. **Refresh** picks up changes and leaves newly found items unchecked. For a Firefox tab group or unloaded tabs, the optional [Firefox tab companion](../README.md#optional-firefox-tab-companion) lists eligible pages by window and group. Grant tab access, select pages, then choose **Copy selected links** and use **Paste links** on the same site. Focus can load an unloaded tab. Reopen if missing opens its known address. Review the pasted choices before downloading. Revoke access or remove the temporary add-on whenever you want. Check **Review manually** for pages that need another look. Copy those links before leaving the review.
 
-![Companion with selected discarded pages across windows and two distinct query addresses copied](companion.png)
+![Companion listing two windows, with discarded pages selected in the first window and copy confirmation](companion.png)
 
 ![Two selected versions, one matching name and a partly known total](review.png)
 
