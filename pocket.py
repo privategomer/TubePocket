@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import secrets
 import socket
 import ssl
@@ -95,6 +96,7 @@ COMPARE_SECONDS = 60
 FOLDER_SECONDS = 2
 MOUNT_RETRY_SECONDS = .3
 SIDECAR_LIMIT = 65536
+COMPARE_OPTIONS = ('subfolders','metadata','embedded')
 DETAIL_LIMITS = dict(site=255,id=128,title=500,author=500)
 
 
@@ -125,14 +127,14 @@ class FolderChecks:
         self.lock = threading.Lock()
         self.running = {}
 
-    def start(self,key,probe,*args,scope=None):
+    def start(self,key,probe,*args,scope=None,seconds=FOLDER_SECONDS,share=True):
         with self.lock:
             if key in self.running:
                 task = self.running[key]
-                return task if task[2] is scope else None
+                return task if share and task[2] is scope else None
             if len(self.running)>=COMPARE_LIMIT+1:
                 return None
-            task = (Future(),time.monotonic()+FOLDER_SECONDS,scope)
+            task = (Future(),time.monotonic()+seconds,scope)
             self.running[key] = task
 
         def run():
@@ -253,17 +255,172 @@ def sidecar_keys(fd,name,size,check):
         os.close(file)
 
 
-def scan_names(root,options,revoked,deadline):
+# Descriptor protocol keeps the demuxer on the already opened local file.
+EMBEDDED_PROBES = threading.BoundedSemaphore(2)
+EMBEDDED_BATCH = 128
+EMBEDDED_SECONDS = 10
+PROBE_OUTPUT = 256 * 1024
+
+
+def probe_embedded(file,check):
+    argv = ['/usr/bin/ffprobe','-v','error','-nofind_stream_info','-max_alloc','16777216',
+            '-protocol_whitelist','fd','-format_whitelist','mov,matroska,webm,avi',
+            '-select_streams','V:0','-show_entries',
+            'stream=width,height:format_tags=title,artist,'+STRUCTURED_TAG,
+            '-of','json','fd:']
+    deadline = time.monotonic()+1
+    output = bytearray()
+    check()
+    with subprocess.Popen(argv,stdin=file,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as process:
+        try:
+            while True:
+                check()
+                remaining = deadline-time.monotonic()
+                if remaining<=0:
+                    raise TimeoutError
+                if not select.select([process.stdout],[],[],min(.05,remaining))[0]:
+                    continue
+                chunk = os.read(process.stdout.fileno(),min(16384,PROBE_OUTPUT+1-len(output)))
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output)>PROBE_OUTPUT:
+                    raise ValueError
+            if process.wait(timeout=max(0,deadline-time.monotonic())):
+                raise ValueError
+        finally:
+            if process.poll() is None:
+                process.kill()
+    return embedded_keys(json.loads(output,object_pairs_hook=unique_fields))
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result)!=len(pairs):
+        raise ValueError('Duplicate embedded field')
+    return result
+
+
+def invalid_tag_number(value):
+    raise ValueError('Expected a finite JSON number')
+
+
+def embedded_keys(doc):
+    if not isinstance(doc,dict) or not isinstance(doc.get('format'),dict):
+        raise ValueError
+    tags = doc['format'].get('tags',{})
+    if not isinstance(tags,dict):
+        raise ValueError
+    tags = unique_fields([(k.casefold(),v) for k,v in tags.items()])
+    keys = {('embedded-title',*k[1:]) for k in detail_keys(dict(title=tags.get('title'),author=tags.get('artist')))}
+    raw = tags.get(STRUCTURED_TAG)
+    if raw is None:
+        return keys
+    if not isinstance(raw,str) or len(raw.encode())>128*1024:
+        raise ValueError
+    data = json.loads(raw,object_pairs_hook=unique_fields,parse_constant=invalid_tag_number)
+    if not isinstance(data,dict) or type(data.get('version')) is not int or data['version']!=1:
+        return keys
+    ident,source = data.get('id'),data.get('sourceId')
+    if isinstance(ident,str) and re.fullmatch('[a-zA-Z0-9]{1,64}',ident):
+        keys.add(('embedded-id',ident))
+    if isinstance(source,str) and re.fullmatch('src[0-9a-f]{61}',source):
+        keys.add(('embedded-source',source))
+    streams = doc.get('streams')
+    stream = streams[0] if isinstance(streams,list) and len(streams)==1 and isinstance(streams[0],dict) else {}
+    measured = save_measurements(data)
+    quality = measured.get('verifiedQuality')
+    selected = data.get('selectedHeight')
+    if 'selectedHeight' not in data or (selected is not None and 'selectedHeight' not in measured):
+        return keys
+    if 'sourcePage' in data or 'originalPage' in data:
+        validated = source_fields(data,ident)
+        if (not validated.get('sourcePage') or validated.get('multiple')
+                or ('originalPage' in data and not isinstance(data['originalPage'],str))):
+            return keys
+    if (quality and isinstance(ident,str) and isinstance(source,str)
+            and data.get('multiple',False) is False and ('embedded-id',ident) in keys
+            and ('embedded-source',source) in keys and type(stream.get('height')) is int
+            and type(stream.get('width')) is int and stream['width']>0
+            and (stream['width'],stream['height'])==(measured.get('measuredWidth'),measured.get('measuredHeight'))):
+        keys.add(('embedded-exact',ident,source,quality))
+    return keys
+
+
+def file_stamp(info):
+    return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+
+class EmbeddedCache:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entries = {}
+
+    def inspect(self,root,fd,name,directory,check,budget):
+        check()
+        expected = os.stat(name,dir_fd=fd,follow_symlinks=False)
+        if not stat.S_ISREG(expected.st_mode) or expected.st_dev!=root['dev'] or not expected.st_size:
+            return 'incomplete',()
+        stamp = file_stamp(expected)
+        key = (root['path'],root['dev'],root['ino'],stamp)
+        with self.lock:
+            entry = self.entries.get(key)
+            cached = entry[1] if entry and time.monotonic()<entry[0] else None
+            if cached is None:
+                if not budget[0]:
+                    return 'incomplete',()
+                budget[0]-=1
+        check()
+        file = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+        try:
+            if file_stamp(os.fstat(file))!=stamp:
+                return 'changed',()
+            def current():
+                check()
+                root_now = os.stat(root['path'],follow_symlinks=False)
+                return ((root_now.st_dev,root_now.st_ino)==(root['dev'],root['ino'])
+                        and os.path.samestat(os.stat(directory,follow_symlinks=False),os.fstat(fd))
+                        and file_stamp(os.stat(name,dir_fd=fd,follow_symlinks=False))==stamp)
+
+            if not current():
+                return 'changed',()
+            if cached is not None:
+                return cached
+            while not EMBEDDED_PROBES.acquire(timeout=.05):
+                check()
+            try:
+                if not current():
+                    return 'changed',()
+                try:
+                    result = 'checked',probe_embedded(file,check)
+                except (ValueError,OSError,RecursionError,subprocess.TimeoutExpired):
+                    result = 'incomplete',()
+            finally:
+                EMBEDDED_PROBES.release()
+            if not current() or file_stamp(os.fstat(file))!=stamp:
+                return 'changed',()
+            with self.lock:
+                if len(self.entries)>=1024:
+                    self.entries.pop(next(iter(self.entries)))
+                self.entries[key] = (time.monotonic()+(COMPARE_SECONDS if result[0]=='checked' else 2),result)
+            return result
+        finally:
+            os.close(file)
+
+
+def scan_names(root,options,revoked,deadline,*,inspect=None):
     names,visited = set(),set()
     state = 'checked'
     remaining = SCAN_LIMIT
     flags = os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+    # Leave time to return accumulated embedded matches at a cooperative deadline.
+    stop_at = deadline-.05 if inspect else deadline
 
     def check():
-        if revoked.is_set() or time.monotonic()>=deadline:
+        if revoked.is_set() or time.monotonic()>=stop_at:
             raise TimeoutError
 
-    def walk(fd,depth):
+    def walk(fd,depth,path):
         nonlocal remaining,state
         info = os.fstat(fd)
         if not depth and (info.st_dev,info.st_ino)!=(root['dev'],root['ino']):
@@ -294,7 +451,7 @@ def scan_names(root,options,revoked,deadline):
                         check()
                         child = os.open(entry.name,flags,dir_fd=fd)
                         try:
-                            walk(child,depth+1)
+                            walk(child,depth+1,path/entry.name)
                         finally:
                             os.close(child)
                         continue
@@ -305,6 +462,12 @@ def scan_names(root,options,revoked,deadline):
                     if (ext.lower() not in ('.mp4','.m4v','.webm','.mov','.mkv','.avi')
                             or stem.lower().endswith(('.tmp','.part','.partial','.crdownload'))
                             or not entry.is_file(follow_symlinks=False) or not entry.stat(follow_symlinks=False).st_size):
+                        continue
+                    if inspect:
+                        status,keys = inspect(root,fd,entry.name,path,check)
+                        names.update(keys)
+                        if status!='checked':
+                            state = status
                         continue
                     key = name_key(stem)
                     names.add(key)
@@ -330,7 +493,14 @@ def scan_names(root,options,revoked,deadline):
     check()
     fd = os.open(root['path'],flags)
     try:
-        walk(fd,0)
+        try:
+            walk(fd,0,Path(root['path']))
+        except TimeoutError:
+            if not inspect or revoked.is_set():
+                raise
+            state = 'partial-timeout'
+        if inspect and not os.path.samestat(os.fstat(fd),os.stat(root['path'],follow_symlinks=False)):
+            return 'changed',set()
     finally:
         os.close(fd)
     return state,names
@@ -376,9 +546,9 @@ def settings(data):
     roots = checked_roots(data.get('compareFolders',[]))
     options = data.get('compareOptions',{})
     if (not isinstance(options,dict) or not set(options)<={r['path'] for r in roots}
-            or any(not isinstance(v,dict) or not set(v)<={'subfolders','metadata'}
+            or any(not isinstance(v,dict) or not set(v)<=set(COMPARE_OPTIONS)
                    or any(type(flag) is not bool for flag in v.values()) for v in options.values())):
-        raise Problem(f'compareOptions received {str(options)[:80]!r}. Use subfolders or metadata booleans for selected folders')
+        raise Problem(f'compareOptions received {str(options)[:80]!r}. Use subfolders, metadata or embedded booleans for selected folders')
     return dict(limits, compareFolders=roots,compareOptions=options,
                 metadata=data['metadata'], pattern=validate_pattern(data.get('pattern', '{title}')),
                 nameLimit=limit, folder=folder)
@@ -1574,6 +1744,8 @@ class Queue:
         self.scan_guard = threading.Lock()
         self.scan_revoked = threading.Event()
         self.scan_checks = FolderChecks()
+        self.embedded_checks = FolderChecks()
+        self.embedded_cache = EmbeddedCache()
         self.delivery_checks = FolderChecks()
         self.name_cache = None
         self.folder_version = secrets.token_hex(8)
@@ -2066,6 +2238,7 @@ class Queue:
             except Problem:
                 return  # Keep attempts recoverable if private storage is full.
             self.stopping = True
+            self.scan_revoked.set()
             for job in [*self.waiting,*self.failed.values()]:
                 self.discard_partial(job)
             for job in self.active.values():
@@ -2212,6 +2385,58 @@ class Queue:
             with self.guard:
                 self.reviewing -= 1
 
+    def compare_embedded(self,data,names,details):
+        candidates = data['embedded']
+        if (not isinstance(candidates,list) or len(candidates)!=len(names) or any(
+                not isinstance(c,dict) or set(c)-{'sourceId','multiple'}
+                or type(c.get('multiple',False)) is not bool or not isinstance(c.get('sourceId',''),str)
+                or len(c.get('sourceId',''))>64 for c in candidates)):
+            raise Problem('Invalid embedded candidates. Use one source identity and multiple flag per row')
+        with self.guard:
+            version = self.folder_version
+            if version!=data.get('folderVersion'):
+                raise Problem('Comparison folders changed. Refresh the check.')
+            roots = self.config['compareFolders']
+            options = self.config['compareOptions']
+            scope,cache = self.scan_revoked,self.embedded_cache
+        budget = [EMBEDDED_BATCH]
+        inspect = partial(cache.inspect,budget=budget)
+        tasks = {}
+        for i,root in enumerate(roots):
+            flags = options.get(root['path'],{})
+            if any(any(row) for row in names) and flags.get('embedded'):
+                tasks[i] = self.embedded_checks.start(root['path'],partial(scan_names,inspect=inspect),
+                    root,{'subfolders':flags.get('subfolders')},scope,scope=scope,seconds=EMBEDDED_SECONDS,share=False)
+        matches = [None]*len(names)
+        states = []
+        for i,task in tasks.items():
+            try:
+                state,keys = self.embedded_checks.result(task)
+            except OSError as exc:
+                state,keys = folder_issue(exc),set()
+            states.append(state)
+            exact = {}
+            for key in keys:
+                if key[0]=='embedded-exact':
+                    pair = key[1:3]
+                    exact[pair] = max(exact.get(pair,0),key[3])
+            for j,(info,c) in enumerate(zip(details,candidates)):
+                if not names[j]:
+                    continue
+                pair = (info.get('id'),c.get('sourceId'))
+                quality = None if c.get('multiple') else exact.get(pair)
+                weak = (('embedded-id',pair[0]) in keys or ('embedded-source',pair[1]) in keys or
+                        any(('embedded-title',*k[1:]) in keys for k in detail_keys(info) if k[0]=='title'))
+                old = matches[j]
+                if quality and quality>(old or {}).get('quality',0):
+                    matches[j] = dict(root=i,quality=quality)
+                elif weak and old is None:
+                    matches[j] = dict(root=i)
+        with self.guard:
+            if scope.is_set():
+                raise Problem('Comparison folders changed. Refresh the check.')
+        return dict(folderVersion=version,embedded=matches,states=states)
+
     def compare_names(self, data):
         names = data.get('names')
         if (not isinstance(names,list) or len(names)>251 or type(data.get('refresh',False)) is not bool
@@ -2223,6 +2448,8 @@ class Queue:
                 any(not isinstance(row,dict) or any(k not in DETAIL_LIMITS or not isinstance(v,str)
                     or len(v)>DETAIL_LIMITS[k] for k,v in row.items()) for row in details)):
             raise Problem('Invalid details. Use one site, id, title and author object per filename pair')
+        if 'embedded' in data:
+            return self.compare_embedded(data,names,details)
         # Slow mounts must never hold the queue lock or trigger scans from status polls.
         with self.guard:
             before = self.name_cache
@@ -2276,8 +2503,8 @@ class Queue:
             path = data['path']
             expected = data.get('folderVersion',self.folder_version)
             if 'option' in data:
-                if data['option'] not in ('subfolders','metadata') or 'add' in data:
-                    raise Problem(f"option received {str(data['option'])[:60]!r}. Use subfolders or metadata")
+                if data['option'] not in COMPARE_OPTIONS or 'add' in data:
+                    raise Problem(f"option received {str(data['option'])[:60]!r}. Use subfolders, metadata or embedded")
                 if type(data.get('enabled')) is not bool:
                     raise Problem(f"enabled received {str(data.get('enabled'))[:60]!r}. Use true or false")
             elif type(data.get('add')) is not bool:
@@ -2427,6 +2654,7 @@ class Queue:
                     options.pop(path,None)
                 if roots!=old or options!=self.config['compareOptions']:
                     self.update(settings(dict(self.config,compareFolders=roots,compareOptions=options)))
+                    self.embedded_cache = EmbeddedCache()
                     self.scan_revoked.set()
                     self.scan_revoked = threading.Event()
                     self.name_cache = None
@@ -2645,7 +2873,7 @@ class Queue:
                     location = dict(error=str(exc))
             pending = list(self.active.values()) + list(self.waiting)
             unchanged = op=='status' and data.get('seenVersion')==self.seen_version
-            return dict(settings=self.config, folderVersion=self.folder_version, helperVersion=VERSION,destination=location,
+            return dict(settings=self.config, embeddedComparison=True, folderVersion=self.folder_version, helperVersion=VERSION,destination=location,
                         onDemand=self.on_demand, note=note, events=list(self.events), watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
                         pendingTitles=self.pending_titles, pendingSources=self.pending_sources, canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
@@ -3025,6 +3253,7 @@ class LocalHandler(BaseHTTPRequestHandler):
                         raise Problem('Finish or cancel jobs before stopping')
                     self.server.queue.retry_checkpoint()
                     self.server.queue.stopping = True
+                    self.server.queue.scan_revoked.set()
                     for job in self.server.queue.failed.values():
                         self.server.queue.discard_partial(job)
                 self.send_json(200,dict(note='Stopped'))

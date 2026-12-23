@@ -110,7 +110,7 @@ function send(data) {
   return new Promise((resolve,reject)=>{
     const fail = () => reject(Object.assign(new Error("Check tubepocket.socket or run /usr/bin/python3 pocket.py start in the TubePocket folder."),{offline:true}));
     GM_xmlhttpRequest({
-      method:"POST", url:"http://127.0.0.1:38647/queue", anonymous:true, timeout:data.op==="reviewHls"?55000:7000,
+      method:"POST", url:"http://127.0.0.1:38647/queue", anonymous:true, timeout:data.op==="reviewHls"?55000:data.embedded?15000:7000,
       headers:{"Content-Type":"application/json","X-Pocket-Key":key},
       data:JSON.stringify(data), ontimeout:fail, onerror:fail,
       onload:r=>{
@@ -2038,6 +2038,7 @@ function showExceptions(){
   const counts=new Map();
   let exceptions=0,checked=0,hidden=0;
   for(const row of rows){
+    if(row.matchReason==="embedded") matchLabel(row,row.match,row.matchReason,row.matchQuality);
     const reason=row.queued?"already queued":row.saved!=null?"downloaded before":
       row.issue?"to review on the original page":row.error || !chosenFile(row)?"unavailable":
       !bulkReady(row)?"to check for quality or link issues":
@@ -2127,6 +2128,8 @@ async function editComparison(data,scope){
   try{
     // On-demand helpers may exit between rendering Settings and the user's click.
     const fresh=await command({op:"status",reviewing:true});
+    if(data.option==="embedded" && fresh.embeddedComparison!==true)
+      throw new Error("Update the helper when idle to check embedded tags.");
     if(folderScope(fresh)!==scope)
       throw new Error("Comparison folders changed. Check the updated settings and try again.");
     await command({...data,op:"comparisonFolder",approved:true,folderVersion:fresh.folderVersion});
@@ -2155,7 +2158,9 @@ function folderRows(roots,states=[]){
     click(remove,()=>editComparison({path,add:false},scope));
     line.append(label,remove);
     group.append(line);
-    if(options) for(const [option,text] of [["subfolders","Include subfolders"],["metadata","Check metadata"]]){
+    const choices=[["subfolders","Include subfolders"],["metadata","Check metadata"]];
+    if(snapshot?.embeddedComparison===true) choices.push(["embedded","Check embedded tags"]);
+    if(options) for(const [option,text] of choices){
       const field=el("label"),input=el("input");
       field.className="item";
       input.type="checkbox";
@@ -2169,13 +2174,22 @@ function folderRows(roots,states=[]){
   }));
   folderControls();
 }
-function matchLabel(row,folder,reason){
+function matchLabel(row,folder,reason,quality){
+  row.matchQuality=quality;
   row.match=folder;
   row.matchReason=reason;
   if(!row.hint) return;
   row.hint.hidden=!folder;
   const match=reason==="source"?"Same site and video ID":reason==="title"?"Same title and author":"Similar filename";
   row.hint.textContent=folder?match+" in "+(folder.split("/").pop()||folder)+" · Contents not checked":"";
+  if(reason==="embedded"){
+    const file=chosenFile(row);
+    const message=quality?"Matching embedded video and source · "+quality+"p":
+      "Possible embedded metadata match";
+    const upgrade=quality && meetsMinimum(file) && file.height>quality && !goneFile(file);
+    row.hint.textContent=message+" in "+(folder.split("/").pop()||folder)+
+      (upgrade?" · "+file.height+"p upgrade available":"")+" · Review before skipping";
+  }
   row.hint.title=folder||"";
 }
 function compareReview(refresh=false){
@@ -2184,6 +2198,7 @@ function compareReview(refresh=false){
   folderControls();
   if(folderListKey!==version){
     folderListKey=version;
+    for(const row of displayedRows()) matchLabel(row,null);
     clearTimeout(comparisonTimer);
     ++comparisonRun;
     comparisonKey=null;
@@ -2199,7 +2214,11 @@ function compareReview(refresh=false){
   }
   const candidates=roots.length?displayedRows().filter(row=>row.names?.length):[];
   const names=candidates.map(row=>row.names);
-  const details=Object.values(snapshot?.settings.compareOptions||{}).some(v=>v.metadata)?
+  const options=Object.values(snapshot?.settings.compareOptions||{});
+  const embedded=snapshot?.embeddedComparison===true && candidates.length && options.some(v=>v.embedded)?
+    candidates.map(({info})=>({sourceId:/^src[0-9a-f]{61}$/.test(info.sourceId)?info.sourceId:"",
+      multiple:info.multiple===true})):undefined;
+  const details=embedded || options.some(v=>v.metadata)?
     candidates.map(({info})=>{
       const fields={};
       for(const [key,limit] of [["site",255],["id",128],["title",500],["author",500]]){
@@ -2208,7 +2227,7 @@ function compareReview(refresh=false){
       }
       return fields;
     }):undefined;
-  const key=roots.length && online && names.length?JSON.stringify([version,names,details]):"";
+  const key=roots.length && online && names.length?JSON.stringify([version,names,details,embedded]):"";
   if(!refresh && key===comparisonKey && (!key || candidates.every((r,i)=>r===comparedRows[i]))) return;
   comparedRows=candidates;
   clearTimeout(comparisonTimer);
@@ -2241,6 +2260,28 @@ function compareReview(refresh=false){
       $("folderState").textContent="Last check · "+new Date(reply.checkedAt*1000).toLocaleTimeString();
       candidates.forEach((row,i)=>matchLabel(row,roots[reply.matches[i]]?.path,reply.reasons?.[i]));
       showExceptions();
+      if(embedded){
+        const basicNote=hint.hidden?"":hint.textContent+" · ";
+        const checkedAt=$("folderState").textContent;
+        const progress=text=>{
+          hint.hidden=false;
+          hint.textContent=basicNote+text;
+          $("folderState").textContent=checkedAt+" · "+text;
+        };
+        progress("Checking embedded tags…");
+        try{
+          const tags=await send({op:"compareNames",names,details,embedded,folderVersion:version});
+          if(run!==comparisonRun || suspended || panel.hidden || tags.folderVersion!==version) return;
+          tags.embedded.forEach((hit,i)=>{
+            if(hit && (hit.quality || !candidates[i].match))
+              matchLabel(candidates[i],roots[hit.root].path,"embedded",hit.quality);
+          });
+          progress(tags.states.every(s=>s==="checked")?"Embedded check complete":"Partial embedded check · Retry or select smaller folders");
+          showExceptions();
+        }catch{
+          if(run===comparisonRun) progress("Embedded check unavailable · Refresh to retry");
+        }
+      }
     }catch{
       if(run!==comparisonRun) return;
       hint.hidden=!names.length;
@@ -2361,7 +2402,7 @@ function showMetadata(row) {
 function appendFileDetails(card,row){
   row.hint=el("small");
   row.hint.className="match";
-  matchLabel(row,row.match,row.matchReason);
+  matchLabel(row,row.match,row.matchReason,row.matchQuality);
   card.append(row.hint);
   row.output=el("details");
   row.output.open=row.showName??$("wide").checked;

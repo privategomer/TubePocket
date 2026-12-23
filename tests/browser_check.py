@@ -729,6 +729,13 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     directory.mkdir()
     prefs=directory/'limits.json'
     web.queue=q=pocket.Queue(directory/'library',prefs=prefs)
+    current_action=q.action
+    def older_helper(data):
+        assert 'embedded' not in data and data.get('option')!='embedded'
+        reply=current_action(data)
+        reply.pop('embeddedComparison',None)
+        return reply
+    q.action=older_helper
     q.action(dict(op='settings',rights=True,dock='right',pattern='{title} [{quality}]',closePolicy='finish'))
     q.action(dict(op='pause',paused=True))
     request('/url',{'url':url+'/web/links#idle'})
@@ -779,7 +786,7 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     clickNode('#comparisonList input[aria-label^="Include subfolders"]')
     until(lambda:js("""return !window.previousFolder.isConnected && $('folderState').textContent.startsWith('Last check') &&
         root.querySelector('#comparisonList input:checked')!==null"""))
-    assert js("return $('results').firstChild.querySelector('.match').hidden")
+    assert js("return $('results').firstChild.querySelector('.match').hidden && root.querySelectorAll('#comparisonList input').length===3")
     web.queue=q=pocket.Queue(directory/'library',prefs=prefs)
     q.action(dict(op='pause',paused=True))
     clickNode('#comparisonList input[aria-label^="Check metadata"]')
@@ -884,8 +891,12 @@ def check_quality_history(js,click,clickNode,web,request,url,tmp):
     original=web.queue
     directory=tmp/'quality-history'
     directory.mkdir()
+    # The optional comparison reads dimensions from headers without decoding.
+    source=directory/'quality.mp4'
+    subprocess.run(['/usr/bin/ffmpeg','-nostdin','-v','error','-i',tmp/'test.mp4',
+                    '-c:v','libx264','-threads','1','-preset','ultrafast',source],check=True)
     def start():
-        queue=pocket.Queue(directory/'library',lambda j,path,rate:shutil.copyfile(tmp/'test.mp4',path),
+        queue=pocket.Queue(directory/'library',lambda j,path,rate:shutil.copyfile(source,path),
                            prefs=directory/'settings.json')
         queue.action(dict(op='settings',rights=True))
         queue.action(dict(op='pause',paused=True))
@@ -909,6 +920,23 @@ def check_quality_history(js,click,clickNode,web,request,url,tmp):
     finish(job)
     identity=job['id']
     assert q.details[identity][0]['measuredHeight']==720
+    archive=tmp/'tagged'
+    archive.mkdir()
+    shutil.copyfile(directory/'library'/job['filename'],archive/'Renamed.mp4')
+    # An independent helper has no save history. Only the embedded evidence travels.
+    web.queue=pocket.Queue(tmp/'tag-review')
+    web.queue.action(dict(op='settings',rights=True))
+    open_first()
+    clickNode('#results input')
+    click('settings')
+    js("$('comparePath').value="+json.dumps(str(archive)))
+    click('addFolder')
+    until(lambda:js("return !!root.querySelector('#comparisonList input[aria-label^=\"Check embedded\"]')"))
+    clickNode('#comparisonList input[aria-label^="Check embedded"]')
+    until(lambda:js("return $('results').textContent.includes('1080p upgrade available')"))
+    assert js("return $('results').textContent.includes('Matching embedded video and source · 720p') && !$('results').querySelector('input').checked")
+    assert not web.queue.records and not web.queue.receipts
+    print('PASS · renamed embedded 720p file suggests 1080p with manual exclusion preserved')
     web.queue=q=start()
     open_first()
     until(lambda:js("return $('results').textContent.includes('previously saved up to 720p') && !$('save').disabled"))

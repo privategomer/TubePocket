@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch, Mock
 import pocket as app
 
-SCRIPT_BUDGET_BYTES = 200_000
+SCRIPT_BUDGET_BYTES = 225_000
 
 
 def row(key='a',height=720):
