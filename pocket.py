@@ -1344,24 +1344,26 @@ class Queue:
             if self.session_error:
                 raise Problem('Session not saved. Check free space and private/session.json before stopping')
 
-    def check_destination(self,path,source):
+    def check_destination(self,path,source,scope=None):
         if self.library and source=='Test folder':
             return destination(path,source)
         try:
-            task = self.delivery_checks.start((path,source),destination,path,source)
+            # An explicit open needs a new probe, even during an older status check.
+            # Keep one bounded worker for that path and reject overlapping opens.
+            task = self.delivery_checks.start((path,source,scope is not None),destination,path,source,scope=scope)
             return self.delivery_checks.result(task)
         except OSError as exc:
             raise folder_problem('Download folder',exc) from None
 
-    def folder(self, cfg, refresh=False):
+    def folder(self, cfg, refresh=False, scope=None):
         if cfg['folder']:
-            return self.check_destination(Path(cfg['folder']).expanduser(), 'Custom folder')
+            return self.check_destination(Path(cfg['folder']).expanduser(), 'Custom folder',scope)
         if self.library:
-            return self.check_destination(self.library, 'Test folder')
+            return self.check_destination(self.library, 'Test folder',scope)
         if refresh or not self.default_folder or time.monotonic() >= self.refresh_at:
             self.default_folder = firefox_folder(Path.home())
             self.refresh_at = time.monotonic() + 5
-        return self.check_destination(*self.default_folder)
+        return self.check_destination(*self.default_folder,scope)
 
     def observe_folder(self,location):
         if not location.get('folderId'):
@@ -1370,6 +1372,37 @@ class Queue:
         if prior and prior['path']==location['path'] and prior['folderId']!=location['folderId']:
             raise Problem('Download folder changed. Check the mount and reselect the folder in Settings.')
         self.observed_folder = location
+
+    def open_download_folder(self,data):
+        changed = 'Download folder changed. Refresh Completed or reselect the folder in Settings.'
+        if set(data)!={'op','folder','destination','folderId'}:
+            raise Problem('Invalid open folder request. Refresh Completed.')
+        with self.guard:
+            previous = self.config
+            if self.stopping or data.get('folder') != previous['folder']:
+                raise Problem(changed)
+        try:
+            location = self.folder(previous,refresh=True,scope=object())
+        except Problem as exc:
+            raise Problem(f'{exc} Refresh Completed or reselect the folder in Settings.') from None
+        with self.guard:
+            if (self.stopping or previous is not self.config or not location['folderId']
+                    or location['path'] != data.get('destination')
+                    or location['folderId'] != data.get('folderId')):
+                raise Problem(changed)
+            self.observe_folder(location)
+            try:
+                process = subprocess.Popen(['/usr/bin/xdg-open',location['path']],
+                                           stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL,start_new_session=True)
+            except OSError:
+                raise Problem('Could not start the desktop folder opener. Check xdg-open.') from None
+        try:
+            if process.wait(timeout=.25):
+                raise Problem('Could not open the download folder. Check your desktop file manager.')
+        except subprocess.TimeoutExpired:
+            threading.Thread(target=process.wait,daemon=True).start()
+        return dict(note='Requested opening the download folder.')
 
     def update(self, config):
         if self.prefs and config != self.config:
@@ -1781,6 +1814,8 @@ class Queue:
             return self.review_hls(data)
         if op == 'poster':
             return dict(png=artwork(data.get('name'),poster=True))
+        if op == 'openFolder':
+            return self.open_download_folder(data)
         # Validate the chosen destination outside the queue lock. If settings change during
         # the probe, the reviewed settings must not overwrite the newer choice.
         prepared = previous = None
@@ -2117,7 +2152,7 @@ class Queue:
             return dict(settings=self.config, folderVersion=self.folder_version, helperVersion=VERSION,destination=location,
                         onDemand=self.on_demand, note=note, events=list(self.events), watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
-                        pendingTitles=self.pending_titles, canForgetPending=True, sessionError=self.session_error,
+                        pendingTitles=self.pending_titles, canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
                         sessionRetry=self.session_error and self.session_path is not None,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
                         canClearInactive=True, canClearPartials=True, playbackMaster=True,

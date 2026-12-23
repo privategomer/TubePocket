@@ -494,8 +494,8 @@ header,.line,.buttons,.item{display:flex;align-items:center;gap:9px}header,.line
 #badge{font:700 12px/1.35 system-ui;color:#fff;background:#152838;border-radius:8px;padding:5px 8px;font-variant-numeric:tabular-nums}
 #jobs{display:flex;flex-direction:column}
 #entries{flex:none}
-#queueArt{flex:1 0 0;min-height:0;position:relative;overflow:hidden;pointer-events:none}
-#queueArt #posterImage{position:absolute;bottom:0;left:0;width:100%;height:100%;margin:0;object-fit:contain;object-position:center bottom;padding-top:12px}
+#queueArt{flex:1 0 auto;display:flex;flex-direction:column;justify-content:flex-end;padding-top:12px;pointer-events:none}
+#queueArt #posterImage{width:auto;max-width:min(100%,410px);max-height:calc(var(--queue-height,410px) - 12px);height:auto;margin:0 auto;flex:none}
 .loadDetails{font-size:12px;margin:6px 0 0 25px;padding:5px 9px;color:var(--accent)}
 #entries .queuePick,#closePolicy{font:600 12px system-ui;border:1px solid #52627b;background:#202835;color:var(--accent);border-radius:7px;padding:6px 8px;max-width:100%}
 #entries .queuePick{display:block;width:117px;margin:7px 0 0}
@@ -664,7 +664,8 @@ nav button{flex:1 0 auto;padding-inline:4px}
 #pendingItems{width:100%;max-height:110px;overflow:auto}
 #pendingItems small{padding:3px 0;border-bottom:1px solid #30394a}
 #dismissActions{width:min(300px,94vw);max-height:60vh}
-#warning,#compareNote,.match,#exitPolicy{color:var(--fill)}
+#warning,#compareNote,.match,.exclusion,#exitPolicy{color:var(--fill)}
+#openFolderPath{margin-bottom:7px}
 #warning,#compareNote{margin:4px 0}
 #batchInfo{display:flex;gap:3px 9px;align-items:center;justify-content:space-between}
 #batchSize{flex:none;max-width:100%}
@@ -855,7 +856,8 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <button id="clearDebug" disabled>Clear troubleshooting log</button>
 </div>
 <div id="queue" hidden>
-<div class="line toolbar"><button id="pause">Pause queue</button><button id="clear" disabled>Clear queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button></div>
+<div class="line toolbar"><button id="pause">Pause queue</button><button id="openFolder" hidden disabled aria-describedby="openFolderPath">Open download folder</button><button id="clear" disabled>Clear queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button></div>
+<small id="openFolderPath" hidden></small>
 <div id="queueSummary"><small id="queueState"></small><small id="recentText" hidden></small></div>
 <div id="clearActions" popover role="group" aria-label="Clear queue">
 <button id="keepActive">Keep active downloads</button>
@@ -1069,11 +1071,15 @@ async function paint(canvas,png,stillCurrent=()=>true){
 }
 async function previewPoster(){
   const settings=page==="settings" && $("poster").open;
-  const spare=(page==="jobs" || page==="completed") && $("queueArt").clientHeight>=100;
+  const queue=page==="jobs" || page==="completed";
   const canvas=$("posterImage");
-  if(panel.hidden || (!settings && !spare)){
+  if(panel.hidden || (!settings && !queue)){
     canvas.hidden=true;
     return;
+  }
+  if(queue){
+    const height=$("jobs").clientHeight,spare=height-$("entries").offsetHeight;
+    $("queueArt").style.setProperty("--queue-height",(spare>=100?spare:height)+"px");
   }
   const host=settings?$("poster"):$("queueArt");
   if(canvas.parentNode!==host) host.append(canvas);
@@ -1134,6 +1140,7 @@ click($("artShortcut"),()=>{
 const inputs=["closePolicy","minimum","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embedTags","rights","wide","folder","nameLimit","dock","preallocate"];
 let rows=[], current="", busy=false, timer, scanning, online=false, polling=false;
 let dirty=new Set(), writing=null, saveTimer, page="videos", snapshot, sequence=0;
+let openingFolder=false;
 let mode="page", autoStarted=false, submitted="", scanTimer;
 const dismissedTabs=new Set();
 // A page stylesheet is reversible even if the site changes its own inline styles.
@@ -1313,6 +1320,7 @@ function panelState() {
   $("queue").hidden=page!=="jobs" && page!=="completed";
   $("pause").hidden=page!=="jobs";
   $("historyControls").hidden=page!=="completed";
+  openFolderControls();
   for(const [id,name] of Object.entries({videos:"videos",work:"jobs",done:"completed",settings:"settings"}))
     $(id).setAttribute("aria-pressed",page===name);
 }
@@ -1962,6 +1970,7 @@ function showExceptions(){
   const available=rows.length>1 && exceptions>0;
   if(!available) filtering=false;
   for(const row of rows) if(row.card) row.card.hidden=filtering && !row.exception;
+  orderReviewCards();
   $("exceptions").hidden=!available && !undo.length;
   $("filterExceptions").hidden=!available;
   $("filterExceptions").textContent=filtering?"Show all":"Needs attention ("+exceptions+")";
@@ -1974,6 +1983,21 @@ function showExceptions(){
     const detail=hidden?" Download includes "+hidden+" selected file"+(hidden===1?"":"s")+" hidden by this filter.":
       checked?"":" Nothing selected.";
     $("exceptionSummary").textContent=summary+"."+detail;
+  }
+}
+function orderReviewCards(){
+  const results=$("results"),focused=shadow.activeElement;
+  const ordered=rows.filter(row=>row.card).sort((a,b)=>
+    Number(b.check.checked)-Number(a.check.checked) || Number(b.saved!=null)-Number(a.saved!=null));
+  let next=results.firstElementChild;
+  if(next===$("hls")) next=next.nextElementSibling;
+  for(const {card} of ordered){
+    if(card===next) next=next.nextElementSibling;
+    else results.insertBefore(card,next);
+  }
+  if(focused && focused!==shadow.activeElement && results.contains(focused)){
+    focused.focus({preventScroll:true});
+    focused.scrollIntoView({block:"nearest"});
   }
 }
 click($("filterExceptions"),()=>{filtering=!filtering;showExceptions();});
@@ -2285,7 +2309,10 @@ function videoCard(row){
     !h?"Unknown height":h+"p · "+file.ext.toUpperCase()+(h<$("minimum").valueAsNumber?" · below minimum":""));
   const hint=!check.disabled && !meetsMinimum(file)?" · Check to override":"";
   const size=file?.sizeBytes?" · Listed size "+units(file.sizeBytes):"";
-  name.append(el("small",why+size+(row.queued?" · Already queued":goneFile(file)?" · HTTP 410 · Check to retry the same link":hint)));
+  const status=el("small",why+size+(row.queued?" · Already queued":goneFile(file)?" · HTTP 410 · Check to retry the same link":hint));
+  if(row.error || row.deferred || row.queued || !row.info.title || !row.info.id || !meetsMinimum(file) || goneFile(file))
+    status.className="exclusion";
+  name.append(status);
   const card=el("article");
   row.card=card;
   line.append(check,name);
@@ -2350,16 +2377,14 @@ function appendReview(row,recovery){
   matchHistory(row);
   rows.push(row);
   const results=$("results");
-  const before=row.saved!=null?results.querySelector("article:not(.saved)"):null;
-  results.insertBefore(videoCard(row),before);
-  if(row.saved==null) selection();
+  results.append(videoCard(row));
+  selection();
 }
 function draw(){
   const scroll=$("videoList").scrollTop;
   rows.forEach(matchHistory);
-  const ordered=rows.slice().sort((a,b)=>Number(b.saved!=null)-Number(a.saved!=null));
   const stream=$("hls");
-  $("results").replaceChildren(...(stream.hidden?[]:[stream]),...ordered.map(videoCard));
+  $("results").replaceChildren(...(stream.hidden?[]:[stream]),...rows.map(videoCard));
   $("videoList").scrollTop=scroll;
   selection();
 }
@@ -2868,6 +2893,31 @@ function renderQueue(){
 for(const [id,name] of Object.entries({videos:"videos",work:"jobs",done:"completed",settings:"settings"}))
   click($(id),()=>switchPanel(name));
 click($("pause"),()=>command({op:"pause",paused:!snapshot.paused}));
+function openFolderControls(){
+  const visible=page==="completed" && snapshot?.canOpenFolder===true;
+  const location=snapshot?.destination;
+  $("openFolder").hidden=$("openFolderPath").hidden=!visible;
+  $("openFolder").disabled=!visible || !online || openingFolder || dirty.has("folder") || !location?.folderId;
+  $("openFolderPath").textContent=location?.folderId?location.path:
+    location?.error || "Download folder unavailable. Check Settings.";
+}
+click($("openFolder"),async()=>{
+  if($("openFolder").disabled || $("openFolder").hidden) return;
+  const {path:destination,folderId}=snapshot.destination;
+  const folder=snapshot.settings.folder;
+  openingFolder=true;
+  openFolderControls();
+  try{
+    const reply=await send({op:"openFolder",folder,destination,folderId});
+    note(reply.note,"completed");
+  }catch(error){
+    note(error.message,"completed");
+    await status();
+  }finally{
+    openingFolder=false;
+    openFolderControls();
+  }
+});
 click($("forget"),async()=>{
   const select=$("period");
   if(!confirm("Forget download history for "+select.selectedOptions[0].textContent.toLowerCase()+" across all tabs? Saved files stay on disk.")) return;
@@ -3692,7 +3742,9 @@ document.addEventListener("visibilitychange",()=>{
   deferredPoll=false;
   refreshBadge();
 });
-new ResizeObserver(previewPoster).observe($("queueArt"));
+const posterResize=new ResizeObserver(previewPoster);
+posterResize.observe($("jobs"));
+posterResize.observe($("entries"));
 panelState();
 for(const event of ["loadedmetadata","resize","playing","emptied","canplay"])
   document.addEventListener(event,e=>{if(e.target.localName==="video") refreshSoon();},true);

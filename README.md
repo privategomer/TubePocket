@@ -137,7 +137,7 @@ The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values,
 
 ## Review and save
 
-[See a batch with a possible duplicate](docs/guide.md#review-a-batch). The estimate beside Download adds known sizes and counts unknown ones separately. **Needs attention** filters the display. Checked items stay selected even when hidden.
+[See a batch with a possible duplicate](docs/guide.md#review-a-batch). Selected videos appear first and reasons to check excluded videos appear in yellow. The estimate beside Download adds known sizes and counts unknown ones separately. **Needs attention** filters the display. Checked items stay selected even when hidden.
 
 - **Videos** picks the highest labeled file meeting your minimum for each player. Review the selected rows and media hosts. Different players can share a page title. On a recognized playlist, manually opening Videos after acknowledgement checks links already on the page. Automatically opened panels wait for **Review playlist**. Scroll to load more and choose **Review again**. No automatic pagination. Each review handles up to 250 items
 - **Videos → Redetect** checks the current page again without reloading or starting playback. TubePocket also checks the page when a player changes its source or video dimensions. It keeps checks and quality choices for matching videos
@@ -239,6 +239,7 @@ ffprobe -v error -show_entries format_tags=keywords -of default=nw=1 "/path/to/v
 
 ## Queue and history
 
+- Scroll to the end of Queue or Completed to see the selected artwork. In Completed, **Open download folder** opens the currently displayed, validated destination in your Linux file manager. If the folder has changed or is unavailable, check Settings and try again
 - A failed reservation pauses the queue and leaves the video waiting at the front. Check the message in Queue. Free space or resolve the storage issue, then click **Resume queue**. If storage does not support reservations, turn off the setting first. An interrupted transfer releases any unwritten space. Embedding tags may still need space for a second file
 - New submissions scroll into view. **Show new** jumps back to the highlighted items. The first waiting item says **Next up**
 - Drag a waiting row by **⠿** and release at the insertion line. Hold near the top or bottom to scroll. Click the handle or right-click a waiting row for **Move to top** and **Move to bottom**. Only waiting items move
