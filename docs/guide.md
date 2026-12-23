@@ -6,13 +6,15 @@
 
 Open **Tampermonkey → Open TubePocket** on a page you have permission to save. Check the download folder in **Settings**. If you want the highest labeled direct file above your minimum, the default selection is usually enough. Check the host and title, then click **Download**.
 
-For several pages, use **Collect tabs** after opening TubePocket in each tab. **Refresh** picks up changes and leaves newly found items unchecked. For a Firefox tab group, copy the group’s links and use **Paste links** on the same site. Check **Review manually** for pages that need another look. Copy those links before leaving the review.
+For several pages, use **Collect tabs** after opening TubePocket in each tab. **Refresh** picks up changes and leaves newly found items unchecked. For a Firefox tab group or unloaded tabs, the optional [Firefox tab companion](../README.md#optional-firefox-tab-companion) lists eligible pages by window and group. Grant tab access, select pages, then choose **Copy selected links** and use **Paste links** on the same site. Focus can load an unloaded tab. Reopen if missing opens its known address. Review the pasted choices before downloading. Revoke access or remove the temporary add-on whenever you want. Check **Review manually** for pages that need another look. Copy those links before leaving the review.
+
+![Companion with selected discarded pages across windows and two distinct query addresses copied](companion.png)
 
 ![Two selected versions, one matching name and a partly known total](review.png)
 
 **Est. 100.0 MiB + 1 unknown** means only one of these two files lists a size. Leave room for the other file and temporary storage. Changing the quality or unchecking a row updates the estimate. **Download 2** sends both files straight to the queue.
 
-**Needs attention** shows possible filename matches, earlier downloads, queued videos and files that need a decision. **Show all** brings the full list back. Download includes checked rows hidden by the filter.
+Selected videos appear first. Yellow text explains exclusions. **Needs attention** shows possible filename matches, earlier downloads, queued videos and files that need a decision. **Show all** brings the full list back. Download includes checked rows hidden by the filter.
 
 ### Pick up a saved queue
 
@@ -22,22 +24,22 @@ Open **Queue → Review saved queue** on the original site. The review starts wi
 
 If a link is unavailable, use **Open source page** when offered, or find the tab by its saved title. Open TubePocket there and repeat the review. When the original page address is missing and no activated tab matches the saved reference, TubePocket cannot open that page. Use **Forget item** to remove one unwanted saved choice. For a stream, check the playlist and audio on its original tab. Update and restart older helpers when idle if individual removal is disabled. Leave **Forget list** alone while you still need the remaining choices.
 
-![One unavailable saved choice with an unknown source page and Forget item available](unavailable.png)
+![Attention filter showing one unavailable saved choice with an unknown source page and Forget item available](unavailable.png)
 
 ## Check for duplicates
 
 Under **Settings → Check for duplicates in**, enter an existing folder such as `~/Videos/Archive` and choose **+ Add folder**. You can add up to eight folders. Each starts with filename checks at the top level. A file named `Trail report [1080p] (2).mkv` can flag `Trail report [1080p].mp4`.
 
-![Archive includes subfolders and metadata. A second folder was skipped because its path could not be found](folders.png)
+![Archive includes subfolders, JSON metadata and embedded tags. A second folder was skipped because its path could not be found](folders.png)
 
 - **Include subfolders** checks nested libraries. Hidden entries and symbolic links are excluded. Add separately mounted filesystems as their own folders. Very large libraries can show a partial check after 20,000 entries or 24 levels
 - **Check metadata** can flag a renamed video by its site and video ID, or by its original title and author. Keep the matching TubePocket JSON beside the video and rename both together. For example, use `Hike.mp4` and `Hike.json`. The recorded size must match the video. Multiple videos with the same base name, missing JSON or a companion over 64 KiB leave filename checks available
 - **Check embedded tags** reads local video headers with FFprobe’s seekable file-descriptor input, including files renamed without their JSON. This option starts off and appears with a compatible helper. Matching video and source identities plus measured dimensions can suggest a higher quality. A title and artist alone give a weaker hint. When the header lacks usable dimensions, quality stays unknown. An older FFprobe without this input reports a partial check. Your current selections stay in place
 - **Refresh** checks again after a move or reconnect. An on-demand share gets up to two seconds to respond. A skipped folder won’t delay the other checks or prevent downloads. Look in Settings for the reason, such as a timeout or permission problem. If a folder changed, confirm the intended share is mounted before removing and adding it again
 
-A match is a hint. Two cuts can share a title and author. Leave the video checked to save another copy or use **Uncheck matches** to skip matching new files in bulk. **Undo** restores eligible choices. **Downloaded before** comes from saved history. Removing a folder leaves its files and your history alone.
+Folder matches are advisory hints and leave your current selection in place. Private history separately compares against the highest verified saved quality. A higher candidate that meets your minimum can be selected automatically, and the helper verifies the actual improvement before saving. Equal, lower, unknown or uncertain matches require individual selection. Two cuts can share a title and author. Leave the video checked to save another copy or use **Uncheck matches** to skip matching new files in bulk. **Undo** restores eligible choices. **Downloaded before** comes from saved history. Removing a folder leaves its files and your history alone.
 
-Activated panels, including sticky panels, send proposed names and titles to the paired local helper. Enabling metadata adds the available site, video ID and author. Checks can wake network drives. Embedded checks open videos only in enabled folders. Basic results appear first. A partial embedded check can mean a deadline, an unreadable file or the 128-file batch limit. Refresh to retry. For a large library, select smaller folders. The helper keeps up to 1,024 probe results in memory for up to a minute. Before downgrading, turn off embedded checks and back up private settings while idle.
+Activated panels, including sticky panels, send proposed names and titles to the paired local helper. Enabling metadata adds the available site, video ID and author. Embedded checks also send the available source identifier to the local helper. Checks can wake network drives. Embedded checks open videos only in enabled folders. Basic results appear first. A partial embedded check can mean a deadline, an unreadable file or the 128-file batch limit. Refresh to retry. Large libraries can remain partial even after repeated refreshes. Select smaller folders for better coverage. The helper keeps up to 1,024 probe results in memory for up to a minute, and rebuilds the cache after restart. Before downgrading, turn off embedded checks and back up private settings while idle.
 
 ## Close the panel
 
@@ -71,7 +73,7 @@ If you reopen Firefox before the helper exits, the browser hold lifts. Manual pa
 - **Show details** opens the extra information and playback summary. **Hide details** closes them. Open any individual section as needed
 - **Sticky panel across windows** opens Videos on new HTTPS pages. Those pages can be scanned and collected and may wake the helper. Leave it off to activate pages individually
 - **Close video tabs after a verified save** starts off. Enable it before submitting if you want linked single-video tabs to close. Keep them loaded. Turning this off cancels existing links
-- **Artwork** sets the icon and poster. The poster scales into the space after short Queue and Completed lists. Click the header icon for a preview
+- **Artwork** sets the icon and poster. Scroll to the end of Queue and Completed to see the full proportional poster, even after a long list. Click the header icon for a preview
 
 ### Quality and bandwidth
 
@@ -89,7 +91,9 @@ If you reopen Firefox before the helper exits, the browser hold lifts. Manual pa
 - When using network storage, confirm the share is mounted before opening TubePocket. If the folder changes during a session, check the mount before reselecting the folder. A local folder at the same path can look valid when the helper first starts
 - **Reserve disk space before each download** starts off. Enable it to catch low space sooner. A failed reservation pauses the queue. HLS assembly and embedded tags can need additional space
 - **Clear partial downloads** frees data kept for failed or waiting items. Their rows remain and they start over next time. Active transfers and finished files stay intact
-- **Save matching metadata JSON** starts on. Leave it on to keep a companion file with details about the video. **Embedded metadata** offers Detailed metadata, Keywords only and Off. Tags travel with shared files. Enable **Include source page URLs in saved JSON and detailed embedded metadata** only when you intend to share those addresses
+- **Save matching metadata JSON** starts on. Leave it on to keep a companion file with details about the video. **Embedded metadata** offers Detailed metadata, Keywords only and Off. Detailed is the default when the preference is unset. An earlier enabled preference becomes Keywords only and an earlier disabled preference becomes Off. The effective mode at embedding time applies. Tags travel with shared files. VLC 3 may show the filename as the title for MP4 and M4V, even with a readable title tag. See [embedded tags](../README.md#read-embedded-tags). Enable **Include source page URLs in saved JSON and detailed embedded metadata** only when you intend to share those addresses
+
+![Settings showing matching JSON enabled, URL export disabled and Detailed metadata selected](settings.png)
 
 ### Troubleshooting
 
@@ -99,10 +103,12 @@ If you reopen Firefox before the helper exits, the browser hold lifts. Manual pa
 
 ![Two active transfers showing progress, speed and time remaining](progress.png)
 
-**Show new** jumps to the latest batch. Check **Settings → Download folder** for the destination. The name shown under Completed includes any number added to keep an existing file.
+**Show new** jumps to the latest batch. Check **Settings → Download folder** for the destination. The name shown under Completed includes any number added to keep an existing file. **Open download folder** opens the currently validated effective destination.
 
 ![Two saved videos with a single elapsed time for each](saved.png)
 
 **Saved in** includes pauses and final checks after the transfer starts. Time spent waiting in the queue is excluded. After a retry or resume, the time covers the successful attempt only. An older save can have no recorded time.
 
 **Remove** clears one displayed result. **Clear completed** clears the list. **Clear history** also forgets past downloads for the chosen period. All three keep your files. **Delete…** permanently removes the saved file and matching metadata after confirmation. This option is available only for files the current helper saved and can still identify.
+
+Private history retains individual saves beyond the latest 100 displayed results. **Open source page** can reopen a validated remembered address. Older save qualities stay unknown. Source addresses remain private by default. Clearing history removes the matching private details, while exported metadata stays with your files. See [upgrade and rollback](../README.md#upgrading-to-120) before changing versions.

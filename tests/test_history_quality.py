@@ -561,3 +561,26 @@ class HistoryQualityTests(unittest.TestCase):
         quality = self.post(dict(op='status'))['qualityHistory']
         self.assertTrue(quality[prior_id]['ambiguous'] and quality[other_id]['ambiguous'])
         self.assertEqual((quality[prior_id]['highest'], quality[other_id]['highest']), (720, 1080))
+        third_id, third = source_member('third', 1080)
+        self.submit(third)
+        self.run_next()
+        unrelated_id, unrelated = source_member('unrelated', 1080, 'https://pages.example.org/watch?id=43')
+        self.submit(unrelated)
+        self.run_next()
+        before = self.post(dict(op='status'))['qualityHistory']
+        def repeat_member(name, key):
+            _, command = source_member(name, 1080)
+            command['rows'][0].update(repeat=self.now, decision=dict(mode='repeat',
+                revision=before[key]['revision'], minimum=720, height=1080))
+            return command
+        stale_first = repeat_member('first', prior_id)
+        stale_third = repeat_member('third', third_id)
+        self.submit(repeat_member('second', other_id))
+        self.run_next()
+        after = self.post(dict(op='status'))['qualityHistory']
+        self.assertEqual(after[unrelated_id], before[unrelated_id])
+        for key in (prior_id, other_id, third_id):
+            self.assertNotEqual(after[key]['revision'], before[key]['revision'])
+            self.assertTrue(after[key]['ambiguous'])
+        self.assert_refused(stale_first)
+        self.assert_refused(stale_third)

@@ -6,7 +6,7 @@ TubePocket is a Tampermonkey userscript with a local Linux helper. Review videos
 
 **Use only with permission for automated access, downloading and retention.** Provider permission is unverified. Leave review and transfers on hold until you have permission. The acknowledgement is a reminder. This independent project has been tested offline with synthetic pages and generated video.
 
-[Illustrated guide](docs/guide.md) · [Keep your queue when updating](#upgrading-to-110) · [Restart a session](#restarting-a-session)
+[Illustrated guide](docs/guide.md) · [Keep your queue when updating](#upgrading-to-120) · [Restart a session](#restarting-a-session)
 
 ## Install
 
@@ -53,6 +53,29 @@ If Firefox crashed and Queue says **awaiting review**, the choices are already s
 **Completed** keeps the latest 100 saved results across helper restarts. Restored results are labeled **previous session**. Removing them leaves files and history intact. The queue keeps unfinished jobs as choices for review. It never starts them automatically after a helper restart.
 
 Keep `private/` secure. The session file can contain titles, filenames, resolutions, sizes, times and video IDs. The restart list in `pending.json` holds IDs and chosen heights. Temporary media addresses, partial transfer progress, unsent selections, tab links and recent diagnostic events do not carry over. If you see **Session not saved**, check free space and permissions and keep a backup of `private/session.json` before restarting. A forced shutdown can still lose the latest change.
+
+### Upgrading to 1.2.0
+
+From 1.1.0, the queue and Completed already persist automatically. The one-time capture below is only for a running 1.0.1 helper.
+
+1. Finish transfers whose progress you want to keep, or pause the queue and let active verification and saving settle. Check for individually resumed transfers. Note the displayed pending or unfinished choice count, Completed count and unique remembered history count before quitting Firefox. Quit Firefox and allow the idle helper to exit. If no work remains, use `/usr/bin/python3 pocket.py stop`
+2. Back up the entire installation, including `private/` and the paired userscript, in secure storage while stopped
+3. Update the project files together, preserving `private/`. For automatic startup run `/usr/bin/python3 pocket.py prepare`. For manual startup run `/usr/bin/python3 pocket.py start`
+4. Replace the existing Tampermonkey entry with the new paired script, keep one enabled copy and reload relevant tabs. Check the version, connection, destination, settings and counts. Use [Restarting a session](#restarting-a-session) to review unfinished choices before submitting them
+5. Optionally install the [Firefox tab companion](#optional-firefox-tab-companion) or enable embedded-tag comparisons for selected folders. Existing comparison folders keep their options
+
+**Returning to 1.1.0** While idle, turn off **Check embedded tags** in every comparison folder, wait for **Comparison folders saved** and confirm the boxes remain off, then stop the helper. The 1.1.0 helper rejects settings containing the enabled embedded option. Archive the entire newer installation privately. Restore the matching 1.1.0 helper and script with the idle pre-upgrade backup, or retain current private state after disabling the option if you accept that older writers can discard newer history details, source locators and settings. Keep both backup generations. Reconcile downloads made since the backup before restoring or upgrading again. Check queue, Completed, history, destination and pairing before resuming. Revoke or remove the optional companion if you no longer want it.
+
+#### Changes since 1.1.0
+
+- Scroll through long Queue and Completed lists to see the full proportional artwork at the end. Open the current validated download folder from Completed
+- See selected videos first and yellow reasons for exclusions during review
+- Retain individual save details privately until history is cleared, including older saves outside the latest 100 Completed entries. Safe remembered source pages can be reopened during review. Legacy save quality remains unknown
+- Automatically select a higher quality when it exceeds the highest verified prior save and meets the minimum. Equal, lower, unknown and conflicting matches need individual selection. Automatic upgrades must verify at a higher quality before saving
+- Keep distinct meaningful page queries in tab and pasted link reviews. Opaque or sensitive queries withhold retained addresses
+- Choose Detailed metadata, Keywords only or Off. Detailed is the default for an unset preference. Earlier explicit on/off settings migrate to Keywords only or Off. The effective setting at embedding time applies to waiting and recovered work too. Source URL export starts off
+- Optionally build and load the Firefox tab companion to select loaded or discarded tabs across windows and groups, copy links, focus or reopen known pages. Tab access is optional and temporary installation must be repeated after Firefox restarts
+- Enable embedded-tag comparisons per folder to identify renamed videos and see quality suggestions. Basic filename and JSON checks still appear first. Large folders may stay partial, and helper restart rebuilds the in-memory probe cache. Use smaller roots and refresh as needed
 
 ### Upgrading to 1.1.0
 
