@@ -229,13 +229,23 @@ If a background tab misses the close message, TubePocket checks the queue again 
 
 ### Read embedded tags
 
-Turn on **Embed detected tags in the video** before queueing. If the page supplies tags and verification succeeds, Completed says **tags embedded**. New tagged MP4 and M4V files also store the same text in QuickTime Keywords. Anyone you share the file with can read it. Existing files stay unchanged.
+Choose **Settings → Embedded metadata**.
 
-In VLC 3 on Linux, open a new tagged MP4 or M4V and choose **Tools → Media Information → Metadata**. Look for **Keywords**. For older files or WebM, use FFprobe with the saved file's path. An empty result means there is no Keywords field. The separate JSON file can still contain detected tags.
+- **Detailed metadata** is the default for a new installation or an unset preference. It writes available title, artist, description, date, genre, language and keywords, plus structured TubePocket metadata
+- **Keywords only** writes the detected keywords, including QuickTime Keywords for MP4 and M4V
+- **Off** keeps the verified original video without a TubePocket metadata remux
+
+The helper uses the current setting when embedding begins, including waiting, paused, recovered and retried downloads. Previous explicit or persisted on/off preferences migrate to Keywords only or Off. Older paired helpers support Keywords only and Off. Update the helper and userscript together while idle. Before downgrading, finish outstanding transfers, stop the helper and securely back up the entire private/ folder. Restore the matching older helper and generated script. An older helper reads Detailed as on (keywords only) and may discard newer preference or history fields when it saves. Restore the matching backup while stopped if returning to this version, and reconcile downloads made since the backup separately.
+
+Metadata travels with shared files. **Include source page URLs in saved JSON and detailed embedded metadata** is off by default. Both the submitted permission and current permission must allow exporting validated source page addresses. Revocation during a URL-bearing remux retains the verified original. TubePocket preserves compatible pre-existing media metadata. Inspect that metadata separately before sharing. Completed says **tags embedded** on success or reports that the verified original was kept if embedding fails. No re-encoding is performed.
+
+In VLC 3 on Linux, open a new tagged MP4 or M4V and choose **Tools → Media Information → Metadata**. Look for **Keywords**, artist, description, date and genre when available. VLC 3 can display the filename as the title for these MP4/M4V files. For all supported containers, use FFprobe with the saved file's path to read the full set.
 
 ```bash
-ffprobe -v error -show_entries format_tags=keywords -of default=nw=1 "/path/to/video.mp4"
+ffprobe -v error -show_entries format_tags -of json "/path/to/video.mp4"
 ```
+
+The custom format tag `com.tubepocket.metadata` contains a JSON object with integer `version: 1`. FFprobe can report WebM tag names in upper case. Compare container tag names case-insensitively and JSON keys case-sensitively. Version 1 includes bounded available page fields (`id`, `title`, `headline`, `description`, `author`, `published`, `genre`, `language`, `playlist`, `duration`, `license`, `site`, `tags`, `categories`, `heights`, `views`, `likes`, `comments`), validated `sourceId` and optional `multiple`, `selectedHeight` (nullable), `measuredHeight`, `measuredWidth`, and `verifiedQuality`. Source URLs `sourcePage` and `originalPage` require opt-in. Other fields are omitted. Readers should ignore unknown versions, reject malformed values or JSON larger than 128 KiB, and treat source identity involving multiple videos as advisory. Actual quality should be corroborated with media probing.
 
 ## Queue and history
 

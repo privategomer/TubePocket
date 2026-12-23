@@ -119,6 +119,10 @@ class SaveMetadata(unittest.TestCase):
         info.update(id='a',originalPage='https://spankbang.com/a/video/')
         details = pocket.save_details(self.submit(item),dict(height=720))
         self.assertEqual(details['originalPage'],info['originalPage'])
+        tags=pocket.embedding_tags(self.submit(item,True),dict(height=720),'detailed',True)
+        embedded=json.loads(tags[pocket.STRUCTURED_TAG])
+        self.assertEqual(embedded['sourcePage'],page)
+        self.assertEqual(embedded['originalPage'],info['originalPage'])
         for original in ('https://spankbang.com/b/video/','https://other.example/a/video/',
                          'https://spankbang.com/a/video/?token=bad'):
             info['originalPage'] = original
@@ -141,6 +145,14 @@ class SaveMetadata(unittest.TestCase):
         self.assertEqual(doc['measured'],dict(height=720))
         self.assertNotIn('private',json.dumps(doc))
         self.assertNotIn('private',json.dumps(pocket.save_details(job,dict(height=720))))
+        tags=pocket.embedding_tags(job,dict(height=720),'detailed',True)
+        embedded=json.loads(tags[pocket.STRUCTURED_TAG])
+        for field in ('title','author','description','unexpected','categories','views','playlist',
+                      'heights','published','sourcePage','sourceId','occurrence','ticket'):
+            self.assertNotIn(field,embedded)
+        self.assertEqual(embedded['tags'],['safe'])
+        self.assertNotIn('private',json.dumps(tags))
+
         for title in ('Title '+self.media,'{"cookie":"private"}','["private"]'):
             item = self.item(self.source)
             item['info']['title'] = title

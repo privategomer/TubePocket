@@ -353,6 +353,11 @@ def settings(data):
         if type(value) is not bool:
             raise Problem(f'{field} received {str(value)[:30]}. Use true or false')
         limits[field] = value
+    mode = data.get('embeddingMode', ('keywords' if data['embedTags'] else 'off')
+                    if 'embedTags' in data else 'detailed')
+    if mode not in ('detailed','keywords','off'):
+        raise Problem(f'embeddingMode received {str(mode)[:30]!r}. Use detailed, keywords or off')
+    limits.update(embeddingMode=mode,embedTags=mode!='off')
     close = data.get('closePolicy','keep')
     if close not in ('keep','pause','finish'):
         raise Problem(f'closePolicy received {str(close)[:30]!r}. Use keep, pause or finish')
@@ -377,6 +382,17 @@ def settings(data):
     return dict(limits, compareFolders=roots,compareOptions=options,
                 metadata=data['metadata'], pattern=validate_pattern(data.get('pattern', '{title}')),
                 nameLimit=limit, folder=folder)
+
+
+def updated_settings(previous, changes):
+    combined = {**previous, **changes}
+    # Older scripts echo the legacy boolean in submissions. An unchanged
+    # echo must preserve Detailed, while an explicit settings edit migrates.
+    if ('embeddingMode' not in changes and 'embedTags' in changes
+            and (changes.get('op')!='submit' or changes.get('version') not in (2,3)
+                 or changes['embedTags']!=previous['embedTags'])):
+        combined.pop('embeddingMode',None)
+    return settings(combined)
 
 
 def safe_title(value, limit=None):
@@ -775,7 +791,7 @@ def validate(item, config, *, reviewed=False, resolve_choice=None):
     return dict(tab=tab, id=info['id'], title=info['title'], height=height, ext=best['ext'],
                 url=best.get('url'), hls=choice, info=info, minimum=minimum, allowRedirects=reviewed,
                 override=minimum<config['minimum'] or height is None, metadata=config['metadata'],
-                pattern=config['pattern'], embedTags=config['embedTags'], nameLimit=config['nameLimit'],
+                pattern=config['pattern'], nameLimit=config['nameLimit'],
                 exportSource=config.get('exportSource') is True,
                 privateSourceId=source.get('sourceId') if 'sourcePage' not in source else None,
                 ticket=secrets.token_hex(8),
@@ -857,15 +873,16 @@ class Pacer:
 
 # VLC reads the QuickTime key in MP4. Keep the general key for other readers.
 QUICKTIME_KEYWORDS = 'com.apple.quicktime.keywords'
+STRUCTURED_TAG = 'com.tubepocket.metadata'
 
 
-def verify(path, minimum, keywords=None, *, ext=None):
+def verify(path, minimum, keywords=None, *, ext=None, expected_tags=None):
     try:
         output = subprocess.check_output([
             '/usr/bin/ffprobe', '-v', 'error', '-protocol_whitelist', 'file',
             '-format_whitelist', 'mov,matroska,webm', '-select_streams', 'V:0',
             '-show_entries', 'stream=width,height,codec_name,avg_frame_rate:format=duration,format_name:'
-                             'format_tags=keywords,' + QUICKTIME_KEYWORDS,
+                             'format_tags=' + ','.join(expected_tags or ('keywords',QUICKTIME_KEYWORDS)),
             '-of', 'json', path], timeout=40, stderr=subprocess.DEVNULL)
         data = json.loads(output)
         expected = 'mp4' if ext=='m4v' else ext
@@ -876,6 +893,10 @@ def verify(path, minimum, keywords=None, *, ext=None):
             mp4 = 'mp4' in data['format']['format_name'].split(',')
             if tags.get('keywords') != keywords or (mp4 and tags.get(QUICKTIME_KEYWORDS) != keywords):
                 raise Problem('Embedded keywords did not verify')
+        if expected_tags:
+            tags = {k.lower():v for k,v in data['format'].get('tags', {}).items()}
+            if any(tags.get(k)!=v for k,v in expected_tags.items()):
+                raise Problem('Embedded metadata did not verify')
         stream = data['streams'][0]
         duration = float(data['format']['duration'])
         if not math.isfinite(duration) or duration <= 0 or stream['width'] <= 0:
@@ -889,16 +910,80 @@ def verify(path, minimum, keywords=None, *, ext=None):
         raise Problem('FFprobe could not verify this file') from None
 
 
-def embed_tags(stage, job):
-    keywords = ', '.join(job['info']['tags'])
+def embedding_tags(job, measured, mode, export):
+    """Project the helper-validated page and verified transfer into container tags."""
+    page = page_metadata(job['info'])
+    tags = {}
+    if mode == 'off':
+        return tags
+    if page.get('tags'):
+        tags['keywords'] = ', '.join(page['tags'])
+        if job['ext']!='webm':
+            tags[QUICKTIME_KEYWORDS] = tags['keywords']
+    if mode == 'keywords':
+        return tags
+    for field, tag in (('title','title'),('author','artist'),('description','comment'),
+                       ('description','description'),('published','date'),('genre','genre'),
+                       ('language','language')):
+        if field in page:
+            tags[tag] = page[field]
+    details = save_details(job,measured)
+    fields = ('id','sourceId','multiple','selectedHeight','measuredHeight','measuredWidth','verifiedQuality')
+    if export:
+        fields += ('sourcePage','originalPage')
+    structured = dict(page,version=1)
+    structured.update({key:details[key] for key in fields if key in details})
+    tags[STRUCTURED_TAG] = json.dumps(structured,ensure_ascii=False,separators=(',',':'))
+    return tags
+
+
+def container_tags(path, keys):
+    data = json.loads(subprocess.check_output([
+        '/usr/bin/ffprobe','-v','error','-protocol_whitelist','file',
+        '-format_whitelist','mov,matroska,webm','-show_entries',
+        'format_tags='+','.join(keys),'-of','json',path], timeout=40,stderr=subprocess.DEVNULL))
+    return {k.lower():v for k,v in data['format'].get('tags',{}).items()}
+
+
+def stream_layout(path):
+    # Inspect stream headers without reading all encoded packets from a NAS.
+    data = json.loads(subprocess.check_output([
+        '/usr/bin/ffprobe','-v','error','-protocol_whitelist','file',
+        '-format_whitelist','mov,matroska,webm','-show_entries',
+        'stream=codec_type,codec_name,width,height,sample_rate,channels',
+        '-of','json',path], timeout=40,stderr=subprocess.DEVNULL))
+    return data['streams']
+
+
+def embed_tags(stage, job, tags, measured):
     target = stage.with_name('tagged')
+    if STRUCTURED_TAG in tags:
+        # Retain meaningful existing conventional descriptions. The structured
+        # tag still contains the reviewed page values for future matching.
+        conventional = [k for k in tags if k!=STRUCTURED_TAG]
+        # VLC 3 reads these QuickTime names from the same mdta container.
+        aliases = {field:'com.apple.quicktime.'+name for field,name in
+                   (('artist','artist'),('description','description'),('date','creationdate'),('genre','genre'))
+                   if field in tags and job['ext']!='webm'}
+        keys = conventional + list(aliases.values())
+        existing = container_tags(stage,keys) if keys else {}
+        tags = {k: (existing.get(k) or v) if k!=STRUCTURED_TAG
+                else v for k,v in tags.items()}
+        for field,alias in aliases.items():
+            tags[alias] = existing.get(alias) or tags[field]
     output = ['-f', 'webm'] if job['ext']=='webm' else [
-        '-metadata', QUICKTIME_KEYWORDS+'='+keywords, '-movflags', 'use_metadata_tags', '-f', 'mp4']
+        '-movflags', 'use_metadata_tags', '-f', 'mp4']
+    metadata = [arg for k,v in tags.items() for arg in ('-metadata',k+'='+v)]
     subprocess.run(['/usr/bin/ffmpeg', '-nostdin', '-v', 'error', '-n',
                     '-protocol_whitelist', 'file', '-format_whitelist', 'mov,matroska,webm',
-                    '-i', stage, '-map', '0', '-c', 'copy', '-metadata', 'keywords='+keywords,
+                    '-i', stage, '-map', '0', '-c', 'copy', *metadata,
                     *output, target], check=True, timeout=600, stderr=subprocess.DEVNULL)
-    return target, verify(target, job['minimum'], keywords)
+    result = verify(target,job['minimum'],ext=job['ext'],expected_tags=tags)
+    if (any(result[key]!=measured[key] for key in ('width','height','codec_name'))
+            or abs(result['durationSeconds']-measured['durationSeconds'])>.1
+            or stream_layout(stage)!=stream_layout(target)):
+        raise Problem('Embedding changed verified media')
+    return target, result
 
 
 def wait_for_transfer(job):
@@ -1504,6 +1589,7 @@ class Queue:
         self.pacer = Pacer()
         self.guard = threading.RLock()
         self.config = settings(dict(minimum=720, parallel=2, kib=0, metadata=True))
+        self.source_export_epoch = 0
         self.failed = {}
         self.events = deque(maxlen=100)
         self.serial = 0
@@ -1798,6 +1884,8 @@ class Queue:
             self.choices.clear()
         if self.config['folder']!=config['folder']:
             self.observed_folder = self.folder_error = None
+        if self.config['exportSource'] and not config['exportSource']:
+            self.source_export_epoch += 1
         self.config = config
         if changed:
             self.check_browser()
@@ -2218,7 +2306,7 @@ class Queue:
         if op=='submit' or (op=='settings' and 'folder' in data):
             with self.guard:
                 previous = self.config
-            cfg = settings({**previous,**data})
+            cfg = updated_settings(previous,data)
             if op=='submit':
                 if data.get('approved') is not True:
                     raise Problem('Explicit approval required')
@@ -2345,7 +2433,7 @@ class Queue:
                     self.folder_version = secrets.token_hex(8)
                 note = 'Comparison folders saved'
             elif op == 'settings':
-                self.update(settings({**self.config, **data}))
+                self.update(updated_settings(self.config,data))
                 note = 'Settings saved'
             elif op == 'pause':
                 paused = data.get('paused')
@@ -2442,6 +2530,7 @@ class Queue:
                     if 'decision' in prior:
                         self.check_decision(job,prior['decision'],prior['repeat'])
                         job.update(decision=prior['decision'],repeat=prior['repeat'])
+                    job['exportSource'] = prior.get('exportSource') is True and job['exportSource']
                     job['location'] = prior['location']
                     job['allowRedirects'] = prior.get('allowRedirects',False) and data.get('version')==3
                     if prior.get('tab') and data.get('closeSaved') is True:
@@ -2808,10 +2897,18 @@ class Queue:
                 job['measuredWidth'] = measured['width']
                 job['hlsCodec'] = measured['codec_name']
             tag_note = ''
-            if job['embedTags'] and job['info'].get('tags') and not job['cancel'].is_set():
+            with self.guard:
+                mode = self.config['embeddingMode']
+                export = job.get('exportSource') is True and self.config['exportSource']
+                export_epoch = self.source_export_epoch
+                self.event(job, f'Embedding mode · {mode}')
+            tags = embedding_tags(job,measured,mode,export)
+            original, original_measured = stage, measured
+            exports_url = export and any(k in job_source(job) for k in ('sourcePage','originalPage')) and mode=='detailed'
+            if tags and not job['cancel'].is_set():
                 job['state'] = 'Embedding tags'
                 try:
-                    tagged, result = embed_tags(stage, job)
+                    tagged, result = embed_tags(stage, job, tags, measured)
                     if job.get('hls'):
                         if (result['width'],result['height'])!=(measured['width'],measured['height']):
                             raise Problem('Embedding changed video dimensions')
@@ -2819,12 +2916,20 @@ class Queue:
                                    aac_frames_48=job.get('aacFrames48'))
                     stage, measured = tagged, result
                     tag_note = ' · tags embedded'
-                except (Problem, OSError, subprocess.SubprocessError):
+                except (Problem, OSError, subprocess.SubprocessError, ValueError, KeyError):
                     # Retain the already verified original if the container cannot be remuxed.
                     tag_note = ' · tag embedding failed, original kept'
             with self.guard:
                 if job['cancel'].is_set():
                     raise Problem('Cancelled')
+                if exports_url and (not self.config['exportSource']
+                        or export_epoch!=self.source_export_epoch):
+                    # Revocation invalidates this attempt's export grant even
+                    # if a later setting change enables export for new work.
+                    job['exportSource'] = False
+                    if stage!=original:
+                        stage, measured = original, original_measured
+                        tag_note = ' · source export revoked, original kept'
                 job['state'] = 'Publishing'
                 self.event(job, 'Publishing verified file')
                 state = self.publish(job, stage, measured) + tag_note

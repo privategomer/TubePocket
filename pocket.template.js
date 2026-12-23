@@ -879,9 +879,9 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <button id="clearPartials" disabled>Clear partial downloads…</button>
 <hr>
 <label class="item"><input type="checkbox" id="metadata" checked>Save matching metadata JSON</label>
-<label class="item"><input type="checkbox" id="exportSource">Include the source page URL in saved JSON</label>
-<label class="item"><input type="checkbox" id="embedTags">Embed detected tags in the video</label>
-<small>Writes Keywords without re-encoding. Tags travel with the file and can be visible to anyone you share it with.</small>
+<label class="item"><input type="checkbox" id="exportSource">Include source page URLs in saved JSON and detailed embedded metadata</label>
+<label class="item">Embedded metadata <select id="embeddingMode"><option value="detailed">Detailed metadata</option><option value="keywords">Keywords only</option><option value="off">Off</option></select></label>
+<small>Writes metadata without re-encoding. Tags travel with the file and can be visible to anyone you share it with.</small>
 <hr>
 <label class="item"><input type="checkbox" id="diagnostics">Show private event log in Queue</label>
 <hr>
@@ -1174,7 +1174,7 @@ click($("artShortcut"),()=>{
   $("poster").open=true;
 });
 
-const inputs=["closePolicy","minimum","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embedTags","exportSource","rights","wide","folder","nameLimit","dock","preallocate"];
+const inputs=["closePolicy","minimum","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embeddingMode","exportSource","rights","wide","folder","nameLimit","dock","preallocate"];
 let rows=[], current="", busy=false, timer, scanning, online=false, polling=false;
 let dirty=new Set(), writing=null, saveTimer, page="videos", snapshot, sequence=0;
 let openingFolder=false;
@@ -1383,10 +1383,21 @@ function value(name) {
   if(!input.checkValidity()) throw new Error(name+" needs a whole number from "+input.min+" to "+input.max+".");
   return input.type==="number"?input.valueAsNumber:input.value;
 }
+let detailedEmbedding=true;
+function compatibleSettings(values){
+  if(!detailedEmbedding && "embeddingMode" in values){
+    values.embedTags=values.embeddingMode==="keywords";
+    delete values.embeddingMode;
+  }
+  return values;
+}
 function config(){
-  return Object.fromEntries(inputs.map(k=>[k,value(k)]));
+  return compatibleSettings(Object.fromEntries(inputs.map(k=>[k,value(k)])));
 }
 function syncSettings(cfg) {
+  detailedEmbedding=typeof cfg.embeddingMode==="string";
+  $("embeddingMode").options[0].disabled=!detailedEmbedding;
+  if(!detailedEmbedding) cfg={...cfg,embeddingMode:cfg.embedTags?"keywords":"off"};
   $("exportSource").disabled=typeof cfg.exportSource!=="boolean";
   $("hlsParallel").disabled=!Number.isInteger(cfg.hlsParallel);
   let changed=false;
@@ -1406,7 +1417,7 @@ async function flush() {
   while(writing) await writing;
   if(!dirty.size) return;
   const changes=Object.fromEntries([...dirty].map(k=>[k,value(k)]));
-  writing=send({op:"settings",...changes}).then(reply=>{
+  writing=send({op:"settings",...compatibleSettings({...changes})}).then(reply=>{
     for(const [name,v] of Object.entries(changes)) {
       if($(name).checkValidity() && value(name)===v) dirty.delete(name);
     }

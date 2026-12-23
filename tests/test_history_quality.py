@@ -398,6 +398,132 @@ class HistoryQualityTests(unittest.TestCase):
         self.run_next()
         self.assertNotIn('sourcePage', exported(self.queue.history[0]))
 
+    def embedded(self):
+        path = self.library / self.queue.history[0]['filename']
+        result = json.loads(subprocess.check_output(['/usr/bin/ffprobe','-v','error',
+                            '-show_entries','format_tags','-of','json',path]))
+        tags = {key.lower():value for key,value in result['format'].get('tags',{}).items()}
+        return path, tags, json.loads(tags.get(pocket.STRUCTURED_TAG,'{}'))
+
+    def test_embedding_mode_waiting_paused_and_recovered(self):
+        self.post(dict(op='settings',embeddingMode='off',metadata=False))
+        self.post(dict(op='pause',paused=True))
+        command = self.command()
+        command['rows'][0]['info']['tags'] = ['sample']
+        self.submit(command)
+        # A persisted choice is recovered by review, then submitted again.
+        self.restart()
+        self.assertTrue(self.queue.review_list())
+        self.submit(command)
+        self.post(dict(op='settings',embeddingMode='detailed'))
+        self.post(dict(op='pause',paused=False))
+        self.run_next()
+        _, tags, doc = self.embedded()
+        self.assertEqual(tags['title'],'Example')
+        self.assertEqual(doc['verifiedQuality'],720)
+        self.assertEqual(doc['sourceId'],self.source_id)
+        self.assertNotIn('sourcePage',doc)
+        self.assertFalse(list(self.library.glob('*.json')))
+        command = self.command(720,'repeat')
+        command['rows'][0]['info']['tags'] = ['sample']
+        self.submit(command)
+        fetch = self.queue.fetch
+        def late_change(*args):
+            fetch(*args)
+            self.post(dict(op='settings',embeddingMode='keywords'))
+        self.queue.fetch = late_change
+        self.run_next()
+        _, tags, doc = self.embedded()
+        self.assertEqual(tags['keywords'],'sample')
+        self.assertFalse(doc)
+        self.queue.fetch = fetch
+        self.submit(self.command(720,'repeat'))
+        self.post(dict(op='settings',embeddingMode='off'))
+        self.run_next()
+        path, tags, doc = self.embedded()
+        self.assertEqual(path.read_bytes(),(self.media/'720.mp4').read_bytes())
+        self.assertFalse(doc)
+
+    def test_embedding_retry_uses_stage_mode_and_original_export_permission(self):
+        self.post(dict(op='settings',embeddingMode='off'))
+        ticket = self.submit(self.command())
+        fetch = self.queue.fetch
+        self.queue.fetch = lambda *args: (_ for _ in ()).throw(pocket.Problem('Synthetic failure'))
+        self.run_next()
+        self.queue.fetch = fetch
+        self.post(dict(op='settings',embeddingMode='keywords',exportSource=True))
+        self.post(dict(op='retry',id=self.video_id,ticket=ticket,version=3))
+        self.post(dict(op='settings',embeddingMode='detailed'))
+        self.run_next()
+        _, tags, doc = self.embedded()
+        self.assertEqual(tags['title'],'Example')
+        self.assertEqual(doc['id'],self.video_id)
+        self.assertNotIn('sourcePage',doc)
+
+    def test_embedding_source_permission_and_revocation_during_remux(self):
+        self.post(dict(op='settings',metadata=False))
+        self.submit(self.command())
+        self.post(dict(op='settings',exportSource=True))
+        self.run_next()
+        _, tags, doc = self.embedded()
+        self.assertEqual(doc['id'],self.video_id)
+        self.assertNotIn('sourcePage',doc)
+        self.assertNotIn(self.source,json.dumps(tags))
+        self.assertNotIn('https://media.example.org/file.mp4',json.dumps(tags))
+        self.save(720,'repeat')
+        _, tags, doc = self.embedded()
+        self.assertEqual(doc['sourcePage'],self.source)
+        self.submit(self.command(720,'repeat'))
+        self.post(dict(op='settings',exportSource=False))
+        self.run_next()
+        _, tags, doc=self.embedded()
+        self.assertEqual(doc['id'],self.video_id)
+        self.assertNotIn('sourcePage',doc)
+        self.assertNotIn(self.source,json.dumps(tags))
+        self.post(dict(op='settings',exportSource=True))
+        self.submit(self.command(720,'repeat'))
+        embed = pocket.embed_tags
+        def revoke(*args):
+            result = embed(*args)
+            self.post(dict(op='settings',exportSource=False))
+            return result
+        with patch.object(pocket,'embed_tags',side_effect=revoke):
+            self.run_next()
+        path, tags, doc = self.embedded()
+        self.assertFalse(doc)
+        self.assertEqual(path.read_bytes(),(self.media/'720.mp4').read_bytes())
+        self.assertIn('original kept',self.queue.history[0]['state'])
+        self.post(dict(op='settings',exportSource=True,metadata=True))
+        self.submit(self.command(720,'repeat'))
+        def revoke_and_restore(*args):
+            result = revoke(*args)
+            self.post(dict(op='settings',exportSource=True))
+            return result
+        with patch.object(pocket,'embed_tags',side_effect=revoke_and_restore):
+            self.run_next()
+        path=self.embedded()[0]
+        self.assertEqual(path.read_bytes(),(self.media/'720.mp4').read_bytes())
+        self.assertNotIn('sourcePage',json.loads(path.with_suffix('.json').read_text()))
+
+    def test_legacy_embedding_precedence_through_api(self):
+        self.assertEqual(self.queue.config['embeddingMode'],'detailed')
+        command = dict(self.command(),embedTags=True)
+        self.submit(command)
+        self.run_next()
+        self.assertTrue(self.embedded()[2])
+        self.post(dict(op='settings',embedTags=False))
+        self.assertEqual(self.queue.config['embeddingMode'],'off')
+        self.post(dict(op='settings',embedTags=True))
+        self.assertEqual(self.queue.config['embeddingMode'],'keywords')
+        self.post(dict(op='settings',embedTags=False,embeddingMode='detailed'))
+        self.assertTrue(self.queue.config['embedTags'])
+        for bad in (None,True,'full',[],3):
+            status, response = self.request(dict(op='settings',embeddingMode=bad))
+            self.assertEqual(status,400,response)
+            self.assertIn('embeddingMode',str(response))
+        self.restart()
+        self.assertEqual(self.queue.config['embeddingMode'],'detailed')
+
     def test_cross_video_source_match_requires_individual_choice(self):
         def source_member(name, height, page=None):
             page = page or self.source
