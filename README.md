@@ -71,10 +71,13 @@ Keep `private/` secure. The session file can contain titles, filenames, resoluti
 
 #### Changes since 1.0.1
 
-- Check selected folders for similar video filenames. Each folder can include subfolders and compare TubePocket JSON metadata for renamed videos. **Needs attention** shows possible matches without an extra confirmation
+- Keep unfinished queue choices and the last 100 Completed entries across helper restarts. Review restored choices before restarting downloads. Follow the one-time capture steps above when upgrading from 1.0.1
+- Check selected folders for similar video filenames. Each folder can include subfolders and compare TubePocket JSON metadata for renamed videos. **Needs attention** shows possible matches. The batch estimate totals known selected sizes and counts unknown sizes without adding a confirmation step
 - See why a slow or disconnected library was skipped. An unavailable download folder blocks new downloads to that location. Custom destinations in TubePocket or Firefox must already exist
 - Keep distinct video links that used to collapse into one entry on some sites
 - Recover older video IDs from open tabs first. A saved page can redirect to its full address on the same origin. **Select ready** checks the available new files that meet your minimum, even when other pages need attention
+- With **Choose quality per video** off, use the best available direct file during saved review. Turn it on to retain a saved quality or choose another
+- For an unavailable saved choice, use **Open source page** if TubePocket can identify the page, or use **Forget item** to drop that choice. Earlier helpers can forget a single remaining choice from this view
 - See the current panel position in the header and open its menu to change it. The **Panel** menu, minimized badge and `pocket.py status` show queue activity
 - See one elapsed time under Completed for new downloads. Older results have no recorded time
 - Keep the same browser permissions. Filename checks start with no folders selected
