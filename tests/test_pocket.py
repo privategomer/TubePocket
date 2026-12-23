@@ -1,4 +1,5 @@
 import http.client
+import hashlib
 import base64
 import errno
 import json
@@ -13,7 +14,7 @@ import unittest
 from unittest.mock import patch, Mock
 import pocket as app
 
-SCRIPT_BUDGET_BYTES = 200_000
+SCRIPT_BUDGET_BYTES = 225_000
 
 
 def row(key='a',height=720):
@@ -295,7 +296,7 @@ class Checks(unittest.TestCase):
         clip(self.base/'sample.mp4')
         payload=(self.base/'sample.mp4').read_bytes()
         q=app.Queue(self.lib)
-        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='settings',rights=True,embeddingMode='off'))
         q.action(dict(op='pause',paused=True))
         q.action(batch('a',version=3,destination=str(self.lib),rights=True))
         job=q.waiting.popleft()
@@ -419,7 +420,7 @@ class Checks(unittest.TestCase):
             finish(job,state)
             finished.set()
         q.finish=signal
-        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='settings',rights=True,embeddingMode='off'))
         item=row('web'+'d'*61)
         item['info'].update(site='page.example.org',author='Test author')
         item['best']['url']='https://media.example.net/720.mp4?token=synthetic'
@@ -504,7 +505,7 @@ class Checks(unittest.TestCase):
             release.wait(8)
             shutil.copyfile(path,dest)
         q=app.Queue(self.lib,local)
-        q.action(batch('a','b','c','a'))
+        q.action(batch('a','b','c','a',embeddingMode='off'))
         start.wait()
         self.assertEqual(len(q.active),2)
         self.assertEqual(len(q.waiting),1)
@@ -1070,6 +1071,145 @@ pocket.main('activated')
         self.assertIn('folder changed',q.failed['a']['state'])
         self.assertFalse(list(folder.iterdir()))
 
+    def test_open_download_folder_authenticated(self):
+        first=self.base/"A; $(echo example) 'quoted'"
+        second=self.base/'B'
+        first.mkdir()
+        second.mkdir()
+        with app.ThreadingHTTPServer(('127.0.0.1',0),app.LocalHandler) as srv:
+            srv.key='dummy'
+            srv.queue=q=app.Queue()
+            host='%s:%d'%srv.server_address
+            def send(data,key='dummy'):
+                conn=http.client.HTTPConnection(*srv.server_address,timeout=5)
+                try:
+                    conn.request('POST','/queue',json.dumps(data),{'X-Pocket-Key':key})
+                    response=conn.getresponse()
+                    return response.status,json.load(response)
+                finally:
+                    conn.close()
+            def displayed(reply):
+                self.assertTrue(reply['canOpenFolder'])
+                place=reply['destination']
+                return dict(op='openFolder',folder=reply['settings']['folder'],
+                            destination=place['path'],folderId=place['folderId'])
+            with patch.object(app,'HOST',host),patch.object(app,'firefox_folder',return_value=(first,'Firefox custom folder')), \
+                    patch.object(app.subprocess,'Popen') as opener,patch.object(app,'MOUNT_RETRY_SECONDS',0):
+                opener.return_value.wait.return_value=0
+                worker=threading.Thread(target=srv.serve_forever,daemon=True)
+                worker.start()
+                try:
+                    default=displayed(send(dict(op='status'))[1])
+                    self.assertEqual(default['folder'],'')
+                    self.assertEqual(send(default,'wrong')[0],403)
+                    opener.assert_not_called()
+                    self.assertEqual(send(default)[0],200)
+                    opener.assert_called_once_with(['/usr/bin/xdg-open',str(first)],stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+                    opener.reset_mock()
+                    custom=displayed(send(dict(op='settings',folder=str(first)))[1])
+                    self.assertEqual(send(custom)[0],200)
+                    opener.assert_called_once_with(['/usr/bin/xdg-open',str(first)],stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+                    opener.reset_mock()
+                    for invalid in (dict(custom,destination=str(second)),dict(custom,path=str(second)),dict(custom,folderId=None),
+                                    dict(custom,folderId='0:0'),dict(custom,folder=str(second)),dict(op='openFolder')):
+                        self.assertEqual(send(invalid)[0],400,invalid)
+                    self.assertEqual(send(dict(op='settings',folder=str(second)))[0],200)
+                    self.assertEqual(send(custom)[0],400)
+                    opener.assert_not_called()
+                    custom=displayed(send(dict(op='settings',folder=str(first)))[1])
+                    first.rename(self.base/'offline')
+                    self.assertEqual(send(custom)[0],400)
+                    first.mkdir()
+                    self.assertEqual(send(custom)[0],400)
+                    # Even an updated page-supplied identity cannot approve a replacement.
+                    replaced=dict(custom,folderId=app.folder_identity(first.stat()))
+                    self.assertEqual(send(replaced)[0],400)
+                    opener.assert_not_called()
+                    self.assertEqual(q.config['folder'],str(first))
+                finally:
+                    srv.shutdown()
+                    worker.join()
+
+    def test_open_download_folder_rechecks_default_and_config_changes(self):
+        first=self.base/'A'
+        second=self.base/'B'
+        first.mkdir()
+        second.mkdir()
+        q=app.Queue()
+        with patch.object(app,'firefox_folder',return_value=(first,'Firefox custom folder')) as default, \
+                patch.object(app.subprocess,'Popen') as opener:
+            place=q.action(dict(op='status'))['destination']
+            command=dict(op='openFolder',folder='',destination=place['path'],folderId=place['folderId'])
+            default.return_value=(second,'Firefox custom folder')
+            with self.assertRaisesRegex(app.Problem,'Refresh Completed'):
+                q.action(command)
+            default.return_value=(self.base/'absent','Linux Downloads fallback')
+            with self.assertRaisesRegex(app.Problem,'Refresh Completed'):
+                q.action(command)
+            with self.assertRaisesRegex(app.Problem,'Refresh Completed'):
+                q.action(dict(command,destination=str(self.base/'absent'),folderId=None))
+            default.return_value=(first,'Firefox custom folder')
+            original=q.folder
+            def changed(cfg,refresh=False,scope=None):
+                result=original(cfg,refresh,scope)
+                with q.guard:
+                    q.update(app.settings(dict(q.config,folder=str(second))))
+                    q.update(app.settings(dict(q.config,folder='')))
+                return result
+            with patch.object(q,'folder',side_effect=changed):
+                with self.assertRaisesRegex(app.Problem,'Refresh Completed'):
+                    q.action(command)
+            opener.assert_not_called()
+            opener.side_effect=FileNotFoundError()
+            with self.assertRaisesRegex(app.Problem,'desktop folder opener'):
+                q.action(command)
+            opener.assert_called_once()
+            opener.reset_mock(side_effect=True)
+            opener.return_value.wait.return_value=1
+            with self.assertRaisesRegex(app.Problem,'desktop file manager'):
+                q.action(command)
+            opener.assert_called_once()
+
+    def test_open_download_folder_does_not_reuse_old_probe(self):
+        first=self.base/'A'
+        first.mkdir()
+        q=app.Queue()
+        place=q.action(dict(op='settings',folder=str(first)))['destination']
+        command=dict(op='openFolder',folder=str(first),destination=place['path'],folderId=place['folderId'])
+        started=threading.Event()
+        release=threading.Event()
+        destination=app.destination
+        start=q.delivery_checks.start
+        def delayed(path,source,deadline=None):
+            result=destination(path,source,deadline)
+            if not started.is_set():
+                started.set()
+                release.wait(5)
+            return result
+        def release_old(*args,**kwargs):
+            running=started.is_set()
+            task=start(*args,**kwargs)
+            if running:
+                release.set()
+            return task
+        with patch.object(app,'destination',side_effect=delayed), \
+                patch.object(q.delivery_checks,'start',side_effect=release_old), \
+                patch.object(app.subprocess,'Popen') as opener:
+            worker=threading.Thread(target=lambda:q.action(dict(op='status')))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(1))
+                first.rename(self.base/'offline')
+                first.mkdir()
+                with self.assertRaisesRegex(app.Problem,'Refresh Completed'):
+                    q.action(command)
+                opener.assert_not_called()
+            finally:
+                release.set()
+                worker.join(3)
+
     def test_delayed_destination_snapshot(self):
         slow=self.base/'slow'
         fast=self.base/'fast'
@@ -1080,11 +1220,11 @@ pocket.main('activated')
         started=threading.Event()
         release=threading.Event()
         original=q.check_destination
-        def delayed(path,source):
+        def delayed(path,source,scope=None):
             if path==slow:
                 started.set()
                 release.wait(5)
-            return original(path,source)
+            return original(path,source,scope)
         results=[]
         with patch.object(q,'check_destination',side_effect=delayed):
             worker=threading.Thread(target=lambda:results.append(q.action(dict(op='status'))))
@@ -1153,6 +1293,35 @@ pocket.main('activated')
         final=app.Queue(self.lib,Mock(),prefs)
         self.assertFalse(final.history or final.pending)
         self.assertTrue((self.lib/done['filename']).exists())
+
+    def test_pending_page_survives_restart_and_respects_authoritative_height(self):
+        page = 'https://clips.example.org/watch?lang=en&id=42'
+        digest = hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
+        key = 'web'+digest
+        item = row(key)
+        item['info'].update(sourceId='src'+digest,sourcePage=page,site='clips.example.org')
+        prefs = self.base/'limits.json'
+        fetch = Mock()
+        q = app.Queue(self.lib,fetch,prefs)
+        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='pause',paused=True))
+        q.action(dict(op='submit',version=3,approved=True,destination=str(self.lib),rows=[item]))
+        session = json.loads(q.session_path.read_text())
+        self.assertEqual(session['version'],1)
+        self.assertEqual(session['choices'][0]['lastSave'],None)
+        self.assertEqual(session['choices'][0]['sourcePage'],page)
+        self.assertNotIn('secret',q.session_path.read_text())
+        restored = app.Queue(self.lib,fetch,prefs)
+        snapshot = restored.action(dict(op='status'))
+        self.assertEqual(snapshot['pendingSources'][key]['sourcePage'],page)
+        self.assertEqual(snapshot['pending'],[dict(id=key,height=720)])
+        self.assertFalse(snapshot['jobs'] or restored.receipts)
+        # A different authoritative legacy pending choice takes precedence over session metadata.
+        app.save_json(q.pending_path,{key:480})
+        restored = app.Queue(self.lib,fetch,prefs)
+        self.assertEqual(restored.pending,{key:480})
+        self.assertNotIn(key,restored.pending_sources)
+        fetch.assert_not_called()
 
     def test_capture_older_helper(self):
         self.addCleanup(os.umask,os.umask(0o077))
@@ -1275,7 +1444,10 @@ pocket.main('activated')
         q.fetch=lambda j,p,r:shutil.copyfile(source,p)
         item=self.complete(q,batch('zero'))
         self.assertEqual(item['elapsedMs'],0)
-        self.assertNotIn('elapsedMs',json.loads((self.lib/item['filename']).with_suffix('.json').read_text()))
+        exported = json.loads((self.lib/item['filename']).with_suffix('.json').read_text())
+        self.assertEqual(exported['elapsedMs'],0)
+        self.assertEqual(q.details['time'][0]['elapsedMs'],252000)
+        self.assertEqual(q.details['zero'][0]['elapsedMs'],0)
 
     def test_shared_preferences(self):
         prefs=self.base/'limits.json'
@@ -1538,7 +1710,7 @@ pocket.main('activated')
             headers={'Content-Length':str(len(data)), 'ETag':'"v1"'}
             r.getheader.side_effect=headers.get
             r.read.side_effect=[data[:split],TimeoutError()]
-            q.action(batch('a'))
+            q.action(batch('a',embeddingMode='off'))
             self.assertTrue(done.wait(8))
             first=q.action(dict(op='status'))['jobs'][0]
             self.assertTrue(first['resumable'])
@@ -1827,9 +1999,10 @@ pocket.main('activated')
         path=self.base/'history.json'
         self.assertEqual(path.stat().st_mode & 0o077,0)
         stored=json.loads(path.read_text())
-        self.assertEqual(stored['a'],dict(url='https://spankbang.com/a/video/',saved=[100000.,190002.]))
+        self.assertEqual(stored['a']['url'],'https://spankbang.com/a/video/')
+        self.assertEqual([slot['savedAt'] for slot in stored['a']['details']],[100000.,190002.])
         self.assertNotIn('secret',path.read_text())
-        self.assertNotIn('Same',path.read_text())
+        self.assertEqual(stored['a']['details'][0]['title'],row('a')['info']['title'])
         self.assertEqual({k:v['saved'] for k,v in stored.items()},{'a':[100000.,190002.], 'b':[186401.], 'c':[190012.]})
         with self.assertRaisesRegex(app.Problem,'range'):
             q.action(dict(op='clearHistory',period='everything'))
@@ -1867,8 +2040,11 @@ pocket.main('activated')
     def test_acknowledgement(self):
         path=self.base/'limits.json'
         q=app.Queue(self.lib,Mock(),prefs=path)
+        self.assertEqual(q.config['embeddingMode'],'detailed')
+        self.assertTrue(q.config['embedTags'])
         for field in ['rights','wide','embedTags']:
-            self.assertFalse(q.config[field])
+            if field!='embedTags':
+                self.assertFalse(q.config[field])
             with self.assertRaisesRegex(app.Problem,field):
                 q.action({'op':'settings',field:1})
         with self.assertRaisesRegex(app.Problem,'permission'):
@@ -1917,6 +2093,98 @@ pocket.main('activated')
                 self.assertEqual(packets(saved),original)
                 self.assertFalse(list(self.lib.glob('*.json')))
 
+    def test_detailed_embedding_preserves_media_and_metadata(self):
+        for ext in ('mp4','m4v','webm'):
+            with self.subTest(ext=ext):
+                source=self.base/('rich.'+ext)
+                video,audio,fmt=('libvpx-vp9','libvorbis','webm') if ext=='webm' else ('mpeg4','aac','mp4')
+                subprocess.run(['/usr/bin/ffmpeg','-v','error','-f','lavfi','-i','color=blue:s=1280x720:r=4',
+                                '-f','lavfi','-i','sine=frequency=400','-t','1','-threads','1',
+                                '-metadata','title=Original title','-metadata','album=Existing album',
+                                '-c:v',video,'-c:a',audio,'-f',fmt,source],check=True)
+                def probe(path):
+                    return json.loads(subprocess.check_output(['/usr/bin/ffprobe','-v','error',
+                        '-show_packets','-show_data_hash','sha256','-show_streams','-show_format',
+                        '-of','json',path]))
+                q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+                item=row()
+                item['best']['ext']=ext
+                item['info'].update(author='Example artist',description='Example description',
+                                    published='2024-02-29',genre='Dance',language='en',
+                                    categories=['Category'],tags=['example'],playlist='Collection')
+                done=self.complete(q,batch(rows=[item],embeddingMode='detailed',metadata=False))
+                self.assertIn('tags embedded',done['state'])
+                saved=self.lib/done['filename']
+                before, after=probe(source),probe(saved)
+                tags={k.lower():v for k,v in after['format']['tags'].items()}
+                for key,value in dict(title='Original title',artist='Example artist',
+                        comment='Example description',date='2024-02-29',genre='Dance',language='en',
+                        album='Existing album',keywords='example').items():
+                    self.assertEqual(tags[key],value,key)
+                if ext!='webm':
+                    for field,alias in (('artist','artist'),('description','description'),
+                                        ('date','creationdate'),('genre','genre')):
+                        self.assertEqual(tags['com.apple.quicktime.'+alias],tags[field])
+                doc=json.loads(tags[app.STRUCTURED_TAG])
+                self.assertEqual(doc['version'],1)
+                self.assertEqual(doc['title'],'Same: title')
+                self.assertEqual(doc['categories'],['Category'])
+                self.assertEqual(doc['playlist'],'Collection')
+                self.assertEqual((doc['selectedHeight'],doc['measuredHeight'],doc['verifiedQuality']),(720,720,720))
+                self.assertNotIn('secret',str(doc))
+                self.assertNotIn('occurrence',doc)
+                self.assertNotIn('ticket',doc)
+                self.assertNotIn('sourcePage',doc)
+                for index in (0,1):
+                    def packets(data):
+                        return [p['data_hash'] for p in data['packets'] if p['stream_index']==index]
+                    self.assertTrue(packets(before))
+                    self.assertEqual(packets(before),packets(after))
+                    for key in ('codec_name','codec_type','width','height'):
+                        self.assertEqual(before['streams'][index].get(key),after['streams'][index].get(key))
+                self.assertAlmostEqual(float(before['format']['duration']),float(after['format']['duration']),places=1)
+                self.assertFalse(list(self.lib.glob('*.json')))
+
+    def test_embedding_verification_failures_keep_original(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        original=source.read_bytes()
+        for index, failure in enumerate(('layout','verify','ffmpeg','duration','dimensions','codec')):
+            q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+            verify=app.verify
+            def verify_remux(path,*args,**kwargs):
+                result=verify(path,*args,**kwargs)
+                if path.name=='tagged':
+                    if failure=='verify':
+                        raise app.Problem('Synthetic verification mismatch')
+                    result.update({'duration':dict(durationSeconds=2),
+                                   'dimensions':dict(width=640),
+                                   'codec':dict(codec_name='other')}[failure])
+                return result
+            run=subprocess.run
+            def fail_remux(*args,**kwargs):
+                if args[0][0]=='/usr/bin/ffmpeg':
+                    raise FileNotFoundError('FFmpeg unavailable')
+                return run(*args,**kwargs)
+            context={'layout':patch.object(app,'stream_layout',side_effect=[[{'codec_name':'aac'}],[]]),
+                     'verify':patch.object(app,'verify',side_effect=verify_remux),
+                     'ffmpeg':patch.object(subprocess,'run',side_effect=fail_remux)}.get(
+                        failure,patch.object(app,'verify',side_effect=verify_remux))
+            with self.subTest(failure=failure),context:
+                done=self.complete(q,batch(str(index),embeddingMode='detailed'))
+                self.assertIn('original kept',done['state'])
+                self.assertEqual((self.lib/done['filename']).read_bytes(),original)
+                self.assertIn(str(index),q.records)
+
+    def test_legacy_embedding_preference_files(self):
+        for legacy,expected in (({},'detailed'),({'embedTags':True},'keywords'),({'embedTags':False},'off'),
+                                ({'embedTags':False,'embeddingMode':'detailed'},'detailed')):
+            prefs=self.base/'limits.json'
+            prefs.write_text(json.dumps(dict(minimum=720,parallel=1,kib=0,metadata=True,**legacy)))
+            q=app.Queue(self.lib,prefs=prefs)
+            self.assertEqual(q.config['embeddingMode'],expected)
+            self.assertEqual(q.config['embedTags'],expected!='off')
+
     def test_verify_requires_both_mp4_keywords(self):
         source=self.base/'sample.mp4'
         source.write_bytes(b'sample')
@@ -1934,6 +2202,24 @@ pocket.main('activated')
                     with self.assertRaisesRegex(app.Problem,'keywords'):
                         app.verify(source,720,'A, B')
 
+    def test_verify_requires_structured_metadata(self):
+        path=self.base/'synthetic.mp4'
+        path.write_bytes(b'fixture')
+        expected={app.STRUCTURED_TAG:'{"version":1,"id":"a"}','title':'Example'}
+        for key in expected:
+            for replacement in (None,'wrong'):
+                tags=expected.copy()
+                if replacement is None:
+                    del tags[key]
+                else:
+                    tags[key]=replacement
+                probe=dict(format=dict(format_name='mov,mp4',duration='1',tags=tags),
+                           streams=[dict(width=1280,height=720)])
+                with self.subTest(key=key,replacement=replacement),patch.object(
+                        subprocess,'check_output',return_value=json.dumps(probe)):
+                    with self.assertRaisesRegex(app.Problem,'metadata'):
+                        app.verify(path,720,expected_tags=expected)
+
     def test_embed_fallback(self):
         source=self.base/'sample.mp4'
         clip(source)
@@ -1941,7 +2227,7 @@ pocket.main('activated')
         item=row()
         item['info']['tags']=['test']
         with patch.object(app,'embed_tags',side_effect=OSError) as embed:
-            self.complete(q,batch(rows=[item]))
+            self.complete(q,batch(rows=[item],embedTags=False))
             self.complete(q,batch('b',embedTags=True))
             embed.assert_not_called()
             item['info']['id']='c'
@@ -2148,6 +2434,7 @@ pocket.main('activated')
             state=q.action(dict(op='status'))
             self.assertEqual([j['state'] for j in state['jobs']],['Paused','Queued'])
             self.assertEqual(calls,['a'])
+            q.action(dict(op='settings',embeddingMode='off'))
             q.action(hold)
             self.assertFalse(q.action(dict(op='pause',paused=False))['paused'])
             q.action(dict(hold,paused=False,ticket='stale'))
@@ -2346,7 +2633,7 @@ pocket.main('activated')
             shutil.copyfile(source,path)
         q=app.Queue(self.lib,local)
         with patch.object(tempfile,'TemporaryDirectory',side_effect=create):
-            result=self.complete(q,batch('a',diagnostics=True))
+            result=self.complete(q,batch('a',diagnostics=True,embeddingMode='off'))
         self.assertEqual(parents,[self.base,self.lib])
         self.assertEqual((self.lib/result['filename']).read_bytes(),source.read_bytes())
         self.assertFalse(list(self.lib.glob('.tube-stage-*')))

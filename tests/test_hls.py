@@ -1700,7 +1700,7 @@ class Reviews(unittest.TestCase):
                            '-c:a','aac','-output_ts_offset','1','-f','mpegts','-')
 
     def test_portrait_quality_preserves_dimensions_and_tags(self):
-        self.queue.action(dict(op='settings',embedTags=True,pattern='{quality}-{height}'))
+        self.queue.action(dict(op='settings',embeddingMode='detailed',pattern='{quality}-{height}'))
         segment,=self.segment_fixture(1)
         self.net.files[segment]=self.video_segment('1080x1920')
         self.net.files[ROOT]=MASTER.replace(b'hi.m3u8',b'mid.m3u8')
@@ -1713,7 +1713,12 @@ class Reviews(unittest.TestCase):
         self.assertEqual((doc['selectedHeight'],doc['measured']['width'],doc['measured']['height']),(1080,1080,1920))
         saved,=self.queue.history
         self.assertEqual((saved['height'],saved['measuredWidth'],saved['measuredHeight']),(1080,1080,1920))
+        self.assertEqual(doc['verifiedQuality'],1080)
+        self.assertEqual(self.queue.quality_history()[job['id']]['highest'],1080)
         path=self.library/job['filename']
+        embedded=json.loads(pocket.container_tags(path,[pocket.STRUCTURED_TAG])[pocket.STRUCTURED_TAG])
+        self.assertEqual((embedded['selectedHeight'],embedded['measuredHeight'],embedded['verifiedQuality']),
+                         (1080,1920,1080))
         hls.verify(path,1080,1)
         for height,width in [(720,None),(1080,1280),(1080,1080)]:
             with self.subTest(height=height,width=width):

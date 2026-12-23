@@ -6,7 +6,7 @@ TubePocket is a Tampermonkey userscript with a local Linux helper. Review videos
 
 **Use only with permission for automated access, downloading and retention.** Provider permission is unverified. Leave review and transfers on hold until you have permission. The acknowledgement is a reminder. This independent project has been tested offline with synthetic pages and generated video.
 
-[Illustrated guide](docs/guide.md) · [Keep your queue when updating](#upgrading-to-110) · [Restart a session](#restarting-a-session)
+[Illustrated guide](docs/guide.md) · [Keep your queue when updating](#upgrading-to-120) · [Restart a session](#restarting-a-session)
 
 ## Install
 
@@ -53,6 +53,28 @@ If Firefox crashed and Queue says **awaiting review**, the choices are already s
 **Completed** keeps the latest 100 saved results across helper restarts. Restored results are labeled **previous session**. Removing them leaves files and history intact. The queue keeps unfinished jobs as choices for review. It never starts them automatically after a helper restart.
 
 Keep `private/` secure. The session file can contain titles, filenames, resolutions, sizes, times and video IDs. The restart list in `pending.json` holds IDs and chosen heights. Temporary media addresses, partial transfer progress, unsent selections, tab links and recent diagnostic events do not carry over. If you see **Session not saved**, check free space and permissions and keep a backup of `private/session.json` before restarting. A forced shutdown can still lose the latest change.
+
+### Upgrading to 1.2.0
+
+From 1.1.0, the queue and Completed already persist automatically. The one-time capture below is only for a running 1.0.1 helper.
+
+1. Finish transfers whose progress you want to keep, or pause the queue and let active verification and saving settle. Check for individually resumed transfers. Note the displayed pending or unfinished choice count, Completed count and unique remembered history count before quitting Firefox. Quit Firefox and allow the idle helper to exit. If no work remains, use `/usr/bin/python3 pocket.py stop`
+2. Back up the entire installation, including `private/` and the paired userscript, in secure storage while stopped
+3. Update the project files together, preserving `private/`. For automatic startup run `/usr/bin/python3 pocket.py prepare`. For manual startup run `/usr/bin/python3 pocket.py start`
+4. Replace the existing Tampermonkey entry with the new paired script, keep one enabled copy and reload relevant tabs. Check the version, connection, destination, settings and counts. Use [Restarting a session](#restarting-a-session) to review unfinished choices before submitting them
+5. Optionally enable embedded-tag comparisons for selected folders. Existing comparison folders keep their options
+
+**Returning to 1.1.0** While idle, turn off **Check embedded tags** in every comparison folder, wait for **Comparison folders saved** and confirm the boxes remain off, then stop the helper. The 1.1.0 helper rejects settings containing the enabled embedded option. Archive the entire newer installation privately. Restore the matching 1.1.0 helper and script with the idle pre-upgrade backup, or retain current private state after disabling the option if you accept that older writers can discard newer history details, source locators and settings. Keep both backup generations. Reconcile downloads made since the backup before restoring or upgrading again. Check queue, Completed, history, destination and pairing before resuming.
+
+#### Changes since 1.1.0
+
+- Scroll through long Queue and Completed lists to see the full proportional artwork at the end. Open the current validated download folder from Completed
+- See selected videos first and yellow reasons for exclusions during review
+- Retain individual save details privately until history is cleared, including older saves outside the latest 100 Completed entries. Safe remembered source pages can be reopened during review. Legacy save quality remains unknown
+- Automatically select a higher quality when it exceeds the highest verified prior save and meets the minimum. Equal, lower, unknown and conflicting matches need individual selection. Automatic upgrades must verify at a higher quality before saving
+- Keep distinct meaningful page queries in tab and pasted link reviews. Opaque or sensitive queries withhold retained addresses
+- Choose Detailed metadata, Keywords only or Off. Detailed is the default for an unset preference. Earlier explicit on/off settings migrate to Keywords only or Off. The effective setting at embedding time applies to waiting and recovered work too. Source URL export starts off
+- Enable embedded-tag comparisons per folder to identify renamed videos and see quality suggestions. Basic filename and JSON checks still appear first. Large folders may stay partial, and helper restart rebuilds the in-memory probe cache. Use smaller roots and refresh as needed
 
 ### Upgrading to 1.1.0
 
@@ -137,7 +159,7 @@ The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values,
 
 ## Review and save
 
-[See a batch with a possible duplicate](docs/guide.md#review-a-batch). The estimate beside Download adds known sizes and counts unknown ones separately. **Needs attention** filters the display. Checked items stay selected even when hidden.
+[See a batch with a possible duplicate](docs/guide.md#review-a-batch). Selected videos appear first and reasons to check excluded videos appear in yellow. The estimate beside Download adds known sizes and counts unknown ones separately. **Needs attention** filters the display. Checked items stay selected even when hidden.
 
 - **Videos** picks the highest labeled file meeting your minimum for each player. Review the selected rows and media hosts. Different players can share a page title. On a recognized playlist, manually opening Videos after acknowledgement checks links already on the page. Automatically opened panels wait for **Review playlist**. Scroll to load more and choose **Review again**. No automatic pagination. Each review handles up to 250 items
 - **Videos → Redetect** checks the current page again without reloading or starting playback. TubePocket also checks the page when a player changes its source or video dimensions. It keeps checks and quality choices for matching videos
@@ -147,11 +169,11 @@ The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values,
 - When one download on this page is queued or running and nothing else is selected, **View in Queue** replaces Download. It shows the current position among active and waiting items. Click to highlight that exact download even if you added others later
 - **Show details** shows the playback summary and opens all details, including **Detection details**, **Filename pattern** and **Metadata**. **Hide details** hides the summary and closes the details. You can still open any section individually. Redetect leaves it as you set it
 - **Detection details** numbers the players. A player can decode 1080p through a blob while the only direct file is a 360p MP4. Menu labels describe playback. **Metadata → Direct resolutions** lists only direct file heights
-- **Select new** skips files below your minimum, files with unknown height and previous downloads. Check any of these individually to download it. **Choose quality per video** lets you pick a lower resolution before checking it. The exception applies only to that source. A changed file or minimum needs a fresh check. Missing files, unavailable choices and active queue entries stay disabled
+- **Select new** includes eligible files and higher-quality upgrades. Check a previous download individually to repeat it, or to choose a file with unknown height or below your minimum. **Choose quality per video** lets you pick a lower resolution before checking it. The exception applies only to that source. A changed file or minimum needs a fresh check. Missing files, unavailable choices and active queue entries stay disabled
 - Check the source beside the filename. **Player** means a video element, **Player list** means an embedded list of files, and **Open Graph** and **JSON-LD** identify page metadata. A **Link** or **Page script** may point to a separate file. TubePocket resolves relative links using the page’s base address and skips recognizable preview cards, ads and related lists in player settings. **Close ineligible** skips low-quality cleanup when a playback label or decoded height meets the minimum
 - **Collect tabs** combines [Tampermonkey snapshots](https://www.tampermonkey.net/documentation.php?locale=en&q=GM_tabs) by video ID. Open TubePocket in each tab first. Containers may limit visible tabs. **Paste links** handles recognized video links from the current site. Paste only intended links. The clipboard may retain them
 - **Refresh** updates a loaded-tab review after you open or close tabs. It keeps the order, checks and quality choices for remaining videos, removes absent ones and adds each new video once, unchecked. If a chosen quality disappears, choose again. Refresh leaves downloads alone. **Back to page** ends this review
-- Playlist and pasted-link reviews request missing pages individually on the current origin without cookies. **Saved items** appear first and unchecked. Their page requests are skipped. Select **Load details** if needed, then check an item to save another copy. **Dismiss** hides it for this review
+- Playlist and pasted-link reviews request missing pages individually on the current origin without cookies. Selected files appear first. When private history has verified quality, review checks for an upgrade. Unknown or ambiguous history can leave a saved row unchecked with a **Load details** action. **Dismiss** hides it for this review
 - Pages without a single direct video stay unchecked. Review streams on their original tabs. HTTP 404 and 410 leave an unavailable row and continue. Other HTTP errors, including access denials and rate limits, stop the review. Pasted groups skip failed requests, redirects, timeouts and unreadable pages. Playlist reviews stop on these failures
 - **Review saved queue** can look up an older short video ID on the original site without cookies or a referrer. Only this lookup follows page redirects. It stays on the same origin and requires the same video ID at the destination. A different video, a blocked redirect or an unreadable page stays unchecked and review continues
 - **Review manually** lists links in input order, including pages left after an early stop. Pasted HTTP and HTTPS links from other sites appear without being requested. Invalid text and links with embedded credentials are omitted. Copy before starting another review, returning to the page or navigating away. Original links can include private query parameters. The list stays in this tab until you copy it to the clipboard
@@ -229,16 +251,27 @@ If a background tab misses the close message, TubePocket checks the queue again 
 
 ### Read embedded tags
 
-Turn on **Embed detected tags in the video** before queueing. If the page supplies tags and verification succeeds, Completed says **tags embedded**. New tagged MP4 and M4V files also store the same text in QuickTime Keywords. Anyone you share the file with can read it. Existing files stay unchanged.
+Choose **Settings → Embedded metadata**.
 
-In VLC 3 on Linux, open a new tagged MP4 or M4V and choose **Tools → Media Information → Metadata**. Look for **Keywords**. For older files or WebM, use FFprobe with the saved file's path. An empty result means there is no Keywords field. The separate JSON file can still contain detected tags.
+- **Detailed metadata** is the default for a new installation or an unset preference. It writes available title, artist, description, date, genre, language and keywords, plus structured TubePocket metadata
+- **Keywords only** writes the detected keywords, including QuickTime Keywords for MP4 and M4V
+- **Off** keeps the verified original video without a TubePocket metadata remux
+
+The helper uses the current setting when embedding begins, including waiting, paused, recovered and retried downloads. Previous explicit or persisted on/off preferences migrate to Keywords only or Off. Older paired helpers support Keywords only and Off. Update the helper and userscript together while idle. Before downgrading, finish outstanding transfers, stop the helper and securely back up the entire private/ folder. Restore the matching older helper and generated script. An older helper reads Detailed as on (keywords only) and may discard newer preference or history fields when it saves. Restore the matching backup while stopped if returning to this version, and reconcile downloads made since the backup separately.
+
+Metadata travels with shared files. **Include source page URLs in saved JSON and detailed embedded metadata** is off by default. Both the submitted permission and current permission must allow exporting validated source page addresses. Revocation during a URL-bearing remux retains the verified original. TubePocket preserves compatible pre-existing media metadata. Inspect that metadata separately before sharing. Completed says **tags embedded** on success or reports that the verified original was kept if embedding fails. No re-encoding is performed.
+
+In VLC 3 on Linux, open a new tagged MP4 or M4V and choose **Tools → Media Information → Metadata**. Look for **Keywords**, artist, description, date and genre when available. VLC 3 can display the filename as the title for these MP4/M4V files. For all supported containers, use FFprobe with the saved file's path to read the full set.
 
 ```bash
-ffprobe -v error -show_entries format_tags=keywords -of default=nw=1 "/path/to/video.mp4"
+ffprobe -v error -show_entries format_tags -of json "/path/to/video.mp4"
 ```
+
+The custom format tag `com.tubepocket.metadata` contains a JSON object with integer `version: 1`. FFprobe can report WebM tag names in upper case. Compare container tag names case-insensitively and JSON keys case-sensitively. Version 1 includes bounded available page fields (`id`, `title`, `headline`, `description`, `author`, `published`, `genre`, `language`, `playlist`, `duration`, `license`, `site`, `tags`, `categories`, `heights`, `views`, `likes`, `comments`), validated `sourceId` and optional `multiple`, `selectedHeight` (nullable), `measuredHeight`, `measuredWidth`, and `verifiedQuality`. Source URLs `sourcePage` and `originalPage` require opt-in. Other fields are omitted. Readers should ignore unknown versions, reject malformed values or JSON larger than 128 KiB, and treat source identity involving multiple videos as advisory. Actual quality should be corroborated with media probing.
 
 ## Queue and history
 
+- Scroll to the end of Queue or Completed to see the selected artwork. In Completed, **Open download folder** opens the currently displayed, validated destination in your Linux file manager. If the folder has changed or is unavailable, check Settings and try again
 - A failed reservation pauses the queue and leaves the video waiting at the front. Check the message in Queue. Free space or resolve the storage issue, then click **Resume queue**. If storage does not support reservations, turn off the setting first. An interrupted transfer releases any unwritten space. Embedding tags may still need space for a second file
 - New submissions scroll into view. **Show new** jumps back to the highlighted items. The first waiting item says **Next up**
 - Drag a waiting row by **⠿** and release at the insertion line. Hold near the top or bottom to scroll. Click the handle or right-click a waiting row for **Move to top** and **Move to bottom**. Only waiting items move
@@ -249,9 +282,10 @@ ffprobe -v error -show_entries format_tags=keywords -of default=nw=1 "/path/to/v
 - **Resume** uses a matching validator and range for direct files or [verified complete segments for HLS](#if-a-queued-stream-fails). **Retry** and **Restart** start fresh. **Cancel** drops partial data. The queue, pause state and retry data survive Firefox restarts while the helper runs. After automatic exit use **Review saved queue**
 - **Clear queue → Keep active downloads** removes waiting and failed attempts. **Cancel active downloads too** includes running and paused transfers. Both discard partial data for removed attempts after confirmation. Use **Remove** on a failed row for just that attempt
 - In **Completed**, **Remove** hides one result and keeps its files and history. **Delete…** permanently deletes that video, its matching JSON if written and that save’s history entry after confirmation. Other saves remain. Only recent results from the running helper have this action. The helper refuses deletion if it cannot identify the original files
-- **Downloaded before** shows the last save date and leaves the video unchecked. Qualities from one player share history with its matching direct file. TubePocket can match that player when the page lists a second copy of the same file without the temporary link suffix. New saves keep their match across renewed links on that page. An older save tied to an expired link may still need manual review. Check the row to download another copy
-- **Clear completed** clears the recent display. **Clear history** forgets saves from the last hour, last 24 hours or all time. Older saves still count. Neither deletes files
-- History keeps save times and IDs. Existing short IDs retain their canonical links. Other IDs use a fingerprint of the page address. Changing the page query can identify a different video. Separate players and unconfirmed alternatives also depend on the media address. Review unmatched items manually and resolve their pending entries before downgrading
+- **Downloaded before** shows the last save date. TubePocket compares a reviewed choice with the highest verified resolution across prior saves. A higher choice that meets your minimum is selected automatically. If the downloaded file fails that comparison, the helper stops before saving it. Select a row individually to repeat a save. Unknown quality or conflicting source evidence requires individual review
+- **Clear completed** clears the recent display. **Clear history** removes save times and their private metadata for the last hour, last 24 hours or all time. Your exported files remain in their download folders
+- Private history keeps each save until cleared, including saves beyond the 100 shown in Completed. It records the filename, save time, transfer measurements, selected and measured quality, video and source identifiers, and available title, author, description and publication date. Older entries keep unknown quality. In Completed, choose a remembered page and click **Open source page**. Ordered numeric page selectors such as `id=42` and language selectors such as `lang=en` can be retained. An unrecognized, repeated or opaque query parameter withholds the entire address. The page identity can still support individual review. Source page addresses are private by default. Enable source URL export in Settings to include validated addresses in new JSON sidecars
+- Before downgrading, stop the helper while idle and make a private backup of `private/history.json`, `private/session.json` and `private/pending.json` when present. Version 1.1.0 reads save timestamps and pending heights, and its next write can discard newer metadata. To restore the backup, stop the helper again and keep a separate copy of any saves made since the backup
 
 ## Help and changes
 
