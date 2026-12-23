@@ -123,7 +123,7 @@ def fixture(path):
         <a download href="https://video.sb-cd.com/alt.mp4">720p</a>
         <a download href="https://video.sb-cd.com/low.mp4">480p</a>
         <script>stream_url_1080p="https://video.sb-cd.com/file.mp4"</script>"""
-    if path=='/z/video/unloaded':
+    if path in ('/z/video/unloaded','/z/video/sample+video+title'):
         return '<title>Unloaded video</title><a download href="https://video.sb-cd.com/1080p.mp4">1080p</a>'
     if path=='/streamonly/video/test':
         return '<video src="https://media.example.org/mid.m3u8"></video><script defer src="/bridge.js"></script>'
@@ -547,7 +547,7 @@ def check_group_review(js,click,web,request,url,tmp):
         request('/alert/accept',{})
         until(lambda:js("return !$('pasteGroup').disabled && !$('note').textContent.startsWith('Reviewing')"))
         return web.requests[before:],js("return $('note').textContent")
-    paths=['/streamonly/video/test','/multiple/video/test','/z/video/unloaded']
+    paths=['/streamonly/video/test','/multiple/video/test','/z/video/sample+video+title']
     requests,note=paste(paths)
     assert requests==paths and note.startswith('Reviewed 3 of 3'),(requests,note)
     def manual():
@@ -589,6 +589,7 @@ def check_group_review(js,click,web,request,url,tmp):
     requests,note=paste([ready[0],'/broken/video/test',other,'/redirect/video/test',*ready[1:],paths[-1]])
     assert manual()==[url+'/broken/video/test',other,url+'/redirect/video/test'],manual()
     assert note.startswith('Reviewed 72 of 72 group links · 69 reused'),note
+    assert '1 ignored (1 different site origin)' in note,note
     assert requests==['/redirect/video/test',paths[-1]],requests
     assert js("""return $('save').textContent==='Download 70' &&
         $('results').textContent.includes('Page request failed') && $('results').textContent.includes('Redirect') &&
@@ -604,6 +605,7 @@ def check_group_review(js,click,web,request,url,tmp):
         assert manual()==[url+first,url+paths[-1]]
     requests,note=paste([other,other,'https://user:pass@other.invalid/login','/unrecognized'])
     assert not requests and manual()==[other,url+'/unrecognized']
+    assert '2 different site origin' in note and '1 unrecognized video path' in note and '1 unsupported scheme or embedded credentials' in note,note
     assert js("return $('save').disabled && !$('results').children.length")
     until(lambda:path.exists() and '"status":429' in path.read_text())
     reports=[json.loads(line) for line in path.read_text().splitlines()]
@@ -3469,7 +3471,7 @@ def run(tmp):
             request('/alert/accept',{})
             until(lambda:js("return $('note').textContent.startsWith('Reviewed')"))
             summary=js("return $('note').textContent")
-            assert summary=='Reviewed 2 of 2 group links · 1 reused · 1 duplicate · 3 ignored',summary
+            assert summary=='Reviewed 2 of 2 group links · 1 reused · 1 duplicate · 3 ignored (1 address excluded by privacy checks, 1 different site origin, 1 unrecognized video path)',summary
             assert js("return $('refreshTabs').hidden && $('redetect').hidden && $('detection').hidden")
             assert js("return $('results').children.length===2 && $('save').textContent==='Download 1'")
             assert js("return $('results').textContent.includes('Unloaded video') && !$('results').textContent.includes('Fresh')")

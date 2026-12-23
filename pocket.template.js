@@ -70,7 +70,8 @@ function safeRecoveryPage(value){
     const u=new URL(value);
     const local=u.protocol==="http:" && u.origin===location.origin && ["localhost","127.0.0.1","[::1]"].includes(u.hostname);
     if((u.protocol!=="https:" && !local) || u.username || u.password || (!local && u.port) ||
-       value.length>2048 || !/^[A-Za-z0-9/_.~-]*$/.test(u.pathname) ||
+       // Literal plus separates words in valid video slugs; rejecting it skipped pasted pages.
+       value.length>2048 || !/^[A-Za-z0-9/_.~+-]*$/.test(u.pathname) ||
        /\.(?:m3u8|mp4|m4v|webm|mpd|ts|m4s|aac|key|mov|mkv|mp3)(?:[/.]|$)/i.test(u.pathname)) return null;
     if(!local && (!u.hostname.includes(".") || /(?:\.local|\.localhost|\.internal|\.home\.arpa|\.\d+)$/.test(u.hostname))) return null;
     if(/(?:^|\/)(?:token|auth|session|signed|signature|password|bearer|apikey|secret)(?:[/_.-]|$)/i.test(u.pathname)) return null;
@@ -3769,26 +3770,33 @@ function listIdentity(link,id){
 }
 function groupLinks(text){
   const unique=new Map(),pendingLinks=new Map();
-  let duplicates=0,ignored=0;
+  const rejected=new Map();
+  function ignore(reason){rejected.set(reason,(rejected.get(reason)||0)+1);}
+  let duplicates=0;
   // A single-line Firefox prompt may remove line breaks between copied URLs.
   for(const token of text.trim().split(/\s+|(?<![=?&#])(?=https?:\/\/)/i)){
     let link;
-    try{link=new URL(token);}catch{ignored++;continue;}
+    try{link=new URL(token);}catch{ignore("invalid URL");continue;}
     const id=videoId(link.pathname);
-    if(!/^https?:$/.test(link.protocol) || link.username || link.password){ignored++;continue;}
-    if((legacyHost && !id) || link.origin!==location.origin || !safeRecoveryPage(link.href)){
+    if(!/^https?:$/.test(link.protocol) || link.username || link.password){ignore("unsupported scheme or embedded credentials");continue;}
+    const page=safeRecoveryPage(link.href);
+    const reason=link.origin!==location.origin?"different site origin":
+      legacyHost && !id?"unrecognized video path":!page?"address excluded by privacy checks":"";
+    if(reason){
       pendingLinks.set(link.href,link.href);
-      ignored++;
+      ignore(reason);
       continue;
     }
     const key=listIdentity(link,id);
     if(unique.has(key)){duplicates++;continue;}
-    const item={id,url:safeRecoveryPage(link.href),title:"Group video "+(unique.size+1)};
+    const item={id,url:page,title:"Group video "+(unique.size+1)};
     unique.set(key,item);
     pendingLinks.set(item,link.href);
     if(unique.size>250) throw new Error("More than 250 unique videos. Copy a smaller selection.");
   }
-  return {list:[...unique.values()],duplicates,ignored,pendingLinks};
+  const ignored=[...rejected.values()].reduce((total,count)=>total+count,0);
+  const ignoredSummary=ignored?" ("+[...rejected].map(([reason,count])=>count+" "+reason).join(", ")+")":"";
+  return {list:[...unique.values()],duplicates,ignored,ignoredSummary,pendingLinks};
 }
 click($("pasteGroup"),async()=>{
   if(busy) return;
@@ -3801,7 +3809,7 @@ click($("pasteGroup"),async()=>{
     mode="group";rows=[];draw();
     $("scan").hidden=true;
     manualLinks(group.pendingLinks.values());
-    return note("No video links for this site. Open TubePocket on the same site as the group.","videos");
+    return note("No video links eligible for review · "+group.ignored+" ignored"+group.ignoredSummary,"videos");
   }
   const loaded=await loadedVideos();
   if(busy || panel.hidden || current!==location.href || !$("rights").checked) return;
@@ -4129,7 +4137,7 @@ async function review(list,group=null){
       appendReview({...row,checked:supported && !group?.recovered,sourceTab,sources},savedChoice);
       if(supported) pending.delete(item);
     }
-    const summary=group?.recovered?" saved choices":group?" group links · "+reused+" reused · "+group.duplicates+" duplicate"+(group.duplicates===1?"":"s")+" · "+group.ignored+" ignored"
+    const summary=group?.recovered?" saved choices":group?" group links · "+reused+" reused · "+group.duplicates+" duplicate"+(group.duplicates===1?"":"s")+" · "+group.ignored+" ignored"+group.ignoredSummary
       :" loaded links. Other pages are excluded.";
     if(scanning.signal.aborted || !$("rights").checked || location.href!==current) outcome="cancelled";
     const event=group?.recovered?"review_pending":group?"review_group":"review_playlist";

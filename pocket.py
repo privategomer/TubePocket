@@ -739,7 +739,8 @@ def source_address(value):
         path = url.path
     except ValueError:
         return None
-    if (not re.fullmatch(r'[A-Za-z0-9/_~.-]+',path)
+    # Literal plus is valid in video slugs and must survive source retention.
+    if (not re.fullmatch(r'[A-Za-z0-9/_~.+-]+',path)
             or any(part in ('.','..') for part in path.split('/'))
             or re.search(r'(?:^|/)(?:[A-Za-z0-9_-]{40,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?:/|$)',path)
             or re.search(r'\.(?:mp4|m4v|webm|m3u8|mpd|ts|m4s|mov|mkv|aac|mp3|key)(?:[/\.]|$)',path,re.I)
