@@ -287,8 +287,10 @@ def exercise(request, web, tmp):
     print('PASS · copied query variants in Paste links and one chosen paired submission', flush=True)
 
     extension('await api.tabs.move(arguments[0],{windowId:arguments[1],index:-1})', data['a'], data['other'])
+    js("document.querySelector('#status').textContent=''")
     click(row(FIRST, 'button'))
     wait(lambda: 'moved' in status())
+    assert extension("const tab=await api.tabs.get(arguments[0]);return tab.discarded && !tab.active", data['a'])
     js("document.querySelector('#status').textContent=''")
     click(query('#copy'))
     wait(lambda: 'moved' in status())
