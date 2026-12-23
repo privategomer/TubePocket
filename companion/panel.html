@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TubePocket Tab Companion</title>
+<link rel="stylesheet" href="panel.css">
+<script defer src="locator.js"></script>
+<script defer src="panel.js"></script>
+</head>
+<body>
+<main>
+<h1>TubePocket Tab Companion</h1>
+<p>Select pages and copy their addresses. Open TubePocket on the same site and choose <strong>Paste links</strong> to review them.</p>
+<div class="actions">
+<button id="grant">Allow tab access</button>
+<button id="refresh">Refresh tabs</button>
+<button id="copy" disabled>Copy selected links</button>
+</div>
+<p role="status" id="status"></p>
+<label id="manual" hidden>Selected links<textarea readonly autocomplete="off" id="output"></textarea></label>
+<div id="inventory"></div>
+</main>
+</body>
+</html>
