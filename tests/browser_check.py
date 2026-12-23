@@ -333,12 +333,23 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     click('reviewPending')
     until(lambda:js("return $('note').textContent.startsWith('Reviewed ')"))
     summary=js("return $('note').textContent")
-    assert '42 of 42' in summary and '41 reused' in summary,summary
+    assert '42 of 42' in summary and 'individually' not in summary,summary
     assert web.requests[start:]==['/recovered/video/','/recovered/video/canonical']
-    assert js("""return $('save').disabled && $('all').disabled && $('manualLinks').hidden &&
+    assert js("""return !$('qualityPicker').checked && !$('results').querySelector('select') &&
+        $('exceptions').hidden && $('tabHelp').hidden && $('allLabel').textContent==='Select ready (42)' &&
+        [...$('results').children].every(a=>a.textContent.includes('1080p'))""")
+    click('settings')
+    click('qualityPicker')
+    click('videos')
+    assert js("""return $('save').disabled && !$('all').disabled && $('manualLinks').hidden &&
         $('results').children.length===42 && $('results').firstChild.textContent.includes('Third') &&
         $('results').lastChild.textContent.includes('Open 40') && !$('results').querySelector('input:checked') &&
         [...$('results').querySelectorAll('article')].every(a=>a.querySelector('select').value==='720')""")
+    click('settings')
+    click('qualityPicker')
+    click('videos')
+    assert js("""return !$('results').querySelector('select') && $('results').firstChild.textContent.includes('file.mp4') &&
+        $('results').lastChild.textContent.includes('main.mp4')""")
     assert len(q.pending)==42 and not q.waiting and not q.active
     with pocket.ThreadingHTTPServer(('127.0.0.1',0),Fixture) as other:
         other.requests=[]
@@ -366,6 +377,30 @@ def check_saved_redirects(js,click,web,request,url,tmp):
         finally:
             other.shutdown()
             del web.other_origin
+    with q.guard:
+        q.replace_pending({'moved':720,**{'tab'+str(i):720 for i in range(41)}})
+    click('work')
+    until(lambda:js("return $('reviewPending').textContent.includes('(42)')"))
+    click('reviewPending')
+    until(lambda:js("return $('note').textContent.startsWith('Reviewed 42 of 42')"))
+    assert js("""return !$('all').disabled && !$('all').checked && $('save').disabled &&
+        $('allLabel').textContent==='Select ready (41)' && $('filterExceptions').textContent==='Needs attention (1)'""")
+    click('filterExceptions')
+    assert js("""return $('results').querySelectorAll('article:not([hidden])').length===1 &&
+        $('results').firstChild.textContent.includes('Item changed') && $('results').firstChild.querySelector('input').disabled &&
+        $('exceptionSummary').textContent==='1 unavailable. Nothing selected.'""")
+    click('all')
+    assert js("""return $('save').textContent==='Download 41' && $('results').querySelectorAll('input:checked').length===41 &&
+        $('exceptionSummary').textContent.includes('41 selected files hidden')""")
+    click('filterExceptions')
+    click('all')
+    assert js("return $('save').disabled && !$('results').querySelector('input:checked')")
+    click('all')
+    assert len(q.pending)==42 and not q.waiting and not q.active
+    click('save')
+    until(lambda:len(q.waiting)==41)
+    assert q.pending=={'moved':720} and not q.active
+    assert all(job['height']==1080 and job['url'].endswith('/main.mp4') and not job['tab'] for job in q.waiting)
     js("""document.cookie='example=;path=/;Max-Age=0';
         for(const id of window.testTabIds) localStorage.removeItem('mockTab-'+id)""")
     web.queue=original
@@ -477,6 +512,9 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     assert js("return window.members.map(m=>m.url)")==[url+'/a/video/title',url+'/a/video/two']
     assert js("return $('batchSize').textContent")=='Est. 1.5 MiB + 1 unknown'
     assert js("return root.querySelector('section').offsetWidth===332")
+    assert js("""return $('positionMenu').textContent.includes('Pinned right') &&
+        root.querySelector('header strong').getBoundingClientRect().right<=$('positionMenu').getBoundingClientRect().left &&
+        root.querySelector('header').offsetHeight<45""")
     def one_line(ids):
         assert js("return new Set("+json.dumps(ids)+".map(id=>$(id).offsetTop)).size===1")
     one_line(['videos','work','done','settings'])
@@ -1157,6 +1195,14 @@ def check_file_versions(js,click,clickNode,queue,request,url):
     click('videos')
     clickNode('#results select option:nth-child(2)')
     assert js("return $('results').textContent.includes('720p-av1.mp4')")
+    click('settings')
+    click('qualityPicker')
+    click('videos')
+    assert js("return !$('results').querySelector('select') && $('results').textContent.includes('123456-720p.mp4')")
+    click('settings')
+    click('qualityPicker')
+    click('videos')
+    assert js("return $('results').textContent.includes('720p-av1.mp4')")
     js("window.av1=document.querySelector('a[href*=av1]');window.av1.remove()")
     click('redetect')
     until(lambda:js("return $('save').disabled && $('results').textContent.includes('unavailable')"))
@@ -1464,6 +1510,11 @@ def check_hls(js,click,clickNode,queue,net):
     print('PASS · passive HLS discovery, stale reply, below-minimum override, selected variant and audio in paused queue')
 
 def check_streams(js,click,clickNode,queue,net):
+    # Make the direct card taller than the list, even with a compact header.
+    js("""const meta=document.createElement('meta');
+        meta.name='description';
+        meta.content='An extended description for checking the end of the metadata list. '.repeat(10);
+        document.head.append(meta)""")
     click('toggle')
     until(lambda:js("return !$('reviewHls').disabled && $('hlsSource').options.length===4"))
     labels=js("return Array.from($('hlsSource').options,o=>o.text.split(' · ')[0])")
@@ -1478,7 +1529,8 @@ def check_streams(js,click,clickNode,queue,net):
         if(!list || !list.contains(stream) || !list.contains(files)) return false;
         list.scrollTop=list.scrollHeight;
         const bounds=list.getBoundingClientRect(), bottom=files.querySelector('article:not(#hls) .metadata dd:last-child').getBoundingClientRect();
-        return list.clientHeight>=$('reviewPanel').clientHeight-70 && list.scrollTop>0 &&
+        return files.lastChild.textContent.includes('An extended description') &&
+          list.clientHeight>=$('reviewPanel').clientHeight-70 && list.scrollTop>0 &&
           stream.getBoundingClientRect().bottom<bounds.top && bottom.top>=bounds.top && bottom.bottom<=bounds.bottom+1 &&
           files.scrollHeight<=files.clientHeight+1 && list.scrollWidth<=list.clientWidth+1"""),'Metadata needs the full list'
     js("$('videoList').scrollTop=0")
@@ -2294,6 +2346,7 @@ def run(tmp):
     def dock(side):
         clickNode('button[data-dock="'+side+'"]')
         assert js("return root.querySelector('[data-dock][aria-pressed=true]').dataset.dock")==side
+        assert js("return $('positionMenu').textContent")==('Floating' if side=='float' else 'Pinned '+side)+' ▾'
         until(lambda:web.queue.config['dock']==side)
         x,y,w,h,*_,vw,vh=frame()
         if side=='float':
@@ -2614,7 +2667,7 @@ def run(tmp):
             before=len(web.requests)
             until(lambda:js("return !$('pendingLine').hidden"))
             click('reviewPending')
-            until(lambda:js("return $('results').children.length===2 && $('save').disabled && $('all').disabled"))
+            until(lambda:js("return $('results').children.length===2 && $('save').disabled && !$('all').disabled"))
             clickNode('#results article input')
             assert js("return $('results').textContent.includes('first.mp4') && $('save').textContent==='Download 1'")
             assert js("return !$('results').textContent.includes('token=test')")
@@ -3222,10 +3275,11 @@ def run(tmp):
             prior=len(calls)
             lookups=web.requests.count('/recovered/video/')
             click('reviewPending')
-            until(lambda:js("return $('results').children.length===2 && $('save').disabled && $('all').disabled"))
+            until(lambda:js("return $('results').children.length===2 && $('save').disabled && !$('all').disabled"))
             assert web.requests.count('/recovered/video/')==lookups+1
-            clickNode('#results article input')
-            assert js("return $('results').textContent.includes('Quality unavailable') && $('save').textContent==='Download 1'")
+            click('all')
+            assert js("""return $('qualityPicker').checked && $('results').textContent.includes('Quality unavailable') &&
+                $('save').textContent==='Download 1' && !$('results').lastChild.querySelector('input').checked""")
             assert js("return $('refreshTabs').hidden")
             assert len(calls)==prior
             click('save')

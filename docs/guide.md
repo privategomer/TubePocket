@@ -12,7 +12,15 @@ For several pages, use **Collect tabs** after opening TubePocket in each tab. **
 
 **Est. 100.0 MiB + 1 unknown** means only one of these two files lists a size. Leave room for the other file and temporary storage. Changing the quality or unchecking a row updates the estimate. **Download 2** sends both files straight to the queue.
 
-**Review exceptions** narrows the view to possible matches, saved or queued videos, restored choices and files that need attention. **Show all** brings the full list back. The number on Download always includes checked rows hidden by the filter.
+**Needs attention** shows possible filename matches, earlier downloads, queued videos and files that need a decision. **Show all** brings the full list back. Download includes checked rows hidden by the filter.
+
+### Pick up a saved queue
+
+Open **Queue → Review saved queue** on the original site. The review starts with nothing checked. If you see **Select ready (12)**, one click checks those 12 direct files, including any outside the current filter. Check the folder and click **Download 12**. Unavailable items stay on the saved list.
+
+![Panel pinned left with 12 of 13 saved videos selected and one needing attention](recovery.png)
+
+If a link is unavailable, visit its original tab, open TubePocket there and repeat the review. For a stream, check the playlist and audio on that tab. Leave **Forget list** alone while you still need the remaining choices.
 
 ## Check filenames
 
@@ -52,7 +60,7 @@ If you reopen Firefox before the helper exits, the browser hold lifts. Manual pa
 
 ### Panel and tabs
 
-- **Pin right** or **Pin left** gives the page its own space alongside TubePocket. **Float** overlays the page. Use the arrow to choose a side. Drag an edge to resize or double-click the grip to reset
+- The header shows **Pinned left**, **Pinned right** or **Floating**. Click that label to change position. Pinning gives the page its own space alongside TubePocket. Floating overlays the page. Drag an edge to resize or double-click the grip to reset
 - **Show details** opens the extra information and playback summary. **Hide details** closes them. Open any individual section as needed
 - **Sticky panel across windows** opens Videos on new HTTPS pages. Those pages can be scanned and collected and may wake the helper. Leave it off to activate pages individually
 - **Close video tabs after a verified save** starts off. Enable it before submitting if you want linked single-video tabs to close. Keep them loaded. Turning this off cancels existing links
@@ -60,7 +68,8 @@ If you reopen Firefox before the helper exits, the browser hold lifts. Manual pa
 
 ### Quality and bandwidth
 
-- **Min. height** defaults to 720p. Raise it to leave smaller files unchecked. **Choose quality per video** lets you select a lighter download. Check below-minimum or unknown qualities individually
+- **Min. height** defaults to 720p. Raise it to leave smaller files unchecked. Check below-minimum or unknown qualities individually
+- **Choose quality per video** starts off. TubePocket uses the best available direct file, even if you previously chose a lower resolution. Turn this on to keep the saved resolution during review, pick a smaller file or choose another format. If your saved quality is unavailable, choose another before selecting the video
 - **Concurrent** starts at two videos. Choose one for an unreliable connection or up to six if you have bandwidth and disk space to spare
 - **Global KiB/s** limits the whole queue. Use 5120 for about 5 MiB/s or 0 for unlimited
 - **HLS segments per video** starts at two. Try one for sequential requests. Higher values up to ten increase simultaneous requests per stream. The new value applies to transfers as they start

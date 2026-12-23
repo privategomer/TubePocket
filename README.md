@@ -43,8 +43,9 @@ Automatic startup enables a [systemd user socket](https://man7.org/linux/man-pag
 The helper exits 60 seconds after the last job leaves the queue. With Firefox closed it also exits after 60 seconds if nothing is running, even when paused. Active transfers under **Keep running**, verification and saving can finish first. Paused jobs and retries stay available while Firefox is open.
 
 1. With automatic startup, open TubePocket. With manual startup, first run `/usr/bin/python3 pocket.py start` from the project folder
-2. Leave **Forget list** alone. Open TubePocket on the original video tabs, then choose **Queue → Review saved queue** on the original site. TubePocket matches up to 250 saved choices to activated tabs first. It keeps the requested resolution when available and prompts for a new choice otherwise
-3. Check each restored direct file individually and confirm the current folder before clicking **Download**. For HLS, return to the original page and review the playlist and audio again. A matching height alone cannot identify the source. **Forget list** clears the saved choices and leaves running downloads alone
+2. On the original site, choose **Queue → Review saved queue**. TubePocket checks up to 250 saved choices at a time, starting with tabs where you opened the panel. With **Choose quality per video** off, you get the best available direct file. Turn it on to keep a saved resolution or choose a replacement if that resolution is gone
+3. Click **Select ready** to check eligible direct files together, or pick individual rows. Check the folder and click **Download**. Only files added to the queue leave the saved list. **Needs attention** shows items you may want to inspect
+4. For HLS, return to the original page and review the playlist and audio again. **Forget list** clears the saved choices and leaves running downloads alone
 
 If Firefox crashed and Queue says **awaiting review**, the choices are already saved. You can upgrade without submitting them again. A restored Firefox tab may be unloaded until you visit it. If a page is unavailable, visit that tab, open TubePocket and repeat the saved review. Review alone keeps the list intact.
 
@@ -69,10 +70,10 @@ Keep `private/` secure. The session file can contain titles, filenames, resoluti
 
 #### Changes since 1.0.1
 
-- Check selected folders for similar video filenames. Use **Review exceptions** and the batch estimate to inspect a selection without an extra confirmation
+- Check selected folders for similar video filenames. Use **Needs attention** and the batch estimate to inspect a selection without an extra confirmation
 - Keep distinct video links that used to collapse into one entry on some sites
-- Recover older video IDs from open tabs first. A saved page can redirect to its full address on the same origin. A broken page leaves the remaining choices available for review
-- Use the compact pinned controls and **Panel** menu to see what keeps running. The minimized badge and `pocket.py status` show queue activity
+- Recover older video IDs from open tabs first. A saved page can redirect to its full address on the same origin. **Select ready** checks the available new files that meet your minimum, even when other pages need attention
+- See the current panel position in the header and open its menu to change it. The **Panel** menu, minimized badge and `pocket.py status` show queue activity
 - See one elapsed time under Completed for new downloads. Older results have no recorded time
 - Keep the same browser permissions. Filename checks start with no folders selected
 
@@ -131,11 +132,11 @@ The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values,
 
 ## Review and save
 
-[See a batch with a possible duplicate](docs/guide.md#review-a-batch). The estimate beside Download adds known sizes and counts unknown ones separately. **Review exceptions** filters the display. Checked items stay selected even when hidden.
+[See a batch with a possible duplicate](docs/guide.md#review-a-batch). The estimate beside Download adds known sizes and counts unknown ones separately. **Needs attention** filters the display. Checked items stay selected even when hidden.
 
 - **Videos** picks the highest labeled file meeting your minimum for each player. Review the selected rows and media hosts. Different players can share a page title. On a recognized playlist, manually opening Videos after acknowledgement checks links already on the page. Automatically opened panels wait for **Review playlist**. Scroll to load more and choose **Review again**. No automatic pagination. Each review handles up to 250 items
 - **Videos → Redetect** checks the current page again without reloading or starting playback. TubePocket also checks the page when a player changes its source or video dimensions. It keeps checks and quality choices for matching videos
-- Links with a common filename and different resolution or codec suffixes can share one row, including a matching page metadata file. Use its picker to choose between versions at the same resolution. A codec in a link is a filename hint. If your choice disappears, choose again
+- Links with a common filename and different resolution or codec suffixes can share one row, including a matching page metadata file. Turn on **Choose quality per video** to choose between versions at the same resolution. A codec in a link is a filename hint. If your choice disappears, choose again
 - **Listed size** comes from the page for that direct file and can vary by quality. TubePocket makes no extra requests to measure it. During a download, the queue shortcut shows bytes received and the total if known. For HLS, the progress bar tracks completed segments
 - TubePocket can group versions of a video from embedded encoding lists, quality menus with file addresses and ready video assets. An automatic stream stays unlabeled until its own playlist or video provides a resolution
 - When one download on this page is queued or running and nothing else is selected, **View in Queue** replaces Download. It shows the current position among active and waiting items. Click to highlight that exact download even if you added others later
