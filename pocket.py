@@ -744,6 +744,7 @@ LOG_CHOICES = {
     'videoFormat': ('mov','mpegts'),
     'audioFormat': ('mov','mpegts'),
     'assembly': tuple(hls.ASSEMBLY_ERRORS),
+    'timingMode': ('packet','segments','aac'),
     'codec': tuple(hls.CODECS),
     'reason': ('denied','redirect','http_error','partial','encoding','invalid_gzip','size_limit',
                'encrypted','unsupported_tag','incomplete_vod','no_variant','no_height',
@@ -770,7 +771,8 @@ LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
               'session':(0,2**32-1),'step':(1,65536),'variant':(1,hls.MAX_VARIANTS),
               'retries412':(0,3),'elapsedMs':(0,86400000),'attempt':(1,65536),
               'segment':(1,hls.MAX_SEGMENTS),'segmentsDone':(0,2*hls.MAX_SEGMENTS),'hlsParallel':(1,10),
-              'ffmpegExit':(-255,255),'deltaMs':(-1000*hls.MAX_SECONDS,1000*hls.MAX_SECONDS)}
+              'ffmpegExit':(-255,255),'aacRateHz':(8000,96000),
+              **{key:(-1000*hls.MAX_SECONDS,1000*hls.MAX_SECONDS) for key in ('deltaMs','aacPeakMs','aacEndMs')}}
 
 
 def log_entry(data, now):

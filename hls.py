@@ -24,6 +24,9 @@ MAX_MEDIA = 32 * 1024**3
 MAX_SECONDS = 12 * 3600
 TS_HZ = 90_000
 MAX_PACKET_SECONDS = 0.25
+AAC_SAMPLES = 1024
+MAX_AAC_JITTER_MS = 100
+MAX_AAC_END_ERROR_MS = 10
 MAX_HOSTS = 16
 REVIEW_SECONDS = 600
 DOMAIN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}')
@@ -812,12 +815,59 @@ def run_assembly(args):
             raise subprocess.CalledProcessError(code,args,stderr=head+tail)
 
 
-def matching_resets(lines, ends, detail, check):
-    # MPEG-TS uses a 90 kHz clock. Only accept backwards steps at the
-    # first packet of a new downloaded segment on BOTH tracks. The first
-    # packet of a PES has a position, later audio packets may have none.
+def aac_rate(args, path):
+    try:
+        raw = subprocess.check_output([*args,'-select_streams','a','-show_entries',
+                                       'stream=codec_name,sample_rate,time_base','-of','json',path],
+                                      timeout=10,stderr=subprocess.DEVNULL)
+        audio, = json.loads(raw)['streams']
+        rate = int(audio['sample_rate'])
+        if audio['codec_name']=='aac' and audio['time_base']==f'1/{TS_HZ}' and 8000<=rate<=96000:
+            return rate
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+        pass
+    return None
+
+
+@dataclass
+class AACClock:
+    rate: int
+    first: int = 0
+    count: int = 0
+    peak: int = 0
+    error: int = 0
+
+    def observe(self, dts, span):
+        # AAC frames can have other lengths. At 44.1 kHz a frame spans a
+        # fractional number of ticks, so never sum rounded packet durations.
+        if abs(span*self.rate-AAC_SAMPLES*TS_HZ)>self.rate:
+            return False
+        if not self.count:
+            self.first = dts
+        self.error = dts-self.first-round(self.count*AAC_SAMPLES*TS_HZ/self.rate)
+        if abs(self.error)>abs(self.peak):
+            self.peak = self.error
+        self.count += 1
+        return True
+
+    def fits(self, detail):
+        if abs(self.peak)<=TS_HZ*MAX_SECONDS:
+            detail.update(aacRateHz=self.rate,aacPeakMs=round(self.peak*1000/TS_HZ),
+                          aacEndMs=round(self.error*1000/TS_HZ))
+        # A lost or extra frame can leave a persistent offset even when
+        # the largest individual jump looks harmless.
+        return (abs(self.peak)*1000<=MAX_AAC_JITTER_MS*TS_HZ and
+                abs(self.error)*1000<=MAX_AAC_END_ERROR_MS*TS_HZ)
+
+
+def clock_repair(lines, ends, detail, check, rate=None):
+    # MPEG-TS uses a 90 kHz clock. The first packet of a PES has a
+    # position, later audio packets may have none. Track audio jitter
+    # separately from clock resets that must occur on BOTH tracks.
     previous = {}
     jumps = {}
+    interior = False
+    aac = AACClock(rate) if rate else None
     for number,line in enumerate(lines):
         if number%1024==0:
             check()
@@ -826,66 +876,78 @@ def matching_resets(lines, ends, detail, check):
         kind,stream,start,length,position,*_ = line.strip().split(b',')
         dts,span = int(start),int(length)
         if not 0<span<=TS_HZ*MAX_PACKET_SECONDS:
-            return False
+            return None
         prior = previous.get(kind)
         if position==b'N/A':
             if not prior:
-                return False
+                return None
             index = prior[3]
         else:
             offset = int(position)
             if not 0<=offset<ends[-1]:
-                return False
+                return None
             index = bisect_right(ends,offset)
+        if kind==b'audio' and aac and not aac.observe(dts,span):
+            aac = None
         if prior:
             old_stream,last,duration,part = prior
             if stream!=old_stream or index not in (part,part+1):
-                return False
+                return None
             if dts<=last:
                 shift = last+duration-dts
                 if not detail:
                     detail.update(track=kind.decode('ascii'),segment=index+1)
                     if shift<=TS_HZ*MAX_SECONDS:
                         detail['deltaMs'] = -round(shift*1000/TS_HZ)
-                if index==part or shift>TS_HZ*MAX_SECONDS:
-                    return False
+                if shift>TS_HZ*MAX_SECONDS:
+                    return None
+                interior |= index==part
                 jumps.setdefault(index,{})[kind] = (shift,duration)
         elif index:
-            return False
+            return None
         previous[kind] = stream,dts,span,index
-    if not jumps or any(row[3]!=len(ends)-1 for row in previous.values()):
-        return False
+    if not jumps or len(previous)!=2 or any(row[3]!=len(ends)-1 for row in previous.values()):
+        return None
+    if aac and not any(b'video' in pair for pair in jumps.values()):
+        return 'aac' if aac.fits(detail) else None
+    if interior:
+        return None
     drift = 0
     for index in sorted(jumps):
         pair = jumps[index]
         if len(pair)!=2:
-            return False
+            return None
         video,vspan = pair[b'video']
         audio,aspan = pair[b'audio']
         # Each track can round the cut by one packet. Do not let small
         # offsets accumulate across a long recording.
         drift += video-audio
         if max(abs(video-audio),abs(drift))>min(vspan+aspan,TS_HZ*MAX_PACKET_SECONDS):
-            return False
-    return True
+            return None
+    return 'segments'
 
 
 def inspect_clocks(path, pieces, detail, check):
     args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist','mpegts',
-            '-f','mpegts','-show_entries','packet=codec_type,stream_index,dts,duration,pos','-of','csv=p=0',path]
+            '-f','mpegts','-max_streams','16']
+    rate = aac_rate(args,path)
+    check()
+    args.extend(['-show_entries','packet=codec_type,stream_index,dts,duration,pos','-of','csv=p=0',path])
     try:
         with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
             timer = threading.Timer(120,proc.kill)
             try:
                 timer.start()
                 ends = [end for end,_ in pieces]
-                return matching_resets(proc.stdout,ends,detail,check) and proc.wait(timeout=10)==0
+                mode = clock_repair(proc.stdout,ends,detail,check,rate)
+                if mode and proc.wait(timeout=10)==0:
+                    return mode
             finally:
                 timer.cancel()
                 if proc.poll() is None:
                     proc.kill()
     except (OSError,ValueError,subprocess.SubprocessError):
-        return False
+        return None
 
 
 def assemble(job, stage, inputs, tracks, check, timing):
@@ -900,21 +962,30 @@ def assemble(job, stage, inputs, tracks, check, timing):
     except subprocess.CalledProcessError as exc:
         if assembly_error(exc.stderr)!='timing':
             raise
-    # A segment boundary may repeat the previous decode timestamp. Only
-    # advance a duplicate or an overlap of at most one packet. Move its
-    # presentation timestamp by the same offset to preserve frame order.
     check()
     stage.unlink(missing_ok=True)
-    delta = (r'if(gt(N\,0)*gt(DURATION\,0)*between(PREV_OUTDTS-DTS\,0\,DURATION)'
-             r'\,PREV_OUTDTS+DURATION-DTS\,0)')
-    if (len(tracks)==1 and not tracks[0].init and len(tracks[0].segments)>1 and
-            inspect_clocks(stage.with_name('track0'),job['checkpoints'][0],timing,check)):
+    mode = None
+    if len(tracks)==1 and not tracks[0].init and len(tracks[0].segments)>1:
+        mode = inspect_clocks(stage.with_name('track0'),job['checkpoints'][0],timing,check)
+    if timing:
+        timing['timingMode'] = mode or 'packet'
+    check()
+    job['timingRetry'] = True
+    if mode=='aac':
+        # Leave video untouched and keep the original audio lead or delay.
+        step = f'+N*{AAC_SAMPLES}/SR/TB'
+        run_assembly(start+['-bsf:a','setts=dts=STARTDTS'+step+':pts=STARTPTS'+step]+end)
+        return
+    if mode=='segments':
         # Carry each confirmed reset forward. Preserve the original spacing
         # and the presentation delay of every packet within each segment.
         delta = (r'if(gt(N\,0)\,PREV_OUTDTS-PREV_INDTS+'
                  r'if(lte(DTS\,PREV_INDTS)\,PREV_INDTS+PREV_INDURATION-DTS\,0)\,0)')
-    check()
-    job['timingRetry'] = True
+    else:
+        # For other inputs advance a duplicate or at most one packet of
+        # overlap. Move both timestamps together to preserve frame order.
+        delta = (r'if(gt(N\,0)*gt(DURATION\,0)*between(PREV_OUTDTS-DTS\,0\,DURATION)'
+                 r'\,PREV_OUTDTS+DURATION-DTS\,0)')
     correction = 'setts=dts=DTS+'+delta+':pts=PTS+'+delta
     run_assembly(start+['-bsf:v',correction,'-bsf:a',correction]+end)
 

@@ -42,8 +42,8 @@ class Playlists(unittest.TestCase):
         first=[b'video,0,90000,3600,0',b'audio,1,90000,1920,20',b'audio,1,91920,1920,N/A']
         reset=[b'video,0,0,3600,100',b'audio,1,0,1920,120']
         def matches(lines,ends=(100,200)):
-            return hls.matching_resets(lines,ends,{},lambda:None)
-        self.assertTrue(matches(first+reset))
+            return hls.clock_repair(lines,ends,{},lambda:None)
+        self.assertEqual(matches(first+reset),'segments')
         self.assertFalse(matches(first+reset,(100,200,300)))
         self.assertFalse(matches(first+reset,(101,200)))
         self.assertFalse(matches([b'video,0,90000,3600,-1',*first[1:],*reset]))
@@ -60,7 +60,50 @@ class Playlists(unittest.TestCase):
         self.assertTrue(matches(first+early))
         self.assertFalse(matches(first+early+[b'video,0,82000,3600,200',b'audio,1,90000,1920,220'],(100,200,300)))
         with self.assertRaisesRegex(hls.Problem,'Cancelled'):
-            hls.matching_resets(first+reset,[100,200],{},Mock(side_effect=hls.Problem('Cancelled')))
+            hls.clock_repair(first+reset,[100,200],{},Mock(side_effect=hls.Problem('Cancelled')))
+
+    def test_aac_clock_requires_temporary_audio_only_errors(self):
+        def plan(peak=-3060,end=0,span=1920,rate=48000,video=93600):
+            # An interior audio jump, then a return to the sample clock.
+            lines=[b'video,0,90000,3600,0',b'audio,1,90000,1920,20',
+                   f'audio,1,{91920+peak},{span},40'.encode(),
+                   f'video,0,{video},3600,100'.encode(),f'audio,1,{93840+end},1920,120'.encode()]
+            detail={}
+            mode=hls.clock_repair(lines,[100,200],detail,lambda:None,rate)
+            return mode,detail
+        mode,detail=plan()
+        self.assertEqual(mode,'aac')
+        self.assertEqual(detail,dict(track='audio',segment=1,deltaMs=-34,
+                                     aacRateHz=48000,aacPeakMs=-34,aacEndMs=0))
+        self.assertEqual(plan(peak=-9000,end=900)[0],'aac')
+        for changes in [dict(peak=-9001),dict(end=-901),dict(end=901),dict(peak=0),
+                        dict(span=1918),dict(rate=None),dict(rate=44100),dict(video=90000)]:
+            with self.subTest(changes=changes):
+                self.assertFalse(plan(**changes)[0])
+
+    def test_aac_clock_needs_one_known_audio_stream(self):
+        audio=dict(codec_name='aac',sample_rate='44100',time_base='1/90000')
+        for streams in ([],[audio,audio],[{}],[dict(audio,sample_rate='0')],[dict(audio,sample_rate='bad')],
+                        [dict(audio,sample_rate='96001')],[dict(audio,codec_name='mp3')],
+                        [dict(audio,time_base='1/48000')],[audio]):
+            with self.subTest(streams=streams),patch.object(subprocess,'check_output',
+                    return_value=json.dumps(dict(streams=streams))) as probe:
+                self.assertEqual(hls.aac_rate([],Path('input')),44100 if streams==[audio] else None)
+                self.assertLessEqual(probe.call_args.kwargs['timeout'],10)
+        with patch.object(subprocess,'check_output',side_effect=subprocess.TimeoutExpired('probe',10)):
+            self.assertIsNone(hls.aac_rate([],Path('input')))
+
+    def test_aac_clock_needs_complete_probe_and_video(self):
+        audio=[b'audio,1,90000,1920,20',b'audio,1,88860,1920,40',b'audio,1,93840,1920,120']
+        self.assertIsNone(hls.clock_repair(audio,[100,200],{},lambda:None,48000))
+        path=Path('track0')
+        with patch.object(hls,'aac_rate',return_value=48000),patch.object(subprocess,'Popen') as spawn:
+            proc=spawn.return_value.__enter__.return_value
+            proc.stdout=[b'video,0,90000,3600,0',*audio,b'video,0,93600,3600,100']
+            proc.wait.return_value=1
+            self.assertIsNone(hls.inspect_clocks(path,[(100,None),(200,None)],{},lambda:None))
+            proc.wait.return_value=0
+            self.assertEqual(hls.inspect_clocks(path,[(100,None),(200,None)],{},lambda:None),'aac')
 
     def test_relative_paths_keep_empty_components(self):
         base='https://cdn.example.org/a//h/index.m3u8?list=x'
@@ -1453,7 +1496,9 @@ class Reviews(unittest.TestCase):
                 self.assertNotIn('private',record.decode()+job['state'])
                 self.assertFalse(self.queue.records or self.queue.receipts or self.library.exists())
         for key,value in [('assembly','private'),('videoFormat','private'),('audioFormat','private'),
-                          ('ffmpegExit',256),('ffmpegExit',True),('gone',1)]:
+                          ('ffmpegExit',256),('ffmpegExit',True),('gone',1),('timingMode','private'),
+                          ('aacRateHz',7999),('aacRateHz',96001),('aacPeakMs',True),
+                          ('aacEndMs',hls.MAX_SECONDS*1000+1)]:
             with self.subTest(key=key),self.assertRaises(pocket.Problem):
                 pocket.log_entry({'event':'transfer_hls',key:value},0)
 
@@ -1640,6 +1685,80 @@ class Reviews(unittest.TestCase):
                     raw=self.ffmpeg('-i',path,*params,'-')
                     return raw if params[-1]=='adts' else [s.split(b',')[-1] for s in raw.splitlines() if not s.startswith(b'#')]
                 self.assertEqual(payload(final),payload(source))
+
+    def test_aac_clock_repairs_later_overlaps_without_changing_packets(self):
+        self.queue.action(dict(op='settings',minimum=1,hlsParallel=1))
+        urls=self.segment_fixture(10)
+        self.source.update(height=90)
+        # Move a group of AAC frames early by editing only the PTS in its
+        # transport header. The next group resumes the original sample clock.
+        def early(segment,ms):
+            data=bytearray(segment)
+            for pos in range(0,len(data),188):
+                if not data[pos+1]&0x40:
+                    continue
+                pes=pos+(5+data[pos+4] if data[pos+3]&32 else 4)
+                if data[pes:pes+4]!=b'\0\0\1\xc0':
+                    continue
+                self.assertEqual(data[pes+7]&0xc0,0x80)
+                a,b,c,d,e=data[pes+9:pes+14]
+                pts=((a&14)<<29)+(b<<22)+((c>>1)<<15)+(d<<7)+(e>>1)-ms*90
+                data[pes+9:pes+14]=bytes([0x21|((pts>>29)&14),(pts>>22)&255,
+                                          ((pts>>14)&254)|1,(pts>>7)&255,((pts<<1)&254)|1])
+                return bytes(data)
+            self.fail('Missing audio in generated segment')
+
+        for rate in (44100,48000):
+            name=f'audio-{rate}'
+            self.ffmpeg('-f','lavfi','-i','testsrc2=size=160x90:rate=25:duration=10',
+                        '-f','lavfi','-i',f'sine=duration=10:sample_rate={rate}',
+                        '-c:v','libx264','-threads:v','1','-preset','ultrafast','-g','25','-bf','0',
+                        '-c:a','aac','-output_ts_offset','1','-f','hls','-hls_time','1',
+                        '-hls_playlist_type','vod',name+'.m3u8')
+            parts=[(self.directory/f'{name}{i}.ts').read_bytes() for i in range(10)]
+            source=self.directory/(name+'.ts')
+            source.write_bytes(b''.join(parts))
+            self.net.files.update(zip(urls,parts))
+            self.net.files[urls[7]]=early(parts[7],34)
+            self.net.files[urls[8]]=early(parts[8],68)
+            self.net.requests.clear()
+            self.queue.action(self.submit(self.select(0)))
+            with patch.object(hls,'run_assembly',wraps=hls.run_assembly) as assemble:
+                job=self.run_next()
+            self.assertEqual(assemble.call_count,2)
+            self.assertEqual(self.net.requests,[self.mid,self.mid,*urls])
+            self.assertIn('filename',job,job.get('hlsFailure'))
+            retry=assemble.call_args.args[0]
+            self.assertIn('-copyts',retry)
+            self.assertIn('-xerror',retry)
+            self.assertNotIn('-bsf:v',retry)
+            final=self.library/job['filename']
+            hls.verify(final,90,10)
+            def media(path):
+                audio=self.ffmpeg('-i',path,'-map','0:a:0','-c','copy','-f','adts','-')
+                raw=self.ffmpeg('-i',path,'-map','0:v:0','-f','framemd5','-')
+                return audio,[s.split(b',')[-1] for s in raw.splitlines() if not s.startswith(b'#')]
+            self.assertEqual(media(final),media(source))
+            def offset(path):
+                raw=subprocess.check_output(['/usr/bin/ffprobe','-v','error','-show_entries',
+                                             'stream=start_time','-of','json',path])
+                video,audio=json.loads(raw)['streams']
+                return float(video['start_time'])-float(audio['start_time'])
+            self.assertAlmostEqual(offset(final),offset(source),delta=.001)
+            self.queue.action(dict(op='clearHistory',period='all'))
+        # Keep the first symptom identical but exceed the correction limit later.
+        self.net.files[urls[8]]=early(parts[8],134)
+        self.queue.action(self.submit(self.select(0)))
+        failed=self.run_next()
+        self.assertNotIn('filename',failed)
+        self.assertFalse(self.queue.records)
+        issue=self.queue.summary(failed)['hlsFailure']
+        self.assertEqual((issue['assembly'],issue['segment'],issue['track'],issue['deltaMs']),
+                         ('timing',8,'audio',-34))
+        self.assertEqual((issue['timingMode'],issue['aacRateHz'],issue['aacPeakMs'],issue['aacEndMs']),
+                         ('packet',48000,-134,0))
+        record=pocket.log_entry(dict(event='transfer_hls',result='failed',**issue),0)
+        self.assertEqual(json.loads(record)['aacPeakMs'],-134)
 
     def test_transport_clock_reset_only_at_matching_segment_boundaries(self):
         self.queue.action(dict(op='settings',minimum=1,hlsParallel=1))
