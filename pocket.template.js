@@ -687,8 +687,8 @@ section>*{flex:none}
 <small>1 to 10 at a time for each video. Changes apply when a transfer starts. All videos share Global KiB/s.</small>
 <label class="item"><input id="autoHls" type="checkbox">Check the best stream automatically</label>
 <small>When Videos is visible, check the first playlist and its best quality. With one active player and no listing, look for a playlist during playback. Downloads wait for your click.</small>
-<label class="item"><input id="retryHls" type="checkbox">Retry with the site name after HTTP 412</label>
-<small>Start without sharing. If a playlist host replies 412, send it this page’s HTTPS site name to retry once and on that host’s requests for the selected stream. No page path or cookies.</small>
+<label class="item"><input id="retryHls" type="checkbox"><span>Retry with the site name after HTTP 412<span id="retrySegment" hidden> or 410</span></span></label>
+<small>Start without sharing. Retry once if a playlist returns 412<span id="segmentRule" hidden> or its first video segment on the same host returns 410 before any media arrives</span>. Only that host receives the HTTPS site name for the retry and later requests for that stream. No page path or cookies.</small>
 <small id="hlsUpgrade" hidden>Update the helper after the queue drains to enable automatic checks and retry.</small>
 <hr>
 <label>Download folder<input type="text" id="folder" placeholder="Follow Firefox" maxlength="4096" autocomplete="off" spellcheck="false"></label>
@@ -800,10 +800,12 @@ function observeTransfers(reply){
     }
     if(entry.session && entry.session===debugSession){
       recordDebug(entry.session,entry.direct?"transfer_direct":"transfer_hls",{...entry.context,codec:item.hlsCodec,
+        redirects:item.redirects,redirectHostChanged:item.redirectHostChanged,
+        retried410:item.retried410,timingRetry:item.timingRetry,measuredWidth:item.measuredWidth,
         ...item.directFailure,...item.hlsFailure,
         result:item.filename?"saved":"failed",segments:item.segments,segmentsDone:item.segmentsDone,
         resumable:reply.tabDiagnostics && item.retry?item.resumable:undefined,
-        hlsParallel:item.hlsParallel,measuredHeight:item.filename?item.height:item.hlsFailure?.measuredHeight});
+        hlsParallel:item.hlsParallel,measuredHeight:item.filename?(item.measuredHeight??item.height):item.hlsFailure?.measuredHeight});
     }
   }
 }
@@ -1471,6 +1473,7 @@ function showHls(local){
   const source=hlsSource();
   const automatic=autoEnabled();
   $("autoHls").disabled=$("retryHls").disabled=!snapshot?.hlsRetry;
+  $("retrySegment").hidden=$("segmentRule").hidden=!snapshot?.hlsRetry410;
   $("hlsUpgrade").hidden=!online || !!snapshot?.hlsRetry;
   if(!$("rights").checked || !snapshot?.settings.rights || !snapshot.hls ||
      (sharedPage && (sharedPage!==location.href || !canShareOrigin()))) clearOrigin();
@@ -1604,6 +1607,7 @@ async function reviewHls(variant,trigger="button"){
   const request=hlsRequest={op:"reviewHls",version:3,approved:true,id:masterId?source.previousId:source.info.id,masterId,
     ...(sharedPage===href && canShareOrigin()?{pageOrigin}:{}),
     ...(retryEnabled()?{retryOrigin:pageOrigin}:{}),
+    ...(retryEnabled() && snapshot.hlsRetry410?{retry410:true}:{}),
     ...(variant?{choice:selected.choice}:{url:source.url,height:context.height})};
   selection();
   let follow=false;
@@ -2202,6 +2206,8 @@ function renderQueue(){
     title.append(heading);
     const state=nextUp?"Next up":item.state;
     let quality=item.height?item.height+"p":"Unknown height";
+    if(item.measuredWidth && item.measuredHeight!==item.height)
+      quality+=" · "+item.measuredWidth+"×"+item.measuredHeight;
     if(!item.height && item.sample){
       const {height,audio}=item.sample;
       quality="First segment · "+(height?height+"p"+(audio?" with audio":", no audio detected"):"audio detected, no video");
@@ -2224,6 +2230,9 @@ function renderQueue(){
     }
     const stats=progress(item);
     if(stats) title.append(el("small",stats));
+    if(item.retried410) title.append(el("small","Retried with the site name on the playlist host after HTTP 410."));
+    if(item.timingRetry) title.append(el("small",item.filename?"Corrected packet timestamps.":"Tried local timestamp correction."));
+    if(item.redirects) title.append(el("small","Direct redirects · "+item.redirects+(item.redirectHostChanged?" · Host changed":"")));
     const gone=(item.hlsFailure || item.directFailure)?.status===410;
     if(gone) title.append(el("small","Reload the video page for fresh links. Retrying uses the same address."));
     if((gone || (item.hlsFailure && !["denied","cancelled"].includes(item.hlsFailure.reason))) &&

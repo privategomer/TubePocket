@@ -55,7 +55,7 @@ The private restart list in `private/pending.json` holds only video IDs and chos
 
 Since 0.8.0, you can dismiss sticky mode for a whole hostname. **Expand** opens the details and shows the playback summary. TubePocket filters linked preview cards and lets you check skipped direct files individually. An optional troubleshooting log stays on your computer and starts off. No new userscript permissions are required. Before returning to 0.8.0, finish or forget pending HLS and unknown-height choices, then restore the matching helper and script while idle.
 
-**New network behavior in 0.9.0** After permission acknowledgement, a visible Videos panel can check the best HLS playlist automatically, including in sticky mode. If a playlist host returns HTTP 412, the helper can retry once with the name of the site you visited. Both options start on. You can turn either off under **Settings → HLS streams**. See [which hosts receive the site name](#when-a-playlist-host-returns-http-412).
+**New network behavior in 0.9.0** After permission acknowledgement, a visible Videos panel can check the best HLS playlist automatically, including in sticky mode. The helper can retry with the site name after a playlist returns HTTP 412 or the first segment on that same host returns HTTP 410. Automatic checks and site retries start on. You can turn either off under **Settings → HLS streams**. See [which hosts receive the site name](#site-name-retries-for-http-412-and-410). Direct downloads can follow up to three public HTTPS redirects, including to another host.
 
 Videos lists direct files and HLS streams together. With one active player and no listed playlist, automatic checks can use an address seen during playback. HLS downloads request up to two segments per video at once by default. Set **HLS segments per video** to 1 for sequential requests. The speed limit covers all downloads together. Interrupted transfers can keep several GiB for **Resume** while the helper runs. Use **Settings → Clear partial downloads** to free that space.
 
@@ -78,7 +78,7 @@ Group entries by `session`, a random number for one recording, then read `step` 
 
 Start recording **before** clicking Download or retrying from this page. Keep the panel open until Queue shows the result. The log includes player counts and up to 16 direct choices with row number, source type, height, codec hint and selection. Match `transfer_direct` or `transfer_hls` to the submission or retry by `attempt`. For tab closure look for `tabLink` on submission and `tab_close` afterward. A request to close a tab can be refused by the browser.
 
-For a batch of files, `attempt` on submission is the first number and `added` gives the count. A failed transfer records whether it can resume and the HTTP error status if available. An HLS failure can identify the stage, track, segment number, whether the request sent the site name, whether the host changed, whether each address had a query, or the property that failed verification. A playlist check can flag a known unavailable media link with `gone`. Assembly failures include the input formats, an error category and the FFmpeg exit code when available. Raw FFmpeg output stays out of the log. Only results observed during the recording are available. Closing the page ends recording.
+For a batch of files, `attempt` on submission is the first number and `added` gives the count. A failed transfer records whether it can resume and the HTTP error status if available. Direct transfers can report the redirect count and whether the host changed. An HLS failure can identify the stage, track, segment number, whether the request sent the site name, whether the host changed, whether each address had a query, or the property that failed verification. A playlist check can flag a known unavailable media link with `gone`. Look for `retried410` for a site retry, `timingRetry` for a local timestamp correction attempt and measured width and height when available. Assembly failures include the input formats, an error category and the FFmpeg exit code when available. Raw FFmpeg output stays out of the log. Only results observed during the recording are available. Closing the page ends recording.
 
 The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values, playlist contents and credentials. Nothing from the log is uploaded. Keep it private because timestamps can reveal activity. Only your user account has file permissions. At 64 KiB recording stops until you clear the file and turn it back on.
 
@@ -95,7 +95,8 @@ The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values,
 - **Refresh open tabs** updates a loaded-tab review after you open or close tabs. It keeps the order, checks and quality choices for remaining videos, removes absent ones and adds each new video once, unchecked. If a chosen quality disappears, choose again. Refresh leaves downloads alone. **Back to page** ends this review
 - Playlist and pasted-link reviews request missing pages individually on the current origin without cookies. **Saved items** appear first and unchecked. Their page requests are skipped. Select **Load details** if needed, then check an item to save another copy. **Dismiss** hides it for this review
 - Check the selection and click **Download** to submit. The helper checks file length, positive duration and height with FFprobe before saving. With an exception, the selected lower height becomes the floor. Unlabeled files still need a measurable positive height. Existing files are kept and collisions numbered
-- TubePocket looks for direct MP4, WebM and M4V files and HLS playlists in the top page’s video elements, links and metadata. The helper requires an HTTPS hostname on port 443 with public addresses. Private networks, embedded frames, blob URLs, encrypted streams, DASH, redirects, required logins and missing media lengths are unsupported. Respect denials and rate limits
+- TubePocket looks for direct MP4, WebM and M4V files and HLS playlists in the top page’s video elements, links and metadata. The helper requires an HTTPS hostname on port 443 with public addresses. Private networks, embedded frames, blob URLs, encrypted streams, DASH, HLS redirects, required logins and missing media lengths are unsupported. Respect denials and rate limits
+- Direct downloads follow up to three validated HTTPS redirects. Each destination can see your IP address and the link supplied by the preceding server. TubePocket sends no browser cookies, credentials or page headers. Queue shows whether the host changed. Partial downloads resume only at the exact final address with a matching validator. A new link requires the full file
 
 ### Download an unencrypted HLS video
 
@@ -115,11 +116,13 @@ With one active blob player and no listed stream, automatic checks can find the 
 
 In manual mode or after a failed check, try **Redetect** during playback. Choose **Playback** from the menu or use **Select Playback #2** when offered. Other playback addresses can belong to different players. They remain separate and leave the tab open. Remote player lists stay unloaded.
 
-#### When a playlist host returns HTTP 412
+#### Site name retries for HTTP 412 and 410
 
 With retry enabled, the userscript gives the local helper the page’s HTTPS origin along with the playlist check. The helper first contacts each host without site headers. After a 412 it retries that playlist once with the site name. For example, a page at `https://watch.example.org/item?private=1` adds `Origin: https://watch.example.org` and `Referer: https://watch.example.org/`. This tells the host which site you visited. The headers contain no page path, query, cookies or credentials. The media request still uses its own address, which can contain a signed query.
 
-The panel identifies the receiving hosts. Only hosts that needed the retry get those headers on later requests for that choice. A new media host never receives them automatically during transfer. Redirects, denials and rate limits do not trigger sharing. Direct files are unaffected.
+After you click Download, the first video segment can also trigger one retry if it returns HTTP 410 before any media bytes arrive. It must be on the host that served the video playlist. The helper tries that segment before starting parallel readers when this rule applies. Queue shows when the site name was sent. A 410 on another host, an initialization file or a later segment never triggers sharing.
+
+Only the host that needed a retry gets those headers on later media requests for that choice. A new media host never receives them automatically during transfer. Redirects, denials and rate limits do not trigger sharing. Direct files are unaffected.
 
 The separate manual **Share** checkbox starts off. When available, it sends the site name from the first request to all selected HLS hosts on that page. Changing either setting clears the review. Manual sharing resets on navigation, reload and dismissal. Already queued jobs keep their decision in memory for rechecks, downloads and retries. A restored queue requires a fresh review.
 
@@ -139,7 +142,9 @@ This trial accepts complete on-demand H.264, HEVC, AV1 and VP9 video with includ
 
 **HTTP 410** means the host reports that a link is gone. A playlist can still load while a segment it lists is unavailable. Reload the video page and start playback for fresh links, or choose another version. In the original tab, **Review in Videos** looks for available options on the page. For HLS with automatic checks enabled, **Recheck in Videos** can fetch the original playlist again and check its best quality. A known unavailable media link stays unchecked. You can still select it manually. Checking a playlist never downloads segments.
 
-If all segments arrive but assembly fails, check Queue for the FFmpeg error category. For missing audio, choose another stream with audio. For insufficient space, free space for both tracks and the output MP4 before restarting. Once assembled, the file must also pass the height, codec and timing checks before it appears in Completed.
+If all segments arrive but assembly fails, check Queue for the FFmpeg error category. For a timestamp error TubePocket tries one more local copy to correct duplicate or slightly overlapping packet times. This uses the downloaded tracks without fetching them again. For missing audio, choose another stream with audio. For insufficient space, free space for both tracks and the output MP4 before restarting. The file must pass the resolution, codec and timing checks before it appears in Completed.
+
+Some 1080p streams use portrait video at 1080 × 1920. TubePocket accepts this when the measured width matches the selected quality and the long edge matches any declared landscape width. In filename patterns, `{quality}` keeps the verified 1080p label and `{height}` uses the actual 1920 pixels. Metadata preserves both dimensions.
 
 Limits include 2 MiB per playlist both before and after gzip decompression, 8192 characters per address, 64 choices, 16 media hosts, 10000 segments and 12 hours per track, and 32 GiB of downloaded media. Only playlists can use gzip. Review has a 40-second budget and transfer has a 24-hour budget, checked between reads. The queue also applies the shared speed limit.
 
@@ -152,7 +157,7 @@ Settings save automatically. Reset the acknowledgement in Settings to stop futur
 | Minimum height | 720p by default, inclusive |
 | Choose quality per video | Off by default. Enable to choose a lower direct resolution. Versions at the same resolution always have a picker |
 | Check the best stream automatically | On by default. Turn off to choose each playlist and quality before checking |
-| Retry with the site name after HTTP 412 | On by default. Turn off to prevent automatic site disclosure during playlist checks |
+| Retry with the site name after HTTP 412 or 410 | On by default. Turn off to prevent automatic site disclosure during playlist checks and downloads |
 | Concurrent and Global KiB/s | Two simultaneous videos by default, adjustable from 1 to 6. Use 0 for unlimited or 5120 for a shared 5 MiB/s payload cap |
 | HLS segments per video | 2 by default, adjustable from 1 to 10. Set 1 for sequential requests. The helper reads this setting when each transfer starts. Active downloads keep their current limit |
 | Download folder | Blank follows the saved Firefox preference with a labeled Linux fallback. Override with an existing writable absolute path or a path starting with `~/`. Queued jobs keep their destination |

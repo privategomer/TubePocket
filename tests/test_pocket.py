@@ -53,6 +53,8 @@ class Checks(unittest.TestCase):
         for change in [dict(approved=1),dict(approved=False),dict(tag='EXT-X-PERSONAL'),
                        dict(stage='private'),dict(segment=0),dict(segment=10001),dict(segmentsDone=-1),
                        dict(sentOrigin='private'),dict(playlistQuery=1),dict(otherHost='private'),
+                       dict(retried410=1),dict(redirects=4),dict(redirectHostChanged='private'),
+                       dict(measuredWidth=0),dict(timingRetry='private'),
                        dict(hasQuery=1),dict(ticket='private'),dict(measuredHeight=-1),dict(codec='private'),
                        dict(deltaMs=1.5),dict(hlsParallel=11),dict(attempt=0),
                        dict(attribute='X-PERSONAL'),dict(preload=1),dict(shareOrigin='https://example.org'),
@@ -264,7 +266,8 @@ class Checks(unittest.TestCase):
         with patch.object(app,'DirectConnection') as connection:
             response=connection.return_value.getresponse.return_value
             response.status=302
-            with self.assertRaisesRegex(app.Problem,'No redirects'):
+            response.headers.get_all.return_value=[]
+            with self.assertRaisesRegex(app.Problem,'302.*redirect'):
                 app.transfer(job,self.base/'out',app.Pacer())
             connection.assert_called_once_with('cdn.example.org',timeout=30)
             request=connection.return_value.request
@@ -276,6 +279,133 @@ class Checks(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text())[identity],{'saved':[123.]})
         q=app.Queue(self.lib,Mock(),self.base/'limits.json')
         self.assertEqual(q.records,{identity:[123.],'old':[124.]})
+
+    @staticmethod
+    def direct_response(status,locations=(),data=b'',**headers):
+        reply=Mock(status=status)
+        reply.headers.get_all.return_value=list(locations)
+        reply.headers.get_content_type.return_value='video/mp4'
+        reply.getheader.side_effect={'Content-Length':str(len(data)),**headers}.get
+        reply.read.side_effect=[data]
+        return reply
+
+    def test_direct_redirect_chain(self):
+        clip(self.base/'sample.mp4')
+        payload=(self.base/'sample.mp4').read_bytes()
+        q=app.Queue(self.lib)
+        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='pause',paused=True))
+        q.action(batch('a',version=3,destination=str(self.lib),rights=True))
+        job=q.waiting.popleft()
+        q.active[job['id']]=job
+        replies=[self.direct_response(302,['https://files.example.org/one//a?private=1&name=A B%20C+D']),
+                 self.direct_response(307,['b?new=2']),self.direct_response(303,['/file.mp4']),
+                 self.direct_response(200,data=payload)]
+        with patch.object(app,'DirectConnection') as connect:
+            client=connect.return_value
+            client.getresponse.side_effect=replies
+            q.run(job)
+            self.assertIn('filename',job,job['state'])
+            self.assertEqual([c.args[0] for c in connect.call_args_list],
+                             ['media.sb-cd.com']+['files.example.org']*3)
+            self.assertEqual(client.close.call_count,4)
+            self.assertEqual([c.args[1] for c in client.request.call_args_list],
+                             ['/v.mp4?secret=abc','/one//a?private=1&name=A%20B%20C+D','/one//b?new=2','/file.mp4'])
+            for call in client.request.call_args_list:
+                self.assertEqual(set(call.kwargs['headers']),{'User-Agent','Accept-Encoding'})
+            for r in replies[:-1]:
+                r.read.assert_not_called()
+                r.close.assert_called_once()
+        self.assertEqual((self.lib/job['filename']).read_bytes(),payload)
+        saved,=q.history
+        self.assertEqual(saved['redirects'],3)
+        self.assertTrue(saved['redirectHostChanged'])
+        self.assertNotIn('private=1',json.dumps(saved))
+        self.assertNotIn('files.example.org',json.dumps(saved))
+
+    def test_blocked_redirects_never_contact_target(self):
+        path=self.base/'stage'
+        for targets in ([],['/first','/second'],[''],['http://public.example.org/'],
+                        ['//127.0.0.1/video'],['https://user@host.example.org/'],['//host.local/a'],
+                        ['https://host.example.org:444/video'],['/list.m3u8'],['/live.mpd'],
+                        ['///host.example.org/'],['/v.mp4?secret=abc'],['/test\r\nCookie: private'],
+                        ['https://bad host.example.org/a'],['/tab\tname.mp4']):
+            with self.subTest(targets=targets),patch.object(app,'DirectConnection') as connect:
+                job=app.validate(row(),app.settings(batch()),reviewed=True)
+                connect.return_value.getresponse.return_value=self.direct_response(302,targets)
+                with self.assertRaisesRegex(app.Problem,'302.*redirect') as caught:
+                    app.transfer(job,path,app.Pacer())
+                self.assertNotIn('secret',str(caught.exception))
+                self.assertEqual(connect.call_count,1)
+                connect.return_value.close.assert_called_once()
+        for reviewed,status,count in [(True,301,4),(True,308,4),(True,304,1),(False,302,1)]:
+            with self.subTest(status=status),patch.object(app,'DirectConnection') as connect:
+                job=app.validate(row(),app.settings(batch()),reviewed=reviewed)
+                connect.return_value.getresponse.side_effect=[self.direct_response(status,['/'+str(i)]) for i in range(5)]
+                with self.assertRaises(app.Problem):
+                    app.transfer(job,path,app.Pacer())
+                self.assertEqual(connect.call_count,count)
+        self.assertFalse(path.exists())
+
+    def test_redirect_preserves_connection_and_denial_checks(self):
+        source=Mock()
+        source.getresponse.return_value=self.direct_response(302,['//second.example.net/video'])
+        path=self.base/'stage'
+        addresses=[(socket.AF_INET,socket.SOCK_STREAM,6,'',(ip,443)) for ip in ('8.8.8.8','127.0.0.1')]
+        second=app.DirectConnection('second.example.net',timeout=30)
+        with patch.object(app,'DirectConnection',side_effect=[source,second]), \
+             patch.object(socket,'getaddrinfo',return_value=addresses),patch.object(socket,'socket') as raw:
+            with self.assertRaisesRegex(app.Problem,'public addresses'):
+                app.transfer(app.validate(row(),app.settings(batch()),reviewed=True),path,app.Pacer())
+            raw.assert_not_called()
+        for status in (401,403,429):
+            with self.subTest(status=status),patch.object(app,'DirectConnection') as connect:
+                client=connect.return_value
+                client.getresponse.side_effect=[source.getresponse.return_value,self.direct_response(status,['/again'])]
+                with self.assertRaises(app.Denied):
+                    app.transfer(app.validate(row(),app.settings(batch()),reviewed=True),path,app.Pacer())
+                self.assertEqual(client.request.call_count,2)
+        job=app.validate(row(),app.settings(batch()),reviewed=True)
+        def cancel():
+            job['cancel'].set()
+            return source.getresponse.return_value
+        with patch.object(app,'DirectConnection') as connect:
+            connect.return_value.getresponse.side_effect=cancel
+            with self.assertRaisesRegex(app.Problem,'Cancelled'):
+                app.transfer(job,path,app.Pacer())
+            self.assertEqual(connect.call_count,1)
+        self.assertFalse(path.exists())
+
+    def test_redirect_range_requires_exact_resource(self):
+        first='https://cdn.example.org/file.mp4?sig=old'
+        for same in (True,False):
+            q=app.Queue(self.lib)
+            q.action(dict(op='settings',rights=True))
+            q.action(dict(op='pause',paused=True))
+            q.action(batch('a',version=3,destination=str(self.lib),rights=True))
+            with self.subTest(same=same),patch.object(app,'DirectConnection') as connect:
+                client=connect.return_value
+                partial=self.direct_response(200,data=b'abcdefgh',ETag='"private"')
+                partial.read.side_effect=[b'abc',TimeoutError()]
+                target=first if same else first.replace('old','new')
+                final=(self.direct_response(206,data=b'defgh',ETag='"private"',**{'Content-Range':'bytes 3-7/8'})
+                       if same else self.direct_response(200,data=b'ABCDEFGH',ETag='"private"'))
+                client.getresponse.side_effect=[self.direct_response(302,[first]),partial,
+                                                self.direct_response(302,[target]),final]
+                job=q.waiting.popleft()
+                q.active['a']=job
+                q.run(job)
+                self.assertIn('partial',job)
+                q.action(dict(op='retry',version=3,id='a',ticket=job['ticket']))
+                retry=q.waiting.popleft()
+                path=Path(retry['partial'].name)/'video'
+                app.transfer(retry,path,app.Pacer())
+                self.assertEqual(path.read_bytes(),b'abcdefgh' if same else b'ABCDEFGH')
+                self.assertEqual([c.kwargs['headers'].get('If-Range') for c in client.request.call_args_list],
+                                 [None,None,None,'"private"' if same else None])
+                self.assertEqual(['Range' in c.kwargs['headers'] for c in client.request.call_args_list],
+                                 [False,False,False,same])
+                q.discard_partial(retry)
 
     def test_reviewed_video_verified_and_saved_once(self):
         clip(self.base/'fixture.mp4')

@@ -92,6 +92,7 @@ class Variant:
     audio: str
     urls: tuple
     codec: str | None = None
+    width: int | None = None
 
 
 @dataclass(frozen=True)
@@ -251,8 +252,8 @@ def parse(raw, base):
         raise Problem('Mixed master and media playlists',reason='mixed_playlist')
     variants = []
     for attrs, url in streams:
-        size = re.fullmatch(r'[1-9][0-9]{0,4}x([1-9][0-9]{0,3})',attrs.get('RESOLUTION',''))
-        if not size or int(size[1])>8640:
+        size = re.fullmatch(r'([1-9][0-9]{0,4})x([1-9][0-9]{0,3})',attrs.get('RESOLUTION',''))
+        if not size or int(size[2])>8640:
             continue
         codec = None
         if 'CODECS' in attrs:
@@ -268,7 +269,7 @@ def parse(raw, base):
         for name, src in choices:
             if src==url or len(variants)>=MAX_VARIANTS:
                 raise Problem('Invalid audio or too many HLS choices',reason='invalid_choices')
-            variants.append(Variant(int(size[1]),name,(url,src) if src else (url,),codec))
+            variants.append(Variant(int(size[2]),name,(url,src) if src else (url,),codec,int(size[1])))
     if not variants:
         raise Problem('No supported HLS variant with a declared height',reason='no_variant')
     return sorted(variants,key=lambda item:-item.height)
@@ -284,6 +285,7 @@ class Choice:
     origin: str | None = None
     retry_origin: str | None = None
     shared_hosts: tuple = ()
+    segment_origin: str | None = None
 
     def display(self, token):
         targets = set(self.hosts)
@@ -334,7 +336,11 @@ REQUEST_STAGES = {
 
 class Client:
     """All requests use the same address-pinned TLS connection as direct files."""
-    def __init__(self, connection, version, *, gate=lambda:None, seconds=40, origin=None, retry_origin=None):
+    def __init__(self, connection, version, *, gate=lambda:None, seconds=40, origin=None, retry_origin=None,
+                 retry410=False):
+        if type(retry410) is not bool or (retry410 and not retry_origin):
+            raise Problem('retry410 must be false or true with retryOrigin')
+        self.retry410 = retry410
         if origin is not None and retry_origin is not None:
             raise Problem('Choose either pageOrigin or retryOrigin')
         for name,site in (('pageOrigin',origin),('retryOrigin',retry_origin)):
@@ -501,8 +507,13 @@ class Client:
         self.reviewed_media = [url for track in tracks for url in (track.init,*track.segments) if url]
         if set(self.reviewed_media).intersection(url for url,_ in refs):
             raise Problem('Recursive HLS resource',reason='recursive_reference')
+        # Only the video playlist's own host can receive the optional
+        # first-segment retry. An initialization file already transfers bytes.
+        host = urlsplit(variant.urls[0]).hostname
+        eligible = (self.retry410 and not tracks[0].init and not self.site_for(host)
+                    and urlsplit(tracks[0].segments[0]).hostname==host)
         return Choice(video_id,variant,refs,hosts(self.reviewed_media),sum(len(t.segments) for t in tracks),
-                      **self.sharing())
+                      segment_origin=self.retry_origin if eligible else None,**self.sharing())
 
     def recheck(self, choice):
         self.restore(choice)
@@ -686,10 +697,27 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
                     path.unlink()
                     job['received'] = base
                 raise
-        if job['height'] is None and not job['segmentsDone']:
-            fetch(*next(pending))
-            client.check()
-            job['sample'] = sample_segment(path,track_format(path,track))
+        retry_site = job['hls'].segment_origin if track_index==0 and not job['received'] else None
+        sample = job['height'] is None and not job['segmentsDone']
+        if retry_site or sample:
+            # Resolve the first request before starting parallel readers. A
+            # later segment cannot trigger disclosure or race a successful GET.
+            task = next(pending)
+            try:
+                fetch(*task)
+            except Problem as exc:
+                if (not retry_site or job['received'] or exc.issue.get('status')!=410
+                        or exc.issue.get('sentOrigin') or exc.issue.get('otherHost')):
+                    raise
+                retry_pause()
+                client.check()
+                job['retried410'] = True
+                client.retry_origin = retry_site
+                client.shared_hosts.add(urlsplit(task[1]).hostname)
+                fetch(*task)
+            if sample:
+                client.check()
+                job['sample'] = sample_segment(path,track_format(path,track))
         # Keep a fixed number of readers, not one queued task per segment.
         readers = min(job['hlsParallel'],len(track.segments)-turn)
         threads = []
@@ -781,10 +809,39 @@ def run_assembly(args):
             raise subprocess.CalledProcessError(code,args,stderr=head+tail)
 
 
+def assemble(job, stage, inputs, tracks, check):
+    # Shift both tracks together. Resetting each input's start would mask
+    # a missing lead-in on one track and move the audio out of sync.
+    start = ['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror','-n','-copyts',
+             *inputs,'-map','0:V','-map',f'{len(tracks)-1}:a','-c','copy']
+    end = ['-avoid_negative_ts','make_zero','-map_metadata','-1','-map_chapters','-1','-f','mp4',stage]
+    try:
+        run_assembly(start+end)
+        return
+    except subprocess.CalledProcessError as exc:
+        if assembly_error(exc.stderr)!='timing':
+            raise
+    # A segment boundary may repeat the previous decode timestamp. Only
+    # advance a duplicate or an overlap of at most one packet. Move its
+    # presentation timestamp by the same offset to preserve frame order.
+    check()
+    stage.unlink(missing_ok=True)
+    job['timingRetry'] = True
+    delta = (r'if(gt(N\,0)*gt(DURATION\,0)*between(PREV_OUTDTS-DTS\,0\,DURATION)'
+             r'\,PREV_OUTDTS+DURATION-DTS\,0)')
+    correction = 'setts=dts=DTS+'+delta+':pts=PTS+'+delta
+    run_assembly(start+['-bsf:v',correction,'-bsf:a',correction]+end)
+
+
 def transfer(client, job, stage, pacer, *, reserve):
     if not job.get('checkpoints'):
         job.update(received=0,segmentsDone=0)
     tracks = client.recheck(job['hls'])
+    if job.get('retried410'):
+        # A retained prefix resumes with the same media scope. Playlist
+        # rechecks above still use their original headers.
+        client.retry_origin = job['hls'].segment_origin
+        client.shared_hosts.add(urlsplit(job['hls'].variant.urls[0]).hostname)
     job['state'] = 'Downloading'
     job['meter'].begin(job['received'])
 
@@ -801,11 +858,7 @@ def transfer(client, job, stage, pacer, *, reserve):
     capacity(stage,job['received'])
     job['state'] = 'Assembling HLS'
     try:
-        # Shift both tracks together. Resetting each input's start would mask
-        # a missing lead-in on one track and move the audio out of sync.
-        run_assembly(['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror','-n','-copyts',
-                      *inputs,'-map','0:V','-map',f'{len(tracks)-1}:a','-c','copy',
-                      '-avoid_negative_ts','make_zero','-map_metadata','-1','-map_chapters','-1','-f','mp4',stage])
+        assemble(job,stage,inputs,tracks,client.check)
     except (OSError,subprocess.SubprocessError) as exc:
         if isinstance(exc,subprocess.CalledProcessError):
             kind = assembly_error(exc.stderr)
@@ -817,20 +870,25 @@ def transfer(client, job, stage, pacer, *, reserve):
     return tracks[0].duration
 
 
-def verify(path, height, duration, expected_codec=None):
+def verify(path, height, duration, expected_codec=None, expected_width=None):
     # MP4 sample durations can absorb a missing interior segment. Check every
     # packet as well as both stream timelines, without buffering a packet dump.
     args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist','mov','-f','mov']
     try:
-        data = subprocess.check_output([*args,'-show_entries','stream=codec_name,height,duration,start_time',
+        data = subprocess.check_output([*args,'-show_entries','stream=codec_name,width,height,duration,start_time',
                                         '-of','json',path],timeout=40,stderr=subprocess.DEVNULL)
         video, audio = json.loads(data)['streams']
-        measured = video['height']
+        measured,width = video['height'],video['width']
+        if type(width) is not int or not 1<=width<=99999:
+            raise Problem('Invalid HLS video width',reason='verification_failed')
         if not all(type(h) is int and 1<=h<=8640 for h in (height,measured)):
             raise Problem('Invalid HLS video height',reason='no_height')
-        if measured!=height:
-            raise Problem(f'Video height mismatch · expected {height}p, measured {measured}p',
-                          reason='height_mismatch',measuredHeight=measured)
+        # Some players label a portrait encode by its short edge. With
+        # both dimensions declared, only the exact transpose qualifies.
+        portrait = width==height and measured>width and expected_width in (None,measured)
+        if measured!=height and not portrait:
+            raise Problem(f'Video height mismatch · expected {height}p, measured {measured}p ({width}×{measured})',
+                          reason='height_mismatch',measuredHeight=measured,measuredWidth=width)
         for stream,name,codec in ((video,'Video',expected_codec),(audio,'Audio','aac')):
             allowed = (codec,) if codec else VIDEO_CODECS.values()
             if stream['codec_name'] not in allowed:

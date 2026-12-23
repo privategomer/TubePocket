@@ -164,17 +164,20 @@ class FakeHTTPS:
         self.files = files
         self.requests = []
         self.origin = None
+        self.sent = []
 
     def __call__(self, host, timeout):
         fixture = self
         class Connection:
             def request(self, method, target, headers):
                 expected={'User-Agent','Accept-Encoding'}
-                if fixture.origin:
-                    expected.update(('Origin','Referer'))
-                    assert headers.get('Origin')==fixture.origin and headers.get('Referer')==fixture.origin+'/'
-                assert method=='GET' and set(headers)==expected
                 self.url = 'https://'+host+target
+                site=fixture.origin(self.url) if callable(fixture.origin) else fixture.origin
+                if site:
+                    expected.update(('Origin','Referer'))
+                    assert headers.get('Origin')==site and headers.get('Referer')==site+'/'
+                assert method=='GET' and set(headers)==expected
+                fixture.sent.append((self.url,headers.get('Origin')))
                 fixture.requests.append(self.url)
 
             def getresponse(self):
@@ -760,6 +763,101 @@ class Reviews(unittest.TestCase):
                 for private in ('example.org','private','https:',job['ticket']):
                     self.assertNotIn(private,log.decode()+job['state'])
                 self.assertFalse(self.queue.history or self.queue.receipts or self.library.exists())
+
+    def test_first_segment_site_retry_and_resume(self):
+        site='https://page.example.org'
+        first,second,_=self.segment_fixture(3)
+        third='https://other.example.org/p2.ts'
+        self.net.files[self.mid]=self.net.files[self.mid].replace(b'p2.ts',third.encode())
+        self.source.update(retryOrigin=site,retry410=True)
+        self.queue.action(dict(op='settings',hlsParallel=1))
+        self.net.origin=lambda url:site if url in (first,second) and first in self.net.requests else None
+        self.net.files[first]=lambda:Response(b'first',410 if self.net.requests.count(first)==1 else 200)
+        self.net.files[second]=lambda:Response(b'error',503)
+        self.net.files[third]=b'third'
+        self.queue.action(self.submit(self.select(0)))
+        self.assertEqual(self.net.sent,[(self.mid,None)])
+        with patch.object(hls,'retry_pause') as pause:
+            failed=self.run_next()
+            pause.assert_called_once()
+        self.assertEqual(self.net.sent,[(self.mid,None)]*2+[(first,None),(first,site),(second,site)])
+        self.assertTrue(self.queue.summary(failed)['retried410'])
+        self.assertEqual((failed['segmentsDone'],failed['received']),(1,5))
+        self.net.files[second]=b'second'
+        self.retry(failed)
+        with patch.object(hls,'run_assembly',side_effect=OSError) as assemble:
+            resumed=self.run_next()
+            assemble.assert_called_once()
+        self.assertEqual(self.net.sent[-3:],[(self.mid,None),(second,site),(third,None)])
+        self.assertTrue(self.queue.summary(resumed)['retried410'])
+        self.assertNotIn(site,json.dumps(self.queue.summary(resumed)))
+
+    def test_first_segment_retry_after_master_renders_verified_save(self):
+        first,=self.segment_fixture(1)
+        site='https://page.example.org'
+        video=self.video_segment('320x240')
+        self.net.files[ROOT]=b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x240\nmid.m3u8\n'
+        self.net.files[first]=lambda:Response(b'gone',410) if self.net.requests.count(first)==1 else Response(video)
+        self.net.origin=lambda url:site if url==first and first in self.net.requests else None
+        self.queue.action(dict(op='settings',minimum=1,hlsParallel=10))
+        self.source.update(url=ROOT,retryOrigin=site,retry410=True)
+        variant,=self.queue.action(self.source)['options']
+        selected,=self.queue.action(dict(self.approval,op='reviewHls',choice=variant['choice'],
+                                         id='example',retryOrigin=site,retry410=True))['options']
+        self.assertFalse(selected['sharedHosts'])
+        self.assertEqual(self.net.requests,[ROOT,self.mid])
+        self.queue.action(self.submit(selected))
+        with patch.object(hls,'retry_pause') as pause:
+            saved=self.run_next()
+            pause.assert_called_once()
+        self.assertIn('filename',saved,saved['state'])
+        self.assertEqual(self.net.sent,[(ROOT,None),(self.mid,None)]*2+[(first,None),(first,site)])
+        self.assertEqual(len(self.queue.receipts),1)
+        self.assertTrue(self.queue.history[0]['retried410'])
+        self.assertEqual(pocket.verify(self.library/saved['filename'],1)['height'],240)
+
+    def test_first_segment_retry_boundaries(self):
+        site='https://page.example.org'
+        for field in (dict(retry410=True),dict(retry410=1,retryOrigin=site),dict(retry410=True,pageOrigin=site)):
+            with self.assertRaisesRegex(hls.Problem,'retry410'):
+                self.queue.action(dict(self.source,**field))
+        self.assertFalse(self.net.requests)
+        for case in ('off','other','late','init','404','denied','repeat'):
+            with self.subTest(case=case),patch.object(hls,'retry_pause') as pause:
+                self.net.sent.clear()
+                self.net.requests.clear()
+                first,second=self.segment_fixture(2)
+                self.queue.action(dict(op='settings',hlsParallel=10 if case=='repeat' else 1))
+                self.source.update(retryOrigin=site,retry410=case!='off')
+                target=first
+                if case=='other':
+                    target='https://other.example.org/p0.ts'
+                    self.net.files[self.mid]=self.net.files[self.mid].replace(b'p0.ts',target.encode())
+                if case=='late':
+                    self.net.files[first]=b'data'
+                    target=second
+                if case=='init':
+                    self.net.files[self.mid]=self.net.files[self.mid].replace(b'#EXTINF:1,',b'#EXT-X-MAP:URI="init.mp4"\n#EXTINF:1,',1)
+                    self.net.files[self.mid.replace('mid.m3u8','init.mp4')]=b'init'
+                self.net.origin=lambda url:site if case=='repeat' and self.net.requests.count(url) and url==target else None
+                status={'denied':403,'404':404}.get(case,410)
+                self.net.files[target]=lambda:Response(b'gone',status)
+                self.queue.action(self.submit(self.select(0)))
+                # Do not retain an origin for a destination that cannot
+                # qualify, even though the transfer has a second guard.
+                expected_site=None if case in ('off','other','init') else site
+                self.assertEqual(self.queue.waiting[0]['hls'].segment_origin,expected_site)
+                job=self.run_next()
+                expected=int(case=='repeat')
+                self.assertEqual(pause.call_count,expected)
+                self.assertEqual(self.net.requests.count(target),1+expected)
+                self.assertEqual(job['hlsFailure']['status'],status)
+                self.assertEqual(job['hlsFailure']['sentOrigin'],bool(expected))
+                self.assertEqual([s for _,s in self.net.sent if s],[site]*expected)
+                if case=='repeat':
+                    self.assertNotIn(second,self.net.requests)
+                    self.assertTrue(self.select(0).get('gone'))
+                self.queue.action(dict(op='clearInactive',tickets=[job['ticket']]))
 
     def test_gone_segment_survives_playlist_alias_but_not_a_new_address(self):
         url=self.mid.replace('mid.m3u8','clip.ts?sig=one')
@@ -1443,6 +1541,82 @@ class Reviews(unittest.TestCase):
                 with self.assertRaisesRegex(hls.Problem,'codec mismatch'):
                     hls.verify(final,height,1,'h264')
 
+    def video_segment(self,size):
+        return self.ffmpeg('-f','lavfi','-i',f'testsrc2=size={size}:rate=25:duration=1',
+                           '-f','lavfi','-i','sine=duration=1:sample_rate=48000',
+                           '-c:v','libx264','-threads:v','2','-preset','ultrafast','-g','25','-bf','0',
+                           '-c:a','aac','-output_ts_offset','1','-f','mpegts','-')
+
+    def test_portrait_quality_preserves_dimensions_and_tags(self):
+        self.queue.action(dict(op='settings',embedTags=True,pattern='{quality}-{height}'))
+        segment,=self.segment_fixture(1)
+        self.net.files[segment]=self.video_segment('1080x1920')
+        self.net.files[ROOT]=MASTER.replace(b'hi.m3u8',b'mid.m3u8')
+        self.source.update(url=ROOT,height=None)
+        self.queue.action(self.submit(self.select(0)))
+        job=self.run_next()
+        self.assertIn('tags embedded',job['state'])
+        self.assertEqual(job['filename'],'1080p-1920.mp4')
+        doc=json.loads((self.library/'1080p-1920.json').read_text())
+        self.assertEqual((doc['selectedHeight'],doc['measured']['width'],doc['measured']['height']),(1080,1080,1920))
+        saved,=self.queue.history
+        self.assertEqual((saved['height'],saved['measuredWidth'],saved['measuredHeight']),(1080,1080,1920))
+        path=self.library/job['filename']
+        hls.verify(path,1080,1)
+        for height,width in [(720,None),(1080,1280),(1080,1080)]:
+            with self.subTest(height=height,width=width):
+                with self.assertRaises(hls.Problem) as caught:
+                    hls.verify(path,height,1,expected_width=width)
+                self.assertEqual(caught.exception.issue['reason'],'height_mismatch')
+                self.assertEqual(caught.exception.issue['measuredWidth'],1080)
+                pocket.log_entry(dict(event='transfer_hls',result='failed',**caught.exception.issue),0)
+
+    def test_local_timestamp_repair_preserves_payload_and_rejects_jumps(self):
+        self.queue.action(dict(op='settings',minimum=1))
+        segment,=self.segment_fixture(1)
+        self.source.update(height=240)
+        original=self.video_segment('320x240')
+        source=self.directory/'source.ts'
+        source.write_bytes(original)
+        # No B frames. Alter just one five-byte presentation timestamp in
+        # a generated transport stream without changing its video payload.
+        offsets=[]
+        for pos in range(0,len(original),188):
+            if not original[pos+1]&0x40:
+                continue
+            pes=pos+(5+original[pos+4] if original[pos+3]&32 else 4)
+            if original[pes:pes+4]==b'\0\0\1\xe0':
+                self.assertEqual(original[pes+7]&0xc0,0x80)
+                offsets.append(pes+9)
+        self.assertEqual(len(offsets),25)
+        for distance in (4,1):
+            data=bytearray(original)
+            start,prior=offsets[8],offsets[8-distance]
+            data[start:start+5]=original[prior:prior+5]
+            self.net.files[segment]=bytes(data)
+            self.net.requests.clear()
+            self.queue.action(self.submit(self.select(0)))
+            with patch.object(hls,'run_assembly',wraps=hls.run_assembly) as assemble:
+                job=self.run_next()
+            self.assertEqual(self.net.requests,[self.mid,self.mid,segment])
+            self.assertEqual(assemble.call_count,2)
+            for call in assemble.call_args_list:
+                self.assertIn('-xerror',call.args[0])
+                self.assertIn('-copyts',call.args[0])
+            self.assertTrue(self.queue.summary(job)['timingRetry'])
+            if distance==4:
+                self.assertNotIn('filename',job)
+                self.assertEqual(job['hlsFailure']['assembly'],'timing')
+                self.assertFalse(self.queue.records or self.queue.receipts or self.library.exists())
+                continue
+            self.assertIn('filename',job,job['state'])
+            final=self.library/job['filename']
+            for params in [('-map','0:v:0','-f','framemd5'),('-map','0:a:0','-c','copy','-f','adts')]:
+                def payload(path):
+                    raw=self.ffmpeg('-i',path,*params,'-')
+                    return raw if params[-1]=='adts' else [s.split(b',')[-1] for s in raw.splitlines() if not s.startswith(b'#')]
+                self.assertEqual(payload(final),payload(source))
+
     def test_verify_distinguishes_height_codecs_and_timing(self):
         for key,value,reason,expected in [
                 ('height',720,'height_mismatch','expected 1080p, measured 720p'),
@@ -1452,7 +1626,7 @@ class Reviews(unittest.TestCase):
                 ('duration','3.5','duration_mismatch','Video timeline'),
                 ('start_time','0.45','start_mismatch','Video timeline')]:
             with self.subTest(reason=reason):
-                video=dict(codec_name='h264',height=1080,start_time='0',duration='4')
+                video=dict(codec_name='h264',width=1920,height=1080,start_time='0',duration='4')
                 audio=dict(codec_name='aac',start_time='0',duration='4')
                 if key=='audio':
                     audio['codec_name']=value

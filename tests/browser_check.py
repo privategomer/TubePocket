@@ -1,5 +1,6 @@
 """Real Firefox with a loopback fixture and a test-only GM transport bridge."""
 import base64
+from email.message import Message
 import gzip
 import hashlib
 import http.client
@@ -458,10 +459,12 @@ def check_gone_links(js,click,clickNode,web,net,request,url,tmp):
     piece=base+'part.ts?private=1'
     track=b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\npart.ts?private=1\n#EXT-X-ENDLIST\n'
     net.files.update({master:track,other:track,piece:lambda:Response(b'gone',410)})
+    net.origin=lambda u:'https://watch.example.org' if u==piece and piece in net.requests[start:] else None
     request('/url',{'url':url+'/web/streams'})
     click('toggle')
     until(lambda:js("return $('selectHls').checked"))
     click('settings')
+    assert js("return $('retryHls').checked && $('retryHls').parentElement.textContent.includes('410')")
     click('debug')
     click('videos')
     def fail():
@@ -473,6 +476,7 @@ def check_gone_links(js,click,clickNode,web,net,request,url,tmp):
         until(lambda:js("return $('entries').textContent.includes('410')"))
     fail()
     assert js("""return $('entries').textContent.includes('Video segment 1') &&
+        $('entries').textContent.includes('Retried with the site name') &&
         root.querySelector('#jobs .chooseStream').textContent==='Recheck in Videos'""")
     clickNode('#jobs .chooseStream')
     until(lambda:js("return $('hlsInfo').textContent.includes('410') && !$('selectHls').disabled"))
@@ -486,8 +490,15 @@ def check_gone_links(js,click,clickNode,web,net,request,url,tmp):
     net.files[other]=track.replace(b'private=1',b'private=2')
     click('reviewHls')
     until(lambda:js("return !$('selectHls').disabled && !$('hlsInfo').textContent.includes('410')"))
-    assert net.requests[start:]==[master,master,piece,master,other,other] and not q.waiting
-    net.files[base+'direct-480p.mp4']=lambda:Response(b'gone',410)
+    assert net.requests[start:]==[master,master,piece,piece,master,other,other] and not q.waiting
+    net.origin=None
+    def moved():
+        reply=Response(b'',302)
+        reply.headers=Message()
+        reply.headers['Location']='https://other.example.org/movie.mp4?private=1'
+        return reply
+    net.files[base+'direct-480p.mp4']=moved
+    net.files['https://other.example.org/movie.mp4?private=1']=lambda:Response(b'gone',410)
     clickNode('#results article:not(#hls) input')
     fail()
     until(lambda:js("return $('entries').textContent.includes('Direct file link is gone')"))
@@ -495,13 +506,26 @@ def check_gone_links(js,click,clickNode,web,net,request,url,tmp):
         return [json.loads(line) for line in q.debug_path.read_text().splitlines()]
     until(lambda:any(x['event']=='transfer_direct' and x.get('status')==410 for x in report()))
     assert any(x.get('gone') for x in report())
+    assert any(x.get('retried410') and x.get('sentOrigin') and x['event']=='transfer_hls' for x in report())
+    assert any(x.get('redirects')==1 and x.get('redirectHostChanged') and x['event']=='transfer_direct' for x in report())
     assert all(t not in q.debug_path.read_text() for t in ('example.org','private=','part.ts'))
     clickNode('#jobs .chooseStream')
     until(lambda:js("return $('results').textContent.includes('410')"))
     assert js("return !$('reviewPanel').hidden && !root.querySelector('#results article:not(#hls) input').checked")
     clickNode('#results article:not(#hls) input')
     assert js("return !$('save').disabled")
-    assert not q.waiting and net.requests.count(piece)==1
+    assert not q.waiting and net.requests.count(piece)==2
+    click('settings')
+    click('retryHls')
+    request('/url',{'url':url+'/web/streams'})
+    click('toggle')
+    until(lambda:js("return !$('selectHls').disabled && $('hlsInfo').textContent.includes('410')"))
+    click('selectHls')
+    fail()
+    until(lambda:net.requests.count(piece)==3 and not q.active and not q.waiting)
+    assert not any(job.get('retried410') for job in q.failed.values())
+    click('settings')
+    click('retryHls')
     web.queue,net.files=original,files
     del net.requests[start:]
     print('PASS · 410 review, repeated segment warning, renewed addresses and direct failure details')

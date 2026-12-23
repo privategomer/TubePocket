@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Private TubePocket helper. Standard library, FFprobe and optional FFmpeg."""
 from collections import deque
+from contextlib import contextmanager
 import base64
 import configparser
 import datetime
@@ -72,7 +73,8 @@ def validate_pattern(value):
 def stem_for(job, measured, limit=None):
     info = job['info']
     height = measured['height']
-    fields = dict(info, height=height, quality=f'{height}p',
+    quality = job['height'] if job.get('hls') and job['height'] else height
+    fields = dict(info, height=height, quality=f'{quality}p',
                   date=str(info.get('published') or '')[:10])
     def replace(match):
         value = fields.get(match[1])
@@ -307,7 +309,7 @@ def validate(item, config, *, reviewed=False, resolve_choice=None):
     if tab is not None and (not isinstance(tab,str) or not re.fullmatch('[a-f0-9]{32}', tab)):
         raise Problem('Invalid tab reference. Reload the video page')
     return dict(tab=tab, id=info['id'], title=title[:500], height=height, ext=best['ext'],
-                url=best.get('url'), hls=choice, info=info, minimum=minimum,
+                url=best.get('url'), hls=choice, info=info, minimum=minimum, allowRedirects=reviewed,
                 override=minimum<config['minimum'] or height is None, metadata=config['metadata'],
                 pattern=config['pattern'], embedTags=config['embedTags'], nameLimit=config['nameLimit'],
                 ticket=secrets.token_hex(8),
@@ -491,24 +493,60 @@ def reserve_video(dest, offset, total):
         raise ReservationError('Cannot reserve this file. Check the size or disable preallocation') from None
 
 
-def transfer(job, path, pacer):
-    url = media_url(job['url'],direct=True)
-    client = DirectConnection(url.hostname, timeout=30)
-    try:
-        target = url.path or '/'
-        if url.query:
-            target += '?' + url.query
+MAX_DIRECT_REDIRECTS = 3
+
+
+@contextmanager
+def direct_response(job):
+    value = job['url']
+    visited = set()
+    while True:
+        url = media_url(value,direct=True)
+        visited.add(value)
+        # An ETag is scoped to one resource. A renewed link must return a
+        # full file even if another host happens to use the same validator.
+        resume = job['received'] and value==job.get('resumeUrl',job['url'])
         headers = {'User-Agent':f'TubePocket/{VERSION}', 'Accept-Encoding':'identity'}
-        offset = job['received']
-        if offset:
-            if not path.is_file() or path.stat().st_size != offset or not job.get('etag'):
-                job.pop('etag', None)
-                raise Problem('Partial file changed. Retry from the beginning')
-            headers.update({'Range': f'bytes={offset}-', 'If-Range': job['etag']})
+        if resume:
+            headers.update({'Range':f"bytes={job['received']}-",'If-Range':job['etag']})
         wait_for_transfer(job)
-        client.request('GET', target, headers=headers)
-        response = client.getresponse()
-        job['httpStatus'] = response.status
+        client = DirectConnection(url.hostname,timeout=30)
+        try:
+            target = (url.path or '/') + ('?'+url.query if url.query else '')
+            client.request('GET',target,headers=headers)
+            response = client.getresponse()
+            status = job['httpStatus'] = response.status
+            if status not in (301,302,303,307,308) or not job.get('allowRedirects'):
+                yield response,value,resume
+                return
+            if len(visited)>MAX_DIRECT_REDIRECTS:
+                raise Problem(f'HTTP {status} · Too many redirects. Choose a different file')
+            locations = response.headers.get_all('Location',[])
+            response.close()
+            try:
+                if len(locations)!=1:
+                    raise Problem('Expected one destination')
+                # Some file servers leave literal spaces in a download
+                # name. Preserve all existing escapes and signed parameters.
+                target = locations[0].strip(' ').replace(' ','%20')
+                value = hls.resolve(value,target)
+            except Problem:
+                raise Problem(f'HTTP {status} · Unusable or unsafe redirect. Choose a different file') from None
+            if value in visited:
+                raise Problem(f'HTTP {status} · File redirect loop. Choose a different file')
+            job['redirects'] = len(visited)
+            if media_url(value,direct=True).hostname!=url.hostname:
+                job['redirectHostChanged'] = True
+        finally:
+            client.close()
+
+
+def transfer(job, path, pacer):
+    offset = job['received']
+    if offset and (not path.is_file() or path.stat().st_size!=offset or not job.get('etag')):
+        job.pop('etag',None)
+        raise Problem('Partial file changed. Retry from the beginning')
+    with direct_response(job) as (response,value,resume):
         if response.status in (401, 403, 429):
             raise Denied(f'HTTP {response.status}. Stopped the queue')
         if response.status==410:
@@ -516,8 +554,8 @@ def transfer(job, path, pacer):
         if response.status == 416 and offset:
             job.pop('etag', None)
             raise Problem('Range rejected. Retry from the beginning')
-        if response.status != 200 and not (offset and response.status == 206):
-            raise Problem(f'HTTP {response.status}. No redirects or retries')
+        if response.status != 200 and not (resume and response.status == 206):
+            raise Problem(f'HTTP {response.status} · Direct file request failed')
         if response.getheader('Content-Encoding') not in (None, 'identity'):
             raise Problem('Unsupported response encoding')
         if response.headers.get_content_type() not in (
@@ -551,6 +589,7 @@ def transfer(job, path, pacer):
             if response.status == 200:
                 job['received'] = 0
                 job['total'] = total
+                job['resumeUrl'] = value
                 job['etag'] = tag if re.fullmatch(r'"[!#-~]*"', tag) else None
             try:
                 if job.get('preallocate'):
@@ -576,8 +615,6 @@ def transfer(job, path, pacer):
                 # reservation bytes after a cancellation, timeout or failed read.
                 if job['received']<total:
                     dest.truncate(job['received'])
-    finally:
-        client.close()
 
 
 def sidecar(job, video):
@@ -719,6 +756,7 @@ LOG_CHOICES = {
     'encoding': ('br','deflate','zstd','gzip','unknown')
 }
 LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
+              'redirects':(1,MAX_DIRECT_REDIRECTS),'measuredWidth':(1,99999),
               'directRows':(0,250),'directFiles':(0,250),'playbackSources':(0,16),
               'activePlayers':(0,250),'players':(0,250),
               'status':(100,599),'segments':(1,2*hls.MAX_SEGMENTS),'added':(0,250),
@@ -757,7 +795,8 @@ def log_entry(data, now):
         elif key=='directChoices':
             valid = isinstance(value,list) and len(value)<=16 and all(map(direct,value))
         elif key in ('playback','preload','shareOrigin','reserveDisk','autoHls','retryHls','selected','override',
-                    'sentOrigin','otherHost','hasQuery','playlistQuery','resumable','gone'):
+                    'sentOrigin','otherHost','hasQuery','playlistQuery','resumable','gone',
+                    'redirectHostChanged','retried410','timingRetry'):
             valid = type(value) is bool
         else:
             raise Problem('Unknown troubleshooting field')
@@ -1147,11 +1186,15 @@ class Queue:
         client = None
         try:
             client = hls.Client(DirectConnection,VERSION,gate=check,origin=data.get('pageOrigin'),
-                                retry_origin=data.get('retryOrigin'))
+                                retry_origin=data.get('retryOrigin'),retry410=data.get('retry410',False))
             options = ([client.confirm(choice)] if choice else
                        client.review(video_id,data.get('url'),data.get('height'),master_id=data.get('masterId')))
             with self.guard:
                 gone = {j['goneMedia'] for j in self.failed.values() if 'goneMedia' in j}
+                # A repeated 410 on the first segment also failed anonymously.
+                gone.update((j['goneMedia'][0],None) for j in self.failed.values()
+                            if j.get('retried410') and 'goneMedia' in j and j['hlsFailure'].get('segment')==1
+                            and j['hlsFailure'].get('stage')=='video_segment')
             # Compare full signed addresses outside the queue lock. Only a
             # boolean crosses the bridge, even when a different playlist
             # references exactly the same unavailable segment.
@@ -1362,6 +1405,7 @@ class Queue:
                     if prior.get('hls'):
                         job.update(expires=prior['expires'],epoch=prior['epoch'])
                     job['location'] = prior['location']
+                    job['allowRedirects'] = prior.get('allowRedirects',False) and data.get('version')==3
                     if prior.get('tab') and data.get('closeSaved') is True:
                         job['tab'] = prior['tab']
                         signals[job['tab']] = job['ticket']
@@ -1369,10 +1413,12 @@ class Queue:
                         job.update(partial=prior.pop('partial'),received=prior['received'])
                         if prior.get('hls'):
                             job.update(checkpoints=prior.pop('checkpoints'),segmentsDone=prior['segmentsDone'])
+                            if prior.get('retried410'):
+                                job['retried410'] = True
                             if prior.get('sample'):
                                 job['sample'] = prior['sample']
                         else:
-                            job.update(total=prior['total'],etag=prior['etag'])
+                            job.update(total=prior['total'],etag=prior['etag'],resumeUrl=prior.get('resumeUrl',prior['url']))
                     self.enqueue(job)
                     added.append(job['ticket'])
                     note = 'Resume queued' if job['received'] else 'Retry queued from the beginning'
@@ -1434,7 +1480,8 @@ class Queue:
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
                         canClearInactive=True, canClearPartials=True, playbackMaster=True,
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
-                        troubleshooting=self.debug_path is not None, hlsRetry=True, hlsOutcomes=True, tabDiagnostics=True,
+                        troubleshooting=self.debug_path is not None, hlsRetry=True, hlsRetry410=True,
+                        hlsOutcomes=True, tabDiagnostics=True,
                         jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
                              [self.summary(j) for j in reversed(self.failed.values())],
@@ -1449,8 +1496,16 @@ class Queue:
     @staticmethod
     def summary(job):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
+        if job.get('redirects'):
+            data.update(redirects=job['redirects'],redirectHostChanged=job.get('redirectHostChanged',False))
         if job.get('hls'):
             data.update(segments=job['hls'].segments,segmentsDone=job.get('segmentsDone',0))
+            if job.get('retried410'):
+                data['retried410'] = True
+            if job.get('timingRetry'):
+                data['timingRetry'] = True
+            if job.get('filename') and 'measuredWidth' in job:
+                data.update(measuredHeight=job['measuredHeight'],measuredWidth=job['measuredWidth'])
             if 'hlsParallel' in job:
                 data['hlsParallel'] = job['hlsParallel']
             if 'hlsFailure' in job:
@@ -1627,7 +1682,9 @@ class Queue:
                 # Keep the requested height null for metadata and restart. A
                 # remux must preserve even a resolution learned after download.
                 expected = job['height'] if job['height'] is not None else measured['height']
-                hls.verify(stage,expected,duration,job['hls'].variant.codec)
+                variant = job['hls'].variant
+                hls.verify(stage,expected,duration,variant.codec,variant.width)
+                job['measuredWidth'] = measured['width']
                 job['hlsCodec'] = measured['codec_name']
             tag_note = ''
             if job['embedTags'] and job['info'].get('tags') and not job['cancel'].is_set():
@@ -1635,7 +1692,9 @@ class Queue:
                 try:
                     tagged, result = embed_tags(stage, job)
                     if job.get('hls'):
-                        hls.verify(tagged,expected,duration,measured['codec_name'])
+                        if (result['width'],result['height'])!=(measured['width'],measured['height']):
+                            raise Problem('Embedding changed video dimensions')
+                        hls.verify(tagged,measured['height'],duration,measured['codec_name'])
                     stage, measured = tagged, result
                     tag_note = ' · tags embedded'
                 except (Problem, OSError, subprocess.SubprocessError):
