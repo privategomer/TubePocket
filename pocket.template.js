@@ -3233,15 +3233,18 @@ function members(doc, href) {
   return [...found.values()];
 }
 async function readHtml(response){
-  // Count decoded characters even when Content-Length is absent or compressed.
-  const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
+  // Firefox can wrap fetched bytes from a different JS realm. Copy each
+  // chunk into the extension's realm so the decoder accepts the buffer.
+  const reader=response.body.getReader();
+  const decoder=new TextDecoder();
   let html="";
   try{
     for(;;){
       const {value,done}=await reader.read();
+      const text=done?decoder.decode():decoder.decode(new Uint8Array(value),{stream:true});
+      if(html.length+text.length>8000000) throw new Error("Oversized page");
+      html+=text;
       if(done) return html;
-      if(html.length+value.length>8000000) throw new Error("Oversized page");
-      html+=value;
     }
   }finally{
     await reader.cancel().catch(()=>{});

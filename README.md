@@ -53,6 +53,7 @@ The private restart list in `private/pending.json` holds only video IDs and chos
 
 **Upgrading to 1.0.1** Update the helper and replace the paired userscript while idle. Your settings, pairing and history carry over from 1.0.0.
 
+- Fixed a Firefox extension error that could mark every fetched page unreadable while already loaded tabs still worked
 - **Paste group links** and playlist reviews keep going when a page has multiple videos or only a stream. Open those pages individually to choose a video
 - A broken link in **Paste group links** stays unchecked. Use **Review manually → Copy URLs** to keep unsupported, unavailable and unreviewed links together
 - **Collect loaded tabs** includes HLS-only pages in **Review manually**. Their temporary Tampermonkey snapshots contain the page address without query or fragment and an HLS-only flag. The optional troubleshooting log records review counts and reasons for early stops

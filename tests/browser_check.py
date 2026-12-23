@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import pocket
 from test_pocket import clip, row
@@ -261,6 +262,34 @@ def until(fn, seconds=15):
             return
         time.sleep(.1)
     raise AssertionError('Timed out waiting for browser or queue')
+
+def check_extension_reader(js,request,url,tmp):
+    # Page scripts and Firefox content scripts receive different fetch wrappers.
+    # Use the generated reader and detector in an isolated extension on loopback.
+    script=pocket.render_script('a'*64)
+    detector=script[script.index('const legacyHost'):script.index('const box =')]
+    reader=script[script.index('async function readHtml('):script.index('function autoReview(')]
+    probe="""
+    (async()=>{
+        const url=location.origin+'/z/video/unloaded';
+        const row=await readOne({url,id:await pageId(url)},AbortSignal.timeout(10000));
+        document.body.dataset.result=JSON.stringify([row.info.title,row.best.height]);
+    })().catch(e=>{document.body.dataset.result=JSON.stringify([e.name,e.message])});
+    """
+    package=tmp/'reader.xpi'
+    with zipfile.ZipFile(package,'w') as archive:
+        archive.writestr('manifest.json',json.dumps(dict(name='Loopback reader',version='1.0',manifest_version=2,
+            content_scripts=[dict(matches=['http://127.0.0.1/reader'],js=['reader.js'])])))
+        archive.writestr('reader.js',detector+reader+probe)
+    addon=request('/moz/addon/install',dict(path=str(package),temporary=True))
+    try:
+        request('/url',{'url':url+'/reader'})
+        until(lambda:js("return document.body.dataset.result"))
+        result=json.loads(js("return document.body.dataset.result"))
+        assert result==['Unloaded video',1080],result
+    finally:
+        request('/moz/addon/uninstall',dict(id=addon))
+    print('PASS · fetched page detection inside a Firefox extension')
 
 def check_group_review(js,click,web,request,url,tmp):
     original=web.queue
@@ -2171,6 +2200,7 @@ def run(tmp):
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
+            check_extension_reader(js,request,url,tmp)
             request('/url',{'url':url+'/template'})
             js("window.openPocket()")
             assert js("return window.helperCalls") == 0
@@ -2207,6 +2237,7 @@ def run(tmp):
                     c.enqueue(new Uint8Array([195]));c.enqueue(new Uint8Array([169]));c.close();
                 }});
                 window.decoded=await testHtml(new Response(valid));
+                window.truncated=await testHtml(new Response(new Uint8Array([65,195])));
                 const oversized=new ReadableStream({
                     pull(c){c.enqueue(new Uint8Array(1000000))},
                     cancel(){window.cancelledPage=true}
@@ -2215,7 +2246,7 @@ def run(tmp):
                 catch(e){window.pageError=e.message}
             })()""")
             until(lambda:js("return window.cancelledPage && window.pageError==='Oversized page'"))
-            assert js("return window.decoded==='é'")
+            assert js("return window.decoded==='é' && window.truncated==='A�'")
             remote=request('/window/new',{'type':'tab'})['handle']
             request('/window',{'handle':remote})
             request('/url',{'url':url+'/other/video/title#idle'})
