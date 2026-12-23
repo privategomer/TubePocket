@@ -104,7 +104,7 @@ The log omits URLs, hostnames, titles, video IDs, raw headers, attribute values,
 2. Review the selected row, media hosts, filename and metadata. The HLS row and direct files appear in one list with a shared selection count. Changing the stream or quality checks that choice. If a check fails, the reason appears beside the controls
 3. Click the bottom **Download** button. Its label identifies the current selection. Selecting a stream clears direct selections and choosing a direct file clears the stream. No media downloads start until you click
 
-For a stream below your minimum, a previous download or a complete stream of **Unknown resolution**, check the row individually to allow that choice. A playlist without a resolution can contain audio alone or a lower quality than expected. TubePocket measures and verifies the assembled video before saving it. The filename, completed entry and measured metadata use the final resolution. A declared resolution must match exactly.
+For a stream below your minimum, a previous download or a complete stream of **Unknown resolution**, check the row individually to allow that choice. A playlist without a resolution can contain audio alone or a lower quality than expected. TubePocket verifies the assembled video before saving it. An unlabeled stream uses the measured height for its quality. For a labeled stream, TubePocket checks the selected height and accounts for [portrait video](#hls-quality-and-portrait-video).
 
 With automatic checks off, choose the host, click **Find qualities** or **Check** and confirm the selected quality and audio. Check the desired row and use the same **Download** button.
 
@@ -120,7 +120,7 @@ In manual mode or after a failed check, try **Redetect** during playback. Choose
 
 With retry enabled, the userscript gives the local helper the page’s HTTPS origin along with the playlist check. The helper first contacts each host without site headers. After a 412 it retries that playlist once with the site name. For example, a page at `https://watch.example.org/item?private=1` adds `Origin: https://watch.example.org` and `Referer: https://watch.example.org/`. This tells the host which site you visited. The headers contain no page path, query, cookies or credentials. The media request still uses its own address, which can contain a signed query.
 
-After you click Download, the first video segment can also trigger one retry if it returns HTTP 410 before any media bytes arrive. It must be on the host that served the video playlist. The helper tries that segment before starting parallel readers when this rule applies. Queue shows when the site name was sent. A 410 on another host, an initialization file or a later segment never triggers sharing.
+With retries enabled, the first video segment can also trigger a retry after you click **Download**. The segment must be on the host that served the video playlist. If the helper requested it without site headers and gets HTTP 410 before any media bytes arrive, it retries once with the site name before starting parallel downloads. Queue shows when the site name was sent. A 410 on another host, an initialization file or a later segment never triggers sharing.
 
 Only the host that needed a retry gets those headers on later media requests for that choice. A new media host never receives them automatically during transfer. Redirects, denials and rate limits do not trigger sharing. Direct files are unaffected.
 
@@ -138,15 +138,17 @@ This trial accepts complete on-demand H.264, HEVC, AV1 and VP9 video with includ
 
 **Resume** appears after a connection interruption, short segment, HTTP 408 or server error when the helper kept complete segments. It keeps only the consecutive segments before the first gap in each track. For example, if segment 2 fails after segment 3 completes, Resume starts with 2. The helper rechecks all original playlists and verifies the retained bytes before appending. Changed playlists or partial files prevent reuse. Resuming a retained attempt can outlast the ten-minute initial choice, but temporary links can expire and a change in permission requires another review.
 
-**Restart** starts over using the original addresses. Recheck the stream if the choice has expired. For **HTTP 404** or **HTTP 410**, Queue identifies the direct file, playlist, initialization file or numbered segment when available. Neither status triggers site sharing.
+**Restart** starts over using the original addresses. Recheck the stream if the choice has expired. For **HTTP 404** or **HTTP 410**, Queue identifies the direct file, playlist, initialization file or numbered segment when available. A 404 never triggers site sharing. A 410 can trigger [one optional retry with the site name](#site-name-retries-for-http-412-and-410) on the first HLS video segment.
 
 **HTTP 410** means the host reports that a link is gone. A playlist can still load while a segment it lists is unavailable. Reload the video page and start playback for fresh links, or choose another version. In the original tab, **Review in Videos** looks for available options on the page. For HLS with automatic checks enabled, **Recheck in Videos** can fetch the original playlist again and check its best quality. A known unavailable media link stays unchecked. You can still select it manually. Checking a playlist never downloads segments.
 
 If all segments arrive but assembly fails, check Queue for the FFmpeg error category. For a timestamp error TubePocket tries one more local copy to correct duplicate or slightly overlapping packet times. This uses the downloaded tracks without fetching them again. For missing audio, choose another stream with audio. For insufficient space, free space for both tracks and the output MP4 before restarting. The file must pass the resolution, codec and timing checks before it appears in Completed.
 
-Some 1080p streams use portrait video at 1080 × 1920. TubePocket accepts this when the measured width matches the selected quality and the long edge matches any declared landscape width. In filename patterns, `{quality}` keeps the verified 1080p label and `{height}` uses the actual 1920 pixels. Metadata preserves both dimensions.
-
 Limits include 2 MiB per playlist both before and after gzip decompression, 8192 characters per address, 64 choices, 16 media hosts, 10000 segments and 12 hours per track, and 32 GiB of downloaded media. Only playlists can use gzip. Review has a 40-second budget and transfer has a 24-hour budget, checked between reads. The queue also applies the shared speed limit.
+
+#### HLS quality and portrait video
+
+Some 1080p streams use portrait video at 1080 × 1920. TubePocket accepts this when the measured width matches the selected quality and the long edge matches any declared landscape width. In filename patterns, `{quality}` keeps the verified 1080p label and `{height}` uses the actual 1920 pixels. Metadata preserves both dimensions.
 
 ## Settings
 
@@ -171,7 +173,7 @@ Settings save automatically. Reset the acknowledgement in Settings to stop futur
 | Show private event log | Off by default. Shows the last 100 events in Queue. Turning it off clears them. This setting never enables disk logging |
 | Save troubleshooting log for this page | Off by default. [Record a problem locally](#record-a-problem-locally) to diagnose detection and download checks |
 
-**Videos → Filename pattern** defaults to `{title}`. Try `{date} - {author} - {title} [{quality}]`. Click a field in Metadata to insert it. Missing values become Unknown. Expand Filename to see the whole preview. Filesystem maximum reserves bytes for extensions and collision numbers. Optional shorter limits are 64, 128 or 220 UTF-8 bytes. The measured resolution determines the final quality label.
+**Videos → Filename pattern** defaults to `{title}`. Try `{date} - {author} - {title} [{quality}]`. Click a field in Metadata to insert it. Missing values become Unknown. Expand Filename to see the whole preview. Filesystem maximum reserves bytes for extensions and collision numbers. Optional shorter limits are 64, 128 or 220 UTF-8 bytes. The `{quality}` field uses the verified HLS label when available and the measured height otherwise.
 
 If a background tab misses the close message, TubePocket checks the queue again when you return to it. The helper must still have a matching receipt for that download and tab. A reloaded tab loses its link. If a linked tab stays open, check the message in its panel and the installed script’s [Tampermonkey window.close grant](https://www.tampermonkey.net/documentation.php?locale=en&q=window.close). Tampermonkey restricts closing the last tab in a window.
 
