@@ -1,4 +1,5 @@
 """Bounded, unencrypted VOD playlists. Never hand a playlist to a media tool."""
+from bisect import bisect_right
 from dataclasses import dataclass
 import hashlib
 import http.client
@@ -21,6 +22,8 @@ MAX_VARIANTS = 64
 MAX_SEGMENTS = 10000
 MAX_MEDIA = 32 * 1024**3
 MAX_SECONDS = 12 * 3600
+TS_HZ = 90_000
+MAX_PACKET_SECONDS = 0.25
 MAX_HOSTS = 16
 REVIEW_SECONDS = 600
 DOMAIN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}')
@@ -809,7 +812,83 @@ def run_assembly(args):
             raise subprocess.CalledProcessError(code,args,stderr=head+tail)
 
 
-def assemble(job, stage, inputs, tracks, check):
+def matching_resets(lines, ends, detail, check):
+    # MPEG-TS uses a 90 kHz clock. Only accept backwards steps at the
+    # first packet of a new downloaded segment on BOTH tracks. The first
+    # packet of a PES has a position, later audio packets may have none.
+    previous = {}
+    jumps = {}
+    for number,line in enumerate(lines):
+        if number%1024==0:
+            check()
+        if not line.startswith((b'video,',b'audio,')):
+            continue
+        kind,stream,start,length,position,*_ = line.strip().split(b',')
+        dts,span = int(start),int(length)
+        if not 0<span<=TS_HZ*MAX_PACKET_SECONDS:
+            return False
+        prior = previous.get(kind)
+        if position==b'N/A':
+            if not prior:
+                return False
+            index = prior[3]
+        else:
+            offset = int(position)
+            if not 0<=offset<ends[-1]:
+                return False
+            index = bisect_right(ends,offset)
+        if prior:
+            old_stream,last,duration,part = prior
+            if stream!=old_stream or index not in (part,part+1):
+                return False
+            if dts<=last:
+                shift = last+duration-dts
+                if not detail:
+                    detail.update(track=kind.decode('ascii'),segment=index+1)
+                    if shift<=TS_HZ*MAX_SECONDS:
+                        detail['deltaMs'] = -round(shift*1000/TS_HZ)
+                if index==part or shift>TS_HZ*MAX_SECONDS:
+                    return False
+                jumps.setdefault(index,{})[kind] = (shift,duration)
+        elif index:
+            return False
+        previous[kind] = stream,dts,span,index
+    if not jumps or any(row[3]!=len(ends)-1 for row in previous.values()):
+        return False
+    drift = 0
+    for index in sorted(jumps):
+        pair = jumps[index]
+        if len(pair)!=2:
+            return False
+        video,vspan = pair[b'video']
+        audio,aspan = pair[b'audio']
+        # Each track can round the cut by one packet. Do not let small
+        # offsets accumulate across a long recording.
+        drift += video-audio
+        if max(abs(video-audio),abs(drift))>min(vspan+aspan,TS_HZ*MAX_PACKET_SECONDS):
+            return False
+    return True
+
+
+def inspect_clocks(path, pieces, detail, check):
+    args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist','mpegts',
+            '-f','mpegts','-show_entries','packet=codec_type,stream_index,dts,duration,pos','-of','csv=p=0',path]
+    try:
+        with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
+            timer = threading.Timer(120,proc.kill)
+            try:
+                timer.start()
+                ends = [end for end,_ in pieces]
+                return matching_resets(proc.stdout,ends,detail,check) and proc.wait(timeout=10)==0
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+    except (OSError,ValueError,subprocess.SubprocessError):
+        return False
+
+
+def assemble(job, stage, inputs, tracks, check, timing):
     # Shift both tracks together. Resetting each input's start would mask
     # a missing lead-in on one track and move the audio out of sync.
     start = ['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror','-n','-copyts',
@@ -826,9 +905,16 @@ def assemble(job, stage, inputs, tracks, check):
     # presentation timestamp by the same offset to preserve frame order.
     check()
     stage.unlink(missing_ok=True)
-    job['timingRetry'] = True
     delta = (r'if(gt(N\,0)*gt(DURATION\,0)*between(PREV_OUTDTS-DTS\,0\,DURATION)'
              r'\,PREV_OUTDTS+DURATION-DTS\,0)')
+    if (len(tracks)==1 and not tracks[0].init and len(tracks[0].segments)>1 and
+            inspect_clocks(stage.with_name('track0'),job['checkpoints'][0],timing,check)):
+        # Carry each confirmed reset forward. Preserve the original spacing
+        # and the presentation delay of every packet within each segment.
+        delta = (r'if(gt(N\,0)\,PREV_OUTDTS-PREV_INDTS+'
+                 r'if(lte(DTS\,PREV_INDTS)\,PREV_INDTS+PREV_INDURATION-DTS\,0)\,0)')
+    check()
+    job['timingRetry'] = True
     correction = 'setts=dts=DTS+'+delta+':pts=PTS+'+delta
     run_assembly(start+['-bsf:v',correction,'-bsf:a',correction]+end)
 
@@ -857,15 +943,20 @@ def transfer(client, job, stage, pacer, *, reserve):
         raise Problem('Incomplete HLS tracks')
     capacity(stage,job['received'])
     job['state'] = 'Assembling HLS'
+    timing = {}
     try:
-        assemble(job,stage,inputs,tracks,client.check)
+        assemble(job,stage,inputs,tracks,client.check,timing)
     except (OSError,subprocess.SubprocessError) as exc:
         if isinstance(exc,subprocess.CalledProcessError):
             kind = assembly_error(exc.stderr)
             formats['ffmpegExit'] = exc.returncode
         else:
             kind = 'timeout' if isinstance(exc,subprocess.TimeoutExpired) else 'launch'
-        raise Problem('Could not assemble HLS · '+ASSEMBLY_ERRORS[kind],
+        message = ASSEMBLY_ERRORS[kind]
+        if kind=='timing' and timing:
+            formats.update(timing)
+            message += f" · {timing['track']} segment {timing['segment']}"
+        raise Problem('Could not assemble HLS · '+message,
                       reason='assembly_failed',assembly=kind,**formats) from None
     return tracks[0].duration
 
@@ -916,7 +1007,7 @@ def verify(path, height, duration, expected_codec=None, expected_width=None):
                         continue
                     index, dts, length, *_ = line.split(b',')
                     n, start, span = int(index), float(dts), float(length)
-                    if (n not in (0,1) or not math.isfinite(start) or not 0<span<=.25 or
+                    if (n not in (0,1) or not math.isfinite(start) or not 0<span<=MAX_PACKET_SECONDS or
                             (last[n] is not None and abs(start-last[n])>.01)):
                         raise Problem('Gap or overlap in HLS timeline',reason='packet_timing')
                     last[n] = start+span

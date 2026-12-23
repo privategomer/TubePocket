@@ -1348,15 +1348,36 @@ pocket.main('activated')
                 self.assertIn('tags embedded',done['state'])
                 saved=self.lib/done['filename']
                 app.verify(saved,720,'test, café, A & B')
-                keywords=subprocess.check_output(['/usr/bin/ffprobe','-v','error','-show_entries',
-                    'format_tags=keywords','-of','default=nw=1',saved],text=True)
-                self.assertEqual(keywords.strip().lower(),'tag:keywords=test, café, a & b')
+                tags=json.loads(subprocess.check_output(['/usr/bin/ffprobe','-v','error','-show_entries',
+                    'format_tags','-of','json',saved]))['format']['tags']
+                keywords={k.lower():v for k,v in tags.items() if 'keywords' in k.lower()}
+                expected={'keywords':'test, café, A & B'}
+                if ext!='webm':
+                    expected['com.apple.quicktime.keywords']=expected['keywords']
+                self.assertEqual(keywords,expected)
                 with self.assertRaisesRegex(app.Problem,'keywords'):
                     app.verify(saved,720,'other')
                 original=packets(source)
                 self.assertTrue(all(original))
                 self.assertEqual(packets(saved),original)
                 self.assertFalse(list(self.lib.glob('*.json')))
+
+    def test_verify_requires_both_mp4_keywords(self):
+        source=self.base/'sample.mp4'
+        source.write_bytes(b'sample')
+        correct={'keywords':'A, B','com.apple.quicktime.keywords':'A, B'}
+        for key in correct:
+            for value in (None,'other'):
+                tags=correct.copy()
+                if value is None:
+                    del tags[key]
+                else:
+                    tags[key]=value
+                probe=dict(format=dict(format_name='mov,mp4,m4a,3gp,3g2,mj2',duration='1',tags=tags),
+                           streams=[dict(width=1280,height=720)])
+                with self.subTest(key=key,value=value), patch.object(subprocess,'check_output',return_value=json.dumps(probe)):
+                    with self.assertRaisesRegex(app.Problem,'keywords'):
+                        app.verify(source,720,'A, B')
 
     def test_embed_fallback(self):
         source=self.base/'sample.mp4'

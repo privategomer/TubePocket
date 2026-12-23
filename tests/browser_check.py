@@ -245,6 +245,104 @@ def until(fn, seconds=15):
         time.sleep(.1)
     raise AssertionError('Timed out waiting for browser or queue')
 
+def check_video_queue(js,click,clickNode,web,request,url,tmp,capture):
+    original=web.queue
+    release=threading.Event()
+    def direct(job,path,rate):
+        job.update(state='Downloading',total=3145728,received=1048576,redirects=2,redirectHostChanged=True)
+        if not release.wait(20):
+            raise AssertionError('Transfer not released')
+        shutil.copyfile(tmp/'test.mp4',path)
+    web.queue=q=pocket.Queue(tmp/'video-queue',direct)
+    q.action(dict(op='settings',rights=True))
+    q.action(dict(op='pause',paused=True))
+    def open_page(sig):
+        request('/url',{'url':url+'/web/links'})
+        js("""const sig="""+json.dumps(sig)+""";
+            GM_setValue("qualityPicker",true);
+            document.body.innerHTML='<video preload="none">'+
+              '<source type="video/mp4" title="720p" data-size-bytes="1572864" src="https://media.example.org/'+sig+'/high.mp4/?key='+sig+'">'+
+              '<source type="video/mp4" title="480p" data-file-size="2 MiB" src="https://media.example.org/'+sig+'/low.mp4/?key='+sig+'"></video>'+
+              '<script type="application/ld+json">{"@type":"VideoObject","contentUrl":"https://media.example.org/'+sig+'/low.mp4"}</script>'""")
+        click('toggle')
+        until(lambda:js("return $('online').textContent.startsWith('Connected') && $('results').children.length"))
+    q.action(dict(op='submit',approved=True,rows=[row('prior'+str(i)) for i in range(16)]))
+    open_page('one')
+    assert js("return $('results').children.length===1"), 'One player split into a second metadata row'
+    assert js("return root.querySelector('#results .item small').textContent.includes('1.5 MiB')")
+    clickNode('.quality option[value="480"]')
+    assert js("return root.querySelector('#results .item small').textContent.includes('2.0 MiB')")
+    clickNode('.quality option:first-child')
+    click('save')
+    until(lambda:len(q.waiting)==17)
+    job=q.waiting[-1]
+    assert job['url'].endswith('/one/high.mp4/?key=one')
+    assert job['id']=='web'+hashlib.sha256((url+'/web/links\n').encode()).hexdigest()[:61]
+    q.action(dict(op='submit',approved=True,rows=[row('later')]))
+    until(lambda:js("return $('work').textContent==='Queue (18)'"))
+    click('videos')
+    assert js("""return !$('viewQueued').hidden && $('save').hidden && $('viewQueued').textContent.includes('Queued') &&
+        $('viewQueued').textContent.includes('17 of 18') && $('viewQueued').textContent.includes('View in Queue')""")
+    capture('queued-video')
+    # A new tab has no local submission record. The latest job belongs to someone else.
+    open_page('two')
+    until(lambda:js("return !$('viewQueued').hidden && $('save').hidden"))
+    click('viewQueued')
+    assert js("""const match=root.querySelector('#entries [aria-current=true]');
+        return !$('queue').hidden && $('jobs').scrollTop>100 && match && !match.classList.contains('recent') &&
+          match.getBoundingClientRect().bottom<=$('jobs').getBoundingClientRect().bottom+1 && match.dataset.ticket""")==job['ticket']
+    assert len(q.waiting)==18 and q.waiting[-2] is job and not q.active
+    capture('queued-match')
+    click('videos')
+    q.action(dict(op='next',id=job['id'],ticket=job['ticket']))
+    until(lambda:js("return $('viewQueued').textContent.includes('1 of 18')"))
+    q.action(dict(op='now',id=job['id'],ticket=job['ticket']))
+    until(lambda:js("return $('viewQueued').textContent.includes('1.0 MiB / 3.0 MiB')"))
+    click('viewQueued')
+    assert js("""return $('jobs').scrollTop===0 && !$('entries').textContent.includes('Direct redirects') &&
+        $('entries').firstChild.getAttribute('aria-current')==='true'""")
+    click('videos')
+    release.set()
+    until(lambda:js("return $('viewQueued').hidden && root.querySelector('.prior') && $('save').disabled"))
+    open_page('three')
+    assert js("return $('save').disabled && !!root.querySelector('.saved .prior') && !root.querySelector('#results input').checked")
+    assert len(q.records)==1
+    # A previous build used a fingerprint of the complete temporary URL.
+    # A known exact address still matches. An expired one cannot be guessed.
+    q.action(dict(op='clearHistory',period='all'))
+    exact=url+'/web/links\nhttps://media.example.org/three/high.mp4/?key=three'
+    with q.guard:
+        q.records['web'+hashlib.sha256(exact.encode()).hexdigest()[:61]]=[0]
+    open_page('three')
+    assert js("return !!root.querySelector('.saved .prior') && $('save').disabled")
+    js("""document.querySelector('script[type="application/ld+json"]').remove();
+        const high=document.querySelector('source');
+        high.setAttribute('src','https://media.example.org/four/replacement.mp4/?key=four');
+        high.setAttribute('data-size-bytes','12 Mb')""")
+    click('redetect')
+    until(lambda:js("return $('results').textContent.includes('replacement.mp4')"))
+    assert js("return !$('save').disabled && !root.querySelector('.saved')")
+    assert js("return !root.querySelector('#results .item small').textContent.includes('Listed size')")
+    open_page('four')
+    assert js("return !root.querySelector('.saved') && !$('save').disabled")
+    open_page('three')
+    js("""document.querySelector('script[type="application/ld+json"]').textContent=
+        '{"@type":"VideoObject","contentUrl":"https://different.example.org/three/low.mp4","contentSize":"3 MiB"}'""")
+    click('redetect')
+    until(lambda:js("return $('results').children.length===2 && $('results').textContent.includes('3.0 MiB')"))
+    js("""document.querySelector('source').setAttribute('data-size-bytes','-5');
+        document.querySelector('video').insertAdjacentHTML('afterend','<video preload="none" src="https://different.example.org/other-720p.mp4"></video>');
+        document.querySelector('script[type="application/ld+json"]').textContent=
+        '{"@type":"VideoObject","contentUrl":"https://media.example.org/three/low.mp4","contentSize":"12 bananas"}'""")
+    click('redetect')
+    until(lambda:js("""return $('results').children.length===3 &&
+        [...root.querySelectorAll('#results .item small')].every(n=>!n.textContent.includes('MiB'))"""))
+    js("localStorage.removeItem('qualityPicker')")
+    request('/url',{'url':url+'/blank'})
+    js("sessionStorage.removeItem('registered')")
+    web.queue=original
+    print('PASS · queued video, exact ticket, source sizes, active bytes and reopened history across signed file changes')
+
 def check_domain_dismissal(js,click,request,url,first,remote):
     pref=js("return localStorage.stickyPanel")
     assert js("return $('dismissDomain')?.textContent==='Dismiss for example.org'"),'Missing hostname action'
@@ -846,8 +944,21 @@ def check_automatic(js,click,clickNode,queue,net,request,url,capture):
     job,=queue.waiting
     assert job['height']==2160 and not job['hls'].origin and not job['hls'].retry_origin
     assert records(2)[1]['event']=='submit_hls'
+    click('videos')
+    assert js("return !$('viewQueued').hidden && $('save').hidden && $('viewQueued').textContent.includes('1 of 1')")
+    assert js("return $('queuedSize').hidden")
+    with queue.guard:
+        job['received']=524288
+    until(lambda:js("return !$('queuedSize').hidden && $('queuedSize').textContent==='512.0 KiB received'"))
+    clickNode('#results article:not(#hls) input')
+    assert js("return $('viewQueued').hidden && !$('save').hidden && !$('save').disabled")
+    clickNode('#results article:not(#hls) input')
+    click('viewQueued')
+    assert js("return root.querySelector('#entries [aria-current=true]').dataset.ticket")==job['ticket']
+    assert len(queue.waiting)==1
     assert net.requests[start:]==[master,top]
     queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
+    until(lambda:js("return $('viewQueued').hidden"))
     click('settings')
     js("window.confirm=()=>true")
     click('clearDebug')
@@ -1896,6 +2007,7 @@ def run(tmp):
             js("window.openPocket()")
             assert js("return window.helperCalls") == 0
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
+            check_video_queue(js,click,clickNode,web,request,url,tmp,capture)
             # Idle polling must not reactivate the helper. Another tab changing
             # the queue must still wake an open panel without a polling timer.
             web.queue.on_demand=True

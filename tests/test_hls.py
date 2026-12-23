@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import hls
 import pocket
@@ -38,6 +38,30 @@ TRACK = b"""#EXTM3U
 
 
 class Playlists(unittest.TestCase):
+    def test_transport_clock_evidence(self):
+        first=[b'video,0,90000,3600,0',b'audio,1,90000,1920,20',b'audio,1,91920,1920,N/A']
+        reset=[b'video,0,0,3600,100',b'audio,1,0,1920,120']
+        def matches(lines,ends=(100,200)):
+            return hls.matching_resets(lines,ends,{},lambda:None)
+        self.assertTrue(matches(first+reset))
+        self.assertFalse(matches(first+reset,(100,200,300)))
+        self.assertFalse(matches(first+reset,(101,200)))
+        self.assertFalse(matches([b'video,0,90000,3600,-1',*first[1:],*reset]))
+        self.assertFalse(matches(first+[b'video,0,0,3600,40',b'audio,1,0,1920,60',
+                                        b'video,0,3600,3600,100',b'audio,1,1920,1920,120']))
+        self.assertFalse(matches(first+reset[:1]+[b'audio,1,93840,1920,120']))
+        self.assertFalse(matches(first+reset[:1]+[b'audio,1,12000,1920,120']))
+        self.assertFalse(matches(first+reset[:1]+[b'audio,2,0,1920,120']))
+        self.assertFalse(matches(first+reset[:1]+[b'audio,1,0,1920,200']))
+        self.assertFalse(matches(first+reset[:1]+[b'audio,1,0,1920,N/A']))
+        self.assertFalse(matches(first+reset[:1]+[b'audio,1,0,0,120']))
+        # Each individual reset fits within a packet per track. Their sum does not.
+        early=[b'video,0,86000,3600,100',b'audio,1,90000,1920,120',b'audio,1,91920,1920,N/A']
+        self.assertTrue(matches(first+early))
+        self.assertFalse(matches(first+early+[b'video,0,82000,3600,200',b'audio,1,90000,1920,220'],(100,200,300)))
+        with self.assertRaisesRegex(hls.Problem,'Cancelled'):
+            hls.matching_resets(first+reset,[100,200],{},Mock(side_effect=hls.Problem('Cancelled')))
+
     def test_relative_paths_keep_empty_components(self):
         base='https://cdn.example.org/a//h/index.m3u8?list=x'
         for ref,path in [('v//one.ts?piece=y','/a//h/v//one.ts?piece=y'),('../one.ts','/a//one.ts'),
@@ -1616,6 +1640,52 @@ class Reviews(unittest.TestCase):
                     raw=self.ffmpeg('-i',path,*params,'-')
                     return raw if params[-1]=='adts' else [s.split(b',')[-1] for s in raw.splitlines() if not s.startswith(b'#')]
                 self.assertEqual(payload(final),payload(source))
+
+    def test_transport_clock_reset_only_at_matching_segment_boundaries(self):
+        self.queue.action(dict(op='settings',minimum=1,hlsParallel=1))
+        first,second=self.segment_fixture(2)
+        self.source.update(height=240)
+        segment=self.video_segment('320x240')
+        # Join independent clocks without introducing unrelated TS packet loss.
+        data=bytearray(segment+segment)
+        counters={}
+        for i in range(0,len(data),188):
+            pid=int.from_bytes(data[i+1:i+3],'big')&8191
+            if data[i+3]&16:
+                counters[pid]=(counters.get(pid,-1)+1)%16
+            data[i+3]=(data[i+3]&240)|counters.get(pid,0)
+        for offset in (188*120,0):
+            boundary=len(segment)+offset
+            self.net.files[first]=bytes(data[:boundary])
+            self.net.files[second]=bytes(data[boundary:])
+            self.net.requests.clear()
+            self.queue.action(self.submit(self.select(0)))
+            with patch.object(hls,'run_assembly',wraps=hls.run_assembly) as assemble:
+                job=self.run_next()
+            self.assertEqual(assemble.call_count,2)
+            self.assertEqual(self.net.requests,[self.mid,self.mid,first,second])
+            if offset:
+                self.assertNotIn('filename',job)
+                issue=job['hlsFailure']
+                self.assertEqual((issue['stage'],issue['assembly'],issue.get('segment'),issue.get('track')),
+                                 ('assembly','timing',1,'video'))
+                self.assertEqual(issue['deltaMs'],-1000)
+                pocket.log_entry(dict(event='transfer_hls',result='failed',**issue),0)
+                self.assertFalse(self.queue.records or self.queue.receipts or self.library.exists())
+                continue
+            self.assertIn('filename',job,job['state'])
+            path=self.library/job['filename']
+            self.assertTrue(job['timingRetry'])
+            hls.verify(path,240,2)
+            original=self.directory/'one.ts'
+            original.write_bytes(segment)
+            def frames(source):
+                raw=self.ffmpeg('-i',source,'-map','0:v:0','-f','framemd5','-')
+                return [line.split(b',')[-1] for line in raw.splitlines() if not line.startswith(b'#')]
+            def audio(source):
+                return self.ffmpeg('-i',source,'-map','0:a:0','-c','copy','-f','adts','-')
+            self.assertEqual(frames(path),frames(original)*2)
+            self.assertEqual(audio(path),audio(original)*2)
 
     def test_verify_distinguishes_height_codecs_and_timing(self):
         for key,value,reason,expected in [

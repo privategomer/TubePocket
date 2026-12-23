@@ -388,17 +388,23 @@ class Pacer:
             return chunk, self.next_time - now
 
 
+# VLC reads the QuickTime key in MP4. Keep the general key for other readers.
+QUICKTIME_KEYWORDS = 'com.apple.quicktime.keywords'
+
+
 def verify(path, minimum, keywords=None):
     try:
         output = subprocess.check_output([
             '/usr/bin/ffprobe', '-v', 'error', '-protocol_whitelist', 'file',
             '-format_whitelist', 'mov,matroska,webm', '-select_streams', 'V:0',
-            '-show_entries', 'stream=width,height,codec_name,avg_frame_rate:format=duration,format_name:format_tags=keywords',
+            '-show_entries', 'stream=width,height,codec_name,avg_frame_rate:format=duration,format_name:'
+                             'format_tags=keywords,' + QUICKTIME_KEYWORDS,
             '-of', 'json', path], timeout=40, stderr=subprocess.DEVNULL)
         data = json.loads(output)
         if keywords is not None:
-            tags = data['format'].get('tags', {})
-            if not any(k.lower() == 'keywords' and value == keywords for k,value in tags.items()):
+            tags = {k.lower():v for k,v in data['format'].get('tags', {}).items()}
+            mp4 = 'mp4' in data['format']['format_name'].split(',')
+            if tags.get('keywords') != keywords or (mp4 and tags.get(QUICKTIME_KEYWORDS) != keywords):
                 raise Problem('Embedded keywords did not verify')
         stream = data['streams'][0]
         duration = float(data['format']['duration'])
@@ -416,7 +422,8 @@ def verify(path, minimum, keywords=None):
 def embed_tags(stage, job):
     keywords = ', '.join(job['info']['tags'])
     target = stage.with_name('tagged')
-    output = ['-f', 'webm'] if job['ext']=='webm' else ['-movflags', 'use_metadata_tags', '-f', 'mp4']
+    output = ['-f', 'webm'] if job['ext']=='webm' else [
+        '-metadata', QUICKTIME_KEYWORDS+'='+keywords, '-movflags', 'use_metadata_tags', '-f', 'mp4']
     subprocess.run(['/usr/bin/ffmpeg', '-nostdin', '-v', 'error', '-n',
                     '-protocol_whitelist', 'file', '-format_whitelist', 'mov,matroska,webm',
                     '-i', stage, '-map', '0', '-c', 'copy', '-metadata', 'keywords='+keywords,
