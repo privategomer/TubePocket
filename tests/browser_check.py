@@ -1180,8 +1180,9 @@ def check_native_linked_close(js,click,web,request,url,tmp):
             def owner_state():
                 return js('''return [location.href,document.hasFocus(),document.hidden,
                     document.activeElement?.id,window.anchorClicks,window.closeCalls]''')
+            # WebDriver can return before the receiving document observes the tab switch.
+            until(lambda:js("return window.linkedTab.document.hidden"))
             assert owner_state()==[owner_page,True,False,'focusedLink',0,0]
-            assert js("return window.linkedTab.document.hidden")
             q.action(dict(op='now',id=job['id'],ticket=job['ticket']))
             until(lambda:job.get('filename'))
             if vid=='live':
@@ -1214,7 +1215,8 @@ def check_history_address(js,click,clickNode,web,request,url,tmp):
     long=url+prefix+'example/'*75+'x'*(646-len(url+prefix)-75*8)
     short=url+'/web/history?id=43'
     assert len(long)==646
-    web.queue=q=pocket.Queue(tmp/'history-address',lambda job,path,rate:shutil.copyfile(tmp/'test.mp4',path))
+    web.queue=q=pocket.Queue(tmp/'history-address',lambda job,path,rate:shutil.copyfile(tmp/'test.mp4',path),
+                             prefs=tmp/'history-address-prefs.json')
     q.action(dict(op='settings',rights=True,dock='left'))
     q.action(dict(op='pause',paused=True))
     previous=None
