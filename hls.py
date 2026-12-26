@@ -101,6 +101,11 @@ class Variant:
     urls: tuple
     codec: str | None = None
     width: int | None = None
+    fps: float | None = None
+    average: int | None = None
+    default: bool = False
+    automatic: bool = False
+    language: str = ''
 
 
 @dataclass(frozen=True)
@@ -247,7 +252,8 @@ def parse(raw, base):
                     (group,name) in audio or len(audio)>=MAX_VARIANTS):
                 raise Problem('Unsupported or ambiguous HLS rendition',
                               reason='invalid_rendition',tag=tag[1:],line=number)
-            audio[group,name] = resolve(base,attrs['URI'],playlist=True) if 'URI' in attrs else None
+            src = resolve(base,attrs['URI'],playlist=True) if 'URI' in attrs else None
+            audio[group,name] = (src,attrs)
         elif tag=='#EXT-X-MAP':
             if init or segments:
                 raise Problem('Changing HLS initialization map',reason='changing_map',tag=tag[1:],line=number)
@@ -292,13 +298,22 @@ def parse(raw, base):
                 continue
             codec = videos.pop()
         group = attrs.get('AUDIO')
-        choices = [(name,src) for (key,name),src in audio.items() if key==group] if group else [('Included',None)]
-        if not choices or (len(choices)>1 and any(src is None for _,src in choices)):
+        choices = [(name,*pair) for (key,name),pair in audio.items() if key==group] if group else [('Included',None,{})]
+        if not choices or (len(choices)>1 and any(src is None for _,src,_ in choices)):
             raise Problem('Missing or ambiguous HLS audio',reason='missing_audio')
-        for name, src in choices:
+        fps = attrs.get('FRAME-RATE','')
+        average = attrs.get('AVERAGE-BANDWIDTH','')
+        rate = float(fps) if re.fullmatch(r'[0-9]{1,5}(?:\.[0-9]{1,6})?',fps) else None
+        bitrate = int(average) if re.fullmatch('[1-9][0-9]{0,14}',average) else None
+        # Use the short side for portrait display and keep the other dimension for verification.
+        height,width = sorted(map(int,size.groups()))
+        for name, src, meta in choices:
             if src==url or len(variants)>=MAX_VARIANTS:
                 raise Problem('Invalid audio or too many HLS choices',reason='invalid_choices')
-            variants.append(Variant(int(size[2]),name,(url,src) if src else (url,),codec,int(size[1])))
+            lang = meta.get('LANGUAGE','')
+            variants.append(Variant(height,name,(url,src) if src else (url,),codec,width,rate or None,bitrate,
+                                    meta.get('DEFAULT')=='YES',meta.get('AUTOSELECT')=='YES',
+                                    lang if len(lang)<=64 else ''))
     if not variants:
         raise Problem('No supported HLS variant with a declared height',reason='no_variant')
     return sorted(variants,key=lambda item:-item.height)
@@ -315,6 +330,18 @@ class Choice:
     retry_origin: str | None = None
     shared_hosts: tuple = ()
     segment_origin: str | None = None
+    bound: bool = False
+
+    def rendition(self):
+        # Tokens expire and rotate. Bind the approval separately to the actual
+        # source, video, audio and sharing policy without exposing signed URLs.
+        identity = (self.video_id,self.manifests[0][0],self.variant,self.origin,self.retry_origin,
+                    self.shared_hosts,self.segment_origin,
+                    tuple(ref for ref in self.manifests if ref[0] in self.variant.urls))
+        return hashlib.sha256(repr(identity).encode()).hexdigest()
+
+    def matches(self, rendition):
+        return rendition==self.rendition() if self.bound else rendition is None
 
     def display(self, token):
         targets = set(self.hosts)
@@ -324,6 +351,9 @@ class Choice:
             targets.update(urlsplit(url).hostname for url,_ in self.manifests)
         return dict(choice=token, height=self.variant.height, audio=self.variant.audio,
                     codec=CODECS.get(self.variant.codec),
+                    **(dict(rendition=self.rendition(),fps=self.variant.fps,average=self.variant.average,
+                            videoCodec=self.variant.codec,default=self.variant.default,
+                            automatic=self.variant.automatic,language=self.variant.language) if self.bound else {}),
                     hosts=sorted(targets), segments=self.segments, sharedHosts=list(self.shared_hosts))
 
 
@@ -391,6 +421,9 @@ class Client:
         if time.monotonic()>=self.deadline:
             raise Problem('HLS request timed out',reason='request_timeout')
 
+    def timeout(self, limit):
+        return min(limit,max(.001,self.deadline-time.monotonic()))
+
     def site_for(self, host):
         return self.origin or (self.retry_origin if host in self.shared_hosts else None)
 
@@ -442,7 +475,7 @@ class Client:
 
     def request(self, url, value, playlist, consume, site):
         self.check()
-        client = self.connection(url.hostname,timeout=10 if playlist else 30)
+        client = self.connection(url.hostname,timeout=self.timeout(10 if playlist else 30))
         try:
             target = (url.path or '/') + ('?'+url.query if url.query else '')
             headers = {'User-Agent':'TubePocket/'+self.version,

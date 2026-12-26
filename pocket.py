@@ -3,6 +3,7 @@
 from collections import deque
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import contextmanager, suppress
+from dataclasses import replace
 from functools import partial
 import base64
 import configparser
@@ -939,10 +940,11 @@ def validate(item, config, *, reviewed=False, resolve_choice=None):
     choice = None
     if best.get('kind')=='hls':
         if (not reviewed or not resolve_choice or best['ext']!='mp4' or
-                set(best)!={'kind','choice','ext','height'}):
+                set(best)-{'rendition'}!={'kind','choice','ext','height'}):
             raise Problem('Expected a reviewed HLS choice')
         choice = resolve_choice(best['choice'],info['id'])
-        if not choice.segments or choice.variant.height!=height:
+        if (not choice.segments or choice.variant.height!=height or
+                not choice.matches(best.get('rendition'))):
             raise Problem('Check the selected HLS variant again')
     elif 'kind' in best or 'choice' in best:
         raise Problem('Unknown media choice')
@@ -1236,7 +1238,7 @@ MAX_DIRECT_REDIRECTS = 3
 
 
 @contextmanager
-def direct_response(job):
+def direct_response(job, *, review=None, probe=False):
     value = job['url']
     visited = set()
     while True:
@@ -1248,11 +1250,17 @@ def direct_response(job):
         headers = {'User-Agent':f'TubePocket/{VERSION}', 'Accept-Encoding':'identity'}
         if resume:
             headers.update({'Range':f"bytes={job['received']}-",'If-Range':job['etag']})
-        wait_for_transfer(job)
-        client = DirectConnection(url.hostname,timeout=30)
+        if review:
+            review.check()
+            if probe:
+                headers['Range']='bytes=0-0'
+        else:
+            wait_for_transfer(job)
+        timeout = review.timeout(10) if review else 30
+        client = DirectConnection(url.hostname,timeout=timeout)
         try:
             target = (url.path or '/') + ('?'+url.query if url.query else '')
-            client.request('GET',target,headers=headers)
+            client.request('HEAD' if review and not probe else 'GET',target,headers=headers)
             response = client.getresponse()
             status = job['httpStatus'] = response.status
             if status not in (301,302,303,307,308) or not job.get('allowRedirects'):
@@ -1280,6 +1288,46 @@ def direct_response(job):
             client.close()
 
 
+def direct_length(response):
+    if response.getheader('Content-Encoding') not in (None, 'identity'):
+        raise Problem('Unsupported response encoding')
+    kind = response.headers.get_content_type()
+    if kind not in ('video/mp4','video/webm','video/x-m4v','application/octet-stream','binary/octet-stream'):
+        raise Problem('Server did not return a direct video')
+    length = response.getheader('Content-Length')
+    if not re.fullmatch('[0-9]{1,18}',length or '') or int(length)<=0 or response.getheader('Transfer-Encoding'):
+        raise Problem('No reliable file length')
+    return int(length)
+
+
+def review_direct(client,value):
+    job = dict(url=value,received=0,allowRedirects=True)
+    for probe in (False,True):
+        with direct_response(job,review=client,probe=probe) as (response,_,_):
+            client.check()
+            status = response.status
+            if status in (401,403,429):
+                raise Denied(f'HTTP {status}. Direct request denied',reason='denied',status=status)
+            if not probe and status in (405,501):
+                continue
+            if status!=200 and not (probe and status==206):
+                raise Problem(f'HTTP {status}. Direct file request failed',reason='http_error',status=status)
+            if not probe and (not response.getheader('Content-Type') or not response.getheader('Content-Length')):
+                continue
+            size = direct_length(response)
+            content_range = response.getheader('Content-Range')
+            if status==206:
+                if size!=1 or not re.fullmatch(r'bytes 0-0/[1-9][0-9]{0,17}',content_range or ''):
+                    raise Problem('Unexpected probe range')
+            elif content_range:
+                raise Problem('Unexpected partial response')
+            # A server can ignore Range. Never drain a complete video during review.
+            if probe and not response.read(1):
+                raise Problem('Empty direct file')
+            client.check()
+            return dict(available=True)
+
+
 def transfer(job, path, pacer):
     offset = job['received']
     if offset and (not path.is_file() or path.stat().st_size!=offset or not job.get('etag')):
@@ -1295,14 +1343,7 @@ def transfer(job, path, pacer):
             raise Problem('Range rejected. Retry from the beginning')
         if response.status != 200 and not (resume and response.status == 206):
             raise Problem(f'HTTP {response.status} · Direct file request failed')
-        if response.getheader('Content-Encoding') not in (None, 'identity'):
-            raise Problem('Unsupported response encoding')
-        if response.headers.get_content_type() not in (
-                'video/mp4','video/webm','video/x-m4v','application/octet-stream','binary/octet-stream'):
-            raise Problem('Server did not return a direct video')
-        length = response.getheader('Content-Length')
-        if length is None or not length.isdigit() or int(length) <= 0 or response.getheader('Transfer-Encoding'):
-            raise Problem('No reliable file length')
+        length = direct_length(response)
         tag = response.getheader('ETag') or ''
         if response.status == 206:
             # Never concatenate different versions, overlapping ranges or gaps.
@@ -2315,27 +2356,35 @@ class Queue:
     def resolve_choice(self, token, video_id):
         if isinstance(token,str) and token in self.choices:
             until, choice = self.choices[token]
-            if self.clock()<until and choice.video_id==video_id:
+            if choice.video_id!=video_id:
+                raise Problem('Mismatched choice. Review the selected video again')
+            if self.clock()<until:
                 return choice
-        raise Problem('Missing, mismatched or expired choice. Review HLS again')
+        raise Problem('Missing, mismatched or expired choice. Review HLS again',reason='expired')
 
-    def review_hls(self, data):
+    def review_media(self, data):
         video_id = data.get('id')
+        budget = data.get('budgetMs',40000)
+        if type(budget) is not int or not 1<=budget<=40000:
+            raise Problem(f'budgetMs received {str(budget)[:40]}. Use an integer from 1 to 40000')
+        direct = data.get('op')=='reviewDirect'
         with self.guard:
             if (self.stopping or not self.config['rights'] or data.get('version')!=3
                     or data.get('approved') is not True):
-                raise Problem('Confirm permission and explicitly review HLS')
+                raise Problem('Confirm permission before reviewing media')
             if not isinstance(video_id,str) or not re.fullmatch('[a-zA-Z0-9]{1,64}',video_id):
                 raise Problem('Missing or invalid video ID')
             if 'masterId' in data and ('choice' in data or not isinstance(data['masterId'],str)
                     or not re.fullmatch('[a-zA-Z0-9]{1,64}',data['masterId'])):
                 raise Problem('masterId requires a valid video ID on the initial review')
             if self.reviewing>=2:
-                raise Problem('Two HLS reviews in progress. Try again shortly')
+                raise Problem('Two media reviews in progress. Try again shortly')
             choice = None
             if 'choice' in data:
                 choice = self.resolve_choice(data['choice'],video_id)
-                if choice.segments or 'url' in data:
+                if not choice.matches(data.get('rendition')):
+                    raise Problem('Rendition changed. Review HLS again')
+                if direct or choice.segments or 'url' in data:
                     raise Problem('Expected an unchecked HLS variant')
             epoch = self.permission_epoch
             self.reviewing += 1
@@ -2344,12 +2393,14 @@ class Queue:
         def check():
             with self.guard:
                 if self.stopping or self.permission_epoch!=epoch:
-                    raise Problem('HLS review cancelled')
+                    raise Problem('Media review cancelled',reason='cancelled')
 
         client = None
         try:
-            client = hls.Client(DirectConnection,VERSION,gate=check,origin=data.get('pageOrigin'),
+            client = hls.Client(DirectConnection,VERSION,gate=check,seconds=budget/1000,origin=data.get('pageOrigin'),
                                 retry_origin=data.get('retryOrigin'),retry410=data.get('retry410',False))
+            if direct:
+                return review_direct(client,data.get('url'))
             options = ([client.confirm(choice)] if choice else
                        client.review(video_id,data.get('url'),data.get('height'),master_id=data.get('masterId')))
             with self.guard:
@@ -2367,8 +2418,12 @@ class Queue:
                 self.expire_choices()
                 display = []
                 for option in options:
-                    if len(self.choices)>=256:
-                        self.choices.pop(next(iter(self.choices)))
+                    if 'budgetMs' in data or (choice and choice.bound):
+                        option = replace(option,bound=True)
+                    # A long batch of masters must not evict the already confirmed rows.
+                    if len(self.choices)>=512:
+                        pending = next((k for k,(_,v) in self.choices.items() if not v.segments),None)
+                        self.choices.pop(pending or next(iter(self.choices)))
                     token = secrets.token_hex(16)
                     self.choices[token] = (self.clock()+hls.REVIEW_SECONDS,option)
                     display.append(option.display(token))
@@ -2380,7 +2435,7 @@ class Queue:
                 exc.issue.update(retries412=client.retries)
             raise
         except (OSError,http.client.HTTPException,ValueError):
-            raise Problem('HLS playlist request failed',reason='request_failed',
+            raise Problem('Media request failed',reason='request_failed',
                           retries412=client.retries if client else 0) from None
         finally:
             with self.guard:
@@ -2522,8 +2577,15 @@ class Queue:
             with self.log_guard:
                 write_report(self.debug_path,entry)
             return dict(ok=True)
-        if op=='reviewHls':
-            return self.review_hls(data)
+        if op in ('reviewHls','reviewDirect'):
+            return self.review_media(data)
+        if op=='expiredReviews':
+            with self.guard:
+                self.expire_choices()
+                tokens = data.get('choices')
+                if not isinstance(tokens,list) or len(tokens)>250 or any(not isinstance(k,str) for k in tokens):
+                    raise Problem('Expected up to 250 choice tokens')
+                return dict(expired=[key for key in tokens if key not in self.choices])
         if op == 'poster':
             return dict(png=artwork(data.get('name'),poster=True))
         if op == 'openFolder':
@@ -2751,7 +2813,8 @@ class Queue:
                         if (not self.config['rights'] or ('partial' not in prior and self.clock()>=prior['expires'])
                                 or self.permission_epoch!=prior['epoch']):
                             raise Problem('Review HLS again before retrying')
-                        best = dict(kind='hls',choice=None,height=prior['height'],ext='mp4')
+                        best = dict(kind='hls',choice=None,height=prior['height'],ext='mp4',
+                                    rendition=prior['hls'].rendition() if prior['hls'].bound else None)
                     job = validate({'info':prior['info'], 'best':best, 'override':prior['override']},self.config,
                                    reviewed=True,resolve_choice=lambda token,key:prior['hls'])
                     if prior.get('hls'):
@@ -2880,7 +2943,7 @@ class Queue:
                         pendingTitles=self.pending_titles, pendingSources=self.pending_sources, canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
                         sessionRetry=self.session_error and self.session_path is not None,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
-                        canClearInactive=True, canClearPartials=True, playbackMaster=True,
+                        canClearInactive=True, canClearPartials=True, playbackMaster=True, reviewSeconds=hls.REVIEW_SECONDS,
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
                         troubleshooting=self.debug_path is not None, hlsRetry=True, hlsRetry410=True,
                         hlsOutcomes=True, tabDiagnostics=True, reviewDiagnostics=True,
