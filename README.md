@@ -43,7 +43,7 @@ Keep `private/` and the installed script out of sync services and public reports
 ## Update
 
 1. Let the queue finish. When idle, close the panels and run `/usr/bin/python3 pocket.py stop` from the installation folder
-2. [Back up the stopped installation](docs/troubleshooting.md#updating-and-restoring-a-backup) securely. Update the program files together in the same folder, **keeping `private/` intact**
+2. Replace the program files in the same folder, **keeping `private/` intact**
 3. Run `/usr/bin/python3 pocket.py prepare`. Replace the contents of the existing Tampermonkey entry with the regenerated `private/TubePocket.user.js` and save
 4. For manual startup, run `/usr/bin/python3 pocket.py start`. Reload the tabs and open TubePocket. Check the version, connection and folder. [Review any unfinished choices](docs/guide.md#queue-and-recovery) and resume the queue when ready
 

@@ -12,6 +12,7 @@
 ## Updating and restoring a backup
 
 - If `stop` refuses to exit, check Queue for active, paused or waiting jobs. Let them finish. Stopping discards partial data for failed jobs. Finish any retries you need before [updating](../README.md#update)
+- For a rollback option, back up the stopped installation, including `private/`, in secure storage before replacing the program files
 - If you need to roll back, stop while idle and back up the newer installation separately. Restore the earlier program files and their matching `private/` backup together. Replace the Tampermonkey entry with that backup’s paired script and reload the tabs. Older helpers can reject fallback filename patterns or drop route settings
 - Check the pairing, destination, history and pending choices before resuming. Account for files saved since the backup. Keep the newer backup to restore its settings and edits later
 
