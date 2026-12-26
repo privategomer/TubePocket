@@ -18,15 +18,15 @@ import zipfile
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import pocket
-from test_pocket import clip, row
+from test_pocket import clip, pairing_fixture, prepare_cli, row
 from test_hls import FakeHTTPS, MASTER, TRACK, Response
 
 LONG_VIDEO='/videos/a-long-synthetic-title-with-several-words-and-a-video-id-xhA1234'
 
 def fixture(path):
-    if path in ('/web/packaged-native','/web/packaged-selection'):
-        return ('<title>Packaged userscript</title><video controls></video>'
-                '<script defer src="/packaged-setup.js"></script>'
+    if path in ('/web/paired-native','/web/paired-selection'):
+        return ('<title>Paired userscript</title><video controls></video>'
+                '<script defer src="/paired-setup.js"></script>'
                 '<script defer src="/exact.js"></script>')
     if path=='/web/discovery':
         return '<title>Discovery</title><video controls></video><script defer src="/bridge.js"></script>'
@@ -198,11 +198,6 @@ class BrowserHTTPS(FakeHTTPS):
         return Connection()
 
 
-def source_script(key):
-    source=(pocket.ROOT/'pocket.template.js').read_text(encoding='utf-8')
-    return pocket.fill_script(*pocket.script_template(source),key)
-
-
 class Fixture(pocket.LocalHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
@@ -216,10 +211,10 @@ class Fixture(pocket.LocalHandler):
             self.wfile.write(raw)
             return
         content = fixture(self.path)
-        if self.path in ('/template.js','/bridge.js','/packaged-setup.js'):
-            exact=self.path=='/packaged-setup.js'
+        if self.path in ('/template.js','/bridge.js','/paired-setup.js'):
+            exact=self.path=='/paired-setup.js'
             script = ((pocket.ROOT/'pocket.template.js').read_text() if self.path=='/template.js'
-                      else '' if exact else source_script(self.server.key))
+                      else '' if exact else pocket.render_script(self.server.key))
             # Only the synthetic provider paths simulate the original host.
             script=script.replace('.test(location.hostname)', '''.test(location.pathname.startsWith('/web/')?
                 location.hostname:'spankbang.com')''')
@@ -337,10 +332,10 @@ class Fixture(pocket.LocalHandler):
                 const attach=Element.prototype.attachShadow;
                 Element.prototype.attachShadow=function(options){
                     const root=attach.call(this,options);
-                    if(options.mode==='closed') window.packagedRoot=root;
+                    if(options.mode==='closed') window.pairedRoot=root;
                     return root;
                 };
-                if(location.pathname==='/web/packaged-native'){
+                if(location.pathname==='/web/paired-native'){
                     window.playback=[];
                     const player=document.querySelector('video');
                     player.addEventListener('playing',()=>{
@@ -376,7 +371,7 @@ class Fixture(pocket.LocalHandler):
         kind=('text/javascript; charset=utf-8' if self.path.endswith('.js') else
               'video/webm' if self.path=='/native.webm' else 'text/html; charset=utf-8')
         self.send_header('Content-Type',kind)
-        media='blob:' if self.path=='/web/packaged-native' else "'none'"
+        media='blob:' if self.path=='/web/paired-native' else "'none'"
         policy=f"default-src 'self'; style-src 'unsafe-inline'; media-src {media}"
         if hasattr(self.server,'other_origin'):
             policy+="; connect-src 'self' "+self.server.other_origin
@@ -396,7 +391,7 @@ def until(fn, seconds=15):
 def check_extension_reader(js,request,url,tmp):
     # Page scripts and Firefox content scripts receive different fetch wrappers.
     # Use the generated reader and detector in an isolated extension on loopback.
-    script=source_script('a'*64)
+    script=pocket.render_script('a'*64)
     detector=script[script.index('const legacyHost'):script.index('const box =')]
     detector=detector.replace('const legacyHost =','let legacyHost =')
     reader=script[script.index('async function readHtml('):script.index('function autoReview(')]
@@ -1212,7 +1207,8 @@ def check_native_linked_close(js,click,web,request,url,tmp):
             until(lambda:len(request('/window/handles',method='GET'))==2)
             child,=set(request('/window/handles',method='GET'))-{owner}
             request('/window',{'handle':child})
-            until(lambda:js("return location.href === "+json.dumps(child_page)))
+            until(lambda:js("return location.href === "+json.dumps(child_page)+
+                            " && typeof window.openPocket==='function'"))
             click('toggle')
             until(lambda:js("return sessionStorage.getItem('registered')==='video'"))
             js('''let calls=0;
@@ -1351,7 +1347,7 @@ def check_history_address(js,click,clickNode,web,request,url,tmp):
         until(lambda:len(request('/window/handles',method='GET'))==2)
         child,=set(request('/window/handles',method='GET'))-{owner}
         request('/window',{'handle':child})
-        assert request('/url',method='GET')==long
+        until(lambda:request('/url',method='GET')==long)
         print('PASS · 646-character saved URL fits at 332 px, reveals by keyboard and pointer, updates on selection and reopens exactly')
     finally:
         for handle in request('/window/handles',method='GET'):
@@ -2055,10 +2051,10 @@ def check_file_versions(js,click,clickNode,queue,request,url):
     queue.action(dict(op='clearQueue',tickets=[choice['ticket']]))
     print('PASS · grouped file versions, exact codec selection, stale choice, independent clip and direct diagnostics')
 
-def check_best_quality(js,click,clickNode,web,net,request,url,tmp, packaged=False):
+def check_best_quality(js,click,clickNode,web,net,request,url,tmp, paired=False):
     old,files,start=web.queue,net.files.copy(),len(net.requests)
     now=[0]
-    root=tmp/('best-packed' if packaged else 'best')
+    root=tmp/('best-paired' if paired else 'best')
     root.mkdir()
     web.queue=q=pocket.Queue(root/'library',prefs=root/'settings.json',clock=lambda:now[0])
     q.action(dict(op='settings',rights=True))
@@ -2074,7 +2070,7 @@ video.m3u8
 '''
     net.files[video]=net.files[audio]=net.files[base+'other.m3u8']=net.files[base+'first-video.m3u8']=TRACK
     def visit(names,setup='',ready=True):
-        request('/url',{'url':url+('/web/packaged-selection' if packaged else '/web/discovery')})
+        request('/url',{'url':url+('/web/paired-selection' if paired else '/web/discovery')})
         js("""document.documentElement.lang="en-US";
            document.querySelector("video").dataset.sources=JSON.stringify("""+json.dumps([
            dict(src=base+n,type='hls' if n.endswith('m3u8') else 'mp4') for n in names])+""");
@@ -2151,10 +2147,10 @@ video.m3u8
     net.files[video]=lambda:Response(b'',410)
     visit(['first.m3u8','later.m3u8'])
     assert js("return $('save').textContent==='Download 720p HLS' && !$('hlsInfo').textContent.includes('so far')")
-    if packaged:
+    if paired:
         web.queue,net.files=old,files
         del net.requests[start:]
-        print('PASS · exact packaged selection, expiry, replacement approval, lost receipt and 720p fallback')
+        print('PASS · exact paired selection, expiry, replacement approval, lost receipt and 720p fallback')
         return
     net.files[video]=TRACK
     visit(['later.m3u8','clip-1080p.mp4'])
@@ -3563,16 +3559,20 @@ def check_tab_refresh(js, click, clickNode):
     assert js("return $('refreshTabs').hidden")
     js("delete window.testTabIds")
 
-def check_packaged(js,click,web,net,request,url,tmp):
-    folder=tmp/'packaged-library'
+def check_paired(js,click,web,net,request,url,tmp):
+    folder=tmp/'paired-library'
     folder.mkdir()
-    private=tmp/'packaged-private'
-    private.mkdir()
-    (private/'key').write_text(web.key)
-    with patch.object(pocket,'PRIVATE',private):
-        pocket.prepare()
-    web.exact_script=(private/'TubePocket.user.js').read_bytes()
-    assert len(web.exact_script)<200_000
+    checkout=tmp/'paired-checkout'
+    private=pairing_fixture(checkout,web.key)
+    result=prepare_cli(checkout)
+    assert result.returncode==0,result.stderr
+    script=private/'TubePocket.user.js'
+    exact,before=script.read_bytes(),script.stat().st_mtime_ns
+    result=prepare_cli(checkout)
+    assert result.returncode==0,result.stderr
+    web.exact_script=script.read_bytes()
+    assert web.exact_script==exact and script.stat().st_mtime_ns==before
+    assert (private/'key').read_text()==web.key
     video=tmp/'native.webm'
     subprocess.run(['/usr/bin/ffmpeg','-v','error','-f','lavfi','-i','color=s=160x90:r=15',
                     '-t','2','-an','-c:v','libvpx','-threads','1',str(video)],check=True)
@@ -3586,7 +3586,7 @@ def check_packaged(js,click,web,net,request,url,tmp):
     q.action(dict(op='settings',rights=True,folder=str(folder)))
     q.action(dict(op='pause',paused=True))
     try:
-        request('/url',{'url':url+'/web/packaged-native'})
+        request('/url',{'url':url+'/web/paired-native'})
         assert js("return window.blobReady")
         fetched=js("""return fetch('/exact.js').then(r=>r.arrayBuffer())
             .then(b=>crypto.subtle.digest('SHA-256',b))
@@ -3613,7 +3613,7 @@ def check_packaged(js,click,web,net,request,url,tmp):
         del net.requests[before:]
 
 
-def run(tmp,packaged_only=False):
+def run(tmp,paired_only=False):
     source=tmp/'test.mp4'
     clip(source)
     release=threading.Event()
@@ -3657,7 +3657,8 @@ def run(tmp,packaged_only=False):
         except ConnectionRefusedError:
             return False
     def js(body):
-        return request('/execute/sync',dict(script="const root=window.packagedRoot??document.documentElement.lastElementChild.shadowRoot;const $=id=>root.getElementById(id);"+body,args=[]))
+        panel="const root=window.pairedRoot??document.documentElement?.lastElementChild?.shadowRoot;"
+        return request('/execute/sync',dict(script=panel+"const $=id=>root.getElementById(id);"+body,args=[]))
     def click(key):
         if key=='close':
             click('dismiss')
@@ -3775,9 +3776,9 @@ def run(tmp,packaged_only=False):
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
-            check_packaged(js,click,web,net,request,url,tmp)
-            check_best_quality(js,click,clickNode,web,net,request,url,tmp,packaged=True)
-            if packaged_only:
+            check_paired(js,click,web,net,request,url,tmp)
+            check_best_quality(js,click,clickNode,web,net,request,url,tmp,paired=True)
+            if paired_only:
                 return
             check_native_linked_close(js,click,web,request,url,tmp)
             check_history_address(js,click,clickNode,web,request,url,tmp)
@@ -4714,5 +4715,5 @@ def run(tmp,packaged_only=False):
 
 if __name__=='__main__':
     with tempfile.TemporaryDirectory(dir=pocket.ROOT) as root:
-        run(Path(root),packaged_only=sys.argv[1:]==['--packaged-only'])
+        run(Path(root),paired_only=sys.argv[1:] in (['--paired-only'],['--packaged-only']))
 
