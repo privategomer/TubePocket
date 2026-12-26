@@ -458,6 +458,111 @@ class Reviews(unittest.TestCase):
         item = dict(info=dict(title='Example',id='example',tags=['test']),best=best,tab='a'*32,**kwargs)
         return dict(op='submit',rows=[item],destination=str(self.library),**self.approval)
 
+    def test_bound_review_requires_exact_rendition_and_item(self):
+        self.net.files[ROOT]=MASTER.replace(b'1280x720',b'720x1280,FRAME-RATE=59.94,AVERAGE-BANDWIDTH=1234')
+        self.net.files[self.mid.replace('mid','fr')]=TRACK
+        source=dict(self.source,budgetMs=40000)
+        options=self.queue.action(source)['options']
+        a,b=options[1:3]
+        self.assertEqual((a['height'],a['fps'],a['average']),(720,59.94,1234))
+        def confirm(option, **change):
+            args=dict(op='reviewHls',id='example',choice=option['choice'],rendition=option['rendition'],
+                      budgetMs=2000,**self.approval)
+            return self.queue.action(dict(args,**change))['options'][0]
+        for change in [dict(id='other'),dict(choice=b['choice']),dict(rendition=None)]:
+            with self.assertRaises(pocket.Problem):
+                confirm(a,**change)
+        self.assertEqual(self.net.requests,[ROOT])
+        first,second=confirm(a),confirm(b)
+        # The exact same display name and height under a different master cannot be substituted.
+        other=ROOT.replace('root','other')
+        self.net.files[other]=self.net.files[ROOT]
+        alternate=confirm(self.queue.action(dict(source,url=other))['options'][1])
+        self.assertNotEqual(first['rendition'],alternate['rendition'])
+        req=self.submit(first)
+        best=req['rows'][0]['best']
+        with self.assertRaises(pocket.Problem):
+            self.queue.action(req)
+        best['rendition']=second['rendition']
+        with self.assertRaises(pocket.Problem):
+            self.queue.action(req)
+        self.assertFalse(self.queue.waiting)
+        best['rendition']=first['rendition']
+        for token in [alternate['choice'],self.select()['choice']]:
+            with self.assertRaises(pocket.Problem):
+                self.queue.action(
+                    dict(req,rows=[dict(req['rows'][0],best=dict(best,choice=token))]))
+        self.queue.action(req)
+        self.assertEqual(self.queue.waiting[0]['hls'].variant.urls,(self.mid,self.audio))
+        self.assertNotIn('private',json.dumps(first))
+
+    def test_review_deadline_and_permission_cross_track_boundaries(self):
+        now=[10.]
+        with patch.object(hls.time,'monotonic',lambda:now[0]):
+            option=self.queue.action(dict(self.source,budgetMs=500))['options'][1]
+            request=dict(self.approval,op='reviewHls',id='example',budgetMs=500,
+                         choice=option['choice'],rendition=option['rendition'])
+            def late():
+                now[0]+=.5
+                return Response(TRACK)
+            self.net.files[self.mid]=late
+            with self.assertRaises(pocket.Problem) as caught:
+                self.queue.action(request)
+            self.assertEqual(caught.exception.issue['reason'],'request_timeout')
+            self.assertEqual(self.net.requests,[ROOT,self.mid])
+            def revoked():
+                self.queue.action(dict(op='settings',rights=False))
+                return Response(TRACK)
+            self.net.files[self.mid]=revoked
+            with self.assertRaisesRegex(pocket.Problem,'cancelled'):
+                self.queue.action(request)
+            self.assertEqual(self.net.requests,[ROOT,self.mid,self.mid])
+            self.assertFalse(self.queue.choices or self.queue.waiting)
+
+    def test_direct_review_headers_range_and_denial(self):
+        url='https://cdn.example.org/file.mp4?private=1'
+        request=dict(self.source,op='reviewDirect',url=url,budgetMs=500)
+        calls=[]
+        replies=[]
+        class Connection:
+            def __init__(self,host,timeout):
+                assert host=='cdn.example.org' and 0<timeout<=.5
+            def request(self,method,target,headers):
+                calls.append((method,headers.get('Range')))
+                assert not {'Origin','Referer','Cookie'} & headers.keys()
+            def getresponse(self):
+                return replies.pop(0)
+            def close(self):
+                pass
+        def response(status=200,**headers):
+            reply=Response(b'x',status,**{'Content-Type':'video/mp4',**headers})
+            message=http.client.HTTPMessage()
+            for key,value in reply.headers.items():
+                message[key]=value
+            reply.headers=message
+            return reply
+        with patch.object(pocket,'DirectConnection',Connection):
+            for ms in [0,-1,True,40001]:
+                with self.assertRaisesRegex(pocket.Problem,'budgetMs'):
+                    self.queue.action(dict(request,budgetMs=ms))
+            self.assertFalse(calls)
+            replies.append(response())
+            self.queue.action(request)
+            self.assertEqual(calls,[('HEAD',None)])
+            replies.extend([response(405),response(206,**{'Content-Range':'bytes 0-0/32'})])
+            self.queue.action(request)
+            self.assertEqual(calls[1:],[('HEAD',None),('GET','bytes=0-0')])
+            for status in [401,403,429,404,410]:
+                replies.append(response(status))
+                with self.assertRaises(pocket.Problem) as caught:
+                    self.queue.action(request)
+                self.assertEqual(caught.exception.issue['status'],status)
+            self.assertEqual(len(calls),8)
+            for headers in [{'Content-Type':'text/html'},{'Content-Length':'0'},{'Content-Encoding':'gzip'}]:
+                replies[:]=[response(405),response(**headers)]
+                with self.assertRaises(pocket.Problem):
+                    self.queue.action(request)
+
     def test_origin_is_bound_to_selected_manifests_and_media(self):
         origin='https://watch.example.org'
         for invalid in ['http://watch.example.org','https://watch.example.org/',
