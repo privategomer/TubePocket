@@ -328,12 +328,19 @@ def check_extension_reader(js,request,url,tmp):
         const evidence=inspectPage(doc,url);
         const groups=[...doc.querySelectorAll('video')].map(video=>
             evidence.byPlayer.get(video).sources.map(source=>new URL(source.url).pathname));
+        doc.body.innerHTML='<video></video><meta property="og:video" content="https://media.example.org/other-1080p.mp4">';
+        const player=doc.querySelector('video');
+        const fallback=inspectPage(doc,url).byPlayer.get(player).videos;
+        Object.defineProperty(player,'currentSrc',{value:'https://media.example.org/main-720p.mp4'});
+        const direct=inspectPage(doc,url).byPlayer;
+        const heights=rows=>rows.map(row=>row.best.height);
         legacyHost=true;
         const recovered=await readOne({url:location.origin+'/recovered/video/',id:'recovered',height:720},
                                       AbortSignal.timeout(10000));
         document.body.dataset.result=JSON.stringify([row.info.title,row.best.height,
             recovered.info.title,recovered.info.id,recovered.quality,listed.best.height,
-            listed.info.sourceWithheld,!!listed.info.sourcePage,groups]);
+            listed.info.sourceWithheld,!!listed.info.sourcePage,groups,heights(fallback),
+            heights(direct.get(player).videos),heights(direct.get(null).videos)]);
     })().catch(e=>{document.body.dataset.result=JSON.stringify([e.name,e.message])});
     """
     package=tmp/'reader.xpi'
@@ -347,7 +354,7 @@ def check_extension_reader(js,request,url,tmp):
         until(lambda:js("return document.body.dataset.result"))
         result=json.loads(js("return document.body.dataset.result"))
         assert result==['Unloaded video',1080,'Third','recovered',720,720,True,False,
-                        [['/main.m3u8'],['/other.m3u8']]],result
+                        [['/main.m3u8'],['/other.m3u8']],[1080],[720],[1080]],result
     finally:
         request('/moz/addon/uninstall',dict(id=addon))
     print('PASS · fetched page detection inside a Firefox extension')
@@ -1451,6 +1458,9 @@ def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
                 window.play=()=>{
                   window.resources=['list.m3u8?sig='+sig,'high.m3u8?sig='+sig,'extra.m3u8','list.m3u8?sig='+sig]
                     .map(name=>({name:'https://cdn.example.org/'+name,initiatorType:'fetch',startTime:performance.now()}));
+                  // Give only the master an explicit media initiator, after the unrelated fetches.
+                  window.resources.at(-1).initiatorType='video';
+                  Object.defineProperty(document.querySelector('video'),'paused',{value:false});
                   document.querySelector('video').dispatchEvent(new Event('playing'));
                 };
                 if(sig==='b') window.play();
@@ -1718,7 +1728,7 @@ def check_discovery(js,click,web,net,request,url,tmp):
     net.files[preview_child]=TRACK
     net.files[master]=b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=1280x720\nprimary-720.m3u8\n'
     net.files[child]=TRACK
-    start=len(net.requests)
+    begin=start=len(net.requests)
     def visit(setup):
         request('/url',{'url':url+'/web/discovery'})
         js("""window.player=document.querySelector('video');
@@ -1737,6 +1747,7 @@ def check_discovery(js,click,web,net,request,url,tmp):
               window.attempts++;
               window.wasMuted=player.muted;
               player.currentTime=9;
+              manifest.startTime=performance.now();
               await window.onAttempt?.();
             };
             """+setup)
@@ -1759,9 +1770,21 @@ def check_discovery(js,click,web,net,request,url,tmp):
         player.currentTime===7 && $('selectHls').checked && $('hlsSource').options.length===1""")
     assert net.requests[start:]==[master,child] and not queue.waiting
 
-    visit("entries.push(manifest)")
+    began=visit("""entries.push({...manifest,name:'https://media.example.org/other.m3u8'});
+        window.onAttempt=()=>window.emit([manifest])""")
+    until(ready,6)
+    assert js("return attempts===1 && stops===1 && $('hlsSource').options.length===2")
+    assert net.requests[start:]==[master,child]*2,net.requests[start:]
+    print('Discovery with unmarked buffered stream ready in',round(time.monotonic()-began,2),'seconds')
+    start=len(net.requests)
+    active="""Object.defineProperties(player,{currentSrc:{value:'blob:active'},paused:{value:false}});"""
+    visit(active+"""entries.push(manifest,{...manifest,name:'https://media.example.org/other.m3u8'})""")
+    until(lambda:js("return $('hlsSource').options.length===2"))
+    assert js("return !attempts && !$('reviewHls').disabled && !$('reviewHls').hidden && $('save').disabled")
+    assert not net.requests[start:]
+    visit(active+"entries.push(manifest)")
     until(ready)
-    assert js("return attempts===0") and net.requests[start:]==[master,child]*2
+    assert js("return attempts===0") and net.requests[start:]==[master,child]
     visit("window.onAttempt=()=>{throw new DOMException('blocked','NotAllowedError')}")
     until(lambda:js("return $('note').textContent.includes('blocked')"))
     assert js("return attempts===1 && !player.muted && player.currentTime===7")
@@ -1789,19 +1812,19 @@ def check_discovery(js,click,web,net,request,url,tmp):
     js("""const late=window.emit;player.remove();
         history.pushState(null,'','/web/next');late([manifest])""")
     until(lambda:js("return stops===1 && !player.muted"))
-    assert js("return $('save').disabled") and net.requests[start:]==[master,child]*2
+    assert js("return $('save').disabled") and net.requests[start:]==[master,child]
     visit("""player.dataset.hls=manifest.name;
         document.head.insertAdjacentHTML('beforeend',
           '<meta property="og:video:secure_url" content="https://media.example.org/other.m3u8">'+
           '<meta property="og:video:height" content="1080">')""")
     until(ready)
-    assert js("return !attempts") and net.requests[start:]==[master,child]*3
+    assert js("return !attempts") and net.requests[start:]==[master,child]*2
     visit("""Object.defineProperties(player,{currentSrc:{value:'https://media.example.org/actual'},
             videoHeight:{value:720}});
         player.setAttribute('type','video/mp4');
         entries.push({...manifest,name:'https://media.example.org/other.m3u8'})""")
     until(lambda:js("return $('results').textContent.includes('720p') && !$('save').disabled"))
-    assert js("return !attempts && !$('selectHls').checked") and net.requests[start:]==[master,child]*3
+    assert js("return !attempts && !$('selectHls').checked") and net.requests[start:]==[master,child]*2
     visit("""window.onAttempt=()=>window.emit([{...manifest,name:'https://media.example.org/late-720p.mp4'}])""")
     until(lambda:js("return $('results').textContent.includes('late-720p.mp4') && !$('save').disabled"))
     assert js("return attempts===1 && stops===1 && !player.muted")
@@ -1814,6 +1837,31 @@ def check_discovery(js,click,web,net,request,url,tmp):
     until(lambda:js("return !$('save').disabled && $('results').textContent.includes('first.mp4')"))
     assert js("return attempts===0")
     assert web.requests[before:]==['/web/discovery','/bridge.js','/source-list']
+    access=os.access
+    def without_ffmpeg(path,*args,**kwargs):
+        return path!='/usr/bin/ffmpeg' and access(path,*args,**kwargs)
+    with patch.object(pocket.os,'access',without_ffmpeg):
+        visit("player.dataset.hls=manifest.name")
+        until(lambda:js("return $('hlsInfo').textContent.includes('FFmpeg')"))
+        assert js("return $('reviewHls').disabled && $('save').disabled")
+        visit(config)
+        until(lambda:js("return !$('save').disabled && $('results').textContent.includes('first.mp4')"),4)
+        assert js("return !attempts")
+        visit("""window.onAttempt=()=>window.emit([{...manifest,name:'https://media.example.org/late-720p.mp4'}])""")
+        until(lambda:js("return $('results').textContent.includes('late-720p.mp4') && !$('save').disabled"),4)
+        assert js("return attempts===1 && stops===1")
+        assert net.requests[start:]==[master,child]*2
+        for permission in (False,True):
+            queue.action(dict(op='settings',rights=permission))
+            if permission:
+                js("localStorage.setItem('autoHls','false')")
+            before=len(web.requests)
+            visit(config)
+            js("""const control=document.createElement('button');
+                control.dataset.quality='480';document.body.append(control)""")
+            until(lambda:js("return $('player').textContent.includes('480p')"))
+            assert js("return !attempts && $('save').disabled") and '/source-list' not in web.requests[before:]
+        js("localStorage.removeItem('autoHls')")
     for status in (403,429,200):
         visit(config+"""
             const get=window.fetch;
@@ -1844,7 +1892,7 @@ def check_discovery(js,click,web,net,request,url,tmp):
     assert js("return !attempts && !$('save').disabled && $('save').textContent==='Download 2'")
     js("document.cookie='fixture=; Max-Age=0; path=/'")
     web.queue=original
-    del net.requests[start:]
+    del net.requests[begin:]
     del net.files[master],net.files[child],net.files[preview],net.files[preview_child]
     print('PASS · unattended playback, buffered and late sources, preview isolation, blocking, navigation and pasted pages')
 
