@@ -42,6 +42,13 @@ def fixture(path):
     if path=='/videos/second':
         return """<title>Second item</title><video></video>
             <link rel="preload" as="video" href="https://media.example.org/second-720p.mp4">"""
+    if path in ('/videos/dc-one','/videos/dc-two','/videos/dc-three'):
+        ident = path.rsplit('-',1)[-1]
+        title = 'Candidate '+ident
+        heights = (1440,1080) if ident=='one' else (720,)
+        links = ''.join(f'<a download href="https://media.example.org/{ident}-{height}p.mp4">{height}p</a>'
+                        for height in heights)
+        return f'<title>{title}</title><meta name="author" content="Fixture Writer">'+links
     if path.startswith('/web/history-address/'):
         return ('<title>Long saved source</title>'
                 '<a download href="https://media.example.org/main-1080p.mp4">1080p</a>'
@@ -906,6 +913,149 @@ def check_scan_limits(js,click,web,request,url,tmp):
         web.queue=previous
 
 
+def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
+    previous=web.queue
+    archive=tmp/'Candidate archive'
+    nested=archive/('<sample> & '+('long-directory-'*12))
+    nested.mkdir(parents=True)
+    renamed=nested/'Renamed.mp4'
+    named=archive/'Candidate one (2).mkv'
+    embedded=archive/'Header only.mp4'
+    second=archive/'Candidate two.mp4'
+    third=archive/'Candidate three.mp4'
+    for path in (renamed,named,embedded,second,third):
+        path.write_bytes(b'media')
+    meta=dict(title='Candidate one',author='Fixture Writer',id='Synthetic')
+    renamed.with_suffix('.json').write_text(pocket.sidecar(dict(info=meta,height=720),dict(bytes=5)))
+    web.queue=q=pocket.Queue(tmp/'candidate-output',prefs=tmp/'candidate-settings.json')
+    first=url+'/videos/dc-one'
+    digest=hashlib.sha256((first+'\n').encode()).hexdigest()[:61]
+    identity='web'+digest
+    q.records[identity]=[1]
+    q.details[identity]=[dict(verifiedQuality=720,sourceId='src'+digest)]
+    q.action(dict(op='settings',rights=True,dock='right',wide=False,pattern='{title} [{quality}]'))
+    q.action(dict(op='pause',paused=True))
+    folder=dict(op='comparisonFolder',path=str(archive),approved=True)
+    q.action(dict(folder,add=True))
+    for option in ('subfolders','metadata','embedded'):
+        q.action(dict(folder,option=option,enabled=True,folderVersion=q.folder_version))
+    def card(title,body):
+        return js("const card=[...$('results').querySelectorAll('article')].find(el=>"
+                  "el.querySelector('label.item').textContent.startsWith("+json.dumps(title)+"));"+body)
+    def target(title,selector):
+        result=card(title,'return card.querySelector('+json.dumps(selector)+')')
+        return '/element/'+next(iter(result.values()))
+    def press(title,selector):
+        focused=card(title,"const n=card.querySelector("+json.dumps(selector)+");"
+                     "n.scrollIntoView({block:'nearest'});n.focus();"
+                     "return [root.activeElement===n,root.activeElement?.outerHTML.slice(0,200),"
+                     "n.closest('[hidden]')?.outerHTML.slice(0,200),n.getBoundingClientRect().toJSON()];")
+        assert focused[0], (selector,focused)
+        request('/actions',{'actions':[dict(type='key',id='duplicate-review-keys',actions=[
+            dict(type='keyDown',value=chr(0xe007)),dict(type='keyUp',value=chr(0xe007))])]})
+        request('/actions',method='DELETE')
+    def pointer(title,selector):
+        request(target(title,selector)+'/click',{})
+    def match(title):
+        return card(title,"return !card.querySelector('.match').hidden")
+    def paths(title):
+        return card(title,"return [...(card?.querySelectorAll('.candidatePath')||[])].map(n=>n.textContent)")
+    one,two,three='Candidate one','Candidate two','Candidate three'
+    opened=[]
+    def opener(path):
+        opened.append(path)
+        return type('Desktop',(),{'wait':lambda self,timeout:0})()
+    def probe(fd,check):
+        if os.path.samestat(os.fstat(fd),embedded.stat()):
+            return {('embedded-title','candidate one','fixture writer')}
+        if os.path.samestat(os.fstat(fd),named.stat()):
+            return {('embedded-source','src'+digest)}
+        return set()
+    try:
+        with patch.object(q,'start_folder_opener',side_effect=opener), \
+             patch.object(pocket,'probe_embedded',side_effect=probe):
+            request('/url',{'url':url+'/web/empty#idle'})
+            until(lambda:js("return typeof window.openPocket==='function'"))
+            js("""GM_setValue('panelPixels',{pinned:332});
+                Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.pathCopied=text}}});""")
+            click('toggle')
+            until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+            click('settings')
+            if not js("return $('qualityPicker').checked"):
+                click('qualityPicker')
+            click('videos')
+            click('pasteGroup')
+            request('/alert/text',{'text':' '.join((first,url+'/videos/dc-two',url+'/videos/dc-three'))})
+            request('/alert/accept',{})
+            try:
+                until(lambda:set(paths(one))=={str(renamed),str(named),str(embedded)} and paths(two)==[str(second)])
+            except AssertionError:
+                raise AssertionError(js("return [$('note').textContent,$('folderState').textContent,$('results').textContent]")) from None
+            assert paths(three)==[str(third)]
+            assert card(one,"return card.querySelector('.match').title.split('\\n')")==[str(renamed),str(named),str(embedded)]
+            assert card(one,"return card.querySelector('.prior').textContent.includes('previously saved up to 720p')")
+            request(target(one,'select option[value="1080"]')+'/click',{})
+            until(lambda:card(one,"return card.querySelector('select').value==='1080'") and
+                  paths(one)==[str(renamed),str(named),str(embedded)])
+            press(one,'.folderCandidates')
+            assert card(one,"""return card.querySelector('.folderCandidates').parentElement.open &&
+                root.querySelector('section').offsetWidth===332 &&
+                [...card.querySelectorAll('.candidatePath')].every(n=>
+                  n.clientWidth>0 && n.scrollWidth<=n.clientWidth && n.children.length===0)""")
+            assert card(one,"return [...card.querySelectorAll('.candidatePath')].map(n=>n.previousSibling.textContent)") == [
+                'Sidecar · same title and author','Similar filename · Embedded source identity','Embedded title and author']
+            press(one,'.candidateActions button:first-child')
+            until(lambda:js("return window.pathCopied")==str(renamed))
+            js("navigator.clipboard.writeText=async()=>{throw new Error('Unavailable')}")
+            press(one,'.candidateActions button:first-child')
+            until(lambda:card(one,"return card.textContent.includes('Press Ctrl+C to copy the selected path.')"))
+            assert js("return window.getSelection().toString()")==str(renamed)
+            pointer(one,'.candidateActions button:nth-child(2)')
+            until(lambda:opened==[str(nested)])
+            renamed.unlink()
+            renamed.write_bytes(b'media')
+            pointer(one,'.candidateActions button:nth-child(2)')
+            until(lambda:card(one,"return card.textContent.includes('candidate changed or expired')"))
+            assert opened==[str(nested)]
+
+            press(one,'.folderOverride')
+            assert not match(one) and match(two) and match(three)
+            assert paths(two)==[str(second)] and paths(three)==[str(third)]
+            assert card(one,"""return card.querySelector('select').value==='1080' &&
+                card.querySelector('input').checked &&
+                card.querySelector('.prior').textContent.includes('previously saved up to 720p')""")
+            press(one,'.folderOverride')
+            assert match(one)
+            press(one,'.folderOverride')
+            press(two,'.folderOverride')
+            click('skipMatches')
+            assert card(two,"return card.querySelector('input').checked")
+            assert not card(three,"return card.querySelector('input').checked")
+            click('undoMatches')
+            assert card(three,"return card.querySelector('input').checked")
+            press(two,'.folderOverride')
+            assert match(two) and not match(one)
+
+            click('settings')
+            field=js("return $('scanDepth')")
+            field='/element/'+next(iter(field.values()))
+            request(field+'/clear',{})
+            request(field+'/value',{'text':'0'})
+            until(lambda:q.config['scanDepth']==0 and paths(one)==[str(named),str(embedded)])
+            click('videos')
+            assert not match(one) and match(two)
+            assert card(one,"return card.querySelector('select').value==='1080'")
+            click('save')
+            until(lambda:len(q.waiting)==3)
+            job=next(job for job in q.waiting if job['id']==identity)
+            assert job['url']=='https://media.example.org/one-1080p.mp4' and job['decision']['mode']=='upgrade'
+            assert q.quality_history()[identity]['highest']==720
+    finally:
+        request('/url',{'url':'about:blank'})
+        web.queue=previous
+    print('PASS · exact duplicate candidates, keyboard and clipboard at 332px, mocked folder opening, row override and verified quality')
+
+
 def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     original=web.queue
     archive=tmp/'Archive'
@@ -919,7 +1069,8 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     def older_helper(data):
         assert 'embedded' not in data and data.get('option')!='embedded'
         reply=current_action(data)
-        reply.pop('embeddedComparison',None)
+        for key in ('embeddedComparison','candidates','candidateOverflow','candidateScan'):
+            reply.pop(key,None)
         return reply
     q.action=older_helper
     q.action(dict(op='settings',rights=True,dock='right',pattern='{title} [{quality}]',closePolicy='finish'))
@@ -1020,8 +1171,10 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     until(lambda:js("return $('folderState').textContent.startsWith('Last check')"))
     click('videos')
     assert js("return $('results').firstChild.querySelector('input').checked && getComputedStyle($('results').firstChild.querySelector('.match')).color==='rgb(255, 218, 83)'")
+    assert js("return [...$('results').querySelectorAll('.folderCandidates')].every(n=>n.parentElement.hidden)")
     clickNode('#results article:last-child input')
     assert js("return $('save').textContent==='Download 2' && $('results').lastChild.querySelector('.match').textContent.includes('Archive')")
+    assert js("return $('results').lastChild.querySelector('.match').title")==str(archive)
     click('filterExceptions')
     assert js("return $('results').firstChild.hidden && !$('results').lastChild.hidden")
     click('skipMatches')
@@ -1121,6 +1274,8 @@ def check_quality_history(js,click,clickNode,web,request,url,tmp):
     clickNode('#comparisonList input[aria-label^="Check embedded"]')
     until(lambda:js("return $('results').textContent.includes('1080p upgrade available')"))
     assert js("return $('results').textContent.includes('Matching embedded video and source · 720p') && !$('results').querySelector('input').checked")
+    assert js("return $('results').querySelector('.candidatePath').textContent")==str(archive/'Renamed.mp4')
+    assert js("return $('results').querySelector('.candidatePath').previousSibling.textContent.includes('Verified embedded video and source')")
     assert not web.queue.records and not web.queue.receipts
     print('PASS · renamed embedded 720p file suggests 1080p with manual exclusion preserved')
     web.queue=q=start()
@@ -3613,7 +3768,7 @@ def check_paired(js,click,web,net,request,url,tmp):
         del net.requests[before:]
 
 
-def run(tmp,paired_only=False):
+def run(tmp,paired_only=False,duplicate_candidates_only=False):
     source=tmp/'test.mp4'
     clip(source)
     release=threading.Event()
@@ -3776,6 +3931,8 @@ def run(tmp,paired_only=False):
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
+            if duplicate_candidates_only:
+                return check_duplicate_candidates(js,click,clickNode,web,request,url,tmp)
             check_paired(js,click,web,net,request,url,tmp)
             check_best_quality(js,click,clickNode,web,net,request,url,tmp,paired=True)
             if paired_only:
@@ -3793,6 +3950,7 @@ def run(tmp,paired_only=False):
             check_group_review(js,click,web,request,url,tmp)
             check_saved_redirects(js,click,web,request,url,tmp)
             check_scan_limits(js,click,web,request,url,tmp)
+            check_duplicate_candidates(js,click,clickNode,web,request,url,tmp)
             check_batch_panel(js,click,clickNode,web,request,url,tmp)
             check_quality_history(js,click,clickNode,web,request,url,tmp)
             check_video_queue(js,click,clickNode,web,request,url,tmp,capture)
@@ -4715,5 +4873,6 @@ def run(tmp,paired_only=False):
 
 if __name__=='__main__':
     with tempfile.TemporaryDirectory(dir=pocket.ROOT) as root:
-        run(Path(root),paired_only=sys.argv[1:] in (['--paired-only'],['--packaged-only']))
+        run(Path(root),paired_only=sys.argv[1:] in (['--paired-only'],['--packaged-only']),
+            duplicate_candidates_only=sys.argv[1:]==['--duplicate-candidates-only'])
 
