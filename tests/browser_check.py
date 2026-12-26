@@ -3742,10 +3742,13 @@ def prepare_paired(web,tmp):
 def check_filename_fallback(js,click,clickNode,web,request,url,tmp):
     before=web.queue
     source=tmp/'test.mp4'
-    library=tmp/'fallback-library'
-    library.mkdir()
+    root=tmp/'filename-fallback'
+    library=root/'output'
+    library.mkdir(parents=True)
+    # Queue history and session live beside prefs under fixed filenames.
     web.queue=q=pocket.Queue(library,lambda j,d,p:shutil.copyfile(source,d),
-                             prefs=tmp/'fallback-settings.json')
+                             prefs=root/'settings.json')
+    assert not (q.paused or q.pending or q.history)
     q.action(dict(op='settings',rights=True,dock='right',embeddingMode='off',metadata=False))
     calls=[]
     action=q.action
@@ -3812,7 +3815,7 @@ def check_filename_fallback(js,click,clickNode,web,request,url,tmp):
                 until(lambda:len(q.history)>count or bool(q.failed))
             except AssertionError as exc:
                 raise AssertionError((case,js("return $('note').textContent"),
-                                      [data['op'] for data in calls[started:]],q.browser_hold)) from exc
+                                      [data['op'] for data in calls[started:]],q.paused,q.browser_hold)) from exc
             saved=q.history[0]
             assert saved['filename']==expected,(case,saved)
             assert (output/expected).read_bytes()==source.read_bytes()
