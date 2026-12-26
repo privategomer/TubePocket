@@ -54,6 +54,137 @@ class Checks(unittest.TestCase):
         self.base = Path(tmp.name)
         self.lib = self.base/'library'
 
+    def test_tag_editing_policy_and_validation(self):
+        q=app.Queue(self.lib)
+        def preview(detected, mode, user):
+            return q.action(dict(op='previewTags',tags=[detected],edit=dict(mode=mode,tags=user)))['tags'][0]
+
+        detected=['travel','trip=old','Travel','Travel','Trip=Old']
+        user=['  city  ','travel','trip = first','trip = new=more','City','']
+        merged=['travel','Travel','city','City','trip=new=more','Trip=Old']
+        self.assertEqual(preview(detected,'merge',user),merged)
+        self.assertEqual(preview(merged,'merge',user),merged)
+        self.assertEqual(preview(detected,'merge',[]),['travel','Travel','trip=old','Trip=Old'])
+        self.assertEqual(preview(detected,'replace',user),['city','travel','City','trip=new=more'])
+        self.assertEqual(preview(detected,'replace',[]),[])
+        self.assertEqual(preview(['mood=warm','mood=cool'],'merge',[]),['mood=cool'])
+        self.assertEqual(preview(['https://example.org/media?token=secret','travel'],'merge',[]),['travel'])
+        for bad in (None,'tag',[None],['x']*101,['x'*101],['x\0y'],['key='],['=value'],
+                    ['https://example.org/media?token=secret'],['token=secret']):
+            with self.subTest(bad=bad):
+                with self.assertRaises(app.Problem):
+                    preview(detected,'merge',bad)
+        with self.assertRaisesRegex(app.Problem,'Effective tags'):
+            preview([str(i) for i in range(100)],'merge',['extra'])
+        with self.assertRaisesRegex(app.Problem,'mode of merge or replace'):
+            preview(detected,'append',[])
+        with self.assertRaisesRegex(app.Problem,'Detected tags'):
+            preview([{}],'merge',[])
+        # Legacy submission keeps its existing order and duplicates.
+        legacy=row()
+        legacy['info']['tags']=detected
+        self.assertEqual(app.validate(legacy,q.config)['info']['tags'],detected)
+        for bad in (None,'travel',['trip=old','trip=new'],['https://example.org/media']):
+            with self.subTest(effective=bad),self.assertRaises(app.Problem):
+                app.validate(dict(legacy,editedTags=bad),q.config,reviewed=True)
+
+    def test_tag_editing_waiting_lock_checkpoint_and_recovery(self):
+        prefs=self.base/'settings.json'
+        q=app.Queue(self.lib,prefs=prefs)
+        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='pause',paused=True))
+        loc=q.action(dict(op='status'))['destination']
+        items=[]
+        for key in ('one','two','three'):
+            item=row(key)
+            item['info']['tags']=['travel','trip=old']
+            items.append(item)
+        items[1]['editedTags']=[]
+        q.action(dict(op='submit',approved=True,version=3,rows=items,destination=loc['path']))
+        one,two,three=q.waiting
+        edit=dict(op='editWaitingTags',tickets=[one['ticket']],edit=dict(mode='merge',tags=['city','trip=new']))
+        q.action(edit)
+        checkpoint=q.session_path.read_bytes()
+        q.action(edit)
+        self.assertEqual(q.session_path.read_bytes(),checkpoint)
+        self.assertEqual(one['info']['tags'],['travel','city','trip=new'])
+        self.assertEqual(two['info']['tags'],[])
+        self.assertEqual(three['info']['tags'],['travel','trip=old'])
+        self.assertNotIn(b'secret=abc',checkpoint)
+        self.assertEqual(set(json.loads(checkpoint)['choices'][0]),{'id','height','title','lastSave','editedTags'})
+        with patch.object(app,'save_json',side_effect=OSError):
+            with self.assertRaisesRegex(app.Problem,'Could not save tag edits'):
+                q.action(dict(edit,edit=dict(mode='replace',tags=['changed'])))
+        self.assertEqual(one['info']['tags'],['travel','city','trip=new'])
+        self.assertEqual(q.session_path.read_bytes(),checkpoint)
+
+        # Hold the lock until a worker attempting the edit reaches it, then move
+        # one selected attempt into active before the edit can inspect the queue.
+        entering=threading.Event()
+        errors=[]
+        guard=q.guard
+        class ObservedGuard:
+            def __enter__(self):
+                entering.set()
+                guard.acquire()
+            def __exit__(self,*args):
+                guard.release()
+        def apply_edit():
+            try:
+                q.action(dict(edit,tickets=[one['ticket'],three['ticket']],
+                              edit=dict(mode='replace',tags=['wrong'])))
+            except app.Problem as exc:
+                errors.append(str(exc))
+
+        with patch.object(q,'guard',ObservedGuard()),guard:
+            worker=threading.Thread(target=apply_edit)
+            worker.start()
+            self.assertTrue(entering.wait(5))
+            with patch.object(threading.Thread,'start'):
+                q.start_job(three)
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors,['Selection changed. Select only jobs that are still waiting'])
+        self.assertEqual(one['info']['tags'],['travel','city','trip=new'])
+        self.assertEqual(three['info']['tags'],['travel','trip=old'])
+
+        recovered=app.Queue(self.lib,prefs=prefs)
+        self.assertTrue(recovered.paused)
+        reply=recovered.action(dict(op='status'))
+        self.assertEqual(reply['pending'],[dict(id=k,height=720) for k in ('one','two','three')])
+        self.assertEqual(reply['pendingTags'],{'one':['travel','city','trip=new'],'two':[]})
+        recovered.checkpoint()
+        again=app.Queue(self.lib,prefs=prefs)
+        self.assertEqual(again.pending_tags,reply['pendingTags'])
+        data=json.loads(q.session_path.read_bytes())
+        data['choices'][0]['editedTags']=['token=secret']
+        app.save_json(q.session_path,data)
+        rejected=app.Queue(self.lib,prefs=prefs)
+        self.assertTrue(rejected.session_error)
+        self.assertEqual(json.loads(q.session_path.read_bytes()),data)
+
+    def test_tag_editing_original_page_requires_reviewed_tags(self):
+        prefs=self.base/'settings.json'
+        q=app.Queue(self.lib,prefs=prefs)
+        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='pause',paused=True))
+        page='https://clips.example.org/review'
+        digest=hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
+        item=row('web'+digest)
+        item['info'].update(sourceId='src'+digest,sourcePage=page,tags=['detected'])
+        loc=q.action(dict(op='status'))['destination']
+        submit=dict(op='submit',version=3,approved=True,destination=loc['path'])
+        q.action(dict(submit,rows=[dict(item,editedTags=['saved'])]))
+        recovered=app.Queue(self.lib,prefs=prefs)
+        self.assertEqual(recovered.pending_sources[item['info']['id']]['sourcePage'],page)
+        with self.assertRaisesRegex(app.Problem,'Review saved tags on the original page'):
+            recovered.action(dict(submit,rows=[item]))
+        self.assertFalse(recovered.waiting)
+        self.assertEqual(recovered.pending_tags,{item['info']['id']:['saved']})
+        recovered.action(dict(submit,rows=[dict(item,editedTags=[])]))
+        self.assertEqual(recovered.waiting[0]['info']['tags'],[])
+        self.assertEqual(recovered.pending_tags,{})
+
     def test_troubleshooting_is_separate_and_bounded(self):
         path=self.base/'TubePocket-debug.log'
         q=app.Queue(self.lib,clock=lambda:100,debug_path=path)

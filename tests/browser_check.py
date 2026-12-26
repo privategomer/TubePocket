@@ -24,6 +24,22 @@ from test_hls import FakeHTTPS, MASTER, TRACK, Response
 LONG_VIDEO='/videos/a-long-synthetic-title-with-several-words-and-a-video-id-xhA1234'
 
 def fixture(path):
+    if path=='/tagtest/playlist':
+        return ('<title>Tag playlist</title><div class="playlist-videos">'
+                '<a href="/taglist1/video/test">First</a><a href="/taglist2/video/test">Second</a></div>'
+                '<script defer src="/bridge.js"></script>')
+    if path.startswith(('/tag','/web/tag')) and '/video/' in path:
+        ident=path.split('/video/')[0].rsplit('/',1)[1]
+        tags='travel, trip=old'
+        if ident.startswith('tagstream'):
+            return (f'<title>Tag stream</title><meta name="keywords" content="{tags}">'
+                    '<video controls src="https://media.example.org/tag-master.m3u8"></video>'
+                    '<script defer src="/bridge.js"></script>')
+        if ident in ('tag001','taglist2'):
+            tags+=', forest'
+        return (f'<title>Tag fixture {ident}</title><meta name="keywords" content="{tags}">'
+                f'<a download href="https://media.example.org/{ident}-720p.mp4">720p</a>'
+                '<script defer src="/bridge.js"></script>')
     if path.startswith('/fallback') and path.endswith('/video/trail'):
         case=path.removeprefix('/fallback').split('/',1)[0]
         author={'present':'Nora','blank':' \t\u0085\u2003',
@@ -229,12 +245,15 @@ class Fixture(pocket.LocalHandler):
             self.wfile.write(raw)
             return
         content = fixture(self.path)
+        if getattr(self.server,'fresh_tag_detection',False):
+            content = content.replace('travel, trip=old','outdoors, trip=fresh')
         if self.path in ('/template.js','/bridge.js','/paired-setup.js'):
             exact=self.path=='/paired-setup.js'
             script = ((pocket.ROOT/'pocket.template.js').read_text() if self.path=='/template.js'
                       else '' if exact else pocket.render_script(self.server.key))
             # Only the synthetic provider paths simulate the original host.
-            script=script.replace('.test(location.hostname)', '''.test(location.pathname.startsWith('/web/')?
+            script=script.replace('.test(location.hostname)', '''.test(location.pathname.startsWith('/web/') ||
+                location.pathname.startsWith('/taglist') || location.pathname==='/tagtest/playlist'?
                 location.hostname:'spankbang.com')''')
             script=script.replace('async function readHtml(response)',
                 'window.testHtml=readHtml; window.testMembers=members; async function readHtml(response)')
@@ -3875,7 +3894,220 @@ def check_paired(js,click,web,net,request,url,tmp):
         del net.requests[before:]
 
 
-def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_only=False):
+def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
+    original=web.queue
+
+    def new_queue(name):
+        state=tmp/name
+        library=state/'output'
+        library.mkdir(parents=True)
+        queue=pocket.Queue(library,lambda j,d,p:shutil.copyfile(tmp/'test.mp4',d),
+                           prefs=state/'settings.json')
+        assert not (queue.paused or queue.pending or queue.history)
+        queue.action(dict(op='settings',rights=True,metadata=True,pattern='{tags||title}',embeddingMode='off'))
+        queue.action(dict(op='pause',paused=True))
+        web.queue=queue
+        return queue
+
+    def visit(path):
+        request('/url',{'url':url+path})
+        click('toggle')
+        until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+
+    def paste(paths, seconds=15):
+        started=len(web.requests)
+        click('pasteGroup')
+        request('/alert/text',{'text':'\n'.join(url+path for path in paths)})
+        request('/alert/accept',{})
+        until(lambda:js(f"return $('note').textContent.startsWith('Reviewed {len(paths)} of {len(paths)} group')"),
+              seconds=seconds)
+        assert web.requests[started:]==paths
+
+    def edit(form, mode, tags):
+        # Apply is a real trusted click. Set text directly to exercise multiline
+        # input without WebDriver interpreting newline as a form submission.
+        js(f"$('{form}').querySelector('select').value={json.dumps(mode)};"
+           f"$('{form}').querySelector('textarea').value={json.dumps(tags)}")
+        clickNode(f'#{form} button')
+        until(lambda:js(f"return !!$('{form}').querySelector('[role=status]').textContent"))
+
+    def effective():
+        return js("return [...$('results').querySelectorAll('.effectiveTags:not([hidden])')].map(el=>el.textContent)")
+
+    def queue_tags(q):
+        return {job['id']:job['info'].get('tags',[]) for job in q.waiting}
+
+    visit_path='/streamonly/video/test'
+    def page_id(path):
+        return 'web'+hashlib.sha256((url+path+'\n').encode()).hexdigest()[:61]
+
+    try:
+        q=new_queue('tag-large-batch')
+        visit(visit_path)
+        paths=[f'/tag{i:03}/video/test' for i in range(100)]
+        paste(paths,seconds=145)
+        assert js("return $('save').textContent")== 'Download 100'
+        clickNode('#reviewTags summary')
+        edit('reviewTagForm','merge','city\ntrip=first\ntrip=new')
+        merged='Effective tags · travel, city, trip=new'
+        assert effective()==[merged,'Effective tags · travel, forest, city, trip=new']+[merged]*98
+        clickNode('#results article:first-child .editItemTags')
+        edit('reviewTagForm','replace','solo\ntrip=row')
+        assert effective()[:2]==['Effective tags · solo, trip=row','Effective tags · travel, forest, city, trip=new']
+        assert js("return $('results').querySelector('.preview code').textContent")=='solo, trip=row.mp4'
+        clickNode('#results article:nth-child(2) .editItemTags')
+        edit('reviewTagForm','replace','bad=')
+        assert js("return $('reviewTagForm').querySelector('[role=status]').textContent")=='Tag 1 needs both a key and a value'
+        assert effective()[1]=='Effective tags · travel, forest, city, trip=new'
+        click('save')
+        until(lambda:len(q.waiting)==100)
+        expected={f'tag{i:03}':['travel','city','trip=new'] for i in range(100)}
+        expected['tag000']=['solo','trip=row']
+        expected['tag001']=['travel','forest','city','trip=new']
+        assert queue_tags(q)==expected
+        click('videos')
+        paste(['/tag000/video/test','/tagother/video/test'])
+        assert effective()==[]
+        click('save')
+        until(lambda:len(q.waiting)==101)
+        assert queue_tags(q)==dict(expected,tagother=['travel','trip=old'])
+
+        q=new_queue('tag-recovery')
+        visit('/tagtest/playlist')
+        until(lambda:js("return $('note').textContent.startsWith('Reviewed 2 of 2 loaded links')"))
+        clickNode('#reviewTags summary')
+        edit('reviewTagForm','replace','playlist\ntrip=first\ntrip=list')
+        assert effective()==['Effective tags · playlist, trip=list']*2
+        click('save')
+        until(lambda:len(q.waiting)==2)
+
+        first='/taglist1/video/test'
+        second='/taglist2/video/test'
+        single='/web/tagsingle/video/test'
+        a,b,c=map(page_id,(first,second,single))
+        visit(single)
+        until(lambda:js("return !$('save').disabled"))
+        clickNode('#reviewTags summary')
+        edit('reviewTagForm','merge','single')
+        assert effective()==['Effective tags · travel, single, trip=old']
+        click('save')
+        until(lambda:len(q.waiting)==3)
+        assert queue_tags(q)=={a:['playlist','trip=list'],b:['playlist','trip=list'],
+                               c:['travel','single','trip=old']}
+        click('work')
+        clickNode('#waitingTags summary')
+        until(lambda:js("return $('entries').querySelectorAll('.waitingTagPick').length===3"))
+        for i in (1,3):
+            clickNode(f'#entries .item:nth-child({i}) .waitingTagPick')
+        for _ in range(2):
+            edit('waitingTagForm','merge','ready\ntrip=first\ntrip=queue')
+            assert js("return $('waitingTagForm').querySelector('[role=status]').textContent")=='Tags saved for 2 waiting jobs'
+        expected={a:['playlist','ready','trip=queue'],b:['playlist','trip=list'],
+                  c:['travel','single','ready','trip=queue']}
+        assert queue_tags(q)==expected
+        assert js("return $('entries').querySelectorAll('.waitingTagPick:checked').length")==2
+
+        def restart(queue):
+            request('/url',{'url':'about:blank'})
+            web.queue=pocket.Queue(queue.library,lambda j,d,p:shutil.copyfile(tmp/'test.mp4',d),prefs=queue.prefs)
+            assert web.queue.paused and not web.queue.waiting
+            return web.queue
+
+        q=restart(q)
+        library=q.library
+        assert q.pending_tags==expected
+        web.fresh_tag_detection=True
+        visit('/web/tagforeign/video/test')
+        until(lambda:js("return !$('save').disabled"))
+        assert effective()==[]
+        visit(single)
+        until(lambda:js("return !$('save').disabled && !!root.querySelector('.effectiveTags:not([hidden])')"))
+        assert effective()==['Effective tags · '+', '.join(expected[c])]
+        clickNode('#results article .editItemTags')
+        edit('reviewTagForm','replace','')
+        assert effective()==['Effective tags · none']
+        edit('reviewTagForm','merge','trip=override')
+        assert effective()==['Effective tags · travel, single, ready, trip=override']
+        click('resetTags')
+        assert effective()==['Effective tags · '+', '.join(expected[c])]
+        click('save')
+        until(lambda:len(q.waiting)==1)
+        assert queue_tags(q)=={c:expected[c]} and c not in q.pending_tags
+
+        # Activate the two source pages so the saved-list review can use their
+        # verified tab identities and fresh source details.
+        for path,key in ((first,a),(second,b)):
+            visit(path)
+            until(lambda:js(f"return !!GM_getValue('mockTab-{key}',null)"))
+        visit(visit_path)
+        js(f"window.batchTabs={{a:GM_getValue('mockTab-{a}'),b:GM_getValue('mockTab-{b}')}}")
+        click('work')
+        until(lambda:js("return !$('pendingLine').hidden && !$('reviewPending').disabled"))
+        click('reviewPending')
+        until(lambda:js("return $('note').textContent.startsWith('Reviewed 2 of 2 saved choices')"))
+        assert effective()==['Effective tags · '+', '.join(expected[key]) for key in (a,b)],effective()
+        click('all')
+        click('save')
+        until(lambda:len(q.waiting)==3)
+        assert queue_tags(q)==expected and not q.pending_tags
+        click('work')
+        click('pause')
+        until(lambda:len(q.history)==3)
+        for job in q.history:
+            tags=expected[job['id']]
+            assert job['filename']==', '.join(tags)+'.mp4'
+            sidecar=(library/job['filename']).with_suffix('.json')
+            assert json.loads(sidecar.read_text())['tags']==tags
+        web.fresh_tag_detection=False
+        q=new_queue('tag-hls-recovery')
+        master='https://media.example.org/tag-master.m3u8'
+        child='https://media.example.org/tag-track.m3u8'
+        net.files[master]=b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000,RESOLUTION=1280x720\ntag-track.m3u8\n'
+        net.files[child]=TRACK
+        try:
+            stream='/web/tagstream/video/test'
+            def ready_stream():
+                until(lambda:js("return !$('hls').hidden && (!$('save').disabled || !$('reviewHls').hidden)"))
+                if js("return $('save').disabled && !$('reviewHls').disabled"):
+                    click('reviewHls')
+                until(lambda:js("return !$('save').disabled && $('selectHls').checked"))
+            visit(stream)
+            ready_stream()
+            clickNode('#reviewTags summary')
+            edit('reviewTagForm','replace','stream\ntrip=old')
+            click('save')
+            until(lambda:len(q.waiting)==1)
+            job,=q.waiting
+            assert job['hls'] and job['info']['tags']==['stream','trip=old']
+            key=job['id']
+            q.action(dict(op='editWaitingTags',tickets=[job['ticket']],edit=dict(mode='replace',tags=['stream','trip=kept'])))
+            q=restart(q)
+            assert q.pending_tags=={key:['stream','trip=kept']}
+            assert b'tag-master.m3u8' not in q.session_path.read_bytes()
+
+            web.fresh_tag_detection=True
+            visit('/web/tagstreamother/video/test')
+            ready_stream()
+            assert effective()==[]
+            visit(stream)
+            ready_stream()
+            assert effective()==['Effective tags · stream, trip=kept'],effective()
+            assert js("return $('hlsDetails').querySelector('.preview code').textContent")=='stream, trip=kept.mp4'
+            click('save')
+            until(lambda:len(q.waiting)==1)
+            assert q.waiting[0]['id']==key and q.waiting[0]['hls']
+            assert queue_tags(q)=={key:['stream','trip=kept']} and not q.pending_tags
+        finally:
+            del net.files[master],net.files[child]
+        print('PASS · 100 pasted tag edits, item and batch isolation, playlist, single and HLS review, '
+              'waiting selection, original-page and saved-list recovery, and three metadata saves')
+    finally:
+        web.fresh_tag_detection=False
+        web.queue=original
+
+
+def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_only=False,
+        tag_editing_only=False):
     source=tmp/'test.mp4'
     clip(source)
     release=threading.Event()
@@ -4040,6 +4272,8 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             first=request('/window',method='GET')
             if duplicate_candidates_only:
                 return check_duplicate_candidates(js,click,clickNode,web,request,url,tmp)
+            if tag_editing_only:
+                return check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
             if filename_fallback_only:
                 prepare_paired(web,tmp)
                 return check_filename_fallback(js,click,clickNode,web,request,url,tmp)
@@ -4979,6 +5213,11 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
             session='/session/'+resp['sessionId']
             check_filename_fallback(js,click,clickNode,web,request,url,tmp)
+            request('',method='DELETE')
+            session=''
+            resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
+            session='/session/'+resp['sessionId']
+            check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
         finally:
             release.set()
             if session:
@@ -4991,5 +5230,6 @@ if __name__=='__main__':
     with tempfile.TemporaryDirectory(dir=pocket.ROOT) as root:
         run(Path(root),paired_only=sys.argv[1:] in (['--paired-only'],['--packaged-only']),
             duplicate_candidates_only=sys.argv[1:]==['--duplicate-candidates-only'],
-            filename_fallback_only=sys.argv[1:]==['--filename-fallback-only'])
+            filename_fallback_only=sys.argv[1:]==['--filename-fallback-only'],
+            tag_editing_only=sys.argv[1:]==['--tag-editing-only'])
 
