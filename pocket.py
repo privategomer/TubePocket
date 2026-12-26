@@ -53,7 +53,7 @@ if not re.fullmatch(r'[0-9]+[.][0-9]+[.][0-9]+',VERSION):
 
 TOKENS = ('title','id','author','published','date','quality','height','playlist','site',
           'headline','duration','tags','genre','language','views','likes','comments','categories')
-TOKEN = re.compile(r'\{([a-z]+)\}')
+TOKEN = re.compile(r'\{([a-z]+)(?:\|\|([a-z]+))?\}')
 
 
 ARTWORK = ('professional', 'oohlala', 'lololol')
@@ -70,12 +70,13 @@ def artwork(name, poster=False):
 
 
 def validate_pattern(value):
-    if (not isinstance(value, str) or not 1 <= len(value) <= 180
-            or not TOKEN.findall(value) or not set(TOKEN.findall(value)).issubset(TOKENS)
-            or re.search(r'[{}]', TOKEN.sub('', value))):
-        raise Problem(f'Filename {str(value)[:180]!r} needs 1 to 180 characters with fields from ' +
-                      ', '.join('{'+k+'}' for k in TOKENS))
-    return value
+    if isinstance(value, str) and 1 <= len(value) <= 180:
+        tokens = TOKEN.findall(value)
+        if (tokens and all(key in TOKENS for token in tokens for key in token if key)
+                and not re.search(r'[{}]', TOKEN.sub('', value))):
+            return value
+    raise Problem(f'Filename pattern received {str(value)[:180]!r}. Use 1 to 180 characters with '
+                  '{field} or {field||field}. Available fields are ' + ', '.join(TOKENS))
 
 
 def stem_for(job, measured, limit=None):
@@ -84,11 +85,19 @@ def stem_for(job, measured, limit=None):
     quality = job['height'] if job.get('hls') and job['height'] else height
     fields = dict(info, height=height, quality=f'{quality}p',
                   date=str(info.get('published') or '')[:10])
-    def replace(match):
-        value = fields.get(match[1])
+    def formatted(key):
+        value = fields.get(key)
         if isinstance(value, list):
             value = ', '.join(str(part) for part in value)
-        return str(value) if value is not None and value != '' else 'Unknown'
+        return '' if value is None else str(value)
+    def replace(match):
+        first = formatted(match[1])
+        if match[2] is None:
+            return first or 'Unknown'
+        for text in (first, formatted(match[2])):
+            if text.strip():
+                return text
+        return 'Unknown'
     return safe_title(TOKEN.sub(replace, job['pattern']), limit)
 
 
