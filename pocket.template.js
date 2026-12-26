@@ -718,6 +718,8 @@ label.item{cursor:pointer;font-size:13px;margin:9px 0}.item>div,.item>span{flex:
 #results article{padding:10px 0;border-top:1px solid #374150}
 #results article .item{padding:0;border:0;align-items:flex-start}
 #results .item input{margin-top:2px}
+.tagEditor textarea{box-sizing:border-box;width:100%;resize:vertical}
+.effectiveTags{overflow-wrap:anywhere;white-space:pre-wrap}
 .preview{padding:7px 10px;border-left:3px solid var(--accent);background:#0b1019;border-radius:4px;margin:8px 0}
 .preview code{display:block;overflow-wrap:anywhere;color:#f5f9ff;font:13px/1.5 monospace}
 .candidatePath{display:block;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:isolate;color:#f5f9ff;margin:4px 0}
@@ -912,6 +914,12 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <small>Open Metadata to insert a field. The final resolution or collision number can change the saved name.</small>
 <small>{id} {date} {published} {height} {playlist} {site} {headline} {duration} {tags} {genre} {language} {views} {likes} {comments} {categories}</small>
 </details>
+<details id="reviewTags" hidden><summary>Edit review tags</summary>
+<small id="tagScope"></small>
+<div class="line"><button id="allTags" hidden>Edit all ready items</button></div>
+<div id="reviewTagForm"></div>
+<button id="resetTags">Reset tags</button>
+</details>
 <div id="pick" class="line" hidden><label class="item"><input id="all" type="checkbox"><span id="allLabel">Select new</span></label><small id="count"></small></div>
 <small id="compareNote" role="status" hidden></small>
 <div id="exceptions" class="line" hidden><button id="filterExceptions" aria-pressed="false">Needs attention</button><button id="skipMatches" hidden>Uncheck matches</button><button id="undoMatches" hidden>Undo</button></div>
@@ -1026,6 +1034,9 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <small>Waiting for review. Reopen source tabs for other sites and recheck streams on their original pages. Transfers start over.</small>
 <div id="pendingItems"></div></div>
 <button id="resumeOthers" hidden>Resume others</button>
+<details id="waitingTags" hidden><summary>Edit waiting tags</summary>
+<small>Select waiting jobs below.</small><div id="waitingTagForm"></div>
+</details>
 <div id="jobs"><div id="entries"></div><div id="queueArt" aria-hidden="true"></div></div>
 <div id="rowMenu" popover="manual" role="group" aria-label="Queue actions"></div>
 <details id="log" hidden><summary>Recent helper events</summary><pre id="events"></pre></details>
@@ -1861,7 +1872,7 @@ function hlsSelection(){
   if(!streamPicked()) return [];
   const {choice,height,rendition}=hlsReady;
   const decision=qualityDecision(info,hlsReady,hlsManual,priorFor(info));
-  return [{info,best:{kind:"hls",choice,height,rendition,ext:"mp4"},override,repeat,decision,
+  return [{info,editedTags:editedTags(hlsRow),best:{kind:"hls",choice,height,rendition,ext:"mp4"},override,repeat,decision,
     tab:autoClose()?tabFor(info.id):undefined}];
 }
 function hlsExceptionFor(id){
@@ -2272,7 +2283,7 @@ function selection() {
   const direct=chosen.length===1?"1 direct file":chosen.length+" direct files";
   $("save").textContent="Download "+(stream?(hlsReady.height?hlsReady.height+"p HLS":"HLS"):
     !chosen.length?"selected":hasStream?direct:chosen.length);
-  $("save").disabled=!online || !snapshot?.destination?.path || busy || !!hlsRequest || !(stream?hlsSelection():chosen).length ||
+  $("save").disabled=!online || !snapshot?.destination?.path || busy || reviewTagBusy || !!hlsRequest || !(stream?hlsSelection():chosen).length ||
     !$("rights").checked || !snapshot?.settings.rights;
   $("collect").disabled=busy;
   $("collect").hidden=!tabSupport && mode==="page";
@@ -2282,6 +2293,7 @@ function selection() {
   $("refreshTabs").disabled=busy;
   $("tabHelp").hidden=mode==="page" || savedReview;
   $("pasteGroup").disabled=busy;
+  reviewTagControls();
   $("reviewPending").disabled=busy || !online || !$("rights").checked || !snapshot?.settings.rights;
   $("clearPending").disabled=busy || !online;
   for(const btn of $("results").querySelectorAll(".loadDetails"))
@@ -2686,11 +2698,144 @@ click($("refreshFolders"),async()=>{
   compareReview(true);
 });
 click($("checkDestination"),()=>command({op:"status",refresh:true}));
+function tagEditor(id, apply){
+  const box=$(id);
+  box.className="tagEditor";
+  const mode=el("select");
+  mode.setAttribute("aria-label","Tag edit mode");
+  mode.add(new Option("Merge","merge"));
+  mode.add(new Option("Replace","replace"));
+  const input=el("textarea");
+  input.rows=3;
+  input.setAttribute("aria-label","Tags, one per line");
+  input.autocomplete="off";
+  input.spellcheck=false;
+  const button=el("button","Apply tags");
+  const help=el("small","One plain tag or key=value per line. Empty Replace clears the tags.");
+  const status=el("small");
+  status.setAttribute("role","status");
+  click(button,async()=>{
+    button.disabled=true;
+    status.textContent="";
+    try{
+      await apply({mode:mode.value,tags:input.value?input.value.split("\n"):[]});
+    }catch(error){
+      status.textContent=error.message;
+    }finally{
+      button.disabled=false;
+      reviewTagControls();
+      waitingTagControls();
+    }
+  });
+  box.append(help,input,mode,button,status);
+  return {mode,input,button,status};
+}
+
+let reviewTags={batch:new Map(),items:new Map()}, tagTarget=null, reviewTagBusy=false;
+const tagKey=row=>JSON.stringify([row.info.id,row.info.sourceId]);
+const readyTagRows=()=>displayedRows().filter(row=>!row.error && !row.deferred &&
+  (row===hlsRow?!$("hls").hidden:!!chosenFile(row)));
+function savedTags(row){
+  if(row.recovery) return row.recovery.savedTags;
+  if(mode!=="page" || autoStarted || !Object.hasOwn(snapshot?.pendingTags||{},row.info.id)) return;
+  const {id,sourceId,sourcePage}=row.info;
+  const saved=snapshot.pendingSources?.[id];
+  // A retained digest also identifies sources whose page URL could not be saved.
+  if(saved?.sourceId && saved.sourceId===sourceId && (!saved.sourcePage || saved.sourcePage===sourcePage))
+    return snapshot.pendingTags[id];
+}
+const baseTags=row=>savedTags(row) ?? row.info.tags ?? [];
+function editedTags(row){
+  if(!row) return;
+  const key=tagKey(row);
+  return reviewTags.items.get(key) ?? reviewTags.batch.get(key) ?? savedTags(row);
+}
+function reviewTagControls(){
+  const ready=readyTagRows();
+  const single=tagTarget && ready.find(row=>tagKey(row)===tagTarget);
+  $("reviewTags").hidden=!snapshot?.tagEditing || !ready.length;
+  $("allTags").hidden=!tagTarget;
+  $("tagScope").textContent=single?"Only "+single.info.title:
+    tagTarget?"This item is no longer ready.":ready.length===1?"This video":"All "+ready.length+" ready items";
+  reviewTagEditor.button.disabled=!online || busy || reviewTagBusy || !(tagTarget?single:ready.length);
+  $("resetTags").disabled=busy || reviewTagBusy || (tagTarget?
+    !reviewTags.items.has(tagTarget):!reviewTags.batch.size);
+}
+function setTagTarget(target){
+  tagTarget=target;
+  reviewTagEditor.input.value="";
+  reviewTagEditor.mode.value="merge";
+  reviewTagEditor.status.textContent="";
+  reviewTagControls();
+}
+function resetReviewTags(){
+  reviewTags={batch:new Map(),items:new Map()};
+  $("reviewTags").open=false;
+  setTagTarget(null);
+}
+const reviewTagEditor=tagEditor("reviewTagForm",async edit=>{
+  const review=reviewTags, target=tagTarget;
+  const items=readyTagRows().filter(row=>!target || tagKey(row)===target);
+  const identity=items.map(tagKey);
+  if(!items.length || busy) return;
+  reviewTagBusy=true;
+  selection();
+  try{
+    const {tags}=await send({op:"previewTags",edit,tags:items.map(baseTags)});
+    if(review!==reviewTags || location.href!==current || suspended || target!==tagTarget ||
+        JSON.stringify(identity)!==JSON.stringify(readyTagRows().filter(row=>!target || tagKey(row)===target).map(tagKey)))
+      throw new Error("The review changed. Apply the tags again.");
+    const effective=target?review.items:review.batch;
+    identity.forEach((key,index)=>effective.set(key,tags[index]));
+    updateReviewTags();
+    reviewTagEditor.status.textContent=edit.mode==="merge"?"Tags merged for review.":"Tags replaced for review.";
+  }finally{
+    reviewTagBusy=false;
+    selection();
+  }
+});
+click($("allTags"),()=>setTagTarget(null));
+click($("resetTags"),()=>{
+  if(tagTarget) reviewTags.items.delete(tagTarget);
+  else reviewTags.batch.clear();
+  reviewTagEditor.status.textContent="Tag edit reset.";
+  updateReviewTags();
+  selection();
+});
+
+const waitingTagTickets=new Set();
+let waitingTagBusy=false;
+function waitingTagControls(){
+  const showing=page==="jobs" && snapshot?.tagEditing && snapshot.jobs.some(j=>j.state==="Queued");
+  $("waitingTags").hidden=!showing;
+  waitingTagEditor.button.disabled=!showing || !online || waitingTagBusy || !waitingTagTickets.size;
+}
+const waitingTagEditor=tagEditor("waitingTagForm",async edit=>{
+  const tickets=[...waitingTagTickets];
+  if(!tickets.length) return;
+  waitingTagBusy=true;
+  waitingTagControls();
+  try{
+    const reply=await command({op:"editWaitingTags",tickets,edit});
+    waitingTagEditor.status.textContent=reply.note;
+  }finally{
+    waitingTagBusy=false;
+  }
+});
+$("waitingTags").ontoggle=()=>{
+  if(!$("waitingTags").open){
+    waitingTagTickets.clear();
+    waitingTagEditor.input.value="";
+    waitingTagEditor.status.textContent="";
+  }
+  renderQueue();
+};
+
 const fields = ["title","author","date","quality","id","playlist","height","published",
   "site","headline","duration","tags","genre","language","views","likes","comments","categories"];
 function metadata(row) {
   const h=chosenFile(row)?.height;
-  return {...row.info, date:row.info.published?.slice(0,10), quality:h?h+"p":null, height:h||null};
+  return {...row.info,tags:editedTags(row) ?? row.info.tags,date:row.info.published?.slice(0,10), quality:h?h+"p":null, height:h||null};
 }
 function displayValue(value) {
   if(Array.isArray(value)) return value.join(", ");
@@ -2763,6 +2908,23 @@ function updatePreviews(items=displayedRows()){
     if(result.missing?.length) row.output.append(el("small","Unavailable · "+result.missing.join(", ")));
   }
 }
+function showEffectiveTags(row){
+  const tags=editedTags(row);
+  row.tagSummary.hidden=tags===undefined;
+  row.tagSummary.textContent=tags?.length?"Effective tags · "+tags.join(", "):"Effective tags · none";
+}
+function updateReviewTags(){
+  for(const row of displayedRows()){
+    if(!row.tagSummary) continue;
+    showEffectiveTags(row);
+    if(row.metadataDetails){
+      const details=showMetadata(row);
+      row.metadataDetails.replaceWith(details);
+      row.metadataDetails=details;
+    }
+  }
+  updatePreviews();
+}
 function showMetadata(row) {
   const details=el("details");
   details.className="metadata";
@@ -2826,7 +2988,23 @@ function appendFileDetails(card,row){
   row.output.ontoggle=()=>{row.showName=row.output.open;};
   row.output.className="preview";
   card.append(row.output);
-  if(!row.error) card.append(showMetadata(row));
+  if(!row.error){
+    row.tagSummary=el("small");
+    row.tagSummary.className="effectiveTags";
+    showEffectiveTags(row);
+    card.append(row.tagSummary);
+    const edit=el("button","Edit item tags");
+    edit.className="editItemTags";
+    edit.hidden=!snapshot?.tagEditing || !chosenFile(row);
+    click(edit,()=>{
+      if(busy || reviewTagBusy) return;
+      setTagTarget(tagKey(row));
+      $("reviewTags").open=true;
+      reviewTagEditor.input.focus();
+    });
+    row.metadataDetails=showMetadata(row);
+    card.append(edit,row.metadataDetails);
+  }
   updatePreviews([row]);
 }
 function videoCard(row){
@@ -3219,7 +3397,8 @@ click($("reviewPending"),async()=>{
   const list=snapshot.pending.slice(start,start+250).map(({id,height},i)=>({
     id,height,url:!snapshot?.pendingSources?.[id] && legacyHost && !webId(id)?location.origin+"/"+id+"/video/":null,
     title:snapshot.pendingTitles?.[id] || "Saved item "+(start+i+1),
-    unnamed:!snapshot.pendingTitles?.[id]
+    unnamed:!snapshot.pendingTitles?.[id],
+    savedTags:Object.hasOwn(snapshot.pendingTags||{},id)?snapshot.pendingTags[id]:undefined
   }));
   if(!list.length) return;
   const loaded=await loadedVideos(undefined,true);
@@ -3231,6 +3410,10 @@ click($("reviewPending"),async()=>{
 function renderQueue(){
   if(!snapshot) return;
   const {jobs:work,completed,events}=snapshot;
+  const waiting=new Set(work.filter(j=>j.state==="Queued").map(j=>j.ticket));
+  for(const ticket of waitingTagTickets) if(!waiting.has(ticket)) waitingTagTickets.delete(ticket);
+  waitingTagControls();
+  const selectingTags=!$("waitingTags").hidden && $("waitingTags").open;
   const pending=snapshot.pending||[];
   for(const [id,label,n] of [["work","Queue",work.length+pending.length],["done","Completed",completed.length]]){
     const suffix=" ("+n+")";
@@ -3314,7 +3497,8 @@ function renderQueue(){
     const queued=page==="jobs" && item.state==="Queued";
     const nextUp=queued && first===item;
     const cached=old.get(item.ticket);
-    const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes].join("/"):null;
+    const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
+      selectingTags,selectingTags?JSON.stringify(item.tags):""].join("/"):null;
     if(queued && cached?.waitingStamp===stamp){
       list.push(cached);
       continue;
@@ -3339,6 +3523,23 @@ function renderQueue(){
     const meta=el("small","#"+item.number+" · "+quality+" · "+state+(snapshot.solo===item.ticket?" · Running alone":""));
     if(nextUp) meta.className="nextUp";
     title.append(meta);
+    if(queued && selectingTags){
+      const pick=el("input");
+      pick.className="waitingTagPick";
+      pick.type="checkbox";
+      pick.checked=waitingTagTickets.has(item.ticket);
+      pick.onchange=event=>{
+        if(!event.isTrusted) return;
+        if(pick.checked) waitingTagTickets.add(item.ticket);
+        else waitingTagTickets.delete(item.ticket);
+        waitingTagControls();
+      };
+      const label=el("label");
+      label.append(pick,"Select #"+item.number+" for tag editing");
+      const tags=el("small",item.tags?.length?"Tags · "+item.tags.join(", "):"Tags · none");
+      tags.className="effectiveTags";
+      title.append(label,tags);
+    }
     if((item.segments || item.total) && !item.filename){
       const pct=Math.min(100,100*(item.segments?item.segmentsDone/item.segments:item.received/item.total));
       const text=pct>0 && pct<0.1?"<0.1%":pct<100&&pct>99.9?">99.9%":pct.toFixed(1)+"%";
@@ -3507,7 +3708,8 @@ function jobs(reply) {
   online=true;
   const location=reply.destination;
   const changedLimit=location.maxBytes!==snapshot?.destination?.maxBytes;
-  const newHelper=reply.heightOverride!==snapshot?.heightOverride;
+  const newHelper=reply.heightOverride!==snapshot?.heightOverride || reply.tagEditing!==snapshot?.tagEditing;
+  const previousTags=displayedRows().map(row=>[row,JSON.stringify(savedTags(row))]);
   snapshot=reply;
   inQueue=new Map(reply.jobs.filter(item=>!item.retry).map(item=>[item.id,item]));
   if(highlighted && !reply.jobs.some(item=>item.ticket===highlighted && !item.retry)) highlighted=null;
@@ -3525,7 +3727,8 @@ function jobs(reply) {
   $("checkDestination").hidden=!location.error;
   syncSettings(reply.settings);
   if(rows.map(matchHistory).some(Boolean) || newHelper) draw();
-  if(changedLimit) updatePreviews();
+  if(previousTags.some(([row,old])=>old!==JSON.stringify(savedTags(row)))) updateReviewTags();
+  else if(changedLimit) updatePreviews();
   const hold=reply.pendingError?"Could not save queue · ":reply.browserHold==="pause"?"Paused until Firefox opens · ":reply.browserHold==="finish"?"Finishing active downloads · ":"";
   const savedQueue=reply.pending?.length?"Queue · "+reply.pending.length+" awaiting review · ":"";
   $("online").title=$("online").textContent="Connected · "+savedQueue+hold+(reply.paused?"Queue paused · ":"")+
@@ -4056,6 +4259,7 @@ async function inspectSingle(force=false,includePlayback=false){
     }
     resetTab();pageToken=newPageToken();lastTab=undefined;
     current=location.href;
+    resetReviewTags();
     mode="page";autoStarted=false;submitted="";singleId="";
     rows=[];draw();registerTab(null);
   }
@@ -4270,6 +4474,7 @@ async function collectTabs(refresh){
     if(!list.size){
       return note("No direct videos found. Choose Open TubePocket in the Tampermonkey menu on each tab first."+extra,"videos");
     }
+    resetReviewTags();
     dismissedTabs.clear();
     rows=[...list.values()];
   }else{
@@ -4300,6 +4505,7 @@ click($("collect"),()=>{
   if(busy) return;
   if(mode!=="page"){
     manualLinks();
+    resetReviewTags();
     mode="page";rows=[];submitted="";autoStarted=false;
     draw();inspectSingle();
     return;
@@ -4375,6 +4581,7 @@ click($("pasteGroup"),async()=>{
   if(!pasted?.trim()) return;
   const group=groupLinks(pasted);
   if(!group.list.length){
+    resetReviewTags();
     mode="group";rows=[];draw();
     $("scan").hidden=true;
     manualLinks(group.pendingLinks.values());
@@ -4696,6 +4903,7 @@ async function review(list,group=null){
   manualLinks();
   // Remove confirmed choices as we go. A stop leaves the unvisited tail available.
   const pending=group?.pendingLinks || new Map(list.filter(item=>item.url).map(item=>[item,item.url]));
+  resetReviewTags();
   busy=true;
   rows=[];draw();
   scanning=new AbortController();
@@ -4862,10 +5070,10 @@ async function refreshReviews(selected,stream){
   return !changed;
 }
 async function submit(stream){
-  if(busy || hlsRequest || !$("rights").checked) return;
+  if(busy || reviewTagBusy || hlsRequest || !$("rights").checked) return;
   if(location.href!==current) return note("Page changed. Review again.");
   const selectedFiles=()=>stream?hlsSelection():selection().map(row=>({
-    info:row.info,best:approvedFile(chosenFile(row)),
+    info:row.info,editedTags:editedTags(row),best:approvedFile(chosenFile(row)),
     decision:qualityDecision(row.info,chosenFile(row),row.explicitRepeat,priorFor(row.info)),
     override:!!row.override && !meetsMinimum(chosenFile(row)),repeat:row.saved,tab:autoClose()?row.sourceTab:undefined
   }));

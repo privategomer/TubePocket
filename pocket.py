@@ -15,6 +15,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import ipaddress
+import itertools
 import json
 import math
 import os
@@ -1010,6 +1011,63 @@ def metadata_text(value,limit):
     return ' '.join(value.split()) or None
 
 
+MAX_TAGS = 100
+MAX_TAG_LENGTH = 100
+
+
+def validate_tags(tags, field):
+    if not isinstance(tags,list) or len(tags)>MAX_TAGS or any(
+            not isinstance(tag,str) or len(tag)>MAX_TAG_LENGTH or '\x00' in tag for tag in tags):
+        raise Problem(f'{field} must be a list of up to {MAX_TAGS} text tags, '
+                      f'each at most {MAX_TAG_LENGTH} characters with no NUL')
+
+
+def normalize_tags(tags, *, user):
+    for index, raw in enumerate(tags,1):
+        tag = metadata_text(raw,MAX_TAG_LENGTH)
+        if tag is None:
+            if user and raw.strip():
+                raise Problem(f'Tag {index} contains unsupported text')
+            continue
+        key, separator, value = tag.partition('=')
+        if separator:
+            key, value = key.strip(), value.strip()
+            if not key or not value:
+                if user:
+                    raise Problem(f'Tag {index} needs both a key and a value')
+                continue
+            yield key, key+'='+value
+        else:
+            yield None, tag
+
+
+def tag_edit(edit):
+    if not isinstance(edit,dict) or set(edit)!={'mode','tags'} or edit['mode'] not in ('merge','replace'):
+        raise Problem('Tag edit needs a mode of merge or replace and a tags list')
+    validate_tags(edit['tags'],'User tags')
+    return edit['mode'], list(normalize_tags(edit['tags'],user=True))
+
+
+def resolve_tags(detected, edit):
+    mode, user = edit
+    plain, keyed = {}, {}
+    baseline = normalize_tags(detected,user=False) if mode=='merge' else ()
+    for key, tag in itertools.chain(baseline,user):
+        if key is None:
+            plain[tag] = None
+        else:
+            keyed[key] = tag
+    result = [*plain,*keyed.values()]
+    validate_tags(result,'Effective tags')
+    return result
+
+
+def checked_edited_tags(tags):
+    if resolve_tags([],tag_edit(dict(mode='replace',tags=tags)))!=tags:
+        raise Problem('Edited tags changed. Apply the edit again')
+    return tags.copy()
+
+
 def page_metadata(info):
     result = {}
     ident = info.get('id')
@@ -1039,10 +1097,10 @@ def page_metadata(info):
             result['published'] = published
         except ValueError:
             pass
-    for key,limit in (('tags',100),('categories',20)):
+    for key,limit in (('tags',MAX_TAGS),('categories',20)):
         values = info.get(key)
         if isinstance(values,list) and len(values)<=limit:
-            safe = [text for item in values if (text:=metadata_text(item,100))]
+            safe = [text for item in values if (text:=metadata_text(item,MAX_TAG_LENGTH))]
             if safe:
                 result[key] = safe
     heights = info.get('heights')
@@ -1098,10 +1156,12 @@ def validate(item, config, *, reviewed=False, resolve_choice=None):
         raise Problem('Unknown media choice')
     else:
         media_url(best.get('url'),direct=reviewed)
-    tags = info.get('tags', [])
-    if not isinstance(tags, list) or len(tags)>100 or any(
-            not isinstance(tag, str) or len(tag)>100 or '\x00' in tag for tag in tags):
-        raise Problem('Expected up to 100 text tags of at most 100 characters each')
+    edited = {}
+    if 'editedTags' in item:
+        if not reviewed:
+            raise Problem('Tag edits require a reviewed submission')
+        edited['editedTags'] = checked_edited_tags(item['editedTags'])
+    validate_tags(info.get('tags',[]),'Detected tags')
     tab = item.get('tab')
     if tab is not None and (not isinstance(tab,str) or not re.fullmatch('[a-f0-9]{32}', tab)):
         raise Problem('Invalid tab reference. Reload the video page')
@@ -1109,13 +1169,15 @@ def validate(item, config, *, reviewed=False, resolve_choice=None):
     info = dict(page_metadata(info),**source)
     # A malformed title must not prevent saving an otherwise reviewed file.
     info.setdefault('title','Video')
+    if edited:
+        info['tags'] = edited['editedTags']
     return dict(tab=tab, id=info['id'], title=info['title'], height=height, ext=best['ext'],
                 url=best.get('url'), hls=choice, info=info, minimum=minimum, allowRedirects=reviewed,
                 override=minimum<config['minimum'] or height is None, metadata=config['metadata'],
                 pattern=config['pattern'], nameLimit=config['nameLimit'],
                 exportSource=config.get('exportSource') is True,
                 privateSourceId=source.get('sourceId') if 'sourcePage' not in source else None,
-                ticket=secrets.token_hex(8),
+                ticket=secrets.token_hex(8), **edited,
                 state='Queued', received=0, total=None, cancel=threading.Event(),
                 meter=Meter())
 
@@ -1867,6 +1929,11 @@ def session_row(item, completed=False):
     title = re.sub(r'https?://\S+', '', item.get('title',''), flags=re.I)
     row = dict(id=key,height=height,title=(metadata_text(title,500) or '')[:320])
     row.update(stored_source(item.get('info',item),key))
+    if not completed and 'editedTags' in item:
+        try:
+            row['editedTags'] = checked_edited_tags(item['editedTags'])
+        except Problem as exc:
+            raise ValueError('Invalid saved tags') from exc
     if completed:
         occurrence = item.get('occurrence')
         if isinstance(occurrence,str) and re.fullmatch('[0-9a-f]{16}',occurrence):
@@ -2026,6 +2093,7 @@ class Queue:
         self.last_session = None
         self.pending_titles = {}
         self.pending_sources = {}
+        self.pending_tags = {}
         if self.session_path and self.session_path.exists():
             try:
                 self.restore_session(json.loads(self.session_path.read_text()))
@@ -2118,6 +2186,7 @@ class Queue:
         choices = {}
         titles = {}
         sources = {}
+        tags = {}
         for item in data['choices']:
             row = session_row(item)
             key = row['id']
@@ -2129,6 +2198,8 @@ class Queue:
                 source = stored_source(row,key)
                 if source:
                     sources[key] = source
+                if 'editedTags' in row:
+                    tags[key] = row['editedTags']
             if row['title']:
                 titles[key] = row['title']
         history = deque(maxlen=100)
@@ -2149,14 +2220,20 @@ class Queue:
         self.pending = {**choices,**self.pending}
         self.pending_titles = titles
         self.pending_sources = sources
+        self.pending_tags = tags
         self.paused = data['paused'] and bool(self.pending)
 
     def checkpoint(self):
         if not self.session_path or self.stopping:
             return
         jobs = [*self.active.values(),*self.waiting,*reversed(self.failed.values())]
-        pending = [dict(item,title=self.pending_titles.get(item['id'],''),**self.pending_sources.get(item['id'],{}))
-                   for item in self.review_list()]
+        pending = []
+        for item in self.review_list():
+            key = item['id']
+            row = dict(item,title=self.pending_titles.get(key,''),**self.pending_sources.get(key,{}))
+            if key in self.pending_tags:
+                row['editedTags'] = self.pending_tags[key]
+            pending.append(row)
         try:
             data = session_data((j for j in jobs if not j.get('discard')),pending,
                                 self.history,self.paused,self.last_save)
@@ -2474,6 +2551,7 @@ class Queue:
             self.pending = items
             self.pending_sources = {k:v for k,v in self.pending_sources.items() if k in items}
             self.pending_titles = {k:v for k,v in self.pending_titles.items() if k in items}
+            self.pending_tags = {k:v for k,v in self.pending_tags.items() if k in items}
         self.pending_error = False
 
     def tick(self, now=None):
@@ -2811,10 +2889,50 @@ class Queue:
         finally:
             self.scan_guard.release()
 
+    def edit_waiting_tags(self, data):
+        # action holds guard, shared with pump and start_job.
+        tickets = data.get('tickets')
+        if (not isinstance(tickets,list) or not 1<=len(tickets)<=500 or any(
+                not isinstance(ticket,str) or not re.fullmatch('[0-9a-f]{16}',ticket) for ticket in tickets)
+                or len(set(tickets))!=len(tickets)):
+            raise Problem('Select 1 to 500 distinct waiting tickets')
+        edit = tag_edit(data.get('edit'))
+        waiting = {job['ticket']:job for job in self.waiting}
+        if any(ticket not in waiting for ticket in tickets):
+            raise Problem('Selection changed. Select only jobs that are still waiting')
+        changes = []
+        for ticket in tickets:
+            job = waiting[ticket]
+            tags = resolve_tags(job['info'].get('tags',[]),edit)
+            if job.get('editedTags')!=tags:
+                changes.append((job,job['info'],job.get('editedTags'),tags))
+        for job, info, _, tags in changes:
+            job.update(info=dict(info,tags=tags),editedTags=tags)
+        self.checkpoint()
+        if self.session_error:
+            for job, info, previous, _ in changes:
+                job['info'] = info
+                if previous is None:
+                    job.pop('editedTags')
+                else:
+                    job['editedTags'] = previous
+            raise Problem('Could not save tag edits. Check private/session.json and try again')
+        for job, _, _, _ in changes:
+            self.event(job,'Waiting tags updated with '+edit[0])
+        return f'Tags saved for {len(tickets)} waiting jobs'
+
     def action(self, data):
         if not isinstance(data, dict):
             raise Problem('Expected a command')
         op = data.get('op')
+        if op=='previewTags':
+            edit = tag_edit(data.get('edit'))
+            rows = data.get('tags')
+            if not isinstance(rows,list) or not 1<=len(rows)<=500:
+                raise Problem('Expected tags for 1 to 500 review items')
+            for tags in rows:
+                validate_tags(tags,'Detected tags')
+            return dict(tags=[resolve_tags(tags,edit) for tags in rows])
         if op=='compareNames':
             return self.compare_names(data)
         if op=='comparisonFolder':
@@ -2927,6 +3045,10 @@ class Queue:
                 fresh = []
                 for job, row in zip(jobs, rows):
                     key = job['id']
+                    source = self.pending_sources.get(key,{}).get('sourceId')
+                    if (key in self.pending_tags and 'editedTags' not in job and source
+                            and source==job['info'].get('sourceId')):
+                        raise Problem('Review saved tags on the original page before downloading')
                     prior = self.records.get(key)
                     # A second click from an old tab must not repeat a newer save.
                     repeat = row.get('repeat')
@@ -2954,6 +3076,8 @@ class Queue:
                     if job['tab']:
                         signals[job['tab']] = job['ticket']
                 note = f'Queued {len(fresh)} · {len(jobs)-len(fresh)} already queued or saved'
+            elif op == 'editWaitingTags':
+                note = self.edit_waiting_tags(data)
             elif op == 'comparisonFolder':
                 old = self.config['compareFolders']
                 options = self.config['compareOptions'].copy()
@@ -3078,7 +3202,10 @@ class Queue:
                             raise Problem('Review HLS again before retrying')
                         best = dict(kind='hls',choice=None,height=prior['height'],ext='mp4',
                                     rendition=prior['hls'].rendition() if prior['hls'].bound else None)
-                    job = validate({'info':prior['info'], 'best':best, 'override':prior['override']},self.config,
+                    request = dict(info=prior['info'],best=best,override=prior['override'])
+                    if 'editedTags' in prior:
+                        request['editedTags'] = prior['editedTags']
+                    job = validate(request,self.config,
                                    reviewed=True,resolve_choice=lambda token,key:prior['hls'])
                     if prior.get('hls'):
                         job.update(expires=prior['expires'],epoch=prior['epoch'])
@@ -3167,7 +3294,7 @@ class Queue:
             if added:
                 self.recent = set(added)
             self.pump()
-            if op not in ('status','settings','comparisonFolder'):
+            if op not in ('status','settings','comparisonFolder','editWaitingTags'):
                 self.checkpoint()
                 if self.session_error and op in ('clearPending','forgetPending','clearCompleted','clearQueue','clearInactive'):
                     note = 'Session changes not saved. Removed entries may return after a restart.'
@@ -3204,7 +3331,8 @@ class Queue:
                         folderVersion=self.folder_version, helperVersion=VERSION,destination=location,
                         onDemand=self.on_demand, note=note, events=list(self.events), watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
-                        pendingTitles=self.pending_titles, pendingSources=self.pending_sources, canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
+                        pendingTitles=self.pending_titles, pendingSources=self.pending_sources, pendingTags=self.pending_tags,
+                        tagEditing=True, canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
                         sessionRetry=self.session_error and self.session_path is not None,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
                         canClearInactive=True, canClearPartials=True, playbackMaster=True, reviewSeconds=hls.REVIEW_SECONDS,
@@ -3227,6 +3355,8 @@ class Queue:
     @staticmethod
     def summary(job):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
+        if job['state']=='Queued':
+            data['tags'] = job['info'].get('tags',[])
         if job.get('redirects'):
             data.update(redirects=job['redirects'],redirectHostChanged=job.get('redirectHostChanged',False))
         if job.get('hls'):
