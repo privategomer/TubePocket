@@ -3989,6 +3989,8 @@ async function inspectSingle(force=false,includePlayback=false){
   if(!videos.length){
     if(rows.length && !autoStarted){rows=[];draw();}
     if(force) recordDebug(session,"redetect");
+    // Passive rescans must not erase a replacement or submit notice.
+    if(!force && unchanged && hlsReady && !hlsRequest) return;
     if(!autoStarted && !panel.hidden){
       if(force || !members(document,href)) note(playbackStatus || playbackNote || (force && !changed?"No change. ":"")+
         (sources.length && autoEnabled()?"Review the stream below.":"No direct video found. "+

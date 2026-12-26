@@ -1796,8 +1796,21 @@ video.m3u8
     original=net.files[later]
     now[0]+=601
     net.files[later]=original.replace(b'DEFAULT=YES',b'DEFAULT=NO')
+    # A late player update can land between the replacement and the first UI read.
+    # Observe its completion through a menu label that changes no source.
+    js("""window.reviewNotes=[];
+        new MutationObserver(()=>{
+            const message=$('note').textContent;
+            reviewNotes.push(message);
+            if(message.includes('replacement')){
+                const label=document.createElement('button');
+                label.dataset.quality='1440p';
+                document.body.append(label);
+            }
+        }).observe($('note'),{childList:true})""")
     click('save')
-    until(lambda:js("return submits || $('note').textContent.includes('replacement')"))
+    until(lambda:js("return submits || $('player').textContent.includes('1440p')"))
+    assert js("return $('note').textContent.includes('replacement')"),js("return [reviewNotes,submits,$('hlsInfo').textContent]")
     assert js("return !submits && $('hlsInfo').textContent.includes('Other audio')") and not q.waiting
     now[0]+=601
     click('save')
