@@ -301,6 +301,7 @@ class Fixture(pocket.LocalHandler):
                         window.releaseSettings=()=>opts.onload(reply);
                         return;
                     }
+                    if(op==='submit' && window.loseReceipt) return opts.onerror();
                     if(op==='submit' && window.deferSubmit){
                         window.finishSubmit=()=>opts.onload(reply);
                         return;
@@ -1805,7 +1806,39 @@ video.m3u8
     assert job['hls'].variant.urls==(video,base+'other.m3u8') and job['height']==1080
     assert js("return submits===1")
     q.action(dict(op='clearQueue',tickets=[job['ticket']]))
-    net.files[later]=original
+    # Advance the helper clock only after the browser's fresh preflight.
+    action=q.action
+    for race in ('same','changed','twice'):
+        net.files[later]=original
+        visit(['later.m3u8'])
+        attempts=[]
+        def expire(data):
+            if data['op']=='submit':
+                attempts.append(data['rows'][0]['best']['choice'])
+                if len(attempts)==1 or race=='twice':
+                    now[0]+=601
+                if race=='changed':
+                    net.files[later]=original.replace(b'DEFAULT=YES',b'DEFAULT=NO')
+            return action(data)
+        with patch.object(q,'action',expire):
+            click('save')
+            until(lambda:q.waiting or js("return /expired|replacement/i.test($('note').textContent)"))
+        if race=='changed':
+            assert len(attempts)==1 and not q.waiting and js("return $('hlsInfo').textContent.includes('Other audio')")
+        else:
+            assert len(attempts)==len(set(attempts))==2,(race,attempts)
+            if race=='twice':
+                assert not q.waiting
+            else:
+                refreshed,=q.waiting
+                assert refreshed['hls'].variant.urls==(video,audio)
+                q.action(dict(op='clearQueue',tickets=[refreshed['ticket']]))
+    # A lost acknowledgement can follow a successful enqueue. Never replay it.
+    visit(['later.m3u8'],'window.loseReceipt=true')
+    click('save')
+    until(lambda:js("return $('note').textContent.includes('tubepocket.socket')"))
+    assert js("return submits===1") and len(q.waiting)==1
+    q.action(dict(op='clearQueue',tickets=[q.waiting[0]['ticket']]))
     net.files[video]=lambda:Response(b'',410)
     visit(['first.m3u8','later.m3u8'])
     assert js("return $('save').textContent==='Download 720p HLS' && !$('hlsInfo').textContent.includes('so far')")
@@ -1859,7 +1892,23 @@ best.m3u8
     visit(['first.m3u8'])
     assert net.requests[-1]==base+'best.m3u8'
     assert js("return $('hlsVariant').selectedIndex===2 && $('save').textContent==='Download 720p HLS'")
-    net.files[first]=net.files[first].replace(b'CODECS="avc1",FRAME-RATE=60,AVERAGE-BANDWIDTH=500',
+    # An unknown frame rate or a different codec must not hide a comparable improvement.
+    ranked=net.files[first]
+    for middle,low in [(b'CODECS="avc1"',30),(b'CODECS="hvc1",FRAME-RATE=60',60)]:
+        net.files[first]=(b'#EXTM3U\n'
+            b'#EXT-X-STREAM-INF:BANDWIDTH=900,RESOLUTION=1280x720,CODECS="avc1",FRAME-RATE='+
+            str(low).encode()+b',AVERAGE-BANDWIDTH=300\nslow.m3u8\n'
+            b'#EXT-X-STREAM-INF:BANDWIDTH=900,RESOLUTION=1280x720,'+middle+b',AVERAGE-BANDWIDTH=800\nfast.m3u8\n'
+            b'#EXT-X-STREAM-INF:BANDWIDTH=600,RESOLUTION=1280x720,CODECS="avc1",FRAME-RATE=60,AVERAGE-BANDWIDTH=500\nbest.m3u8\n')
+        visit(['first.m3u8'])
+        assert net.requests[-1]==base+'best.m3u8',(middle,net.requests[-1])
+    # Unknown is not a measured zero. Without a comparable improvement keep manifest order.
+    for undeclared in (ranked.replace(b',FRAME-RATE=24',b''),
+                       ranked.replace(b'FRAME-RATE=24,AVERAGE-BANDWIDTH=800',b'FRAME-RATE=60')):
+        net.files[first]=undeclared
+        visit(['first.m3u8'])
+        assert net.requests[-1]==base+'slow.m3u8'
+    net.files[first]=ranked.replace(b'CODECS="avc1",FRAME-RATE=60,AVERAGE-BANDWIDTH=500',
                                               b'CODECS="hvc1",FRAME-RATE=60,AVERAGE-BANDWIDTH=500')
     visit(['first.m3u8'])
     assert net.requests[-1]==base+'fast.m3u8'
@@ -1883,15 +1932,49 @@ best.m3u8
     until(lambda:js("return $('results').textContent.includes('HTTP 429')"))
     assert js("return $('save').disabled") and not net.requests[before:]
     net.direct.clear()
-    # Reuse active evidence for the exact page, including a source absent from its HTML.
-    visit(['later.m3u8'])
     def paste(paths):
         before=len(web.requests)
         click('pasteGroup')
-        request('/alert/text',{'text':'\n'.join(url+p for p in paths)})
+        request('/alert/text',{'text':'\n'.join(url+p if p.startswith('/') else p for p in paths)})
         request('/alert/accept',{})
         until(lambda:js("return !$('pasteGroup').disabled && $('note').textContent.startsWith('Reviewed')"))
         return web.requests[before:]
+    # Pasted media goes straight to the helper. Only an exact player URL lends its label.
+    site='https://watch.example.org/'
+    active,mp4,webm,master,bare=[site+s for s in ('active.m4v','clip-720p.mp4','clip-1080p.webm','list.m3u8','bare.m3u8')]
+    net.files[master]=b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3,RESOLUTION=1920x1080\nhigh.m3u8\n'
+    net.files[site+'high.m3u8']=net.files[bare]=TRACK
+    player=f'document.querySelector("video").dataset.sources=JSON.stringify([{{src:"{active}",height:720,type:"video/mp4"}}]);'
+    visit([],player)
+    before=len(net.requests)
+    probes=len(net.probes)
+    began=time.monotonic()
+    reads=paste([active,mp4,webm,master,bare,site+'other.m4v',mp4+'?token=private',
+                 base+'clip-720p.mp4','https://127.0.0.1/clip-720p.mp4',site+'bad-720p.mpd','/web/unloaded'])
+    assert reads==['/web/unloaded'],reads
+    assert net.probes[probes:]==[('HEAD',u) for u in (active,mp4,webm)],net.probes[probes:]
+    assert net.requests[before:]==[master,site+'high.m3u8',bare]
+    assert js("return $('save').textContent==='Download 4' && $('note').textContent.includes('4 ignored')"),js("return $('note').textContent")
+    print('Media paste ready in',round(time.monotonic()-began,2),'seconds, 3 HEAD, 3 playlists, 1 HTML')
+    click('save')
+    until(lambda:len(q.waiting)==4)
+    assert [(j['url'],j['height']) for j in q.waiting if not j.get('hls')]==[(active,720),(mp4,720),(webm,1080)]
+    assert q.waiting[-1]['hls'].variant.urls==(site+'high.m3u8',)
+    assert all('sourcePage' not in j['info'] and site not in json.dumps(j['info']) for j in q.waiting)
+    assert all(site not in path.read_text() for path in root.rglob('*.json'))
+    q.action(dict(op='clearQueue',tickets=[j['ticket'] for j in q.waiting]))
+    visit([],player)
+    js("""const tabs=GM_getTabs;
+        window.GM_getTabs=cb=>tabs(({one})=>{
+          const two=structuredClone(one);
+          two.tubePocket.best.height=1080;
+          cb({one,two});
+        })""")
+    probes=len(net.probes)
+    assert paste([active])==[]
+    assert not net.probes[probes:] and js("return $('save').disabled")
+    # Reuse active evidence for the exact page, including a source absent from its HTML.
+    visit(['later.m3u8'])
     paths=['/web/discovery','/web/choice','/videos/second','/web/unloaded']
     before=len(net.requests)
     probes=len(net.probes)

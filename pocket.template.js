@@ -87,7 +87,13 @@ function safeRecoveryPage(value){
     return u.href;
   }catch{return null;}
 }
-function pastedPage(link){
+function pastedPage(link,ext){
+  if(ext){
+    // Only transient paste validation may strip the media suffix.
+    const check=new URL(link);
+    check.pathname=link.pathname.slice(0,-ext.length-1);
+    return link.protocol==="https:" && link.href.length<=2048 && safeRecoveryPage(check.href) && link.href.split("#")[0];
+  }
   const page=safeRecoveryPage(link.href);
   if(page) return page;
   // A word-separated title can trip the opaque-token length guard. Allow
@@ -163,15 +169,29 @@ const configs="[data-sources],[data-setup],[data-media-definitions],[data-hls],[
 const preloads='link[rel~="preload" i][href]';
 const playlistType=/^(?:application|audio)\/(?:vnd\.apple\.|x-)?mpegurl(?:\s*;|$)/i;
 const streamAddress=/^(?:(?:https:)?\/\/|\.{0,2}\/|[^\s?#"']+\.m3u8(?:[?#]|$))/i;
-function bestFirst(a,b){
-  const height=(b.height||0)-(a.height||0);
-  if(height) return height;
-  if(a.fps && b.fps && a.fps!==b.fps) return b.fps-a.fps;
-  const codec=f=>f.videoCodec||f.codec;
-  if(codec(a) && codec(a)===codec(b) && a.fps && a.fps===b.fps && a.average && b.average && a.average!==b.average)
-    return b.average-a.average;
-  return Number(!!a.choice)-Number(!!b.choice) || (a.audioRank||0)-(b.audioRank||0);
+const codec=f=>f.videoCodec||f.codec;
+const tie=(a,b)=>Number(!!a.choice)-Number(!!b.choice) || (a.audioRank||0)-(b.audioRank||0);
+function ranked(files,fallback=tie){
+  files.sort(fallback);
+  // Sort only comparable slots. Missing declarations keep their place.
+  function order(key,field){
+    const groups=new Map();
+    files.forEach((f,i)=>{
+      const k=key(f);
+      if(!k) return;
+      if(!groups.has(k)) groups.set(k,[]);
+      groups.get(k).push(i);
+    });
+    for(const slots of groups.values()){
+      const sorted=slots.map(i=>files[i]).sort((a,b)=>b[field]-a[field]);
+      slots.forEach((i,j)=>files[i]=sorted[j]);
+    }
+  }
+  order(f=>f.fps && f.height,"fps");
+  order(f=>f.fps && codec(f) && f.average && [f.height,f.fps,codec(f)].join(),"average");
+  return files.sort((a,b)=>(b.height||0)-(a.height||0));
 }
+const better=(a,b)=>ranked([b,a])[0]===a;
 function qualityFiles(map){
   // One player can put each height under a separate key. A playlist
   // labeled "auto" has no height of its own.
@@ -554,7 +574,7 @@ function inspectPage(doc,href,playback,lists=new Map()){
   }
   const videos=[...groups].map(([group,files])=>{
     const rank=f=>f.via!=="Link"?2:f.codec?1:0;
-    files.sort((a,b)=>bestFirst(a,b) || (group?.versions?rank(a)-rank(b):0));
+    ranked(files,(a,b)=>group?.versions?rank(a)-rank(b):0);
     const heights=[...new Set(files.map(f=>f.height).filter(Boolean))];
     const versions=!!group?.versions || files.filter(f=>f.height).length>heights.length;
     const row={info:{...info,heights},playerMax,best:files[0],versions,alias:files.find(f=>f.playerAlias)?.url,
@@ -578,7 +598,7 @@ function inspectPage(doc,href,playback,lists=new Map()){
     if(entry.observed || entry.preload) return 0;
     return primary && (entry.group?.owner||entry.group)===primary?2:1;
   }
-  const sources=entries.sort((a,b)=>priority(b)-priority(a)||bestFirst(a,b)).map(({url,height,group,observed,preload})=>{
+  const sources=entries.sort((a,b)=>priority(b)-priority(a)||(b.height||0)-(a.height||0)).map(({url,height,group,observed,preload})=>{
     const owner=group?.owner||group;
     let scope="source";
     if(observed && url===attributed) scope="stream";
@@ -1901,7 +1921,7 @@ function showHls(local){
     const key=JSON.stringify([option.rendition||option.choice,repeat,prior?.revision,upgrade,$("minimum").value]);
     if(key!==hlsException){
       const direct=rows.filter(row=>eligible(row) && row.checked);
-      const best=option.winner || !direct.length || (rows.length===1 && bestFirst(option,chosenFile(direct[0]))<0);
+      const best=option.winner || !direct.length || (rows.length===1 && better(option,chosenFile(direct[0])));
       hlsManual=false;
       $("selectHls").checked=!block && !override && !option.gone &&
         (repeat==null || upgrade) && !directTouched && best;
@@ -2044,13 +2064,13 @@ async function reviewBest(input,valid,{deadline=performance.now()+40000,trigger,
       if(!selected) options.forEach((o,index)=>Object.assign(o,{index,audioRank:audioRank(o,info.language)}));
       const result={source,info,menu,master};
       if(manual && master && !selected && !preferred && !autoEnabled()) return {stream:result};
-      const ordered=[...options].sort(bestFirst);
+      const ordered=ranked([...options]);
       const prior=preferred && ordered.find(o=>o.rendition===preferred);
       if(prior) ordered.unshift(...ordered.splice(ordered.indexOf(prior),1));
       for(const option of ordered){
-        if(best && bestFirst(option,best)>=0){
-          if(!stream) stream=result;
-          break;
+        if(best && !better(option,best)){
+          stream??=result;
+          continue;
         }
         try{
           const ready=master?(await read(option))[0]:option;
@@ -4011,11 +4031,21 @@ async function knownRecoveryPage(item,cached){
       (cached.best?.url && await pageId(page,cached.best.url,false)===item.id)) return page;
   return null;
 }
-async function loadedVideos(counts,recover=false,evidence){
+async function loadedVideos(counts,recover=false,evidence,labels){
   if(!tabSupport) return new Map();
   const tabs=await new Promise(resolve=>GM_getTabs(resolve));
   const list=new Map();
   for(const tab of Object.values(tabs)){
+    const row=tab?.tubePocket;
+    if(labels && (row?.page||tab?.page)?.startsWith(location.origin+"/")){
+      const {streams=[],files=[]}=tab.evidence||{};
+      const direct=(tab.directVideos||[]).flatMap(r=>[r.best,...r.alternates||[]]);
+      for(const f of [...streams,...files,...direct,row?.best,...row?.alternates||[]]){
+        if(!f?.height) continue;
+        const old=labels.get(f.url);
+        labels.set(f.url,old===undefined || old===f.height?f.height:null);
+      }
+    }
     if(evidence && tab?.evidence){
       // A withheld page has no reusable URL. An exact digest still binds the origin, path and query.
       const identity=tab.evidence.streams[0]?.info.sourceId;
@@ -4035,7 +4065,6 @@ async function loadedVideos(counts,recover=false,evidence){
     for(const direct of tab?.directVideos||[]){
       if(webId(direct.info.id)) list.set(direct.info.id,{...direct,checked:true,sources:[],recoveryPage:tab.page});
     }
-    const row=tab?.tubePocket;
     const id=row?.info?.id;
     if(!id) continue;
     if(counts && row.page && !row.best?.height) counts.pages.push(row.page);
@@ -4143,17 +4172,19 @@ function groupLinks(text){
     try{link=new URL(token);}catch{ignore("invalid URL");continue;}
     const id=videoId(link.pathname);
     if(!/^https?:$/.test(link.protocol) || link.username || link.password){ignore("unsupported scheme or embedded credentials");continue;}
-    const page=pastedPage(link);
-    const reason=link.origin!==location.origin?"different site origin":
-      legacyHost && !id?"unrecognized video path":!page?"address excluded by privacy checks":"";
+    const ext=link.pathname.match(/\.(mp4|webm|m4v|m3u8)$/i)?.[1].toLowerCase();
+    const page=pastedPage(link,ext);
+    const reason=link.origin!==(ext?pageOrigin:location.origin)?"different site origin":
+      ext && !autoEnabled()?"automatic checks off":
+      legacyHost && !id && !ext?"unrecognized video path":!page?"address excluded by privacy checks":"";
     if(reason){
       pendingLinks.set(link.href,link.href);
       ignore(reason);
       continue;
     }
-    const key=listIdentity(link,id);
+    const key=ext?page:listIdentity(link,id);
     if(unique.has(key)){duplicates++;continue;}
-    const item={id,url:page,title:"Group video "+(unique.size+1)};
+    const item={id,ext,url:page,title:"Group video "+(unique.size+1)};
     unique.set(key,item);
     pendingLinks.set(item,link.href);
     if(unique.size>250) throw new Error("More than 250 unique videos. Copy a smaller selection.");
@@ -4175,10 +4206,10 @@ click($("pasteGroup"),async()=>{
     manualLinks(group.pendingLinks.values());
     return note("No video links eligible for review · "+group.ignored+" ignored"+group.ignoredSummary,"videos");
   }
-  const evidence=new Map(),loaded=await loadedVideos(null,false,evidence);
+  const evidence=new Map(),labels=new Map(),loaded=await loadedVideos(null,false,evidence,labels);
   if(busy || panel.hidden || current!==location.href || !$("rights").checked) return;
   mode="group";
-  await review(group.list,{...group,loaded,evidence});
+  await review(group.list,{...group,loaded,evidence,labels});
 });
 function refreshSoon(){
   if(suspended || scanTimer) return;
@@ -4377,7 +4408,14 @@ async function discoverPage(doc,href,playback,signal,cache=new Map()){
   }
   return evidence;
 }
-async function readOne(item,signal,automatic=false) {
+async function readOne(item,signal,automatic=false,label) {
+  const {ext,url,title}=item;
+  if(ext){
+    const info={id:item.id,title,...await sourceFields(url)};
+    const hls=ext==="m3u8",height=label===undefined && !hls?heightOf(new URL(url).pathname):label;
+    if(!automatic || !hls && !height) return {info,issue:"noFile",error:"No confirmed quality"};
+    return {input:{row:{info},files:hls?[]:[{url,height,ext}],streams:hls?[{info,url,height}]:[]}};
+  }
   // Saved short IDs lack the page slug. Let Firefox resolve it, but constrain
   // every hop before sending the request and check the final identity below.
   const recover="height" in item && legacyHost && !webId(item.id);
@@ -4474,7 +4512,7 @@ async function loadDetails(row){
   }
 }
 function batchChoice(input,{best,stream}){
-  if(best.kind==="hls") return {input,best,info:stream.info,previousIds:[stream.source.previousId]};
+  if(best.kind==="hls") return {input,best,info:stream.info,previousIds:stream.source.previousId?[stream.source.previousId]:[]};
   return {...input.row,input,best,alternates:input.files.filter(f=>f.url!==best.url)};
 }
 async function review(list,group=null){
@@ -4495,7 +4533,7 @@ async function review(list,group=null){
     for(const item of list){
       if(scanning.signal.aborted || !$("rights").checked || location.href!==current) break;
       note("Reviewing "+(reviewed+1)+" of "+list.length+" videos…","videos");
-      if(!group?.recovered) item.id=await pageId(item.url);
+      if(!group?.recovered) item.id=await pageId(item.url,"",item.ext?false:undefined);
       const expectedPage=item.url||snapshot?.pendingSources?.[item.id]?.sourcePage;
       let cached=group?.loaded.get(item.id);
       if(cached?.conflict) cached=[...group.loaded.values()].find(row=>row.info.id===item.id && row.recoveryPage===expectedPage);
@@ -4524,7 +4562,7 @@ async function review(list,group=null){
       const sources=exact && matches.length===1 && matches[0].token===cached.sourceTab?matches:[];
       const sourceTab=sources[0]?.token;
       const automatic=autoEnabled() && !group?.recovered;
-      const reuse=automatic && (group?.evidence?.get((await sourceFields(item.url)).sourceId) || (exact && cached.best &&
+      const reuse=automatic && !item.ext && (group?.evidence?.get((await sourceFields(item.url)).sourceId) || (exact && cached.best &&
         {row:cached,files:[cached.best,...cached.alternates||[]],streams:[]}));
       if(!automatic && cached?.best?.height && (!group?.pendingLinks || exact)){
         appendReview({...cached,sourceTab,sources});
@@ -4546,7 +4584,7 @@ async function review(list,group=null){
       let row;
       try {
         const deadline=performance.now()+40000;
-        row=reuse?{input:reuse}:await readOne(item,AbortSignal.any([scanning.signal,AbortSignal.timeout(20000)]),automatic);
+        row=reuse?{input:reuse}:await readOne(item,AbortSignal.any([scanning.signal,AbortSignal.timeout(20000)]),automatic,group?.labels?.get(item.url));
         if(row.input){
           const valid=()=>!scanning.signal.aborted && current===location.href && autoEnabled();
           row=batchChoice(row.input,await reviewBest(row.input,valid,{deadline}));
@@ -4672,12 +4710,21 @@ async function submit(stream){
     const {path:destination,folderId}=snapshot.destination;
     note("Sending selection to the local queue…");
     await flush();
-    if(!await refreshReviews(selected,stream)) return note("Selection changed. Review the replacement before downloading.");
-    if(location.href!==current || !$("rights").checked || JSON.stringify(reviewed)!==JSON.stringify(config()) ||
-        JSON.stringify(selected)!==JSON.stringify(selectedFiles())) {
-      return note("Selection or settings changed. Review again.");
+    let reply;
+    for(let attempt=0; ;attempt++){
+      if(!await refreshReviews(selected,stream)) return note("Selection changed. Review the replacement before downloading.");
+      if(location.href!==current || !$("rights").checked || JSON.stringify(reviewed)!==JSON.stringify(config()) ||
+          JSON.stringify(selected)!==JSON.stringify(selectedFiles())) {
+        return note("Selection or settings changed. Review again.");
+      }
+      try{
+        reply=await send({op:"submit",version:3,approved:true,destination,folderId,...reviewed,rows:selected});
+        break;
+      }catch(error){
+        // Only an atomic expiry rejection guarantees nothing was queued.
+        if(attempt || error.issue?.reason!=="expired") throw error;
+      }
     }
-    const reply=await send({op:"submit",version:3,approved:true,destination,folderId,...reviewed,rows:selected});
     if(current===location.href && !suspended) trackTransfer(reply,session,context,!stream,selected);
     const result=reply.added?.length?"queued":"skipped";
     const link=reply.tabDiagnostics?{tabLink:Object.keys(reply.watch).length?"linked":result==="skipped"?"skipped":linkState()}:{};
