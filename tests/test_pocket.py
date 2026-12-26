@@ -903,8 +903,8 @@ pocket.main('activated')
         with patch.object(app.os,'scandir',side_effect=AssertionError):
             q.action(dict(op='status'))
             self.assertEqual(check(),report)
-        with patch.object(app,'SCAN_LIMIT',1):
-            self.assertEqual(check(refresh=True)['states'],['incomplete'])
+        q.action(dict(op='settings',scanEntries=1))
+        self.assertEqual(check()['limits'],[['scanEntries']])
         folder.rename(self.base/'old')
         self.assertEqual(check(refresh=True)['states'],['missing'])
         folder.mkdir()
@@ -917,6 +917,144 @@ pocket.main('activated')
         self.assertEqual((self.base/'old'/'Café (2).mp4').read_bytes(),b'synthetic')
         self.assertFalse(q.records or q.waiting or q.active)
         self.assertEqual(q.config['kib'],7)
+
+    def test_scan_depth_settings_cache_and_approval(self):
+        prefs=self.base/'limits.json'
+        prefs.write_text(json.dumps(dict(minimum=720,parallel=2,kib=0,metadata=True,rights=True)))
+        q=app.Queue(self.lib,Mock(),prefs=prefs,monotonic=lambda:0)
+        status=q.action(dict(op='status'))
+        self.assertEqual((status['settings']['scanDepth'],status['settings']['scanEntries']),(24,20000))
+        self.assertNotIn('scanDepth',json.loads(prefs.read_text()))
+        root=self.base/'archive'
+        at24=root.joinpath(*['x']*24)
+        at25=at24/'x'
+        at25.mkdir(parents=True)
+        (at24/'Baseline.mp4').write_bytes(b'x')
+        (at25/'Deep.mp4').write_bytes(b'x')
+        folder=dict(op='comparisonFolder',approved=True,path=str(root))
+        q.action(dict(folder,add=True))
+        q.action(dict(folder,option='subfolders',enabled=True,folderVersion=q.folder_version))
+        scan=dict(op='compareNames',names=[['Baseline'],['Deep']])
+        before=q.action(scan)
+        self.assertEqual((before['matches'],before['states'],before['limits']),
+                         ([0,None],['incomplete'],[['scanDepth']]))
+        old=before['folderVersion']
+        scope=q.scan_revoked
+        higher=q.action(dict(op='settings',scanDepth=25))
+        self.assertTrue(scope.is_set())
+        self.assertNotEqual(higher['folderVersion'],old)
+        self.assertEqual(higher['settings']['scanDepth'],25)
+        self.assertEqual(q.action(scan)['matches'],[0,0])
+        self.assertEqual(q.action(scan)['states'],['checked'])
+        self.assertEqual(app.Queue(self.lib,prefs=prefs).action(scan)['matches'],[0,0])
+        with self.assertRaisesRegex(app.Problem,'changed'):
+            q.action(dict(folder,option='subfolders',enabled=False,folderVersion=old))
+        q.action(dict(op='settings',scanDepth=24))
+        self.assertEqual(q.action(scan)['matches'],[0,None])
+        q.action(dict(op='pause',paused=True))
+        approval=batch('scan',version=3,destination=str(self.lib),scanDepth=24,folderVersion=old)
+        with self.assertRaisesRegex(app.Problem,'Comparison settings changed'):
+            q.action(approval)
+        self.assertFalse(q.waiting)
+        self.assertEqual(len(q.action(dict(approval,folderVersion=q.folder_version))['added']),1)
+
+    def test_scan_entries_per_root_and_both_limits(self):
+        q=app.Queue(self.lib,monotonic=lambda:0)
+        root=self.base/'wide'
+        healthy=self.base/'healthy'
+        both=self.base/'nested'
+        for path in (root,healthy,both):
+            path.mkdir()
+            q.action(dict(op='comparisonFolder',approved=True,path=str(path),add=True))
+        (healthy/'Healthy.mp4').write_bytes(b'x')
+        for i in range(20000):
+            (root/f'.{i}').touch()
+        scan=dict(op='compareNames',names=[['Healthy']])
+        self.assertEqual(q.action(scan)['states'],['checked']*3)
+        (root/'.extra').touch()
+        result=q.action(dict(scan,refresh=True))
+        self.assertEqual(result['states'],['incomplete','checked','checked'])
+        self.assertEqual(result['matches'],[1])
+        self.assertEqual(result['limits'],[['scanEntries'],[],[]])
+        q.action(dict(op='settings',scanEntries=20001))
+        self.assertEqual(q.action(scan)['states'],['checked']*3)
+        path=str(both)
+        q.action(dict(op='comparisonFolder',approved=True,path=path,option='subfolders',
+                      enabled=True,folderVersion=q.folder_version))
+        for i in range(4):
+            (both/str(i)).mkdir()
+        q.action(dict(op='settings',scanDepth=0,scanEntries=3))
+        result=q.action(scan)
+        self.assertEqual(result['limits'],[['scanEntries'],[],['scanDepth','scanEntries']])
+        self.assertEqual(result['matches'],[1])
+        opened=os.open
+        def deny_child(name,*args,**kwargs):
+            if name=='blocked' and 'dir_fd' in kwargs:
+                raise PermissionError(errno.EACCES,'Fixture denial')
+            return opened(name,*args,**kwargs)
+        shallow=self.base/'partial'
+        (shallow/'blocked').mkdir(parents=True)
+        (shallow/'reachable').mkdir()
+        (shallow/'Retained.mp4').write_bytes(b'x')
+        q.action(dict(op='comparisonFolder',approved=True,path=str(shallow),add=True))
+        q.action(dict(op='comparisonFolder',approved=True,path=str(shallow),option='subfolders',
+                      enabled=True,folderVersion=q.folder_version))
+        with patch.object(app.os,'open',side_effect=deny_child):
+            result=q.action(dict(scan,names=[['Retained']]))
+        self.assertEqual((result['states'][3],result['limits'][3],result['matches']),
+                         ('partial-permission',['scanDepth'],[3]))
+
+    def test_scan_settings_integer_ranges(self):
+        q=app.Queue(self.lib,prefs=self.base/'limits.json')
+        for key,low,high in [('scanDepth',0,128),('scanEntries',1,100000)]:
+            for value in (low-1,high+1,True,False,None,1.5,'25'):
+                with self.subTest(key=key,value=value):
+                    before=q.action(dict(op='status'))
+                    with self.assertRaisesRegex(app.Problem,
+                            f'{key} received {value}. Use an integer from {low} to {high}'):
+                        q.action(dict(op='settings',**{key:value}))
+                    after=q.action(dict(op='status'))
+                    self.assertEqual((after['settings'],after['folderVersion']),
+                                     (before['settings'],before['folderVersion']))
+            for value in (low,high):
+                status=q.action(dict(op='settings',**{key:value}))
+                self.assertEqual(status['settings'][key],value)
+                self.assertEqual(status['folderVersion'],q.action(dict(op='settings',**{key:value}))['folderVersion'])
+
+    def test_scan_cannot_publish_old_scope_after_settings_save(self):
+        root=self.base/'archive'
+        root.mkdir()
+        (root/'Clip.mp4').write_bytes(b'x')
+        q=app.Queue(self.lib,monotonic=lambda:0)
+        q.action(dict(op='comparisonFolder',path=str(root),approved=True,add=True))
+        compare=dict(op='compareNames',names=[['Clip']])
+        pending=threading.Event()
+        release=threading.Event()
+        results=[]
+        original=q.scan_checks.result
+        def delay_result(task):
+            report=original(task)
+            pending.set()
+            if not release.wait(3):
+                raise AssertionError('Fixture did not release the old result')
+            return report
+        def scan():
+            try:
+                results.append(q.action(compare))
+            except app.Problem as exc:
+                results.append(str(exc))
+        with patch.object(q.scan_checks,'result',side_effect=delay_result):
+            worker=threading.Thread(target=scan)
+            worker.start()
+            try:
+                self.assertTrue(pending.wait(3))
+                q.action(dict(op='settings',scanEntries=1))
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertEqual(results,['Comparison folders changed. Refresh the check.'])
+        self.assertIsNone(q.name_cache)
+        self.assertEqual(q.action(compare)['matches'],[0])
 
     def test_comparison_scope_and_metadata(self):
         prefs=self.base/'limits.json'

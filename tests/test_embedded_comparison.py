@@ -129,6 +129,29 @@ class EmbeddedComparison(unittest.TestCase):
                 self.assertEqual(report['states'],['partial-permission'])
             self.assertEqual(probe.call_count,1)
 
+    def test_scan_bounds_apply_to_embedded_pass(self):
+        self.edit(option='embedded',enabled=True)
+        self.edit(option='subfolders',enabled=True)
+        child=self.root/'Child'
+        child.mkdir()
+        self.file.rename(child/self.file.name)
+        self.q.action(dict(op='settings',scanDepth=0,scanEntries=1))
+        with patch.object(pocket,'probe_embedded',return_value=pocket.embedded_keys(document())) as probe:
+            before=self.compare()
+            self.assertEqual((before['embedded'],before['limits']),([None],[['scanDepth']]))
+            self.q.action(dict(op='settings',scanDepth=1))
+            report=self.compare()
+            self.assertEqual((report['embedded'],report['limits']),([None],[['scanEntries']]))
+            with self.assertRaisesRegex(pocket.Problem,'changed'):
+                self.compare(folderVersion=before['folderVersion'])
+            self.q.action(dict(op='settings',scanEntries=2))
+            for _ in range(2):
+                self.assertEqual(self.compare()['embedded'],[dict(root=0,quality=720)])
+            self.assertEqual(probe.call_count,1)
+            self.q.action(dict(op='settings',scanEntries=3))
+            self.assertEqual(self.compare()['embedded'],[dict(root=0,quality=720)])
+            self.assertEqual(probe.call_count,2)
+
     def test_live_probe_owns_slot(self):
         self.edit(option='embedded',enabled=True)
         held=[]

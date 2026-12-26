@@ -92,7 +92,8 @@ def stem_for(job, measured, limit=None):
     return safe_title(TOKEN.sub(replace, job['pattern']), limit)
 
 
-SCAN_LIMIT = 20000
+SCAN_BOUNDS = {'scanDepth': (0, 24, 128), 'scanEntries': (1, 20000, 100000)}
+COMPARISON_SCOPE = ('compareFolders', 'compareOptions', *SCAN_BOUNDS)
 COMPARE_LIMIT = 8
 COMPARE_SECONDS = 60
 FOLDER_SECONDS = 2
@@ -410,10 +411,11 @@ class EmbeddedCache:
             os.close(file)
 
 
-def scan_names(root,options,revoked,deadline,*,inspect=None):
+def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
     names,visited = set(),set()
+    limits = set()
     state = 'checked'
-    remaining = SCAN_LIMIT
+    max_depth,remaining = bounds
     flags = os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
     # Leave time to return accumulated embedded matches at a cooperative deadline.
     stop_at = deadline-.05 if inspect else deadline
@@ -433,8 +435,8 @@ def scan_names(root,options,revoked,deadline,*,inspect=None):
             return
         if info.st_ino in visited:
             return
-        if depth>24:
-            state = 'incomplete'
+        if depth>max_depth:
+            limits.add('scanDepth')
             return
         visited.add(info.st_ino)
         videos,sidecars = {},set()
@@ -443,7 +445,7 @@ def scan_names(root,options,revoked,deadline,*,inspect=None):
             for entry in entries:
                 check()
                 if not remaining:
-                    state = 'incomplete'
+                    limits.add('scanEntries')
                     break
                 remaining -= 1
                 if entry.name.startswith('.'):
@@ -502,19 +504,20 @@ def scan_names(root,options,revoked,deadline,*,inspect=None):
                 raise
             state = 'partial-timeout'
         if inspect and not os.path.samestat(os.fstat(fd),os.stat(root['path'],follow_symlinks=False)):
-            return 'changed',set()
+            return 'changed',set(),[]
     finally:
         os.close(fd)
-    return state,names
+    return ('incomplete' if limits and state=='checked' else state),names,sorted(limits)
 
 
 def settings(data):
     if not isinstance(data, dict):
         raise Problem('Expected an object of download limits')
     limits = {}
-    for key, low, high in [('minimum', 1, 8640), ('parallel', 1, 6), ('kib', 0, 1048576),
-                           ('hlsParallel', 1, 10)]:
-        value = data.get(key,2 if key=='hlsParallel' else None)
+    integers = {'minimum': (1, None, 8640), 'parallel': (1, None, 6), 'kib': (0, None, 1048576),
+                'hlsParallel': (1, 2, 10), **SCAN_BOUNDS}
+    for key,(low,default,high) in integers.items():
+        value = data.get(key,default)
         if type(value) is not int or not low <= value <= high:
             raise Problem(f'{key} received {str(value)[:30]}. Use an integer from {low} to {high}')
         limits[key] = value
@@ -2101,6 +2104,12 @@ class Queue:
             self.observed_folder = self.folder_error = None
         if self.config['exportSource'] and not config['exportSource']:
             self.source_export_epoch += 1
+        if any(config[key]!=self.config[key] for key in COMPARISON_SCOPE):
+            self.embedded_cache = EmbeddedCache()
+            self.scan_revoked.set()
+            self.scan_revoked = threading.Event()
+            self.name_cache = None
+            self.folder_version = secrets.token_hex(8)
         self.config = config
         if changed:
             self.check_browser()
@@ -2455,6 +2464,7 @@ class Queue:
                 raise Problem('Comparison folders changed. Refresh the check.')
             roots = self.config['compareFolders']
             options = self.config['compareOptions']
+            bounds = tuple(self.config[key] for key in SCAN_BOUNDS)
             scope,cache = self.scan_revoked,self.embedded_cache
         budget = [EMBEDDED_BATCH]
         inspect = partial(cache.inspect,budget=budget)
@@ -2463,15 +2473,18 @@ class Queue:
             flags = options.get(root['path'],{})
             if any(any(row) for row in names) and flags.get('embedded'):
                 tasks[i] = self.embedded_checks.start(root['path'],partial(scan_names,inspect=inspect),
-                    root,{'subfolders':flags.get('subfolders')},scope,scope=scope,seconds=EMBEDDED_SECONDS,share=False)
+                    root,{'subfolders':flags.get('subfolders')},bounds,scope,scope=scope,
+                    seconds=EMBEDDED_SECONDS,share=False)
         matches = [None]*len(names)
         states = []
+        limits = []
         for i,task in tasks.items():
             try:
-                state,keys = self.embedded_checks.result(task)
+                state,keys,reached = self.embedded_checks.result(task)
             except OSError as exc:
-                state,keys = folder_issue(exc),set()
+                state,keys,reached = folder_issue(exc),set(),[]
             states.append(state)
+            limits.append(reached)
             exact = {}
             for key in keys:
                 if key[0]=='embedded-exact':
@@ -2492,7 +2505,7 @@ class Queue:
         with self.guard:
             if scope.is_set():
                 raise Problem('Comparison folders changed. Refresh the check.')
-        return dict(folderVersion=version,embedded=matches,states=states)
+        return dict(folderVersion=version,embedded=matches,states=states,limits=limits)
 
     def compare_names(self, data):
         names = data.get('names')
@@ -2516,20 +2529,22 @@ class Queue:
             with self.guard:
                 roots = self.config['compareFolders']
                 options = self.config['compareOptions']
+                bounds = tuple(self.config[key] for key in SCAN_BOUNDS)
                 scope = self.scan_revoked
                 version = self.folder_version
                 cached = self.name_cache
             if (data.get('refresh') and cached is before) or not cached or self.monotonic()>=cached[0]:
                 # Start every root before waiting. A stalled mount must not consume the
                 # time available to a healthy root, or be retried by every open tab.
-                tasks = [self.scan_checks.start(('scan',r['path']),scan_names,r,options.get(r['path'],{}),scope,scope=scope)
+                tasks = [self.scan_checks.start(('scan',r['path']),scan_names,r,options.get(r['path'],{}),bounds,
+                                                scope,scope=scope)
                          for r in roots]
                 scans = []
                 for task in tasks:
                     try:
                         scans.append(self.scan_checks.result(task))
                     except OSError as exc:
-                        scans.append((folder_issue(exc),set()))
+                        scans.append((folder_issue(exc),set(),[]))
                 cached = (self.monotonic()+COMPARE_SECONDS, scans, self.clock())
             _, scans, checked = cached
             matches,reasons = [],[]
@@ -2537,14 +2552,15 @@ class Queue:
                 keys = [(key[0],key) for key in detail_keys(info)]
                 keys.extend(('name',name_key(stem)) for stem in row)
                 index,reason = next(((i,reason) for reason,key in keys
-                                     for i,(_,files) in enumerate(scans) if key in files),(None,None))
+                                     for i,(_,files,_) in enumerate(scans) if key in files),(None,None))
                 matches.append(index)
                 reasons.append(reason)
             with self.guard:
                 if version!=self.folder_version:
                     raise Problem('Comparison folders changed. Refresh the check.')
                 self.name_cache = cached
-            return dict(folderVersion=version,checkedAt=checked,matches=matches,reasons=reasons,states=[s for s,_ in scans])
+            return dict(folderVersion=version,checkedAt=checked,matches=matches,reasons=reasons,
+                        states=[state for state,_,_ in scans],limits=[reached for _,_,reached in scans])
         finally:
             self.scan_guard.release()
 
@@ -2614,6 +2630,8 @@ class Queue:
                 raise Problem('Helper is stopping. Start it again to continue.')
             if previous is not None and previous!=self.config:
                 raise Problem('Settings changed in another tab. Review the current selection again.')
+            if op=='submit' and 'folderVersion' in data and data['folderVersion']!=self.folder_version:
+                raise Problem('Comparison settings changed. Review the current selection again.')
             for key in ('compareFolders','compareOptions'):
                 if key in data:
                     if data[key]!=self.config[key]:
@@ -2718,11 +2736,6 @@ class Queue:
                     options.pop(path,None)
                 if roots!=old or options!=self.config['compareOptions']:
                     self.update(settings(dict(self.config,compareFolders=roots,compareOptions=options)))
-                    self.embedded_cache = EmbeddedCache()
-                    self.scan_revoked.set()
-                    self.scan_revoked = threading.Event()
-                    self.name_cache = None
-                    self.folder_version = secrets.token_hex(8)
                 note = 'Comparison folders saved'
             elif op == 'settings':
                 self.update(updated_settings(self.config,data))
@@ -2938,7 +2951,8 @@ class Queue:
                     location = dict(error=str(exc))
             pending = list(self.active.values()) + list(self.waiting)
             unchanged = op=='status' and data.get('seenVersion')==self.seen_version
-            return dict(settings=self.config, embeddedComparison=True, folderVersion=self.folder_version, helperVersion=VERSION,destination=location,
+            return dict(settings=self.config, scanBounds=SCAN_BOUNDS, embeddedComparison=True,
+                        folderVersion=self.folder_version, helperVersion=VERSION,destination=location,
                         onDemand=self.on_demand, note=note, events=list(self.events), watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
                         pendingTitles=self.pending_titles, pendingSources=self.pending_sources, canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
