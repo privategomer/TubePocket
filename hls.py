@@ -866,6 +866,8 @@ class AACClock:
     count: int = 0
     peak: int = 0
     error: int = 0
+    groups: int = 0
+    start_shift_ticks: int = 0
 
     def observe(self, dts):
         # A frame can span a fractional number of ticks, so never sum
@@ -877,6 +879,20 @@ class AACClock:
             self.peak = self.error
         self.count += 1
 
+    def observe_transport(self, dts, position, segment, prior):
+        prior_peak = self.peak
+        self.observe(dts)
+        if position!=b'N/A':
+            self.groups += 1
+            # A late first PES shifts every frame in that group. Infer its
+            # start only from a backward step at the next PES in segment one.
+            if self.groups==2 and segment==0 and dts<=prior[1] and abs(prior_peak)<=1:
+                self.start_shift_ticks = self.error
+        # Every remaining packet must confirm the shift. Fractional frame
+        # lengths can round the inferred start by one transport tick.
+        if abs(self.error-self.start_shift_ticks)>1:
+            self.start_shift_ticks = 0
+
     def fits(self, detail):
         if abs(self.peak)<=TS_HZ*MAX_SECONDS:
             detail.update(aacRateHz=self.rate,aacPeakMs=round(self.peak*1000/TS_HZ),
@@ -884,7 +900,7 @@ class AACClock:
         # A lost or extra frame can leave a persistent offset even when
         # the largest individual jump looks harmless.
         return (abs(self.peak)*1000<=MAX_AAC_JITTER_MS*TS_HZ and
-                abs(self.error)*1000<=MAX_AAC_END_ERROR_MS*TS_HZ)
+                abs(self.error-self.start_shift_ticks)*1000<=MAX_AAC_END_ERROR_MS*TS_HZ)
 
 
 @dataclass(frozen=True)
@@ -892,6 +908,7 @@ class ClockRepair:
     mode: str
     first: int = 0
     frames: int = 0
+    start_shift_ticks: int = 0
 
 
 def clock_repair(lines, ends, detail, check, rate=None):
@@ -927,7 +944,7 @@ def clock_repair(lines, ends, detail, check, rate=None):
             if abs(span*rate-AAC_SAMPLES*TS_HZ)>rate:
                 aac = candidate = None
             else:
-                aac.observe(dts)
+                aac.observe_transport(dts,position,index,prior)
                 if candidate:
                     candidate.observe(dts)
         if kind==b'video':
@@ -956,7 +973,7 @@ def clock_repair(lines, ends, detail, check, rate=None):
         return None
     if aac and not any(b'video' in pair for pair in jumps.values()):
         if aac.fits(detail):
-            return ClockRepair('aac')
+            return ClockRepair('aac',start_shift_ticks=aac.start_shift_ticks)
         # A wrong frequency index causes sustained drift at a fixed slope.
         # Require a full second of disagreement and independently check the
         # alternative against every packet and the video decode timeline.
@@ -1091,6 +1108,8 @@ def assemble(job, stage, inputs, tracks, check, timing):
     if mode=='aac':
         # Leave video untouched and keep the original audio lead or delay.
         step = f'+N*{AAC_SAMPLES}/SR/TB'
+        if repair.start_shift_ticks:
+            step += f'{repair.start_shift_ticks:+d}/{TS_HZ}/TB'
         run_assembly(start+['-bsf:a','setts=dts=STARTDTS'+step+':pts=STARTPTS'+step]+end)
         return
     if mode=='segments':
