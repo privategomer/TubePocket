@@ -908,7 +908,7 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <label id="limitLabel">Filename length<select id="nameLimit">
 <option value="0">Filesystem maximum</option><option value="220">220 bytes</option>
 <option value="128">128 bytes</option><option value="64">64 bytes</option></select></label>
-<small>Try {author} - {title} [{quality}]</small>
+<small>Try {author||site} - {title}. Use {first||second} to take the first nonblank field.</small>
 <small>Open Metadata to insert a field. The final resolution or collision number can change the saved name.</small>
 <small>{id} {date} {published} {height} {playlist} {site} {headline} {duration} {tags} {genre} {language} {views} {likes} {comments} {categories}</small>
 </details>
@@ -2696,18 +2696,28 @@ function displayValue(value) {
   if(Array.isArray(value)) return value.join(", ");
   return value==null?"":String(value);
 }
+function fallbackValue(value) {
+  // Match Python's metadata whitespace normalization, including U+0085.
+  const normalize=text=>text.replace(/[\p{White_Space}\u001c-\u001f]+/gu," ").replace(/^ | $/g,"");
+  if(Array.isArray(value)) return value.map(normalize).filter(Boolean).join(", ");
+  return normalize(displayValue(value));
+}
 // Match the helper's stem_for and safe_title without sending unselected data to it.
 function preview(row, pattern) {
   const file=chosenFile(row);
   if((!file?.height && file?.kind!=="hls") || row.error || !row.info.title) return "";
   const data=metadata(row), missing=new Set();
-  const token=/\{([a-z]+)\}/g;
-  const keys=[...pattern.matchAll(token)].map(m=>m[1]);
-  if(!keys.length || keys.some(k=>!fields.includes(k)) || /[{}]/.test(pattern.replace(token,"")))
+  const token=/\{([a-z]+)(?:\|\|([a-z]+))?\}/g;
+  const matches=[...pattern.matchAll(token)];
+  if(!matches.length || matches.some(([,first,second])=>!fields.includes(first) || (second && !fields.includes(second))) ||
+     /[{}]/.test(pattern.replace(token,"")))
     return "Check the filename pattern";
-  const raw=pattern.replace(token,(_,k)=>{
-    const text=displayValue(data[k]);
-    if(!text) missing.add(k);
+  const raw=pattern.replace(token,(_,first,second)=>{
+    const text=second?fallbackValue(data[first]) || fallbackValue(data[second]):displayValue(data[first]);
+    if(!text){
+      missing.add(first);
+      if(second) missing.add(second);
+    }
     return text || "Unknown";
   });
   const clean=raw.replace(/[<>:"/\\|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]/g,"_").replace(/\s+/gu," ").trim();

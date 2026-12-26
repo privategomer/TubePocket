@@ -6,6 +6,8 @@
 
 Open **Tampermonkey → Open TubePocket** on a page you have permission to save. Check the download folder in **Settings**. If you want the highest labeled direct file above your minimum, the default selection is usually enough. Check the host and title, then click **Download**.
 
+Under **Videos → Filename pattern**, try `{author||site} - {title}`. This uses the author when available and the site when the author is missing or blank. If both fields are unavailable, the preview shows **Unknown** for that part.
+
 For several pages, use **Collect tabs** after opening TubePocket in each tab. **Refresh** picks up changes and leaves newly found items unchecked. For a Firefox tab group, copy the group’s links and use **Paste links** on the same site. Check **Review manually** for pages that need another look. Copy those links before leaving the review.
 
 ![Two selected versions, one matching name and a partly known total](review.png)

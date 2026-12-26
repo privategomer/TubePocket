@@ -24,6 +24,17 @@ from test_hls import FakeHTTPS, MASTER, TRACK, Response
 LONG_VIDEO='/videos/a-long-synthetic-title-with-several-words-and-a-video-id-xhA1234'
 
 def fixture(path):
+    if path.startswith('/fallback') and path.endswith('/video/trail'):
+        case=path.removeprefix('/fallback').split('/',1)[0]
+        author={'present':'Nora','blank':' \t\u0085\u2003',
+                'spaced':'Nora\u0085Lane','zero':'Nora'}.get(case)
+        return ('<title>Trail</title>'
+                + (f'<meta name="author" content="{author}">' if author is not None else '')
+                + ('<meta name="keywords" content="\u0085, \u0085\u0085">' if case=='tags' else '')
+                + '<script type="application/ld+json">{"@type":"VideoObject","interactionStatistic":'
+                  '{"interactionType":"WatchAction","userInteractionCount":0}}</script>'
+                  '<a download href="https://media.example.org/trail-720p.mp4">720p</a>'
+                  '<script defer src="/paired-setup.js"></script><script defer src="/exact.js"></script>')
     if path in ('/web/paired-native','/web/paired-selection'):
         return ('<title>Paired userscript</title><video controls></video>'
                 '<script defer src="/paired-setup.js"></script>'
@@ -3714,9 +3725,7 @@ def check_tab_refresh(js, click, clickNode):
     assert js("return $('refreshTabs').hidden")
     js("delete window.testTabIds")
 
-def check_paired(js,click,web,net,request,url,tmp):
-    folder=tmp/'paired-library'
-    folder.mkdir()
+def prepare_paired(web,tmp):
     checkout=tmp/'paired-checkout'
     private=pairing_fixture(checkout,web.key)
     result=prepare_cli(checkout)
@@ -3728,6 +3737,97 @@ def check_paired(js,click,web,net,request,url,tmp):
     web.exact_script=script.read_bytes()
     assert web.exact_script==exact and script.stat().st_mtime_ns==before
     assert (private/'key').read_text()==web.key
+
+
+def check_filename_fallback(js,click,clickNode,web,request,url,tmp):
+    before=web.queue
+    source=tmp/'test.mp4'
+    library=tmp/'fallback-library'
+    library.mkdir()
+    web.queue=q=pocket.Queue(library,lambda j,d,p:shutil.copyfile(source,d),
+                             prefs=tmp/'fallback-settings.json')
+    q.action(dict(op='settings',rights=True,dock='right',embeddingMode='off',metadata=False))
+    calls=[]
+    action=q.action
+    def record(data):
+        calls.append(data)
+        return action(data)
+    q.action=record
+
+    def edit(pattern):
+        field=js("const n=$('pattern');n.select();return n")
+        request('/element/'+next(iter(field.values()))+'/value',{'text':pattern})
+        assert js("return $('pattern').value")==pattern
+
+    def preview():
+        return js("return root.querySelector('.preview:not([hidden]) summary code')?.textContent")
+
+    example='{author||site} - {title}'
+    try:
+        for case,pattern,expected in (
+            ('present',example,'Nora - Trail.mp4'),
+            ('absent',example,'127.0.0.1 - Trail.mp4'),
+            ('blank',example,'127.0.0.1 - Trail.mp4'),
+            ('spaced',example,'Nora Lane - Trail.mp4'),
+            ('tags','{tags||site} - {title}','127.0.0.1 - Trail.mp4'),
+            ('zero','{views||author} - {title}','0 - Trail.mp4'),
+            ('unknown','{author||genre} - {title}','Unknown - Trail.mp4'),
+            ('legacy','{author} - {title}','Unknown - Trail.mp4'),
+        ):
+            output=library/case
+            output.mkdir()
+            action(dict(op='settings',folder=str(output)))
+            started=len(calls)
+            request('/url',{'url':url+'/fallback'+case+'/video/trail'})
+            until(lambda:js("return typeof window.openPocket==='function'"))
+            click('toggle')
+            until(lambda:js("return !$('save').disabled && !!root.querySelector('.preview code')"))
+            if case=='present':
+                click('settings')
+                assert js("return !$('folder').hidden && $('folder').value")==str(output)
+                click('videos')
+            if not js("return $('options').open"):
+                clickNode('#options summary')
+            edit(pattern)
+            assert preview()==expected,(case,preview(),expected)
+            until(lambda:q.config['pattern']==pattern and js("return $('saved').textContent==='Saved'"))
+            if case in ('unknown','legacy'):
+                unavailable='author, genre' if case=='unknown' else 'author'
+                assert js("return root.querySelector('.preview small').textContent")=='Unavailable · '+unavailable
+            if case=='present':
+                for bad in ('{title} {author|site}', '{title} {author||}', '{title} {author||site||id}',
+                            '{title} {author||path}', '{title} {path||site}'):
+                    edit(bad)
+                    assert preview()=='Check the filename pattern',(bad,preview())
+                    until(lambda:js("return $('saved').textContent==='Unsaved' && "
+                                    "$('note').textContent.includes('Filename pattern received')"))
+                    assert q.config['pattern']==example
+                edit(pattern)
+                until(lambda:js("return $('saved').textContent==='Saved'"))
+                assert preview()==expected
+            assert not any('info' in data or 'rows' in data for data in calls[started:])
+            count=len(q.history)
+            click('save')
+            until(lambda:len(q.history)>count or bool(q.failed))
+            saved=q.history[0]
+            assert saved['filename']==expected,(case,saved)
+            assert (output/expected).read_bytes()==source.read_bytes()
+            submitted,=[data for data in calls[started:] if data['op']=='submit']
+            item,=submitted['rows']
+            if case in ('absent','blank'):
+                assert item['info'].get('author','')==('\u0085' if case=='blank' else '')
+            if case=='tags':
+                assert item['info']['tags']==['\u0085','\u0085\u0085']
+        assert len(q.history)==8
+        print('PASS · Firefox pattern edits and validation, local preview and eight verified helper filenames')
+    finally:
+        web.queue=before
+
+
+def check_paired(js,click,web,net,request,url,tmp):
+    folder=tmp/'paired-library'
+    folder.mkdir()
+    prepare_paired(web,tmp)
     video=tmp/'native.webm'
     subprocess.run(['/usr/bin/ffmpeg','-v','error','-f','lavfi','-i','color=s=160x90:r=15',
                     '-t','2','-an','-c:v','libvpx','-threads','1',str(video)],check=True)
@@ -3768,7 +3868,7 @@ def check_paired(js,click,web,net,request,url,tmp):
         del net.requests[before:]
 
 
-def run(tmp,paired_only=False,duplicate_candidates_only=False):
+def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_only=False):
     source=tmp/'test.mp4'
     clip(source)
     release=threading.Event()
@@ -3933,6 +4033,9 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False):
             first=request('/window',method='GET')
             if duplicate_candidates_only:
                 return check_duplicate_candidates(js,click,clickNode,web,request,url,tmp)
+            if filename_fallback_only:
+                prepare_paired(web,tmp)
+                return check_filename_fallback(js,click,clickNode,web,request,url,tmp)
             check_paired(js,click,web,net,request,url,tmp)
             check_best_quality(js,click,clickNode,web,net,request,url,tmp,paired=True)
             if paired_only:
@@ -4863,6 +4966,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False):
             until(lambda:'other' in web.queue.records)
             until(lambda:js("return $('spaceError').hidden && $('done').textContent==='Completed (1)'"))
             print('PASS · saved queue recovery, long queue jump, hold, solo, now, browser policy, fixed detail modes, pinned presets, picker and submitted URL, incremental cards, saved lookup on demand, badge, priority, poster fit, cross-tab success and navigation, low/unknown quality, artwork choices, close after save, ineligible cleanup, group links, unloaded tabs, page reflow, real pointer drags, restored width, version badge, visible pin buttons, steady frame at two viewport sizes, left and right dock, Firefox restart, explicit repeat, auto-review, saved permission, tabs, long names, history, pause, ETA, panels, retry, cancel, clear, permission gate, dedup, 720p floor, highest, unknown, batch, navigation, JSON, single, replay, two tabs, progress, auto-save, completed, clear')
+            check_filename_fallback(js,click,clickNode,web,request,url,tmp)
         finally:
             release.set()
             if session:
@@ -4874,5 +4978,6 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False):
 if __name__=='__main__':
     with tempfile.TemporaryDirectory(dir=pocket.ROOT) as root:
         run(Path(root),paired_only=sys.argv[1:] in (['--paired-only'],['--packaged-only']),
-            duplicate_candidates_only=sys.argv[1:]==['--duplicate-candidates-only'])
+            duplicate_candidates_only=sys.argv[1:]==['--duplicate-candidates-only'],
+            filename_fallback_only=sys.argv[1:]==['--filename-fallback-only'])
 

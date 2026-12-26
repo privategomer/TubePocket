@@ -1703,6 +1703,43 @@ pocket.main('activated')
             with self.assertRaises(app.Problem):
                 app.settings(batch(pattern=bad))
 
+    def test_filename_fallback_publication(self):
+        source=self.base/'clip.mp4'
+        clip(source)
+        pattern='{author||site} - {title}'
+        for ident,author,expression,name in (
+            ('present','Nora',pattern,'Nora - Trail.mp4'),
+            ('absent',None,pattern,'clips.example.org - Trail.mp4'),
+            ('blank',' \t\u0085\u2003',pattern,'clips.example.org - Trail.mp4'),
+            ('spaced','Nora\u0085Lane',pattern,'Nora Lane - Trail.mp4'),
+            ('zero','Nora','{views||author} - {title}','0 - Trail.mp4'),
+            ('unknown',None,'{author||genre} - {title}','Unknown - Trail.mp4'),
+            ('legacy','Nora','{author} - {title}','Nora - Trail.mp4'),
+        ):
+            with self.subTest(ident=ident):
+                library=self.base/ident
+                q=app.Queue(library,lambda j,d,p:shutil.copyfile(source,d))
+                q.action(dict(op='settings',pattern=expression,embeddingMode='off'))
+                item=row(ident)
+                item['info'].update(title='Trail',site='clips.example.org')
+                if author is not None:
+                    item['info']['author']=author
+                saved=self.complete(q,dict(op='submit',approved=True,rows=[item]))
+                self.assertEqual(saved['filename'],name)
+                self.assertEqual((library/name).read_bytes(),source.read_bytes())
+
+    def test_filename_fallback_validation(self):
+        prefs=self.base/'settings.json'
+        q=app.Queue(self.lib,prefs=prefs)
+        pattern='{author||site} - {title}'
+        q.action(dict(op='settings',pattern=pattern))
+        for bad in ('{author|site}', '{author|||site}', '{author||site||title}', '{author||}',
+                    '{||site}', '{author || site}', '{{author||site}}', '{author||site',
+                    '{author||path}', '{path||site}', '{title} {author||site||title}'):
+            with self.subTest(pattern=bad), self.assertRaisesRegex(app.Problem,'Filename pattern received'):
+                q.action(dict(op='settings',pattern=bad))
+        self.assertEqual(app.Queue(self.lib,prefs=prefs).config['pattern'],pattern)
+
     def test_meter(self):
         now=[0]
         m=app.Meter(lambda:now[0])
