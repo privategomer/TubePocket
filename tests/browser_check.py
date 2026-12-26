@@ -24,6 +24,10 @@ from test_hls import FakeHTTPS, MASTER, TRACK, Response
 LONG_VIDEO='/videos/a-long-synthetic-title-with-several-words-and-a-video-id-xhA1234'
 
 def fixture(path):
+    if path in ('/web/packaged-native','/web/packaged-selection'):
+        return ('<title>Packaged userscript</title><video controls></video>'
+                '<script defer src="/packaged-setup.js"></script>'
+                '<script defer src="/exact.js"></script>')
     if path=='/web/discovery':
         return '<title>Discovery</title><video controls></video><script defer src="/bridge.js"></script>'
     if path=='/web/choice':
@@ -190,6 +194,11 @@ class BrowserHTTPS(FakeHTTPS):
         return Connection()
 
 
+def source_script(key):
+    source=(pocket.ROOT/'pocket.template.js').read_text(encoding='utf-8')
+    return pocket.fill_script(*pocket.script_template(source),key)
+
+
 class Fixture(pocket.LocalHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
@@ -203,9 +212,10 @@ class Fixture(pocket.LocalHandler):
             self.wfile.write(raw)
             return
         content = fixture(self.path)
-        if self.path in ('/template.js','/bridge.js'):
+        if self.path in ('/template.js','/bridge.js','/packaged-setup.js'):
+            exact=self.path=='/packaged-setup.js'
             script = ((pocket.ROOT/'pocket.template.js').read_text() if self.path=='/template.js'
-                      else pocket.render_script(self.server.key))
+                      else '' if exact else source_script(self.server.key))
             # Only the synthetic provider paths simulate the original host.
             script=script.replace('.test(location.hostname)', '''.test(location.pathname.startsWith('/web/')?
                 location.hostname:'spankbang.com')''')
@@ -317,8 +327,36 @@ class Fixture(pocket.LocalHandler):
                   })
                   .catch(opts.onerror);
             }
-            """ + script.replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
-        raw=content.encode()
+            """
+            if exact:
+                content += """
+                const attach=Element.prototype.attachShadow;
+                Element.prototype.attachShadow=function(options){
+                    const root=attach.call(this,options);
+                    if(options.mode==='closed') window.packagedRoot=root;
+                    return root;
+                };
+                if(location.pathname==='/web/packaged-native'){
+                    window.playback=[];
+                    const player=document.querySelector('video');
+                    player.addEventListener('playing',()=>{
+                        playback.push(player.muted);
+                        player.dataset.hls='https://media.example.org/native.m3u8';
+                    });
+                    window.blobReady=fetch('/native.webm').then(r=>r.blob()).then(blob=>{
+                        player.src=URL.createObjectURL(blob);
+                        return true;
+                    });
+                }
+                """
+            else:
+                content += script.replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
+        if self.path=='/exact.js':
+            raw=self.server.exact_script
+        elif self.path=='/native.webm':
+            raw=self.server.native_media
+        else:
+            raw=content.encode()
         if self.path.startswith(('/recovered/video/','/moved/video/','/away/video/')):
             assert not self.headers.get('Cookie') and not self.headers.get('Referer')
         redirects={'/redirect/video/test':'/never/video/follow',
@@ -331,8 +369,11 @@ class Fixture(pocket.LocalHandler):
             self.end_headers()
             return
         self.send_response({'/deny/video/test':403,'/limited/video/test':429,'/limited/video/':429}.get(self.path,200))
-        self.send_header('Content-Type','text/javascript; charset=utf-8' if self.path.endswith('.js') else 'text/html; charset=utf-8')
-        policy="default-src 'self'; style-src 'unsafe-inline'; media-src 'none'"
+        kind=('text/javascript; charset=utf-8' if self.path.endswith('.js') else
+              'video/webm' if self.path=='/native.webm' else 'text/html; charset=utf-8')
+        self.send_header('Content-Type',kind)
+        media='blob:' if self.path=='/web/packaged-native' else "'none'"
+        policy=f"default-src 'self'; style-src 'unsafe-inline'; media-src {media}"
         if hasattr(self.server,'other_origin'):
             policy+="; connect-src 'self' "+self.server.other_origin
         self.send_header('Content-Security-Policy',policy)
@@ -351,7 +392,7 @@ def until(fn, seconds=15):
 def check_extension_reader(js,request,url,tmp):
     # Page scripts and Firefox content scripts receive different fetch wrappers.
     # Use the generated reader and detector in an isolated extension on loopback.
-    script=pocket.render_script('a'*64)
+    script=source_script('a'*64)
     detector=script[script.index('const legacyHost'):script.index('const box =')]
     detector=detector.replace('const legacyHost =','let legacyHost =')
     reader=script[script.index('async function readHtml('):script.index('function autoReview(')]
@@ -1759,10 +1800,10 @@ def check_file_versions(js,click,clickNode,queue,request,url):
     queue.action(dict(op='clearQueue',tickets=[choice['ticket']]))
     print('PASS · grouped file versions, exact codec selection, stale choice, independent clip and direct diagnostics')
 
-def check_best_quality(js,click,clickNode,web,net,request,url,tmp):
+def check_best_quality(js,click,clickNode,web,net,request,url,tmp, packaged=False):
     old,files,start=web.queue,net.files.copy(),len(net.requests)
     now=[0]
-    root=tmp/'best'
+    root=tmp/('best-packed' if packaged else 'best')
     root.mkdir()
     web.queue=q=pocket.Queue(root/'library',prefs=root/'settings.json',clock=lambda:now[0])
     q.action(dict(op='settings',rights=True))
@@ -1778,7 +1819,7 @@ video.m3u8
 '''
     net.files[video]=net.files[audio]=net.files[base+'other.m3u8']=net.files[base+'first-video.m3u8']=TRACK
     def visit(names,setup='',ready=True):
-        request('/url',{'url':url+'/web/discovery'})
+        request('/url',{'url':url+('/web/packaged-selection' if packaged else '/web/discovery')})
         js("""document.documentElement.lang="en-US";
            document.querySelector("video").dataset.sources=JSON.stringify("""+json.dumps([
            dict(src=base+n,type='hls' if n.endswith('m3u8') else 'mp4') for n in names])+""");
@@ -1855,6 +1896,11 @@ video.m3u8
     net.files[video]=lambda:Response(b'',410)
     visit(['first.m3u8','later.m3u8'])
     assert js("return $('save').textContent==='Download 720p HLS' && !$('hlsInfo').textContent.includes('so far')")
+    if packaged:
+        web.queue,net.files=old,files
+        del net.requests[start:]
+        print('PASS · exact packaged selection, expiry, replacement approval, lost receipt and 720p fallback')
+        return
     net.files[video]=TRACK
     visit(['later.m3u8','clip-1080p.mp4'])
     assert js("return !$('selectHls').checked && $('save').textContent==='Download 1 direct file'")
@@ -3262,7 +3308,57 @@ def check_tab_refresh(js, click, clickNode):
     assert js("return $('refreshTabs').hidden")
     js("delete window.testTabIds")
 
-def run(tmp):
+def check_packaged(js,click,web,net,request,url,tmp):
+    folder=tmp/'packaged-library'
+    folder.mkdir()
+    private=tmp/'packaged-private'
+    private.mkdir()
+    (private/'key').write_text(web.key)
+    with patch.object(pocket,'PRIVATE',private):
+        pocket.prepare()
+    web.exact_script=(private/'TubePocket.user.js').read_bytes()
+    assert len(web.exact_script)<200_000
+    video=tmp/'native.webm'
+    subprocess.run(['/usr/bin/ffmpeg','-v','error','-f','lavfi','-i','color=s=160x90:r=15',
+                    '-t','2','-an','-c:v','libvpx','-threads','1',str(video)],check=True)
+    web.native_media=video.read_bytes()
+    before=len(net.requests)
+    master,child=('https://media.example.org/native'+suffix+'.m3u8' for suffix in ('','-720'))
+    net.files[master]=b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=1280x720\nnative-720.m3u8\n'
+    net.files[child]=TRACK
+    original=web.queue
+    web.queue=q=pocket.Queue(tmp/'unused')
+    q.action(dict(op='settings',rights=True,folder=str(folder)))
+    q.action(dict(op='pause',paused=True))
+    try:
+        request('/url',{'url':url+'/web/packaged-native'})
+        assert js("return window.blobReady")
+        fetched=js("""return fetch('/exact.js').then(r=>r.arrayBuffer())
+            .then(b=>crypto.subtle.digest('SHA-256',b))
+            .then(b=>Array.from(new Uint8Array(b),n=>n.toString(16).padStart(2,'0')).join(''))""")
+        assert fetched==hashlib.sha256(web.exact_script).hexdigest()
+        began=time.monotonic()
+        click('toggle')
+        until(lambda:js("return !$('save').disabled && $('save').textContent==='Download 720p HLS'"))
+        elapsed=time.monotonic()-began
+        assert js("""const p=document.querySelector('video');
+            return [playback,p.paused,p.muted,p.currentTime,p.videoWidth,submits,$('version').textContent]
+            """)==[[True],True,False,0,160,0,'v'+pocket.VERSION]
+        assert net.requests[before:]==[master,child] and not q.waiting
+        click('save')
+        until(lambda:len(q.waiting)==1)
+        job,=q.waiting
+        assert job['height']==720 and job['hls'].variant.urls==(child,)
+        assert job['location']['path']==str(folder) and js("return submits===1")
+        print(f'PASS · exact {len(web.exact_script):,} bytes, native playback restored, 720p ready in '
+              f'{elapsed:.2f} seconds after two playlist reads, one explicit Download to configured folder')
+    finally:
+        web.queue=original
+        del net.files[master],net.files[child]
+        del net.requests[before:]
+
+
+def run(tmp,packaged_only=False):
     source=tmp/'test.mp4'
     clip(source)
     release=threading.Event()
@@ -3306,7 +3402,7 @@ def run(tmp):
         except ConnectionRefusedError:
             return False
     def js(body):
-        return request('/execute/sync',dict(script="const root=document.documentElement.lastElementChild.shadowRoot;const $=id=>root.getElementById(id);"+body,args=[]))
+        return request('/execute/sync',dict(script="const root=window.packagedRoot??document.documentElement.lastElementChild.shadowRoot;const $=id=>root.getElementById(id);"+body,args=[]))
     def click(key):
         if key=='close':
             click('dismiss')
@@ -3424,6 +3520,10 @@ def run(tmp):
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
+            check_packaged(js,click,web,net,request,url,tmp)
+            check_best_quality(js,click,clickNode,web,net,request,url,tmp,packaged=True)
+            if packaged_only:
+                return
             check_best_quality(js,click,clickNode,web,net,request,url,tmp)
             check_discovery(js,click,web,net,request,url,tmp)
             check_extension_reader(js,request,url,tmp)
@@ -4356,5 +4456,5 @@ def run(tmp):
 
 if __name__=='__main__':
     with tempfile.TemporaryDirectory(dir=pocket.ROOT) as root:
-        run(Path(root))
+        run(Path(root),packaged_only=sys.argv[1:]==['--packaged-only'])
 

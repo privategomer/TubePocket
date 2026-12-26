@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch, Mock
 import pocket as app
 
-SCRIPT_BUDGET_BYTES = 225_000
+SCRIPT_BUDGET_BYTES = 200_000
 
 
 def row(key='a',height=720):
@@ -555,14 +555,18 @@ class Checks(unittest.TestCase):
             app.verify(path,720)
 
     def test_pairing(self):
-        with patch.object(app,'PRIVATE', self.base/'private'):
+        with patch.object(app,'PRIVATE', self.base/'private'),patch.object(app.secrets,'token_hex',return_value='a'*64):
             one=app.prepare()
-            script=(app.PRIVATE/'TubePocket.user.js').read_text()
+            output=app.PRIVATE/'TubePocket.user.js'
+            exact=output.read_bytes()
+            script=exact.decode('utf-8')
+            before=output.stat()
             self.assertEqual(one,app.prepare())
-            self.assertEqual(script,(app.PRIVATE/'TubePocket.user.js').read_text())
-            header=(app.ROOT/'pocket.template.js').read_text().split('// ==/UserScript==')[0]
-            self.assertTrue(script.startswith(header.replace('__VERSION__',app.VERSION)+'// ==/UserScript=='))
-            self.assertLess(len(script.encode()),SCRIPT_BUDGET_BYTES)
+            self.assertEqual(exact,output.read_bytes())
+            self.assertEqual(before.st_mtime_ns,output.stat().st_mtime_ns)
+            header=(app.ROOT/'pocket.template.js').read_bytes().split(b'// ==/UserScript==\n')[0]
+            self.assertEqual(exact.split(b'// ==/UserScript==\n')[0],header.replace(b'__VERSION__',app.VERSION.encode()))
+            self.assertLess(len(exact),SCRIPT_BUDGET_BYTES)
             self.assertIn(one,script)
             self.assertEqual(next(line.split()[-1] for line in script.splitlines() if '@version' in line),
                              (app.ROOT/'VERSION').read_text().strip())
@@ -571,16 +575,33 @@ class Checks(unittest.TestCase):
             self.assertEqual([s.split()[-1] for s in script.splitlines() if s.startswith('// @match')],['https://*/*'])
             self.assertEqual(app.PRIVATE.stat().st_mode & 0o077,0)
 
-    def test_script_formatting_guards(self):
-        source=(app.ROOT/'pocket.template.js').read_text()
-        with patch.object(Path,'read_text',return_value=source.replace('/*__END_PANEL__*/','')):
-            with self.assertRaisesRegex(app.Problem,'Incomplete panel template'):
-                app.render_script('a'*64)
-        for unsafe in [source.replace('// ==/UserScript==',''),source+'\n`first\n  second`',
-                       source+"\n'first\\\n  second'"]:
-            with patch.object(Path,'read_text',return_value=unsafe):
-                with self.assertRaisesRegex(app.Problem,'header and multiline literals'):
-                    app.render_script('a'*64)
+    def test_script_packaging_guards(self):
+        source = app.ROOT/'pocket.template.js'
+        artifact = app.ROOT/app.PACKED_SCRIPT
+        template = source.read_bytes()
+        packed = artifact.read_bytes()
+        for invalid, message in [
+            (template.replace(b'/*__END_PANEL__*/',b''),'Incomplete panel'),
+            (template.replace(b'// ==/UserScript==',b''),'Incomplete userscript header'),
+            (template + b'\nconst extra = "__LOCAL_KEY__";','Unexpected userscript placeholders'),
+        ]:
+            with self.subTest(message=message),self.assertRaisesRegex(app.Problem,message):
+                app.script_template(invalid.decode())
+        for changed, body in [(template+b'\n',packed),(template,packed+b'\n'),(template,None)]:
+            with self.subTest(changed_source=changed!=template,missing=body is None):
+                root=Path(tempfile.mkdtemp(dir=self.base))
+                (root/source.name).write_bytes(changed)
+                private=root/'private'
+                private.mkdir()
+                (private/'key').write_text('a'*64)
+                old=private/'TubePocket.user.js'
+                old.write_bytes(b'previously paired bytes')
+                if body is not None:
+                    (root/artifact.name).write_bytes(body)
+                with patch.object(app,'ROOT',root),patch.object(app,'PRIVATE',private):
+                    with self.assertRaisesRegex(app.Problem,'Missing userscript|Stale or damaged'):
+                        app.prepare()
+                self.assertEqual(old.read_bytes(),b'previously paired bytes')
 
     def test_enable_on_demand(self):
         units=self.base/'systemd'/'user'
@@ -2667,7 +2688,7 @@ pocket.main('activated')
                 q.action(dict(op='settings',dock=bad))
 
     def test_art_resources(self):
-        rendered=app.render_script('sample-key')
+        rendered=app.render_script('a'*64)
         for name in app.ARTWORK:
             folder=app.ROOT/'art'/name
             icon=base64.b64encode((folder/'icons/icon-48.png').read_bytes()).decode()
