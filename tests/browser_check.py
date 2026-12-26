@@ -904,6 +904,8 @@ def check_scan_limits(js,click,web,request,url,tmp):
         click('save')
         until(lambda:js("return $('note').textContent.includes('Comparison settings changed')") or len(q.waiting)>0)
         assert not q.waiting
+        # The next fixture opens the same page and needs a fresh document.
+        request('/url',{'url':'about:blank'})
         print('PASS · Settings scan bounds, retained matches, late evidence and stale approval')
     finally:
         web.queue=previous
