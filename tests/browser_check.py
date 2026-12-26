@@ -1110,6 +1110,8 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     click('addFolder')
     until(lambda:js("return !$('skipMatches').hidden"))
     assert js("return root.querySelectorAll('#comparisonList input').length===2 && !root.querySelector('#comparisonList input:checked')")
+    assert js("return !$('results').querySelector('.folderCandidates')")
+    assert js("return $('results').querySelector('.match:not([hidden])').title")==str(archive)
     info=js("let row; GM_getTabs(t=>row=t.one.directVideos[0].info);return row")
     assert len(info['author'])==501
     child=archive/'Child'
@@ -1171,10 +1173,8 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     until(lambda:js("return $('folderState').textContent.startsWith('Last check')"))
     click('videos')
     assert js("return $('results').firstChild.querySelector('input').checked && getComputedStyle($('results').firstChild.querySelector('.match')).color==='rgb(255, 218, 83)'")
-    assert js("return !$('results').querySelector('.folderCandidates')")
     clickNode('#results article:last-child input')
     assert js("return $('save').textContent==='Download 2' && $('results').lastChild.querySelector('.match').textContent.includes('Archive')")
-    assert js("return $('results').lastChild.querySelector('.match').title")==str(archive)
     click('filterExceptions')
     assert js("return $('results').firstChild.hidden && !$('results').lastChild.hidden")
     click('skipMatches')
