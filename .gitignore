@@ -5,6 +5,9 @@ key
 .env
 .env.*
 *.json
+!/package.json
+!/package-lock.json
+/node_modules/
 *.log
 *.mp4
 *.m4v

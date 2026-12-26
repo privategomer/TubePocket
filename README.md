@@ -20,7 +20,7 @@ You need Firefox with [Tampermonkey](https://addons.mozilla.org/firefox/addon/ta
 
    For **manual startup** instead, run `/usr/bin/python3 pocket.py start` each session. Both commands prepare the paired script
 
-2. Open the generated **`private/TubePocket.user.js`** in a text editor. Leave `pocket.template.js` in the project folder. It has no pairing key
+2. Open the generated **`private/TubePocket.user.js`** in a text editor. Keep `pocket.template.js` and `pocket.packed.js` together in the project folder. The Python helper prepares the installed copy using both files
 3. In Tampermonkey choose **Create a new script**, replace the template with the entire generated file and save with **Ctrl+S**. Review the grants for the local connection, tab information, preferences and tab closure
 4. Reload the relevant tabs. On an HTTPS page where you have permission, choose **Tampermonkey → Open TubePocket**. Check **Settings** for **Connected** and your intended destination
 
@@ -299,6 +299,16 @@ The custom format tag `com.tubepocket.metadata` contains a JSON object with inte
 For ordinary issues, include the version, Linux and Firefox versions, expected behavior and a synthetic example. Keep private data out of issues and pull requests. See [SECURITY.md](SECURITY.md) for sensitive reports.
 
 Changes use feature branches and pull requests to main. Update `VERSION` for a new version. The helper reads it when generating the script. Run the offline checks with `/usr/bin/python3 -B -m unittest discover -s tests`. For UI changes, `/usr/bin/python3 -B tests/browser_check.py` uses Firefox, geckodriver, FFmpeg, temporary profiles and simulated Tampermonkey APIs.
+
+Edit `pocket.template.js` and regenerate the committed `pocket.packed.js` after each change.
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+/usr/bin/python3 -B build_userscript.py
+/usr/bin/python3 -B build_userscript.py --check
+```
+
+CI compares the committed file to a fresh build and tests the paired output below 200,000 bytes. Node and Terser are developer tools. Shipping the generated body lets the existing Python install use the full metadata header, insert the installed version and pair locally. Minifying during pairing would require a tool on each user's machine. Implementing JavaScript minification in the helper would require maintaining another compiler.
 
 ## License
 
