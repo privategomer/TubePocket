@@ -81,6 +81,24 @@ class Playlists(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assertFalse(plan(**changes)[0])
 
+    def test_aac_start_requires_one_late_group_and_a_stable_remainder(self):
+        def repair(delay=6120,first_error=0,second_pos=40,prior_pos='N/A',later_error=0,end_error=0):
+            lines=[b'video,0,90000,3600,0',
+                   f'audio,1,{90000+delay},1920,20'.encode(),
+                   f'audio,1,{91920+delay+first_error},1920,{prior_pos}'.encode(),
+                   f'audio,1,93840,1920,{second_pos}'.encode(),
+                   f'audio,1,{95760+later_error},1920,N/A'.encode(),
+                   b'video,0,93600,3600,100',
+                   f'audio,1,{97680+end_error},1920,150'.encode()]
+            return hls.clock_repair(lines,[100,200],{},lambda:None,48000)
+
+        self.assertEqual(repair(delay=9000),hls.ClockRepair('aac',start_shift_ticks=-9000))
+        self.assertEqual(repair(later_error=1,end_error=-1),hls.ClockRepair('aac',start_shift_ticks=-6120))
+        for changes in [dict(delay=9001),dict(first_error=2),dict(prior_pos=30),dict(second_pos=120),
+                        dict(second_pos='N/A'),dict(later_error=2),dict(end_error=1920)]:
+            with self.subTest(changes=changes):
+                self.assertIsNone(repair(**changes))
+
     def test_aac_clock_needs_one_known_audio_stream(self):
         audio=dict(codec_name='aac',sample_rate='44100',time_base='1/90000')
         for streams in ([],[audio,audio],[{}],[dict(audio,sample_rate='0')],[dict(audio,sample_rate='bad')],
@@ -439,6 +457,111 @@ class Reviews(unittest.TestCase):
         best = dict(kind='hls',ext='mp4',height=option['height'],choice=option['choice'])
         item = dict(info=dict(title='Example',id='example',tags=['test']),best=best,tab='a'*32,**kwargs)
         return dict(op='submit',rows=[item],destination=str(self.library),**self.approval)
+
+    def test_bound_review_requires_exact_rendition_and_item(self):
+        self.net.files[ROOT]=MASTER.replace(b'1280x720',b'720x1280,FRAME-RATE=59.94,AVERAGE-BANDWIDTH=1234')
+        self.net.files[self.mid.replace('mid','fr')]=TRACK
+        source=dict(self.source,budgetMs=40000)
+        options=self.queue.action(source)['options']
+        a,b=options[1:3]
+        self.assertEqual((a['height'],a['fps'],a['average']),(720,59.94,1234))
+        def confirm(option, **change):
+            args=dict(op='reviewHls',id='example',choice=option['choice'],rendition=option['rendition'],
+                      budgetMs=2000,**self.approval)
+            return self.queue.action(dict(args,**change))['options'][0]
+        for change in [dict(id='other'),dict(choice=b['choice']),dict(rendition=None)]:
+            with self.assertRaises(pocket.Problem):
+                confirm(a,**change)
+        self.assertEqual(self.net.requests,[ROOT])
+        first,second=confirm(a),confirm(b)
+        # The exact same display name and height under a different master cannot be substituted.
+        other=ROOT.replace('root','other')
+        self.net.files[other]=self.net.files[ROOT]
+        alternate=confirm(self.queue.action(dict(source,url=other))['options'][1])
+        self.assertNotEqual(first['rendition'],alternate['rendition'])
+        req=self.submit(first)
+        best=req['rows'][0]['best']
+        with self.assertRaises(pocket.Problem):
+            self.queue.action(req)
+        best['rendition']=second['rendition']
+        with self.assertRaises(pocket.Problem):
+            self.queue.action(req)
+        self.assertFalse(self.queue.waiting)
+        best['rendition']=first['rendition']
+        for token in [alternate['choice'],self.select()['choice']]:
+            with self.assertRaises(pocket.Problem):
+                self.queue.action(
+                    dict(req,rows=[dict(req['rows'][0],best=dict(best,choice=token))]))
+        self.queue.action(req)
+        self.assertEqual(self.queue.waiting[0]['hls'].variant.urls,(self.mid,self.audio))
+        self.assertNotIn('private',json.dumps(first))
+
+    def test_review_deadline_and_permission_cross_track_boundaries(self):
+        now=[10.]
+        with patch.object(hls.time,'monotonic',lambda:now[0]):
+            option=self.queue.action(dict(self.source,budgetMs=500))['options'][1]
+            request=dict(self.approval,op='reviewHls',id='example',budgetMs=500,
+                         choice=option['choice'],rendition=option['rendition'])
+            def late():
+                now[0]+=.5
+                return Response(TRACK)
+            self.net.files[self.mid]=late
+            with self.assertRaises(pocket.Problem) as caught:
+                self.queue.action(request)
+            self.assertEqual(caught.exception.issue['reason'],'request_timeout')
+            self.assertEqual(self.net.requests,[ROOT,self.mid])
+            def revoked():
+                self.queue.action(dict(op='settings',rights=False))
+                return Response(TRACK)
+            self.net.files[self.mid]=revoked
+            with self.assertRaisesRegex(pocket.Problem,'cancelled'):
+                self.queue.action(request)
+            self.assertEqual(self.net.requests,[ROOT,self.mid,self.mid])
+            self.assertFalse(self.queue.choices or self.queue.waiting)
+
+    def test_direct_review_headers_range_and_denial(self):
+        url='https://cdn.example.org/file.mp4?private=1'
+        request=dict(self.source,op='reviewDirect',url=url,budgetMs=500)
+        calls=[]
+        replies=[]
+        class Connection:
+            def __init__(self,host,timeout):
+                assert host=='cdn.example.org' and 0<timeout<=.5
+            def request(self,method,target,headers):
+                calls.append((method,headers.get('Range')))
+                assert not {'Origin','Referer','Cookie'} & headers.keys()
+            def getresponse(self):
+                return replies.pop(0)
+            def close(self):
+                pass
+        def response(status=200,**headers):
+            reply=Response(b'x',status,**{'Content-Type':'video/mp4',**headers})
+            message=http.client.HTTPMessage()
+            for key,value in reply.headers.items():
+                message[key]=value
+            reply.headers=message
+            return reply
+        with patch.object(pocket,'DirectConnection',Connection):
+            for ms in [0,-1,True,40001]:
+                with self.assertRaisesRegex(pocket.Problem,'budgetMs'):
+                    self.queue.action(dict(request,budgetMs=ms))
+            self.assertFalse(calls)
+            replies.append(response())
+            self.queue.action(request)
+            self.assertEqual(calls,[('HEAD',None)])
+            replies.extend([response(405),response(206,**{'Content-Range':'bytes 0-0/32'})])
+            self.queue.action(request)
+            self.assertEqual(calls[1:],[('HEAD',None),('GET','bytes=0-0')])
+            for status in [401,403,429,404,410]:
+                replies.append(response(status))
+                with self.assertRaises(pocket.Problem) as caught:
+                    self.queue.action(request)
+                self.assertEqual(caught.exception.issue['status'],status)
+            self.assertEqual(len(calls),8)
+            for headers in [{'Content-Type':'text/html'},{'Content-Length':'0'},{'Content-Encoding':'gzip'}]:
+                replies[:]=[response(405),response(**headers)]
+                with self.assertRaises(pocket.Problem):
+                    self.queue.action(request)
 
     def test_origin_is_bound_to_selected_manifests_and_media(self):
         origin='https://watch.example.org'
@@ -1791,6 +1914,74 @@ class Reviews(unittest.TestCase):
                                       ((pts>>14)&254)|1,(pts>>7)&255,((pts<<1)&254)|1])
             return bytes(data)
         self.fail('Missing audio in generated segment')
+
+    def test_first_aac_segment_repairs_start_without_moving_tracks(self):
+        self.queue.action(dict(op='settings',hlsParallel=1))
+        urls=self.segment_fixture(3)
+        self.ffmpeg('-f','lavfi','-i','testsrc2=size=1280x720:rate=12:duration=3',
+                    '-itsoffset','0.075','-f','lavfi','-i','sine=sample_rate=48000:duration=3',
+                    '-c:v','libx264','-threads:v','2','-preset','ultrafast','-g','12','-bf','0',
+                    '-sc_threshold','0','-c:a','aac','-f','hls','-hls_time','1',
+                    '-hls_playlist_type','vod','start.m3u8')
+        parts=[(self.directory/f'start{i}.ts').read_bytes() for i in range(3)]
+        clean=self.directory/'clean.ts'
+        clean.write_bytes(b''.join(parts))
+
+        self.net.files.update(zip(urls,parts))
+
+        def transfer(delay_ms):
+            # A delayed first PES makes the next one jump backwards.
+            self.net.files[urls[0]]=self.early_audio(parts[0],-delay_ms)
+            self.net.requests.clear()
+            self.queue.action(self.submit(self.select(0)))
+            with patch.object(hls,'run_assembly',wraps=hls.run_assembly) as assemble:
+                job=self.run_next()
+            self.assertTrue(job['timingRetry'])
+            self.assertEqual(assemble.call_count,2)
+            self.assertEqual(self.net.requests,[self.mid,self.mid,*urls])
+            return job
+
+        with patch.object(self.queue,'publish',wraps=self.queue.publish) as publish:
+            failed=transfer(134)
+            publish.assert_not_called()
+            issue=failed['hlsFailure']
+            self.assertEqual((issue['assembly'],issue['track'],issue['segment'],issue['deltaMs']),
+                             ('timing','audio',1,-134))
+            self.assertFalse(self.library.exists() or self.queue.records or self.queue.receipts)
+            job=transfer(68)
+            self.assertIn('filename',job,job.get('hlsFailure'))
+            publish.assert_called_once()
+        final=self.library/job['filename']
+        self.assertEqual(list(self.library.glob('*.mp4')),[final])
+        self.assertEqual(len(self.queue.records),1)
+        hls.verify(final,720,3,'h264',1280)
+
+        def decoded(path,track):
+            raw=self.ffmpeg('-xerror','-i',path,'-map',f'0:{track}:0','-f','framemd5','-')
+            return [line.split(b',')[-1] for line in raw.splitlines() if not line.startswith(b'#')]
+
+        for track in ('v','a'):
+            self.assertEqual(decoded(final,track),decoded(clean,track))
+        self.assertEqual(self.ffmpeg('-i',final,'-map','0:a:0','-c','copy','-f','adts','-'),
+                         self.ffmpeg('-i',clean,'-map','0:a:0','-c','copy','-f','adts','-'))
+
+        def packet_times(path):
+            raw=subprocess.check_output(['/usr/bin/ffprobe','-v','error','-show_entries',
+                'packet=stream_index,pts_time,dts_time','-of','json',path],timeout=10)
+            packets=json.loads(raw)['packets']
+            # Normalize both tracks to video, retaining the intended audio delay.
+            origin=next(float(p['dts_time']) for p in packets if p['stream_index']==0)
+            return [[(float(p['pts_time'])-origin,float(p['dts_time'])-origin)
+                     for p in packets if p['stream_index']==index] for index in (0,1)]
+
+        expected=packet_times(clean)
+        self.assertEqual([len(track) for track in expected],[36,142])
+        self.assertAlmostEqual(expected[1][0][0],.053667,delta=.001)
+        for actual,source in zip(packet_times(final),expected):
+            self.assertEqual(len(actual),len(source))
+            for (pts,dts),(source_pts,source_dts) in zip(actual,source):
+                self.assertAlmostEqual(pts,source_pts,delta=.001)
+                self.assertAlmostEqual(dts,source_dts,delta=.001)
 
     def test_aac_clock_repairs_later_overlaps_without_changing_packets(self):
         self.queue.action(dict(op='settings',minimum=1,hlsParallel=1))

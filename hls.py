@@ -101,6 +101,11 @@ class Variant:
     urls: tuple
     codec: str | None = None
     width: int | None = None
+    fps: float | None = None
+    average: int | None = None
+    default: bool = False
+    automatic: bool = False
+    language: str = ''
 
 
 @dataclass(frozen=True)
@@ -247,7 +252,8 @@ def parse(raw, base):
                     (group,name) in audio or len(audio)>=MAX_VARIANTS):
                 raise Problem('Unsupported or ambiguous HLS rendition',
                               reason='invalid_rendition',tag=tag[1:],line=number)
-            audio[group,name] = resolve(base,attrs['URI'],playlist=True) if 'URI' in attrs else None
+            src = resolve(base,attrs['URI'],playlist=True) if 'URI' in attrs else None
+            audio[group,name] = (src,attrs)
         elif tag=='#EXT-X-MAP':
             if init or segments:
                 raise Problem('Changing HLS initialization map',reason='changing_map',tag=tag[1:],line=number)
@@ -292,13 +298,22 @@ def parse(raw, base):
                 continue
             codec = videos.pop()
         group = attrs.get('AUDIO')
-        choices = [(name,src) for (key,name),src in audio.items() if key==group] if group else [('Included',None)]
-        if not choices or (len(choices)>1 and any(src is None for _,src in choices)):
+        choices = [(name,*pair) for (key,name),pair in audio.items() if key==group] if group else [('Included',None,{})]
+        if not choices or (len(choices)>1 and any(src is None for _,src,_ in choices)):
             raise Problem('Missing or ambiguous HLS audio',reason='missing_audio')
-        for name, src in choices:
+        fps = attrs.get('FRAME-RATE','')
+        average = attrs.get('AVERAGE-BANDWIDTH','')
+        rate = float(fps) if re.fullmatch(r'[0-9]{1,5}(?:\.[0-9]{1,6})?',fps) else None
+        bitrate = int(average) if re.fullmatch('[1-9][0-9]{0,14}',average) else None
+        # Use the short side for portrait display and keep the other dimension for verification.
+        height,width = sorted(map(int,size.groups()))
+        for name, src, meta in choices:
             if src==url or len(variants)>=MAX_VARIANTS:
                 raise Problem('Invalid audio or too many HLS choices',reason='invalid_choices')
-            variants.append(Variant(int(size[2]),name,(url,src) if src else (url,),codec,int(size[1])))
+            lang = meta.get('LANGUAGE','')
+            variants.append(Variant(height,name,(url,src) if src else (url,),codec,width,rate or None,bitrate,
+                                    meta.get('DEFAULT')=='YES',meta.get('AUTOSELECT')=='YES',
+                                    lang if len(lang)<=64 else ''))
     if not variants:
         raise Problem('No supported HLS variant with a declared height',reason='no_variant')
     return sorted(variants,key=lambda item:-item.height)
@@ -315,6 +330,18 @@ class Choice:
     retry_origin: str | None = None
     shared_hosts: tuple = ()
     segment_origin: str | None = None
+    bound: bool = False
+
+    def rendition(self):
+        # Tokens expire and rotate. Bind the approval separately to the actual
+        # source, video, audio and sharing policy without exposing signed URLs.
+        identity = (self.video_id,self.manifests[0][0],self.variant,self.origin,self.retry_origin,
+                    self.shared_hosts,self.segment_origin,
+                    tuple(ref for ref in self.manifests if ref[0] in self.variant.urls))
+        return hashlib.sha256(repr(identity).encode()).hexdigest()
+
+    def matches(self, rendition):
+        return rendition==self.rendition() if self.bound else rendition is None
 
     def display(self, token):
         targets = set(self.hosts)
@@ -324,6 +351,9 @@ class Choice:
             targets.update(urlsplit(url).hostname for url,_ in self.manifests)
         return dict(choice=token, height=self.variant.height, audio=self.variant.audio,
                     codec=CODECS.get(self.variant.codec),
+                    **(dict(rendition=self.rendition(),fps=self.variant.fps,average=self.variant.average,
+                            videoCodec=self.variant.codec,default=self.variant.default,
+                            automatic=self.variant.automatic,language=self.variant.language) if self.bound else {}),
                     hosts=sorted(targets), segments=self.segments, sharedHosts=list(self.shared_hosts))
 
 
@@ -391,6 +421,9 @@ class Client:
         if time.monotonic()>=self.deadline:
             raise Problem('HLS request timed out',reason='request_timeout')
 
+    def timeout(self, limit):
+        return min(limit,max(.001,self.deadline-time.monotonic()))
+
     def site_for(self, host):
         return self.origin or (self.retry_origin if host in self.shared_hosts else None)
 
@@ -442,7 +475,7 @@ class Client:
 
     def request(self, url, value, playlist, consume, site):
         self.check()
-        client = self.connection(url.hostname,timeout=10 if playlist else 30)
+        client = self.connection(url.hostname,timeout=self.timeout(10 if playlist else 30))
         try:
             target = (url.path or '/') + ('?'+url.query if url.query else '')
             headers = {'User-Agent':'TubePocket/'+self.version,
@@ -866,6 +899,8 @@ class AACClock:
     count: int = 0
     peak: int = 0
     error: int = 0
+    groups: int = 0
+    start_shift_ticks: int = 0
 
     def observe(self, dts):
         # A frame can span a fractional number of ticks, so never sum
@@ -877,6 +912,20 @@ class AACClock:
             self.peak = self.error
         self.count += 1
 
+    def observe_transport(self, dts, position, segment, prior):
+        prior_peak = self.peak
+        self.observe(dts)
+        if position!=b'N/A':
+            self.groups += 1
+            # A late first PES shifts every frame in that group. Infer its
+            # start only from a backward step at the next PES in segment one.
+            if self.groups==2 and segment==0 and dts<=prior[1] and abs(prior_peak)<=1:
+                self.start_shift_ticks = self.error
+        # Every remaining packet must confirm the shift. Fractional frame
+        # lengths can round the inferred start by one transport tick.
+        if abs(self.error-self.start_shift_ticks)>1:
+            self.start_shift_ticks = 0
+
     def fits(self, detail):
         if abs(self.peak)<=TS_HZ*MAX_SECONDS:
             detail.update(aacRateHz=self.rate,aacPeakMs=round(self.peak*1000/TS_HZ),
@@ -884,7 +933,7 @@ class AACClock:
         # A lost or extra frame can leave a persistent offset even when
         # the largest individual jump looks harmless.
         return (abs(self.peak)*1000<=MAX_AAC_JITTER_MS*TS_HZ and
-                abs(self.error)*1000<=MAX_AAC_END_ERROR_MS*TS_HZ)
+                abs(self.error-self.start_shift_ticks)*1000<=MAX_AAC_END_ERROR_MS*TS_HZ)
 
 
 @dataclass(frozen=True)
@@ -892,6 +941,7 @@ class ClockRepair:
     mode: str
     first: int = 0
     frames: int = 0
+    start_shift_ticks: int = 0
 
 
 def clock_repair(lines, ends, detail, check, rate=None):
@@ -927,7 +977,7 @@ def clock_repair(lines, ends, detail, check, rate=None):
             if abs(span*rate-AAC_SAMPLES*TS_HZ)>rate:
                 aac = candidate = None
             else:
-                aac.observe(dts)
+                aac.observe_transport(dts,position,index,prior)
                 if candidate:
                     candidate.observe(dts)
         if kind==b'video':
@@ -956,7 +1006,7 @@ def clock_repair(lines, ends, detail, check, rate=None):
         return None
     if aac and not any(b'video' in pair for pair in jumps.values()):
         if aac.fits(detail):
-            return ClockRepair('aac')
+            return ClockRepair('aac',start_shift_ticks=aac.start_shift_ticks)
         # A wrong frequency index causes sustained drift at a fixed slope.
         # Require a full second of disagreement and independently check the
         # alternative against every packet and the video decode timeline.
@@ -1091,6 +1141,8 @@ def assemble(job, stage, inputs, tracks, check, timing):
     if mode=='aac':
         # Leave video untouched and keep the original audio lead or delay.
         step = f'+N*{AAC_SAMPLES}/SR/TB'
+        if repair.start_shift_ticks:
+            step += f'{repair.start_shift_ticks:+d}/{TS_HZ}/TB'
         run_assembly(start+['-bsf:a','setts=dts=STARTDTS'+step+':pts=STARTPTS'+step]+end)
         return
     if mode=='segments':

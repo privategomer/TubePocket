@@ -2,9 +2,11 @@ import http.client
 import hashlib
 import base64
 import errno
+import gzip
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -14,7 +16,20 @@ import unittest
 from unittest.mock import patch, Mock
 import pocket as app
 
-SCRIPT_BUDGET_BYTES = 225_000
+def pairing_fixture(root,key):
+    root.mkdir()
+    for name in ('pocket.py','hls.py','pocket.template.js','VERSION'):
+        shutil.copyfile(app.ROOT/name,root/name)
+    shutil.copytree(app.ROOT/'art',root/'art')
+    private=root/'private'
+    private.mkdir(mode=0o700)
+    (private/'key').write_text(key)
+    return private
+
+
+def prepare_cli(root):
+    return subprocess.run(['/usr/bin/python3','-B','pocket.py','prepare'],cwd=root,
+                          env=dict(os.environ,PATH=str(root/'empty-bin')),capture_output=True,text=True)
 
 
 def row(key='a',height=720):
@@ -38,6 +53,292 @@ class Checks(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
         self.lib = self.base/'library'
+
+    def test_tag_routing_settings_and_containment(self):
+        self.lib.mkdir()
+        outside=self.base/'library-other'
+        outside.mkdir()
+        (self.lib/'escape').symlink_to(outside)
+        (self.lib/'file').write_text('test')
+        queue=app.Queue(self.lib)
+        status=queue.action(dict(op='status'))
+        self.assertEqual(status['settings']['tagRoutes'],[])
+        save=dict(op='settings',routeVersion=status['routeVersion'])
+        for rules in (None,{},[None],[{'tag':'x'}],[dict(tag='bad=',folder=str(outside))],
+                      [dict(tag='',folder='Trips')],[dict(tag='x',folder=10)],
+                      [dict(tag='x',folder='../library-other')],[dict(tag='x',folder='escape')],
+                      [dict(tag='x',folder='file')],[dict(tag='x',folder='missing')],
+                      [dict(tag='x',folder=str(outside/'missing'))]):
+            with self.subTest(rules=rules),self.assertRaisesRegex(app.Problem,'tagRoutes'):
+                queue.action(dict(save,tagRoutes=rules))
+        self.assertFalse((self.lib/'missing').exists())
+        self.assertFalse((outside/'missing').exists())
+        self.assertEqual(queue.config['tagRoutes'],[])
+        trips=self.lib/'Trips'
+        trips.mkdir()
+        rule=dict(tag='trip = new',folder='Trips')
+        reply=queue.action(dict(save,tagRoutes=[rule,rule],rights=True))
+        self.assertEqual(queue.config['tagRoutes'],[dict(tag='trip=new',folder='Trips')])
+        with self.assertRaisesRegex(app.Problem,'routes changed'):
+            queue.action(dict(save,tagRoutes=[]))
+        trips.rename(self.lib/'moved')
+        trips.symlink_to(outside)
+        rows=[dict(info=dict(id='a',tags=['trip=new'])),dict(info=dict(id='b',tags=['Trip=new']))]
+        reviews=queue.action(dict(op='previewRoutes',rows=rows,routeVersion=reply['routeVersion']))['routes']
+        self.assertIn('subfolder',reviews[0]['error'])
+        self.assertEqual(reviews[1]['options'][0]['path'],str(self.lib))
+        queue.action(dict(op='settings',tagRoutes=[],routeVersion=reply['routeVersion']))
+
+    def test_tag_routing_shared_folder_batch(self):
+        trips=self.lib/'Trips'
+        trips.mkdir(parents=True)
+        queue=app.Queue(self.lib)
+        rules=[dict(tag='travel',folder='Trips'),dict(tag='alias',folder=str(trips))]
+        status=queue.action(dict(op='settings',tagRoutes=rules,routeVersion=queue.route_version))
+        rows=[dict(row(str(i)),editedTags=['travel']) for i in range(100)]
+        rows[-1]['editedTags']=['travel','alias']
+        preview=dict(op='previewRoutes',routeVersion=status['routeVersion'],rows=rows)
+        with self.assertRaisesRegex(app.Problem,'permission'):
+            queue.action(preview)
+        queue.action(dict(op='settings',rights=True))
+        queue.action(dict(op='pause',paused=True))
+        with patch.object(queue,'check_destination',wraps=queue.check_destination) as probe:
+            def route_probes():
+                return [call.args[0] for call in probe.call_args_list if call.args[1]=='Tag route']
+            reviews=queue.action(preview)['routes']
+            self.assertEqual(route_probes(),[trips])
+            for item,review in zip(rows,reviews):
+                item['route']=review['options'][0]['choice']
+            reply=queue.action(dict(preview,op='submit',version=3,approved=True,
+                                    destination=str(self.lib),folderId=status['destination']['folderId']))
+            self.assertEqual(route_probes(),[trips,trips])
+        self.assertEqual([job['destination'] for job in reply['jobs']],[str(trips)]*100)
+
+    def test_tag_routing_choices_and_stale_approval(self):
+        trips=self.lib/'Trips'
+        cities=self.base/'Cities'
+        trips.mkdir(parents=True)
+        cities.mkdir()
+        (self.lib/'alias').symlink_to(trips)
+        queue=app.Queue(self.base/'other-default')
+        rules=[dict(tag='travel',folder='Trips'),dict(tag='city',folder=str(cities)),
+               dict(tag='alias',folder='alias')]
+        status=queue.action(dict(op='settings',rights=True,folder=str(self.lib),
+                                 tagRoutes=rules,routeVersion=queue.route_version))
+        queue.action(dict(op='pause',paused=True))
+        rows=[row(key) for key in ('a','b','c','d')]
+        rows[0]['info']['tags']=['travel','alias']
+        rows[1]['editedTags']=['travel','city']
+        rows[2]['editedTags']=['travel','city']
+        rows[3]['info']['tags']=['other']
+        version=status['routeVersion']
+        reviews=queue.action(dict(op='previewRoutes',routeVersion=version,rows=rows))['routes']
+        self.assertEqual([[option['path'] for option in review['options']] for review in reviews],
+                         [[str(trips)],[str(trips),str(cities)],[str(trips),str(cities)],[str(self.lib)]])
+        submit=dict(op='submit',version=3,approved=True,rows=rows,routeVersion=version,
+                    destination=str(self.lib),folderId=status['destination']['folderId'])
+        for item,review,index in zip(rows,reviews,[0,1,0,0]):
+            item['route']=review['options'][index]['choice']
+        for index,change in [(1,dict(route=None)),(2,dict(route=rows[1]['route'])),
+                             (1,dict(route=str(cities))),(2,dict(editedTags=['travel','city','new'])),
+                             (0,dict(info=dict(rows[0]['info'],tags=['travel'])))]:
+            changed=rows.copy()
+            changed[index]=dict(rows[index],**change)
+            with self.subTest(index=index,change=change),self.assertRaisesRegex(app.Problem,'destination'):
+                queue.action(dict(submit,rows=changed))
+            self.assertFalse(queue.waiting)
+        queue.action(dict(op='settings',tagRoutes=rules[:-1],routeVersion=version))
+        queue.action(dict(op='settings',tagRoutes=rules,routeVersion=queue.route_version))
+        with self.assertRaisesRegex(app.Problem,'routes changed'):
+            queue.action(submit)
+        self.assertFalse(queue.waiting)
+        submit['routeVersion']=queue.route_version
+        with self.assertRaisesRegex(app.Problem,'destination'):
+            queue.action(submit)
+        reviews=queue.action(dict(op='previewRoutes',routeVersion=queue.route_version,rows=rows))['routes']
+        for item,review,index in zip(rows,reviews,[0,1,0,0]):
+            item['route']=review['options'][index]['choice']
+        reply=queue.action(submit)
+        self.assertEqual([job['destination'] for job in reply['jobs']],list(map(str,[trips,cities,trips,self.lib])))
+        self.assertFalse(queue.action(submit)['added'])
+
+    def test_tag_routing_identity_waiting_and_restart(self):
+        trips=self.lib/'Trips'
+        trips.mkdir(parents=True)
+        cities=self.base/'Cities'
+        cities.mkdir()
+        prefs=self.base/'settings.json'
+        prefs.write_text(json.dumps(dict(minimum=720,parallel=2,kib=0,metadata=True)))
+        queue=app.Queue(self.lib,prefs=prefs)
+        rules=[dict(tag='travel',folder='Trips'),dict(tag='city',folder=str(cities))]
+        status=queue.action(dict(op='settings',rights=True,tagRoutes=rules,routeVersion=queue.route_version))
+        queue.action(dict(op='pause',paused=True))
+        item=dict(row(),editedTags=['travel'])
+        submit=dict(op='submit',approved=True,version=3,rows=[item],destination=str(self.lib),
+                    folderId=status['destination']['folderId'],routeVersion=status['routeVersion'])
+        preview=dict(op='previewRoutes',rows=[item],routeVersion=status['routeVersion'])
+        item['route']=queue.action(preview)['routes'][0]['options'][0]['choice']
+        trips.rename(self.lib/'original')
+        trips.mkdir()
+        with self.assertRaisesRegex(app.Problem,'destination'):
+            queue.action(submit)
+        self.assertFalse(queue.waiting)
+        item['route']=queue.action(preview)['routes'][0]['options'][0]['choice']
+        queue.action(submit)
+        job=queue.waiting[0]
+        queue.action(dict(op='editWaitingTags',tickets=[job['ticket']],edit=dict(mode='replace',tags=['city'])))
+        self.assertEqual(job['info']['tags'],['city'])
+        self.assertEqual(job['location']['path'],str(trips))
+        trips.rename(self.lib/'approved')
+        trips.mkdir()
+        stage=self.base/'video'
+        stage.write_bytes(b'fixture')
+        with self.assertRaisesRegex(app.Problem,'folder changed'):
+            queue.publish(job,stage,dict(height=720))
+        self.assertFalse(list(trips.iterdir()))
+        self.assertNotIn(str(trips),queue.session_path.read_text())
+        restored=app.Queue(self.lib,prefs=prefs)
+        self.assertFalse(restored.waiting)
+        self.assertEqual(restored.pending_tags,{'a':['city']})
+        with self.assertRaisesRegex(app.Problem,'routes changed'):
+            restored.action(submit)
+        item['editedTags']=restored.pending_tags['a']
+        preview['routeVersion']=submit['routeVersion']=restored.route_version
+        with self.assertRaisesRegex(app.Problem,'destination'):
+            restored.action(submit)
+        item['route']=restored.action(preview)['routes'][0]['options'][0]['choice']
+        self.assertEqual(restored.action(submit)['jobs'][0]['destination'],str(cities))
+
+    def test_tag_editing_policy_and_validation(self):
+        q=app.Queue(self.lib)
+        def preview(detected, mode, user):
+            return q.action(dict(op='previewTags',tags=[detected],edit=dict(mode=mode,tags=user)))['tags'][0]
+
+        detected=['travel','trip=old','Travel','Travel','Trip=Old']
+        user=['  city  ','travel','trip = first','trip = new=more','City','']
+        merged=['travel','Travel','city','City','trip=new=more','Trip=Old']
+        self.assertEqual(preview(detected,'merge',user),merged)
+        self.assertEqual(preview(merged,'merge',user),merged)
+        self.assertEqual(preview(detected,'merge',[]),['travel','Travel','trip=old','Trip=Old'])
+        self.assertEqual(preview(detected,'replace',user),['city','travel','City','trip=new=more'])
+        self.assertEqual(preview(detected,'replace',[]),[])
+        self.assertEqual(preview(['mood=warm','mood=cool'],'merge',[]),['mood=cool'])
+        self.assertEqual(preview(['https://example.org/media?token=secret','travel'],'merge',[]),['travel'])
+        for bad in (None,'tag',[None],['x']*101,['x'*101],['x\0y'],['key='],['=value'],
+                    ['https://example.org/media?token=secret'],['token=secret']):
+            with self.subTest(bad=bad):
+                with self.assertRaises(app.Problem):
+                    preview(detected,'merge',bad)
+        with self.assertRaisesRegex(app.Problem,'Effective tags'):
+            preview([str(i) for i in range(100)],'merge',['extra'])
+        with self.assertRaisesRegex(app.Problem,'mode of merge or replace'):
+            preview(detected,'append',[])
+        with self.assertRaisesRegex(app.Problem,'Detected tags'):
+            preview([{}],'merge',[])
+        # Legacy submission keeps its existing order and duplicates.
+        legacy=row()
+        legacy['info']['tags']=detected
+        self.assertEqual(app.validate(legacy,q.config)['info']['tags'],detected)
+        for bad in (None,'travel',['trip=old','trip=new'],['https://example.org/media']):
+            with self.subTest(effective=bad),self.assertRaises(app.Problem):
+                app.validate(dict(legacy,editedTags=bad),q.config,reviewed=True)
+
+    def test_tag_editing_waiting_lock_checkpoint_and_recovery(self):
+        prefs=self.base/'settings.json'
+        q=app.Queue(self.lib,prefs=prefs)
+        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='pause',paused=True))
+        loc=q.action(dict(op='status'))['destination']
+        items=[]
+        for key in ('one','two','three'):
+            item=row(key)
+            item['info']['tags']=['travel','trip=old']
+            items.append(item)
+        items[1]['editedTags']=[]
+        q.action(dict(op='submit',approved=True,version=3,rows=items,destination=loc['path']))
+        one,two,three=q.waiting
+        edit=dict(op='editWaitingTags',tickets=[one['ticket']],edit=dict(mode='merge',tags=['city','trip=new']))
+        q.action(edit)
+        checkpoint=q.session_path.read_bytes()
+        q.action(edit)
+        self.assertEqual(q.session_path.read_bytes(),checkpoint)
+        self.assertEqual(one['info']['tags'],['travel','city','trip=new'])
+        self.assertEqual(two['info']['tags'],[])
+        self.assertEqual(three['info']['tags'],['travel','trip=old'])
+        self.assertNotIn(b'secret=abc',checkpoint)
+        self.assertEqual(set(json.loads(checkpoint)['choices'][0]),{'id','height','title','lastSave','editedTags'})
+        with patch.object(app,'save_json',side_effect=OSError):
+            with self.assertRaisesRegex(app.Problem,'Could not save tag edits'):
+                q.action(dict(edit,edit=dict(mode='replace',tags=['changed'])))
+        self.assertEqual(one['info']['tags'],['travel','city','trip=new'])
+        self.assertEqual(q.session_path.read_bytes(),checkpoint)
+
+        # Hold the lock until a worker attempting the edit reaches it, then move
+        # one selected attempt into active before the edit can inspect the queue.
+        entering=threading.Event()
+        errors=[]
+        guard=q.guard
+        class ObservedGuard:
+            def __enter__(self):
+                entering.set()
+                guard.acquire()
+            def __exit__(self,*args):
+                guard.release()
+        def apply_edit():
+            try:
+                q.action(dict(edit,tickets=[one['ticket'],three['ticket']],
+                              edit=dict(mode='replace',tags=['wrong'])))
+            except app.Problem as exc:
+                errors.append(str(exc))
+
+        with patch.object(q,'guard',ObservedGuard()),guard:
+            worker=threading.Thread(target=apply_edit)
+            worker.start()
+            self.assertTrue(entering.wait(5))
+            with patch.object(threading.Thread,'start'):
+                q.start_job(three)
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors,['Selection changed. Select only jobs that are still waiting'])
+        self.assertEqual(one['info']['tags'],['travel','city','trip=new'])
+        self.assertEqual(three['info']['tags'],['travel','trip=old'])
+
+        recovered=app.Queue(self.lib,prefs=prefs)
+        self.assertTrue(recovered.paused)
+        reply=recovered.action(dict(op='status'))
+        self.assertEqual(reply['pending'],[dict(id=k,height=720) for k in ('one','two','three')])
+        self.assertEqual(reply['pendingTags'],{'one':['travel','city','trip=new'],'two':[]})
+        recovered.checkpoint()
+        again=app.Queue(self.lib,prefs=prefs)
+        self.assertEqual(again.pending_tags,reply['pendingTags'])
+        data=json.loads(q.session_path.read_bytes())
+        data['choices'][0]['editedTags']=['token=secret']
+        app.save_json(q.session_path,data)
+        rejected=app.Queue(self.lib,prefs=prefs)
+        self.assertTrue(rejected.session_error)
+        self.assertEqual(json.loads(q.session_path.read_bytes()),data)
+
+    def test_tag_editing_original_page_requires_reviewed_tags(self):
+        prefs=self.base/'settings.json'
+        q=app.Queue(self.lib,prefs=prefs)
+        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='pause',paused=True))
+        page='https://clips.example.org/review'
+        digest=hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
+        item=row('web'+digest)
+        item['info'].update(sourceId='src'+digest,sourcePage=page,tags=['detected'])
+        loc=q.action(dict(op='status'))['destination']
+        submit=dict(op='submit',version=3,approved=True,destination=loc['path'])
+        q.action(dict(submit,rows=[dict(item,editedTags=['saved'])]))
+        recovered=app.Queue(self.lib,prefs=prefs)
+        self.assertEqual(recovered.pending_sources[item['info']['id']]['sourcePage'],page)
+        with self.assertRaisesRegex(app.Problem,'Review saved tags on the original page'):
+            recovered.action(dict(submit,rows=[item]))
+        self.assertFalse(recovered.waiting)
+        self.assertEqual(recovered.pending_tags,{item['info']['id']:['saved']})
+        recovered.action(dict(submit,rows=[dict(item,editedTags=[])]))
+        self.assertEqual(recovered.waiting[0]['info']['tags'],[])
+        self.assertEqual(recovered.pending_tags,{})
 
     def test_troubleshooting_is_separate_and_bounded(self):
         path=self.base/'TubePocket-debug.log'
@@ -554,33 +855,100 @@ class Checks(unittest.TestCase):
         with self.assertRaises(app.Problem):
             app.verify(path,720)
 
-    def test_pairing(self):
-        with patch.object(app,'PRIVATE', self.base/'private'):
-            one=app.prepare()
-            script=(app.PRIVATE/'TubePocket.user.js').read_text()
-            self.assertEqual(one,app.prepare())
-            self.assertEqual(script,(app.PRIVATE/'TubePocket.user.js').read_text())
-            header=(app.ROOT/'pocket.template.js').read_text().split('// ==/UserScript==')[0]
-            self.assertTrue(script.startswith(header.replace('__VERSION__',app.VERSION)+'// ==/UserScript=='))
-            self.assertLess(len(script.encode()),SCRIPT_BUDGET_BYTES)
-            self.assertIn(one,script)
-            self.assertEqual(next(line.split()[-1] for line in script.splitlines() if '@version' in line),
-                             (app.ROOT/'VERSION').read_text().strip())
-            self.assertNotIn('__VERSION__',script)
-            self.assertNotIn('__LOCAL_KEY__',script)
-            self.assertEqual([s.split()[-1] for s in script.splitlines() if s.startswith('// @match')],['https://*/*'])
+    def test_creates_private_pairing_key(self):
+        with patch.object(app,'PRIVATE', self.base/'private'),patch.object(app.secrets,'token_hex',return_value='a'*64):
+            self.assertEqual(app.prepare(),'a'*64)
+            self.assertEqual((app.PRIVATE/'key').read_text(),'a'*64)
             self.assertEqual(app.PRIVATE.stat().st_mode & 0o077,0)
 
-    def test_script_formatting_guards(self):
-        source=(app.ROOT/'pocket.template.js').read_text()
-        with patch.object(Path,'read_text',return_value=source.replace('/*__END_PANEL__*/','')):
-            with self.assertRaisesRegex(app.Problem,'Incomplete panel template'):
-                app.render_script('a'*64)
-        for unsafe in [source.replace('// ==/UserScript==',''),source+'\n`first\n  second`',
-                       source+"\n'first\\\n  second'"]:
-            with patch.object(Path,'read_text',return_value=unsafe):
-                with self.assertRaisesRegex(app.Problem,'header and multiline literals'):
-                    app.render_script('a'*64)
+    def test_pairing(self):
+        key='a'*64
+        root=self.base/'checkout'
+        private=pairing_fixture(root,key)
+        source=root/'pocket.template.js'
+        comment='// Synthetic marker for direct pairing'
+        template=source.read_text(encoding='utf-8')+'\n'+comment+'\n'
+        source.write_text(template,encoding='utf-8')
+        state={'key':key.encode(),'limits.json':b'{"minimum":720}\n','history.json':b'{"sample":[10]}\n'}
+        for name in ('limits.json','history.json'):
+            (private/name).write_bytes(state[name])
+        state_mtimes={name:(private/name).stat().st_mtime_ns for name in state}
+        result=prepare_cli(root)
+        self.assertEqual(result.returncode,0,result.stderr)
+        output=private/'TubePocket.user.js'
+        exact=output.read_bytes()
+        os.utime(output,(1,1))
+        before=output.stat().st_mtime_ns
+        result=prepare_cli(root)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(exact,output.read_bytes())
+        self.assertEqual(before,output.stat().st_mtime_ns)
+        for name,content in state.items():
+            self.assertEqual((private/name).read_bytes(),content)
+            self.assertEqual((private/name).stat().st_mtime_ns,state_mtimes[name])
+
+        version=(root/'VERSION').read_text().strip()
+        script=exact.decode('utf-8')
+        end='// ==/UserScript==\n'
+        header,separator,body=script.partition(end)
+        self.assertEqual(header+separator,template.partition(end)[0].replace('__VERSION__',version)+end)
+        self.assertEqual(re.findall(r'^// @grant\s+(\S+)$',header,re.M),[
+            'GM_xmlhttpRequest','GM_registerMenuCommand','GM_saveTab','GM_getTabs','GM_getValue',
+            'GM_setValue','GM_addValueChangeListener','window.close'])
+        self.assertEqual(re.findall(r'^// @match\s+(\S+)$',header,re.M),['https://*/*'])
+        self.assertIn(f'const key = "{key}";',body)
+        self.assertIn(comment,body.splitlines())
+        packed=re.search(r'^const packed="([^"]+)";$',body,re.M)
+        self.assertIsNotNone(packed)
+        panel=gzip.decompress(base64.b64decode(packed[1])).decode()
+        self.assertIn(f'>v{version}</small>',panel)
+        for slot in ('__VERSION__','__LOCAL_KEY__','__PACKED_PANEL__','__ART_ICONS__','__PANEL__','__END_PANEL__'):
+            self.assertNotIn(slot,script)
+            self.assertNotIn(slot,panel)
+        icons=re.search(r'^const icons=(\{.*\});$',body,re.M)
+        self.assertIsNotNone(icons)
+        self.assertEqual({name:base64.b64decode(icon) for name,icon in json.loads(icons[1]).items()},
+                         {name:(root/'art'/name/'icons/icon-48.png').read_bytes() for name in
+                          ('professional','oohlala','lololol')})
+        if node := shutil.which('node'):
+            subprocess.run([node,'--check',output],check=True)
+
+    def test_script_template_guards(self):
+        root=self.base/'checkout'
+        private=pairing_fixture(root,'a'*64)
+        source=root/'pocket.template.js'
+        template=source.read_bytes()
+        old=private/'TubePocket.user.js'
+        old.write_bytes(b'previously paired bytes')
+        before=old.stat().st_mtime_ns
+        for invalid, message in [
+            (template.replace(b'/*__END_PANEL__*/',b''),'Incomplete panel'),
+            (template.replace(b'// ==/UserScript==',b''),'Incomplete userscript header'),
+            (template.replace(b'/*__ART_ICONS__*/',b''),'Incomplete artwork placeholder'),
+            (template + b'\nconst extra = "__LOCAL_KEY__";','Unexpected userscript placeholders'),
+            (template+b'\xff','Invalid UTF-8 in pocket.template.js'),
+            (None,'Cannot read pocket.template.js'),
+        ]:
+            with self.subTest(message=message):
+                if invalid is None:
+                    source.unlink()
+                else:
+                    source.write_bytes(invalid)
+                result=prepare_cli(root)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn(message,result.stderr)
+                self.assertEqual(old.read_bytes(),b'previously paired bytes')
+                self.assertEqual(old.stat().st_mtime_ns,before)
+                self.assertEqual((private/'key').read_text(),'a'*64)
+
+    def test_pairing_rejects_invalid_key(self):
+        root=self.base/'checkout'
+        private=pairing_fixture(root,'A'*64)
+        result=prepare_cli(root)
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn('Invalid private key file',result.stderr)
+        self.assertEqual((private/'key').read_text(),'A'*64)
+        self.assertFalse((private/'TubePocket.user.js').exists())
 
     def test_enable_on_demand(self):
         units=self.base/'systemd'/'user'
@@ -882,8 +1250,8 @@ pocket.main('activated')
         with patch.object(app.os,'scandir',side_effect=AssertionError):
             q.action(dict(op='status'))
             self.assertEqual(check(),report)
-        with patch.object(app,'SCAN_LIMIT',1):
-            self.assertEqual(check(refresh=True)['states'],['incomplete'])
+        q.action(dict(op='settings',scanEntries=1))
+        self.assertEqual(check()['limits'],[['scanEntries']])
         folder.rename(self.base/'old')
         self.assertEqual(check(refresh=True)['states'],['missing'])
         folder.mkdir()
@@ -896,6 +1264,144 @@ pocket.main('activated')
         self.assertEqual((self.base/'old'/'Café (2).mp4').read_bytes(),b'synthetic')
         self.assertFalse(q.records or q.waiting or q.active)
         self.assertEqual(q.config['kib'],7)
+
+    def test_scan_depth_settings_cache_and_approval(self):
+        prefs=self.base/'limits.json'
+        prefs.write_text(json.dumps(dict(minimum=720,parallel=2,kib=0,metadata=True,rights=True)))
+        q=app.Queue(self.lib,Mock(),prefs=prefs,monotonic=lambda:0)
+        status=q.action(dict(op='status'))
+        self.assertEqual((status['settings']['scanDepth'],status['settings']['scanEntries']),(24,20000))
+        self.assertNotIn('scanDepth',json.loads(prefs.read_text()))
+        root=self.base/'archive'
+        at24=root.joinpath(*['x']*24)
+        at25=at24/'x'
+        at25.mkdir(parents=True)
+        (at24/'Baseline.mp4').write_bytes(b'x')
+        (at25/'Deep.mp4').write_bytes(b'x')
+        folder=dict(op='comparisonFolder',approved=True,path=str(root))
+        q.action(dict(folder,add=True))
+        q.action(dict(folder,option='subfolders',enabled=True,folderVersion=q.folder_version))
+        scan=dict(op='compareNames',names=[['Baseline'],['Deep']])
+        before=q.action(scan)
+        self.assertEqual((before['matches'],before['states'],before['limits']),
+                         ([0,None],['incomplete'],[['scanDepth']]))
+        old=before['folderVersion']
+        scope=q.scan_revoked
+        higher=q.action(dict(op='settings',scanDepth=25))
+        self.assertTrue(scope.is_set())
+        self.assertNotEqual(higher['folderVersion'],old)
+        self.assertEqual(higher['settings']['scanDepth'],25)
+        self.assertEqual(q.action(scan)['matches'],[0,0])
+        self.assertEqual(q.action(scan)['states'],['checked'])
+        self.assertEqual(app.Queue(self.lib,prefs=prefs).action(scan)['matches'],[0,0])
+        with self.assertRaisesRegex(app.Problem,'changed'):
+            q.action(dict(folder,option='subfolders',enabled=False,folderVersion=old))
+        q.action(dict(op='settings',scanDepth=24))
+        self.assertEqual(q.action(scan)['matches'],[0,None])
+        q.action(dict(op='pause',paused=True))
+        approval=batch('scan',version=3,destination=str(self.lib),scanDepth=24,folderVersion=old)
+        with self.assertRaisesRegex(app.Problem,'Comparison settings changed'):
+            q.action(approval)
+        self.assertFalse(q.waiting)
+        self.assertEqual(len(q.action(dict(approval,folderVersion=q.folder_version))['added']),1)
+
+    def test_scan_entries_per_root_and_both_limits(self):
+        q=app.Queue(self.lib,monotonic=lambda:0)
+        root=self.base/'wide'
+        healthy=self.base/'healthy'
+        both=self.base/'nested'
+        for path in (root,healthy,both):
+            path.mkdir()
+            q.action(dict(op='comparisonFolder',approved=True,path=str(path),add=True))
+        (healthy/'Healthy.mp4').write_bytes(b'x')
+        for i in range(20000):
+            (root/f'.{i}').touch()
+        scan=dict(op='compareNames',names=[['Healthy']])
+        self.assertEqual(q.action(scan)['states'],['checked']*3)
+        (root/'.extra').touch()
+        result=q.action(dict(scan,refresh=True))
+        self.assertEqual(result['states'],['incomplete','checked','checked'])
+        self.assertEqual(result['matches'],[1])
+        self.assertEqual(result['limits'],[['scanEntries'],[],[]])
+        q.action(dict(op='settings',scanEntries=20001))
+        self.assertEqual(q.action(scan)['states'],['checked']*3)
+        path=str(both)
+        q.action(dict(op='comparisonFolder',approved=True,path=path,option='subfolders',
+                      enabled=True,folderVersion=q.folder_version))
+        for i in range(4):
+            (both/str(i)).mkdir()
+        q.action(dict(op='settings',scanDepth=0,scanEntries=3))
+        result=q.action(scan)
+        self.assertEqual(result['limits'],[['scanEntries'],[],['scanDepth','scanEntries']])
+        self.assertEqual(result['matches'],[1])
+        opened=os.open
+        def deny_child(name,*args,**kwargs):
+            if name=='blocked' and 'dir_fd' in kwargs:
+                raise PermissionError(errno.EACCES,'Fixture denial')
+            return opened(name,*args,**kwargs)
+        shallow=self.base/'partial'
+        (shallow/'blocked').mkdir(parents=True)
+        (shallow/'reachable').mkdir()
+        (shallow/'Retained.mp4').write_bytes(b'x')
+        q.action(dict(op='comparisonFolder',approved=True,path=str(shallow),add=True))
+        q.action(dict(op='comparisonFolder',approved=True,path=str(shallow),option='subfolders',
+                      enabled=True,folderVersion=q.folder_version))
+        with patch.object(app.os,'open',side_effect=deny_child):
+            result=q.action(dict(scan,names=[['Retained']]))
+        self.assertEqual((result['states'][3],result['limits'][3],result['matches']),
+                         ('partial-permission',['scanDepth'],[3]))
+
+    def test_scan_settings_integer_ranges(self):
+        q=app.Queue(self.lib,prefs=self.base/'limits.json')
+        for key,low,high in [('scanDepth',0,128),('scanEntries',1,100000)]:
+            for value in (low-1,high+1,True,False,None,1.5,'25'):
+                with self.subTest(key=key,value=value):
+                    before=q.action(dict(op='status'))
+                    with self.assertRaisesRegex(app.Problem,
+                            f'{key} received {value}. Use an integer from {low} to {high}'):
+                        q.action(dict(op='settings',**{key:value}))
+                    after=q.action(dict(op='status'))
+                    self.assertEqual((after['settings'],after['folderVersion']),
+                                     (before['settings'],before['folderVersion']))
+            for value in (low,high):
+                status=q.action(dict(op='settings',**{key:value}))
+                self.assertEqual(status['settings'][key],value)
+                self.assertEqual(status['folderVersion'],q.action(dict(op='settings',**{key:value}))['folderVersion'])
+
+    def test_scan_cannot_publish_old_scope_after_settings_save(self):
+        root=self.base/'archive'
+        root.mkdir()
+        (root/'Clip.mp4').write_bytes(b'x')
+        q=app.Queue(self.lib,monotonic=lambda:0)
+        q.action(dict(op='comparisonFolder',path=str(root),approved=True,add=True))
+        compare=dict(op='compareNames',names=[['Clip']])
+        pending=threading.Event()
+        release=threading.Event()
+        results=[]
+        original=q.scan_checks.result
+        def delay_result(task):
+            report=original(task)
+            pending.set()
+            if not release.wait(3):
+                raise AssertionError('Fixture did not release the old result')
+            return report
+        def scan():
+            try:
+                results.append(q.action(compare))
+            except app.Problem as exc:
+                results.append(str(exc))
+        with patch.object(q.scan_checks,'result',side_effect=delay_result):
+            worker=threading.Thread(target=scan)
+            worker.start()
+            try:
+                self.assertTrue(pending.wait(3))
+                q.action(dict(op='settings',scanEntries=1))
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertEqual(results,['Comparison folders changed. Refresh the check.'])
+        self.assertIsNone(q.name_cache)
+        self.assertEqual(q.action(compare)['matches'],[0])
 
     def test_comparison_scope_and_metadata(self):
         prefs=self.base/'limits.json'
@@ -1482,6 +1988,43 @@ pocket.main('activated')
         for bad in ['{path}', '{title} {oops}', '{title', '', '{id.__class__}']:
             with self.assertRaises(app.Problem):
                 app.settings(batch(pattern=bad))
+
+    def test_filename_fallback_publication(self):
+        source=self.base/'clip.mp4'
+        clip(source)
+        pattern='{author||site} - {title}'
+        for ident,author,expression,name in (
+            ('present','Nora',pattern,'Nora - Trail.mp4'),
+            ('absent',None,pattern,'clips.example.org - Trail.mp4'),
+            ('blank',' \t\u0085\u2003',pattern,'clips.example.org - Trail.mp4'),
+            ('spaced','Nora\u0085Lane',pattern,'Nora Lane - Trail.mp4'),
+            ('zero','Nora','{views||author} - {title}','0 - Trail.mp4'),
+            ('unknown',None,'{author||genre} - {title}','Unknown - Trail.mp4'),
+            ('legacy','Nora','{author} - {title}','Nora - Trail.mp4'),
+        ):
+            with self.subTest(ident=ident):
+                library=self.base/ident
+                q=app.Queue(library,lambda j,d,p:shutil.copyfile(source,d))
+                q.action(dict(op='settings',pattern=expression,embeddingMode='off'))
+                item=row(ident)
+                item['info'].update(title='Trail',site='clips.example.org')
+                if author is not None:
+                    item['info']['author']=author
+                saved=self.complete(q,dict(op='submit',approved=True,rows=[item]))
+                self.assertEqual(saved['filename'],name)
+                self.assertEqual((library/name).read_bytes(),source.read_bytes())
+
+    def test_filename_fallback_validation(self):
+        prefs=self.base/'settings.json'
+        q=app.Queue(self.lib,prefs=prefs)
+        pattern='{author||site} - {title}'
+        q.action(dict(op='settings',pattern=pattern))
+        for bad in ('{author|site}', '{author|||site}', '{author||site||title}', '{author||}',
+                    '{||site}', '{author || site}', '{{author||site}}', '{author||site',
+                    '{author||path}', '{path||site}', '{title} {author||site||title}'):
+            with self.subTest(pattern=bad), self.assertRaisesRegex(app.Problem,'Filename pattern received'):
+                q.action(dict(op='settings',pattern=bad))
+        self.assertEqual(app.Queue(self.lib,prefs=prefs).config['pattern'],pattern)
 
     def test_meter(self):
         now=[0]
@@ -2667,7 +3210,7 @@ pocket.main('activated')
                 q.action(dict(op='settings',dock=bad))
 
     def test_art_resources(self):
-        rendered=app.render_script('sample-key')
+        rendered=app.render_script('a'*64)
         for name in app.ARTWORK:
             folder=app.ROOT/'art'/name
             icon=base64.b64encode((folder/'icons/icon-48.png').read_bytes()).decode()
@@ -2675,7 +3218,6 @@ pocket.main('activated')
             poster=app.Queue(self.lib).action(dict(op='poster',name=name))
             self.assertEqual(base64.b64decode(poster['png']), (folder/'poster-560.png').read_bytes())
             self.assertNotIn(poster['png'],rendered)
-        self.assertLess(len(rendered.encode()),SCRIPT_BUDGET_BYTES)
         for name in ('../private/key',None,'unknown'):
             with self.assertRaisesRegex(app.Problem,'Artwork'):
                 app.Queue(self.lib).action(dict(op='poster',name=name))

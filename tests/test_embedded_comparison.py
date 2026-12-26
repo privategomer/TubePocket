@@ -129,6 +129,29 @@ class EmbeddedComparison(unittest.TestCase):
                 self.assertEqual(report['states'],['partial-permission'])
             self.assertEqual(probe.call_count,1)
 
+    def test_scan_bounds_apply_to_embedded_pass(self):
+        self.edit(option='embedded',enabled=True)
+        self.edit(option='subfolders',enabled=True)
+        child=self.root/'Child'
+        child.mkdir()
+        self.file.rename(child/self.file.name)
+        self.q.action(dict(op='settings',scanDepth=0,scanEntries=1))
+        with patch.object(pocket,'probe_embedded',return_value=pocket.embedded_keys(document())) as probe:
+            before=self.compare()
+            self.assertEqual((before['embedded'],before['limits']),([None],[['scanDepth']]))
+            self.q.action(dict(op='settings',scanDepth=1))
+            report=self.compare()
+            self.assertEqual((report['embedded'],report['limits']),([None],[['scanEntries']]))
+            with self.assertRaisesRegex(pocket.Problem,'changed'):
+                self.compare(folderVersion=before['folderVersion'])
+            self.q.action(dict(op='settings',scanEntries=2))
+            for _ in range(2):
+                self.assertEqual(self.compare()['embedded'],[dict(root=0,quality=720)])
+            self.assertEqual(probe.call_count,1)
+            self.q.action(dict(op='settings',scanEntries=3))
+            self.assertEqual(self.compare()['embedded'],[dict(root=0,quality=720)])
+            self.assertEqual(probe.call_count,2)
+
     def test_live_probe_owns_slot(self):
         self.edit(option='embedded',enabled=True)
         held=[]
@@ -165,7 +188,10 @@ class EmbeddedComparison(unittest.TestCase):
              patch.object(pocket.os,'open',wraps=os.open) as opened:
             self.assertEqual(self.compare()['states'],['incomplete'])
             self.assertEqual(probe.call_count,128)
-            self.assertEqual(sum(1 for call in opened.call_args_list if "dir_fd" in call.kwargs),128)
+            media_opens = [call for call in opened.call_args_list if not call.args[1] & os.O_DIRECTORY]
+            self.assertEqual(len(media_opens),128)
+            self.assertTrue(all(call.kwargs.get('dir_fd') is not None and call.args[1] & os.O_NOFOLLOW
+                                for call in media_opens))
             self.assertEqual(self.compare()['states'],['checked'])
             self.assertEqual(probe.call_count,129)
 

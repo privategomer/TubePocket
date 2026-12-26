@@ -87,6 +87,24 @@ function safeRecoveryPage(value){
     return u.href;
   }catch{return null;}
 }
+function pastedPage(link,ext){
+  if(ext){
+    // Only transient paste validation may strip the media suffix.
+    const check=new URL(link);
+    check.pathname=link.pathname.slice(0,-ext.length-1);
+    return link.protocol==="https:" && link.href.length<=2048 && safeRecoveryPage(check.href) && link.href.split("#")[0];
+  }
+  const page=safeRecoveryPage(link.href);
+  if(page) return page;
+  // A word-separated title can trip the opaque-token length guard. Allow
+  // just this route for an anonymous read, never for saved source locators.
+  if(link.href.length>2048 || link.search ||
+     !/^\/videos\/(?:[a-z0-9]{1,24}-){3,}xh[a-z0-9]{4,16}\/?$/i.test(link.pathname)) return null;
+  const check=new URL(link);
+  check.pathname=link.pathname.replaceAll("-","/");
+  if(!safeRecoveryPage(check.href)) return null;
+  return link.href.split("#")[0];
+}
 async function sourceFields(href,original=href){
   const sourcePage=safeRecoveryPage(href);
   const page=new URL(href);
@@ -111,9 +129,10 @@ function send(data) {
   return new Promise((resolve,reject)=>{
     const fail = () => reject(Object.assign(new Error("Check tubepocket.socket or run /usr/bin/python3 pocket.py start in the TubePocket folder."),{offline:true}));
     GM_xmlhttpRequest({
-      method:"POST", url:"http://127.0.0.1:38647/queue", anonymous:true, timeout:data.op==="reviewHls"?55000:data.embedded?15000:7000,
+      method:"POST", url:"http://127.0.0.1:38647/queue", anonymous:true, timeout:data.budgetMs?data.budgetMs+2000:data.op==="reviewHls"?55000:data.embedded?15000:7000,
       headers:{"Content-Type":"application/json","X-Pocket-Key":key},
-      data:JSON.stringify(data), ontimeout:fail, onerror:fail,
+      data:JSON.stringify(data), onerror:fail,
+      ontimeout:data.budgetMs?()=>reject(new DOMException("Review timed out","TimeoutError")):fail,
       onload:r=>{
         try {
           const msg = JSON.parse(r.responseText);
@@ -133,6 +152,8 @@ function send(data) {
 const tidy = (s, n = 500) => typeof s === "string" ? Array.from(s.replace(/\s+/g, " ").trim()).slice(0,n).join("") : "";
 function heightOf(label) {
   const labelText = String(label || "").trim();
+  const size=labelText.match(/^(\d{3,5})[x×](\d{3,4})p?$/i);
+  if(size) return Math.min(+size[1],+size[2]);
   const pixels = labelText.match(/(?:^|\D)(?:\d{3,5}[x×])?(\d{3,4})p(?:\d{2})?(?![a-z\d])/i)
     || labelText.match(/^(?:\d{3,5}[x×])?(\d{3,4})$/i);
   if (pixels) return +pixels[1];
@@ -148,9 +169,29 @@ const configs="[data-sources],[data-setup],[data-media-definitions],[data-hls],[
 const preloads='link[rel~="preload" i][href]';
 const playlistType=/^(?:application|audio)\/(?:vnd\.apple\.|x-)?mpegurl(?:\s*;|$)/i;
 const streamAddress=/^(?:(?:https:)?\/\/|\.{0,2}\/|[^\s?#"']+\.m3u8(?:[?#]|$))/i;
-function bestFirst(a,b){
-  return (b.height||0)-(a.height||0);
+const codec=f=>f.videoCodec||f.codec;
+const tie=(a,b)=>Number(!!a.choice)-Number(!!b.choice) || (a.audioRank||0)-(b.audioRank||0);
+function ranked(files,fallback=tie){
+  files.sort(fallback);
+  // Sort only comparable slots. Missing declarations keep their place.
+  function order(key,field){
+    const groups=new Map();
+    files.forEach((f,i)=>{
+      const k=key(f);
+      if(!k) return;
+      if(!groups.has(k)) groups.set(k,[]);
+      groups.get(k).push(i);
+    });
+    for(const slots of groups.values()){
+      const sorted=slots.map(i=>files[i]).sort((a,b)=>b[field]-a[field]);
+      slots.forEach((i,j)=>files[i]=sorted[j]);
+    }
+  }
+  order(f=>f.fps && f.height,"fps");
+  order(f=>f.fps && codec(f) && f.average && [f.height,f.fps,codec(f)].join(),"average");
+  return files.sort((a,b)=>(b.height||0)-(a.height||0));
 }
+const better=(a,b)=>ranked([b,a])[0]===a;
 function qualityFiles(map){
   // One player can put each height under a separate key. A playlist
   // labeled "auto" has no height of its own.
@@ -211,7 +252,7 @@ function playerSettings(text,add,addFiles,facts){
         continue;
       }
       const fileList=key==="sources" || key==="mediaDefinitions" || (parent==="files" && key==="progressive");
-      if(fileList && Array.isArray(value)) addFiles(value);
+      if(fileList && Array.isArray(value)) addFiles(value,false,key);
       if(key==="mediaDefinitions") continue;
       if(key==="sources" && !value?.remote && !value?.standard?.remote){
         const entries=value?.standard?.h264;
@@ -278,7 +319,7 @@ function groupFileVersions(variants,activePlayers){
        links.some(f=>f.height===metadata[0].height)) metadata[0].group=family;
   }
 }
-function inspectPage(doc, href, playback){
+function inspectPage(doc,href,playback,lists=new Map()){
   const player=new Set(),facts=new Set();
   const base = new URL(href);
   // Detached playlist pages have no browsing context of their own.
@@ -295,7 +336,9 @@ function inspectPage(doc, href, playback){
       for (const data of [].concat(JSON.parse(tag.textContent))) nodes.push(...[].concat(data?.["@graph"] || data));
     } catch { /* A malformed block must not hide later video metadata. */ }
   }
-  const ld = nodes.find(x => [].concat(x?.["@type"]).includes("VideoObject")) || {};
+  const objects=nodes.filter(x=>[].concat(x?.["@type"]).includes("VideoObject"));
+  const ld=objects.find(x=>[x.url,x.mainEntityOfPage?.["@id"]].includes(base.href)) ||
+    (objects.length===1?objects[0]:{});
   const title = tidy(doc.title) || meta("og:title") || tidy(ld.name) || tidy(doc.querySelector("h1")?.textContent) || base.hostname;
   const author = ld.author || ld.creator || ld.publisher;
   const keywords = ld.keywords || meta("keywords");
@@ -321,7 +364,7 @@ function inspectPage(doc, href, playback){
     categories:Array.from(doc.querySelectorAll('a[href*="/category/"]'), a=>tidy(a.textContent,100)).filter(Boolean).slice(0,20)
   };
   const variants = new Map(), playlists=new Map();
-  const skip='aside,[data-ad],.advertisement,.related-videos,.recommendations,[data-preview],.video-preview,.thumb,.thumbnail,.video-thumb,.video-thumbnail';
+  const skip='aside,[data-ad],.advertisement,.related-videos,.recommendations,[data-preview],.preview,.video-preview,.thumb,.thumbnail,.video-thumb,.video-thumbnail';
   function previewCard(el){
     if(el.closest(skip)) return true;
     const card=el.closest(".video-item,.video-card,[data-video-id]");
@@ -337,11 +380,32 @@ function inspectPage(doc, href, playback){
     const h=heightOf(label);
     if(h && h<=8640 && player.size<20) player.add(h);
   }
+  function settings(data){
+    return [data.setup,data.sources && "sources="+data.sources,
+      data.mediaDefinitions && "mediaDefinitions="+data.mediaDefinitions];
+  }
+  const endpoints=new Set(),excluded=new Set(),players=[];
+  function exclude(src){
+    if(!src || typeof src!=="string") return;
+    try{excluded.add(new URL(src,mediaBase).href.split("#")[0]);}catch{}
+  }
+  for(const video of doc.querySelectorAll("video")){
+    if(!previewCard(video)){players.push(video);continue;}
+    exclude(video.currentSrc);
+    for(const el of [video,...video.querySelectorAll("source")]){
+      for(const src of [el.getAttribute("src"),el.dataset.src,el.dataset.hls,el.dataset.hlsUrl]) exclude(src);
+      for(const config of settings(el.dataset))
+        playerSettings(config,exclude,files=>{
+          for(const file of files) exclude(file?.videoUrl||file?.file||file?.src||file?.url);
+        },new Set());
+    }
+  }
+  const primary=players.length===1?players[0]:null;
   for(const el of doc.querySelectorAll(controls)){
     if(!el.closest("video") && !previewCard(el)) option(el.dataset.quality||el.dataset.resolution||tidy(el.textContent)||el.dataset.value);
   }
   if(player.size) facts.add("Quality controls");
-  function add(src,hint,type,group,via,measured=false,size) {
+  function add(src,hint,type,group,via,measured=false,size,meta={}) {
     if (!src || typeof src!=="string") return;
     let url;
     try { url = new URL(src,mediaBase); } catch { return; }
@@ -352,7 +416,7 @@ function inspectPage(doc, href, playback){
     if(/(?:^|[/_.-])(?:previews?|thumbs?|thumbnails?)(?:[/_.-]|$)/i.test(url.pathname)) return;
     url.hash="";
     const hls=/\.m3u8$/i.test(url.pathname) || /hls|mpegurl/i.test(type);
-    if(via==="Preload" && !hls) return;
+    if(excluded.has(url.href) && via!=="Player") return;
     if(hls || /\.mpd$/i.test(url.pathname)){
       facts.add(hls?"HLS":"DASH");
       for(const q of [].concat(hint)) option(q);
@@ -374,21 +438,29 @@ function inspectPage(doc, href, playback){
       }
       return;
     }
-    const label=heightOf(hint),height=label||heightOf(url.pathname);
+    const label=heightOf(hint),pixels=label||heightOf(url.pathname);
+    const width=Number(meta.width);
+    const height=Number.isInteger(width) && width>0?Math.min(width,pixels):pixels;
     const old = variants.get(url.href);
     const basis=measured?"decoded":label?"label":"filename";
     const sizeBytes=old?.sizeBytes ?? listedBytes(size);
     if(!old || !old.height || (label && old.basis==="filename"))
       variants.set(url.href,{url:url.href,height,ext,via,basis,group:old?.group||group,sizeBytes});
     else if(sizeBytes) old.sizeBytes=sizeBytes;
+    const file=variants.get(url.href);
+    const fps=Number(meta.frameRate||meta.fps),average=Number(meta.averageBitrate);
+    if(fps>0 && fps<=1000) file.fps=fps;
+    if(Number.isSafeInteger(average) && average>0) file.average=average;
+    const codec=String(meta.codec||meta.codecs||"").toLowerCase().split(/[.,]/)[0];
+    if(/^(h264|hevc|av1|vp9|avc1|hvc1|av01|vp09)$/.test(codec))
+      file.codec=({avc1:"h264",hvc1:"hevc",av01:"av1",vp09:"vp9"})[codec]||codec;
     if(variants.size>250) throw new Error("More than 250 direct files. Open a single video.");
     return old?.group;
   }
   // An empty player and a playing blob can coexist. Only the current URL
   // can inherit a video's measured height, never a separate metadata file.
   let decoded=0,playerNumber=0,activePlayers=0,blob=false;
-  for(const v of doc.querySelectorAll("video")){
-    if(previewCard(v)) continue;
+  for(const v of players){
     const h=v.videoHeight,src=v.currentSrc;
     if(src || v.getAttribute("src") || v.dataset.src || v.matches(configs) ||
        v.querySelector("source[src],source[data-src]")) activePlayers++;
@@ -396,7 +468,7 @@ function inspectPage(doc, href, playback){
     const kind=/^blob:/i.test(src)?"blob":src?"source set":"no current source";
     if(kind==="blob") blob=true;
     if(++playerNumber<=10) facts.add("Player "+playerNumber+" · "+kind+(h?" · "+h+"p decoded":""));
-    if(src) add(src,h,"",v,"Player",!!h);
+    if(src) add(src,h,v.getAttribute("type"),v,"Player",!!h,null,{width:v.videoWidth});
   }
   for (const el of [...doc.querySelectorAll('video,video source'),...doc.querySelectorAll('a[href]')]) {
     if(previewCard(el)) continue;
@@ -406,25 +478,33 @@ function inspectPage(doc, href, playback){
     const group=el.closest("video") || (quality?null:el);
     const size=el.dataset.sizeBytes ?? el.dataset.fileSize ?? el.dataset.filesize;
     const src=el.getAttribute('src') || el.getAttribute('href');
-    add(src,hint,el.getAttribute("type"),group,el.matches("a")?"Link":"Player",false,size);
+    add(src,hint,el.getAttribute("type"),group,el.matches("a")?"Link":"Player",false,size,el.dataset);
     if(group?.localName==="video") add(el.dataset.src,hint,el.getAttribute("type"),group,"Player",false,src?undefined:size);
   }
-  for(const enc of [ld].concat(ld.encoding||[]))
-    add(enc?.contentUrl,enc?.height?.value || enc?.height,enc?.encodingFormat,null,"JSON-LD",false,enc?.contentSize);
-  add(meta("og:video:url")||meta("og:video"),meta("og:video:height"),meta("og:video:type"),null,"Open Graph");
+  for(const enc of [ld].concat(ld.encoding||[],ld.associatedMedia||[])){
+    for(const src of [].concat(enc?.contentUrl||[]))
+      add(src,enc?.height?.value || enc?.height,enc?.encodingFormat,null,"JSON-LD",false,enc?.contentSize);
+  }
+  add(meta("og:video:secure_url")||meta("og:video:url")||meta("og:video"),meta("og:video:height"),meta("og:video:type"),null,"Open Graph");
   for(const el of doc.querySelectorAll("script:not([src]),"+configs)) {
     if(previewCard(el)) continue;
     const data=el.dataset;
     const explicit=data.hlsUrl||data.hls;
     if(explicit && streamAddress.test(explicit))
       add(explicit,data.height||data.quality,"hls",el,"Player settings");
-    const addFiles=(files,encodings=false)=>{
+    const addFiles=(files,encodings=false,field)=>{
       const owners=new Set(),list={owner:el.closest("video")};
       for(const f of files){
         if(!f || typeof f!=="object") continue;
+        const endpoint=field==="mediaDefinitions" && f.remote===true && sourceListAddress(f,mediaBase);
+        if(endpoint && players.length<=1){
+          endpoints.add(endpoint);
+          if(lists.has(endpoint)) addFiles(lists.get(endpoint));
+          continue;
+        }
         const label=f.height||f.quality||f.label||(encodings && f.name);
         const type=f.format||f.type;
-        const src=f.videoUrl||f.file||f.src||f.url||(encodings && f.filename);
+        const src=f.videoUrl||f.file||f.src||f.url||f.link||(encodings && f.filename);
         if(!f.remote && /hls|mpegurl/i.test(type)){
           facts.add("HLS");
           for(const q of [].concat(label)) option(q);
@@ -436,14 +516,14 @@ function inspectPage(doc, href, playback){
           for(const q of [].concat(label)) option(q);
           continue;
         }
-        const owner=add(src,label,"",list,"Player list",false,f.sizeBytes ?? f.fileSize ?? f.filesize ?? f.contentSize);
+        const owner=add(src,label,type,list,"Player list",false,f.sizeBytes ?? f.fileSize ?? f.filesize ?? f.contentSize,f);
         if(owner && owner!==list) owners.add(owner);
       }
       if(owners.size===1) list.owner=[...owners][0];
     };
-    for(const config of [data.setup,data.sources && "sources="+data.sources,
-                         data.mediaDefinitions && "mediaDefinitions="+data.mediaDefinitions])
-      playerSettings(config,add,addFiles,facts);
+    const addSetting=(src,height,type,group,via)=>add(src,height,type,el.closest("video")||group,via);
+    for(const config of settings(data))
+      playerSettings(config,addSetting,addFiles,facts);
     if(el.localName!=="script") continue;
     const text=el.textContent;
     playerSettings(text,add,addFiles,facts);
@@ -452,12 +532,26 @@ function inspectPage(doc, href, playback){
   }
   // Hints may belong to another player. Never infer their height from it.
   const listed=playlists.size;
-  if(playback){
-    for(const link of doc.querySelectorAll(preloads)){
-      if(!previewCard(link) && ["","fetch","video"].includes(link.as))
-        add(link.getAttribute("href"),0,playlistType.test(link.type)?"hls":"",null,"Preload");
+  for(const link of doc.querySelectorAll(preloads)){
+    if(previewCard(link) || !["","fetch","video"].includes(link.as)) continue;
+    const src=link.getAttribute("href");
+    const stream=playlistType.test(link.type) || /^[^?#]+\.m3u8(?:[?#]|$)/i.test(src);
+    if(stream || (link.as==="video" && !variants.size && !listed && players.length<=1))
+      add(src,link.dataset.height,stream?"hls":link.type,stream?null:primary,"Preload");
+  }
+  if(playlists.size>listed) facts.add("HLS preload link · player unconfirmed");
+  const solo=!!primary && !playlists.size && (!variants.size ||
+    (blob && [...variants.values()].every(file=>file.via==="Link")));
+  let attributed;
+  if(playback && (primary || blob)){
+    const before=playlists.size;
+    const requests=playback(listed,primary).filter(entry=>!excluded.has(entry.name.split("#")[0]));
+    if(solo) attributed=attributedRequest(primary,requests);
+    for(const {name} of requests){
+      if(/^[^?#]+\.m3u8(?:[?#]|$)/i.test(name)) add(name,0,"hls",null,"Playback");
+      else if(name===attributed && !variants.size) add(name,0,"",primary,"Playback");
     }
-    if(playlists.size>listed) facts.add("HLS preload link · player unconfirmed");
+    if(playlists.size>before) facts.add("HLS address seen during playback · player unconfirmed");
   }
   // Group sources from one player. Separate players and distinct links at
   // the same height must never disappear into a quality picker.
@@ -472,20 +566,26 @@ function inspectPage(doc, href, playback){
   }
   if(!groups.size && info.id && !playlists.size) groups.set(null,[]);
   const playerMax=Math.max(decoded,...player);
+  // Keep DOM references out of rows sent to the helper and GM_saveTab.
+  const byPlayer=new Map();
+  function evidenceFor(owner){
+    if(!byPlayer.has(owner)) byPlayer.set(owner,{videos:[],sources:[]});
+    return byPlayer.get(owner);
+  }
   const videos=[...groups].map(([group,files])=>{
     const rank=f=>f.via!=="Link"?2:f.codec?1:0;
-    files.sort((a,b)=>bestFirst(a,b) || (group?.versions?rank(a)-rank(b):0));
+    ranked(files,(a,b)=>group?.versions?rank(a)-rank(b):0);
     const heights=[...new Set(files.map(f=>f.height).filter(Boolean))];
     const versions=!!group?.versions || files.filter(f=>f.height).length>heights.length;
-    return {info:{...info,heights},playerMax,best:files[0],versions,alias:files.find(f=>f.playerAlias)?.url,
+    const row={info:{...info,heights},playerMax,best:files[0],versions,alias:files.find(f=>f.playerAlias)?.url,
       alternates:versions?files.slice(1):heights.slice(1).map(h=>files.find(f=>f.height===h))};
+    // A page-wide metadata file can be the only evidence for an empty
+    // player. It cannot join a separate group that already owns a file.
+    const metadataOnly=!group && groups.size===1 && !playlists.size &&
+      files.every(file=>["JSON-LD","Open Graph"].includes(file.via));
+    evidenceFor(metadataOnly?primary:group).videos.push(row);
+    return row;
   });
-  const soloBlob=blob && activePlayers===1 && !playlists.size && groups.size<=1;
-  if(blob && playback){
-    const before=playlists.size;
-    for(const url of playback(listed,soloBlob)) add(url,0,"hls",null,"Playback");
-    if(playlists.size>before) facts.add("HLS address seen during playback · player unconfirmed");
-  }
   // One player can publish several signed playlists. Count independent
   // owners, not quality labels, empty video placeholders or playback hints.
   const entries=[...playlists.values()];
@@ -493,10 +593,15 @@ function inspectPage(doc, href, playback){
   const onePlayer=activePlayers===1 || playerNumber===1;
   const lonePreload=!listed && onePlayer && entries.filter(s=>s.preload).length===1;
   const fileOwner=groups.keys().next().value;
-  const sources=entries.sort(bestFirst).map(({url,height,group,observed,preload})=>{
+  function priority(entry){
+    if(entry.observed && entry.url===attributed) return 1;
+    if(entry.observed || entry.preload) return 0;
+    return primary && (entry.group?.owner||entry.group)===primary?2:1;
+  }
+  const sources=entries.sort((a,b)=>priority(b)-priority(a)||(b.height||0)-(a.height||0)).map(({url,height,group,observed,preload})=>{
     const owner=group?.owner||group;
     let scope="source";
-    if(soloBlob && observed && url===entries[0].url) scope="stream";
+    if(observed && url===attributed) scope="stream";
     if(!observed && groups.size<=1 && activePlayers<=1){
       if(preload){
         if(lonePreload && (!fileOwner || fileOwner.localName==="a")) scope="stream";
@@ -505,10 +610,14 @@ function inspectPage(doc, href, playback){
         else if(onePlayer && fileOwner?.localName==="a" && owner?.localName!=="a") scope="stream";
       }
     }
-    return {url,height,info:{...info},scope,observed,preload};
+    const ambiguous=(observed && scope!=="stream") || activePlayers>1 || (preload && (!lonePreload || fileOwner===primary)) ||
+      (owners.size>1 && (!primary || owner!==primary));
+    const source={url,height,info:{...info},scope,observed,preload,ambiguous,sameFiles:groups.has(owner)};
+    evidenceFor(primary && !ambiguous && scope!=="source"?primary:owner).sources.push(source);
+    return source;
   });
   if(facts.has("HLS") && !sources.length) facts.add("No usable HLS playlist address");
-  return {videos,player,facts,decoded,sources,soloBlob,activePlayers,playerNumber,directFiles:variants.size};
+  return {videos,player,facts,decoded,sources,primary,byPlayer,endpoints,activePlayers,playerNumber,directFiles:variants.size};
 }
 const box = document.createElement("div");
 box.style.cssText = "all:initial!important;position:fixed!important;right:18px!important;bottom:20px!important;z-index:2147483646!important";
@@ -609,8 +718,16 @@ label.item{cursor:pointer;font-size:13px;margin:9px 0}.item>div,.item>span{flex:
 #results article{padding:10px 0;border-top:1px solid #374150}
 #results article .item{padding:0;border:0;align-items:flex-start}
 #results .item input{margin-top:2px}
+.tagEditor textarea{box-sizing:border-box;width:100%;resize:vertical}
+.effectiveTags,.routePath{overflow-wrap:anywhere;white-space:pre-wrap}
+.routePath{unicode-bidi:isolate}
+.routeChoice{display:block;width:100%;text-align:left;margin-top:4px}
+.routeChoice[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
 .preview{padding:7px 10px;border-left:3px solid var(--accent);background:#0b1019;border-radius:4px;margin:8px 0}
 .preview code{display:block;overflow-wrap:anywhere;color:#f5f9ff;font:13px/1.5 monospace}
+.candidatePath{display:block;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:isolate;color:#f5f9ff;margin:4px 0}
+.candidateActions{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:9px}
+.folderOverride{margin:5px 0}
 .preview small:first-child{color:var(--accent);font-weight:600}
 .metadata{margin:6px 0 0}.metadata summary{color:#e7eef9;font-weight:600}
 .metadata dl{display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:baseline;margin:8px 0 0;font-size:13px}
@@ -678,6 +795,8 @@ section>*{flex:none}
 #folder{width:100%;background:#0c1017;color:white;border:1px solid #384356;border-radius:8px;padding:8px;margin:6px 0}
 #limitLabel{font-size:13px;margin:5px 0;display:flex;align-items:center;justify-content:space-between;gap:5px;flex-wrap:wrap}
 #pendingPage,#historyControls select,#nameLimit{font:13px system-ui;background:#202835;color:#f5f9ff;border:1px solid #52627b;padding:6px;border-radius:6px}
+#sourceList{width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis}
+#sourceAddress{width:100%}
 #options summary,#detection summary{color:var(--accent)}
 #report{white-space:pre-line}
 #pause[aria-pressed=true]{color:var(--fill);background:#30394a}
@@ -794,9 +913,15 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <label id="limitLabel">Filename length<select id="nameLimit">
 <option value="0">Filesystem maximum</option><option value="220">220 bytes</option>
 <option value="128">128 bytes</option><option value="64">64 bytes</option></select></label>
-<small>Try {author} - {title} [{quality}]</small>
+<small>Try {author||site} - {title}. Use {first||second} to take the first nonblank field.</small>
 <small>Open Metadata to insert a field. The final resolution or collision number can change the saved name.</small>
 <small>{id} {date} {published} {height} {playlist} {site} {headline} {duration} {tags} {genre} {language} {views} {likes} {comments} {categories}</small>
+</details>
+<details id="reviewTags" hidden><summary>Edit review tags</summary>
+<small id="tagScope"></small>
+<div class="line"><button id="allTags" hidden>Edit all ready items</button></div>
+<div id="reviewTagForm"></div>
+<button id="resetTags">Reset tags</button>
 </details>
 <div id="pick" class="line" hidden><label class="item"><input id="all" type="checkbox"><span id="allLabel">Select new</span></label><small id="count"></small></div>
 <small id="compareNote" role="status" hidden></small>
@@ -855,8 +980,8 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <strong>HLS streams</strong>
 <label>HLS segments per video<input id="hlsParallel" type="number" min="1" max="10" value="2" required disabled></label>
 <small>1 to 10 at a time for each video. Changes apply when a transfer starts. All videos share Global KiB/s.</small>
-<label class="item"><input id="autoHls" type="checkbox">Check the best stream automatically</label>
-<small>When Videos is visible, check the first playlist and its best quality. With one active player and no listing, look for a playlist during playback. Downloads wait for your click.</small>
+<label class="item"><input id="autoHls" type="checkbox">Check the best quality automatically</label>
+<small>Compare direct files and HLS playlists in Videos and pasted links. The helper checks headers and may request one byte. A visible player may start muted to find a source. Downloads wait for your click.</small>
 <label class="item"><input id="retryHls" type="checkbox"><span>Retry with the site name after HTTP 412<span id="retrySegment" hidden> or 410</span></span></label>
 <small>Start without sharing. Retry once if a playlist returns 412<span id="segmentRule" hidden> or its first video segment on the same host returns 410 before any media arrives</span>. Only that host receives the HTTPS site name for the retry and later requests for that stream. No page path or cookies.</small>
 <small id="hlsUpgrade" hidden>Update the helper after the queue drains to enable automatic checks and retry.</small>
@@ -865,6 +990,13 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <small id="location"></small>
 <button id="checkDestination" hidden>Check download folder again</button>
 <small>Use an existing writable path or clear this field to follow Firefox. Queued items keep their folder.</small>
+<details id="tagRoutes" hidden><summary>Route downloads by tag</summary>
+<small>Match an exact tag, including case. Use an existing subfolder of the download folder or an absolute path. Choose between matches on each video.</small>
+<div id="routeList"></div>
+<label>Tag<input id="routeTag" type="text" placeholder="travel" autocomplete="off"></label>
+<label>Folder<input id="routeFolder" type="text" placeholder="Trips or /archive/Trips" autocomplete="off"></label>
+<button id="addRoute">Add route</button>
+</details>
 <hr><strong>Check for duplicates in</strong>
 <small>Similar filenames are flagged. You decide which files to download. Skipped folders don’t block downloads.</small>
 <small id="comparisonHelp">Include subfolders for nested libraries. Check metadata to find renamed videos using matching TubePocket JSON files.</small>
@@ -873,6 +1005,11 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <div class="line"><button id="addFolder" disabled>+ Add folder</button><button id="refreshFolders" disabled>Refresh</button></div>
 </div>
 <div id="comparisonList"></div>
+<div id="scanBounds" hidden>
+<label>Maximum scan depth<input id="scanDepth" type="number" required disabled></label>
+<label>Maximum entries per folder scan<input id="scanEntries" type="number" required disabled></label>
+<small>Each comparison folder has its own budget. The root is depth 0. Skipped entries count toward the entry limit.</small>
+</div>
 <small id="folderState" role="status"></small><hr>
 <label class="item"><input type="checkbox" id="preallocate">Reserve disk space before each download</label>
 <small>Reserve the remaining space for a direct file or one segment at a time for HLS. A failed reservation pauses the queue. Assembling an MP4 and embedding tags can need extra space.</small>
@@ -907,12 +1044,19 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <small>Waiting for review. Reopen source tabs for other sites and recheck streams on their original pages. Transfers start over.</small>
 <div id="pendingItems"></div></div>
 <button id="resumeOthers" hidden>Resume others</button>
+<details id="waitingTags" hidden><summary>Edit waiting tags</summary>
+<small>Select waiting jobs below.</small><div id="waitingTagForm"></div>
+</details>
 <div id="jobs"><div id="entries"></div><div id="queueArt" aria-hidden="true"></div></div>
 <div id="rowMenu" popover="manual" role="group" aria-label="Queue actions"></div>
 <details id="log" hidden><summary>Recent helper events</summary><pre id="events"></pre></details>
 <div id="historyControls" hidden>
 <strong>Download history</strong><small id="historyCount"></small>
-<div class="line" id="savedSources" hidden><select id="sourceList" aria-label="Previously saved source page"></select><a id="reopenSaved" target="_blank" rel="noopener noreferrer">Open source page</a></div>
+<div class="line" id="savedSources" hidden>
+<select id="sourceList" aria-label="Previously saved source page"></select>
+<a id="reopenSaved" target="_blank" rel="noopener noreferrer">Open source page</a>
+<details id="sourceAddress"><summary>Full source URL</summary><small id="fullSourceAddress"></small></details>
+</div>
 <div class="line"><select id="period" aria-label="Clear history for"><option value="hour">Last hour</option><option value="day">Last 24 hours</option><option value="all">All time</option></select>
 <button id="forget">Clear history</button></div>
 <small>Clears duplicate detection for this period. Saved files stay on disk.</small>
@@ -927,7 +1071,7 @@ document.documentElement.append(box);
 const $ = id=>shadow.getElementById(id);
 const panel=shadow.querySelector("section");
 let hlsManual=false,hlsSources=[],hlsOptions=[],hlsReady,hlsRequest,hlsException,hlsError="",hlsRow;
-let autoChecked=false,directTouched=false,lastCheck=null;
+let autoChecked=false,directTouched=false,lastCheck=null,pageInput,reviewKey="",manualStream=false;
 const pageOrigin=location.origin;
 let sharedPage="";
 const notices={videos:$("note").textContent};
@@ -1175,7 +1319,8 @@ click($("artShortcut"),()=>{
   $("poster").open=true;
 });
 
-const inputs=["closePolicy","minimum","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embeddingMode","exportSource","rights","wide","folder","nameLimit","dock","preallocate"];
+const scanBounds={scanDepth:"Depth",scanEntries:"Entry"};
+const inputs=["closePolicy","minimum","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embeddingMode","exportSource","rights","wide","folder","nameLimit","dock","preallocate",...Object.keys(scanBounds)];
 let rows=[], current="", busy=false, timer, scanning, online=false, polling=false;
 let dirty=new Set(), writing=null, saveTimer, page="videos", snapshot, sequence=0;
 let openingFolder=false;
@@ -1374,7 +1519,10 @@ function switchPanel(name,ticket){
   renderQueue();
   panel.scrollTop=0;
   if(name==="videos" || name==="settings") compareReview();
-  if(name==="videos") autoReview();
+  if(name==="videos"){
+    selection();
+    autoReview();
+  }
   previewPoster();
 }
 function value(name) {
@@ -1390,17 +1538,28 @@ function compatibleSettings(values){
     values.embedTags=values.embeddingMode==="keywords";
     delete values.embeddingMode;
   }
+  for(const name of Object.keys(scanBounds)) if($(name).disabled) delete values[name];
   return values;
 }
 function config(){
-  return compatibleSettings(Object.fromEntries(inputs.map(k=>[k,value(k)])));
+  return compatibleSettings(Object.fromEntries(inputs.filter(k=>!(k in scanBounds) || !$(k).disabled).map(k=>[k,value(k)])));
 }
 function syncSettings(cfg) {
+  showRoutes(cfg.tagRoutes);
   detailedEmbedding=typeof cfg.embeddingMode==="string";
   $("embeddingMode").options[0].disabled=!detailedEmbedding;
   if(!detailedEmbedding) cfg={...cfg,embeddingMode:cfg.embedTags?"keywords":"off"};
   $("exportSource").disabled=typeof cfg.exportSource!=="boolean";
   $("hlsParallel").disabled=!Number.isInteger(cfg.hlsParallel);
+  $("scanBounds").hidden=!snapshot.scanBounds;
+  for(const name of Object.keys(scanBounds)){
+    const field=$(name), range=snapshot.scanBounds?.[name];
+    field.disabled=!range;
+    if(range){
+      field.min=range[0];
+      field.max=range[2];
+    }
+  }
   let changed=false;
   for(const k of inputs){
     if(dirty.has(k) || !(k in cfg)) continue;
@@ -1409,7 +1568,7 @@ function syncSettings(cfg) {
       $(k)[prop]=cfg[k];changed=true;
     }
   }
-  if(!$("rights").checked) scanning?.abort();
+  if(!$("rights").checked){scanning?.abort();autoChecked=false;}
   if(changed) draw();
 }
 async function flush() {
@@ -1436,7 +1595,7 @@ function autosave(name){
   if(name==="minimum") draw();
   if(["wide","rights","dock"].includes(name)) panelState();
   if(name==="rights"){
-    if(!$("rights").checked){scanning?.abort();autoStarted=false;}
+    if(!$("rights").checked){scanning?.abort();autoStarted=autoChecked=false;}
     selection();
   }
   if(["pattern","metadata","nameLimit"].includes(name)){updatePreviews();compareReview();}
@@ -1580,7 +1739,7 @@ function matchHistory(row){
 }
 function selectable(row){
   const file=chosenFile(row);
-  return !row.queued && !!row.info?.title && !!row.info?.id && !!file?.url && file.height<=8640 &&
+  return !row.error && !row.queued && !!row.info?.title && !!row.info?.id && !!file?.url && file.height<=8640 &&
     $("minimum").validity.valid && (meetsMinimum(file) || snapshot?.heightOverride===true);
 }
 function exceptionKey(row){
@@ -1597,7 +1756,7 @@ function eligible(row) {
   return selectable(row) && ((meetsMinimum(file) && !goneFile(file)) || row.override===exceptionKey(row));
 }
 function autoEnabled(){
-  return snapshot?.hlsRetry===true && $("autoHls").checked;
+  return snapshot?.reviewSeconds>0 && $("autoHls").checked;
 }
 function retryEnabled(){
   return snapshot?.hlsRetry===true && $("retryHls").checked && canShareOrigin() && !sharedPage;
@@ -1646,6 +1805,7 @@ function selectStream(){
 $("selectHls").onchange=evt=>{
   if(!evt.isTrusted || !hlsReady) return;
   directTouched=!$("selectHls").checked;
+  manualStream=true;
   hlsManual=$("selectHls").checked;
   if($("selectHls").checked) selectStream();
   const {repeat,override}=hlsExceptionFor(hlsSource().info.id);
@@ -1696,7 +1856,8 @@ function setSources(sources){
   });
   $("hlsSource").replaceChildren(...labels.map((label,i)=>
     new Option(labels.indexOf(label)===labels.lastIndexOf(label)?label:label.replace(" · "," #"+(i+1)+" · "),String(i))));
-  if(index>=0) $("hlsSource").selectedIndex=index;
+  const promote=selected?.ambiguous && !sources[0]?.ambiguous && mayDiscover();
+  if(index>=0 && !promote) $("hlsSource").selectedIndex=index;
   return true;
 }
 function reviewedHeight(){
@@ -1723,9 +1884,10 @@ function hlsSelection(){
   if(!info || !hlsReady || suspended || mode!=="page" || hlsBlock()) return [];
   const {repeat,override}=hlsExceptionFor(info.id);
   if(!streamPicked()) return [];
-  const {choice,height}=hlsReady;
+  const {choice,height,rendition}=hlsReady;
   const decision=qualityDecision(info,hlsReady,hlsManual,priorFor(info));
-  return [{info,best:{kind:"hls",choice,height,ext:"mp4"},override,repeat,decision,
+  return [{info,editedTags:editedTags(hlsRow),route:hlsRow?.route?.selected?.choice,
+    best:{kind:"hls",choice,height,rendition,ext:"mp4"},override,repeat,decision,
     tab:autoClose()?tabFor(info.id):undefined}];
 }
 function hlsExceptionFor(id){
@@ -1735,7 +1897,8 @@ function showHlsDetails(source,height){
   if(hlsRow?.info===source.info && hlsRow.best.height===height) return;
   const previous=hlsRow?.info.id===source.info.id?hlsRow:null;
   hlsRow={info:source.info,best:{kind:"hls",ext:"mp4",height},
-    expanded:previous?.expanded,showName:previous?.showName};
+    expanded:previous?.expanded,showName:previous?.showName,
+    ignoreFolderMatches:previous?.ignoreFolderMatches,showCandidates:previous?.showCandidates};
   $("hlsDetails").replaceChildren();
   appendFileDetails($("hlsDetails"),hlsRow);
 }
@@ -1744,8 +1907,8 @@ function showHls(local){
   const automatic=autoEnabled();
   $("autoHls").disabled=$("retryHls").disabled=!snapshot?.hlsRetry;
   $("retrySegment").hidden=$("segmentRule").hidden=!snapshot?.hlsRetry410;
-  $("hlsUpgrade").hidden=!online || !!snapshot?.hlsRetry;
-  if(!$("rights").checked || !snapshot?.settings.rights || !snapshot.hls ||
+  $("hlsUpgrade").hidden=!online || !!snapshot?.reviewSeconds;
+  if(!$("rights").checked || !snapshot?.settings.rights ||
      (sharedPage && (sharedPage!==location.href || !canShareOrigin()))) clearOrigin();
   $("hls").hidden=!local || !source;
   if($("hls").hidden){
@@ -1762,7 +1925,7 @@ function showHls(local){
   if(stream.parentElement!==list || stream.nextElementSibling!==before) list.insertBefore(stream,before);
   const disabled=busy || !!hlsRequest;
   const block=hlsBlock();
-  if(automatic && !autoChecked && visibleReview()) queueMicrotask(autoCheck);
+
   $("hlsSource").disabled=$("hlsVariant").disabled=disabled;
   $("reviewHls").disabled=$("checkHls").disabled=disabled || !online || (!hlsReady && !!block && !block.queued);
   $("reviewHls").textContent=hlsReady || hlsOptions.length?"Recheck stream":
@@ -1774,7 +1937,9 @@ function showHls(local){
   $("checkHls").hidden=!!hlsReady || (simple && !!hlsRequest);
   for(const [i,variant] of hlsOptions.entries()){
     const audio=simple && variant.audio==="Included"?"":" · "+variant.audio;
-    const label=variant.height+"p"+audio+(variant.codec?" · "+variant.codec:"")+(meetsMinimum(variant)?"":" · below minimum");
+    const label=variant.height+"p"+audio+(variant.codec?" · "+variant.codec:"")+
+      (variant.fps?" · "+variant.fps+" fps":"")+(variant.average?" · "+Math.round(variant.average/1000)+" kb/s":"")+
+      (meetsMinimum(variant)?"":" · below minimum");
     if($("hlsVariant").options[i].text!==label) $("hlsVariant").options[i].text=label;
   }
   $("selectHls").disabled=disabled || !!block || !hlsReady;
@@ -1805,10 +1970,10 @@ function showHls(local){
   showHlsDetails(source,option?option.height:source.height||null);
   let message="Check availability on "+new URL(source.url).hostname+" without saving video.";
   if(hlsReady){
-    const key=JSON.stringify([option.choice,repeat,prior?.revision,upgrade,$("minimum").value]);
+    const key=JSON.stringify([option.rendition||option.choice,repeat,prior?.revision,upgrade,$("minimum").value]);
     if(key!==hlsException){
       const direct=rows.filter(row=>eligible(row) && row.checked);
-      const best=!direct.length || (rows.length===1 && option.height>chosenFile(direct[0]).height);
+      const best=option.winner || !direct.length || (rows.length===1 && better(option,chosenFile(direct[0])));
       hlsManual=false;
       $("selectHls").checked=!block && !override && !option.gone &&
         (repeat==null || upgrade) && !directTouched && best;
@@ -1818,6 +1983,7 @@ function showHls(local){
     const audio=option.audio==="Included"?"":option.audio+" audio";
     message=[option.height && option.height+"p","HLS","MP4",option.codec,
       option.height?audio:"Resolution and audio checked after download",option.hosts.join(", ")].filter(Boolean).join(" · ");
+    if(option.partial) message+=" · Best confirmed so far";
     if(override) message+="\n"+(option.height?"Below minimum":"Unknown resolution")+" · Check to allow";
     if(option.gone) message+="\nThis playlist still uses a link that returned HTTP 410. Reload the page and start playback for fresh links. Check to try this one again.";
     if(!automatic && $("preallocate").checked) message+=" · Reserves space for each segment";
@@ -1848,80 +2014,218 @@ click($("hlsSettings"),()=>{
   $(setting).focus();
   $(setting).scrollIntoView({block:"center"});
 });
-function visibleVideos(){
-  return !document.hidden && !panel.hidden && !suspended && mode==="page" && page==="videos" &&
+function permittedReview(){
+  return !document.hidden && !panel.hidden && !suspended && page==="videos" &&
     current===location.href && online && $("rights").checked && snapshot?.settings.rights;
 }
+function visibleVideos(){return mode==="page" && permittedReview();}
 function visibleReview(){return visibleVideos() && !$("hls").hidden;}
+function candidates(evidence){
+  const {primary,byPlayer,videos,sources}=evidence;
+  const group=primary && byPlayer.get(primary);
+  const streams=(group?.sources || sources.filter(s=>s.scope!=="source")).filter(s=>!s.ambiguous);
+  const independent=primary?.currentSrc?.startsWith("blob:") && videos[0]?.best?.via==="Link";
+  const row=group?.videos[0] || (!independent && videos.length===1 &&
+    (!streams.length || streams.every(s=>s.scope==="page" && s.sameFiles))?videos[0]:null);
+  const files=row?.best?[row.best,...row.alternates]:[];
+  if(files.length || streams.length) return {row,files,streams};
+}
+
+function audioRank(option,language){
+  if(option.default) return 0;
+  if(!option.automatic) return 3;
+  const primary=value=>value?.toLowerCase().split("-")[0];
+  return language && primary(language)===primary(option.language)?1:2;
+}
+
+// Confirm a baseline first. A later timeout must not erase a usable result.
+// Each await is also a cancellation point before the next media request.
+async function reviewBest(input,valid,{deadline=performance.now()+40000,trigger,selected,manual=false,preferred}={}){
+  const {row,files,streams}=input;
+  let best,stream,partial=false,failure,unavailable;
+  const check=()=>{
+    if(!valid() || !$("rights").checked || !snapshot?.settings.rights) throw new DOMException("Stopped","AbortError");
+  };
+  async function request(data){
+    check();
+    const budgetMs=Math.floor(deadline-performance.now());
+    if(budgetMs<=0) throw new DOMException("Review timed out","TimeoutError");
+    const reply=await send({version:3,approved:true,budgetMs,...data});
+    check();
+    return reply;
+  }
+  function failed(error){
+    check();
+    const {status,reason}=error.issue||{};
+    if(error.offline || reason==="cancelled" || [401,403,429].includes(status)) throw Object.assign(error,{status});
+    if(error.name==="TimeoutError" || ["request_failed","request_timeout","expired"].includes(reason) || status===412 || status>=500)
+      partial=true;
+    failure=error;
+  }
+  for(const file of files){
+    try{
+      await request({op:"reviewDirect",id:row.info.id,url:file.url});
+      best={...file};
+      break;
+    }catch(error){failed(error);}
+  }
+  for(const source of streams){
+    if(!snapshot.hls) break;
+    if(performance.now()>=deadline){
+      partial=true;
+      failure=new DOMException("Review timed out","TimeoutError");
+      break;
+    }
+    const start=performance.now();
+    const share=trigger && sharedPage===current && canShareOrigin();
+    const retry=retryEnabled();
+    const masterId=source.masterId;
+    const base={op:"reviewHls",id:source.info.id,pageOrigin:share?pageOrigin:undefined,
+      retryOrigin:retry?pageOrigin:undefined,retry410:retry && snapshot.hlsRetry410 || false};
+    async function read(option){
+      const variant=!!option;
+      const data=variant?{choice:option.choice,rendition:option.rendition}:
+        {url:source.url,height:source.height||null,id:masterId?source.previousId:base.id,masterId};
+      const log=(fields,retries412=0)=>{
+        if(!trigger) return;
+        const height=option?.height||source.height||null;
+        lastCheck={height,playback:source.observed,preload:source.preload,
+          source:hlsSources.findIndex(s=>s.url===source.url)+1,
+          trigger,autoHls:autoEnabled(),retryHls:retry,reserveDisk:$("preallocate").checked,
+          shareOrigin:!!(share || retries412 || option?.sharedHosts?.length),
+          variant:variant?option.index+1:undefined,elapsedMs:Math.round(performance.now()-start),retries412,...fields};
+        recordDebug(debugSession,variant?"check_quality":"check_source",lastCheck);
+      };
+      try{
+        const {options,retries412}=await request({...base,...data});
+        const first=options[0];
+        log({result:first.segments?"ready":"qualities",gone:first.gone,
+          heights:[...new Set(options.map(o=>o.height).filter(Boolean))],segments:first.segments||undefined},retries412);
+        return options;
+      }catch(error){
+        check();
+        log(debugFailure(error),error.issue?.retries412);
+        throw error;
+      }
+    }
+    try{
+      const options=selected?[selected]:await read();
+      const master=!options[0].segments;
+      if(masterId) base.id=master?masterId:source.previousId;
+      const info={...source.info,id:base.id};
+      const menu=master?(selected?hlsOptions:options):[];
+      if(!selected) options.forEach((o,index)=>Object.assign(o,{index,audioRank:audioRank(o,info.language)}));
+      const result={source,info,menu,master};
+      if(manual && master && !selected && !preferred && !autoEnabled()) return {stream:result};
+      const ordered=ranked([...options]);
+      const prior=preferred && ordered.find(o=>o.rendition===preferred);
+      if(prior) ordered.unshift(...ordered.splice(ordered.indexOf(prior),1));
+      for(const option of ordered){
+        if(best && !better(option,best)){
+          stream??=result;
+          continue;
+        }
+        try{
+          const ready=master?(await read(option))[0]:option;
+          if(ready.gone && !manual){
+            unavailable??={...result,ready};
+            continue;
+          }
+          best={...option,...ready,preference:option.rendition,kind:"hls",ext:"mp4",url:source.url};
+          stream={...result,ready:best,check:lastCheck};
+          break;
+        }catch(error){
+          failed(error);
+          if(error.issue?.reason==="expired") throw error;
+        }
+      }
+    }catch(error){
+      failed(error);
+      if(error.issue?.status===412 || error.issue?.reason==="expired") break;
+    }
+  }
+  if(!best && unavailable && trigger) return {stream:unavailable};
+  if(!best) throw failure || new Error("No available source");
+  best.partial=partial;
+  best.checkedAt=performance.now();
+  return {best,stream};
+}
+
+function showChoice(input,{best,stream}){
+  if(stream){
+    const {source,menu,info,ready,master}=stream;
+    $("hlsSource").selectedIndex=hlsSources.findIndex(s=>s.url===source.url);
+    if(source.masterId){
+      playbackMaster=master?source.url:"";
+      hlsSource().info.id=info.id;
+    }
+    hlsReady=ready;
+    if(stream.check) lastCheck=stream.check;
+    hlsOptions=menu;
+    $("hlsVariant").replaceChildren(...menu.map((_,i)=>new Option("",String(i))));
+    if(menu.length) $("hlsVariant").selectedIndex=ready?.index||0;
+    if(ready) ready.winner=!manualStream;
+  }
+  const row=rows.find(r=>r.info.id===input.row?.info.id);
+  if(row && best && !directTouched){
+    if(best.kind==="hls") row.checked=false;
+    else{
+      row.best=best;
+      row.alternates=input.files.filter(f=>f.url!==best.url);
+      row.checked=(row.saved==null || row.upgrade) && !row.conflict;
+      row.error="";
+    }
+  }
+}
+
 function autoCheck(){
-  const source=hlsSource();
-  if(autoChecked || !autoEnabled() || !visibleReview() || busy || hlsRequest || hlsError || hlsReady ||
-     hlsOptions.length || !source || (source.observed && source.scope!=="stream") || hlsBlock() || submitted===current) return;
+  if(!pageInput || !mayDiscover() || hlsRequest || manualStream || inQueue.has(singleId)) return;
   reviewHls(false,"automatic");
 }
 async function reviewHls(variant,trigger="button"){
-  const source=hlsSource(),href=location.href;
-  if(hlsRequest || !source || !visibleReview() || busy || !snapshot.hls) return;
-  autoChecked=true;
-  const selected=hlsOptions[$("hlsVariant").selectedIndex];
-  const session=debugSession,event=variant?"check_quality":"check_source";
-  if(variant && !selected) return;
+  const source=hlsSource(),href=current,manual=trigger!=="automatic";
+  if(hlsRequest || !visibleVideos() || busy || (manual && !source)) return;
+  const selected=variant?hlsOptions[$("hlsVariant").selectedIndex]:null;
+  const input=manual?{files:[],streams:[source]}:pageInput;
+  if(!input.files.length && !snapshot.hls) return;
+  if(manual) manualStream=true;
   if(!variant) clearHls();
-  const start=performance.now();
-  const context={...debugSource((variant?selected.height:source.height)||null),reserveDisk:$("preallocate").checked};
-  if(snapshot.hlsRetry) Object.assign(context,{trigger,autoHls:autoEnabled(),retryHls:retryEnabled(),
-    variant:variant?$("hlsVariant").selectedIndex+1:undefined});
-  function checked(fields,retries=0){
-    const trace=snapshot?.hlsRetry?{retries412:retries,elapsedMs:Math.min(86400000,Math.round(performance.now()-start))}:{};
-    lastCheck={...context,...trace,...fields,shareOrigin:context.shareOrigin || retries>0};
-    recordDebug(session,event,lastCheck);
-  }
-  hlsError="";
-  const masterId=!variant && snapshot.playbackMaster?source.masterId:undefined;
-  const request=hlsRequest={op:"reviewHls",version:3,approved:true,id:masterId?source.previousId:source.info.id,masterId,
-    ...(sharedPage===href && canShareOrigin()?{pageOrigin}:{}),
-    ...(retryEnabled()?{retryOrigin:pageOrigin}:{}),
-    ...(retryEnabled() && snapshot.hlsRetry410?{retry410:true}:{}),
-    ...(variant?{choice:selected.choice}:{url:source.url,height:context.height})};
+  autoChecked=true;
+  const request=hlsRequest={};
+  const valid=()=>hlsRequest===request && location.href===href && visibleVideos() && (manual || !directTouched);
   selection();
-  let follow=false;
   try{
-    const {options,retries412}=await send(request);
-    if(hlsRequest!==request || location.href!==href || suspended || !$("rights").checked) return;
-    checked({result:options[0].segments?"ready":"qualities",gone:options[0].gone,
-      heights:[...new Set(options.map(o=>o.height).filter(h=>h!=null))],segments:options[0].segments||undefined},retries412);
-    if(masterId){
-      playbackMaster=options[0].segments?"":source.url;
-      source.info.id=playbackMaster?masterId:source.previousId;
+    const deadline=performance.now()+40000;
+    let result;
+    try{result=await reviewBest(input,valid,{trigger,selected,manual,deadline});}
+    catch(error){
+      if(!selected || error.issue?.reason!=="expired") throw error;
+      result=await reviewBest(input,valid,{trigger,manual,preferred:selected.rendition,deadline});
     }
-    if(options[0].segments) hlsReady=options[0];
-    else{
-      hlsOptions=options.sort(bestFirst);
-      $("hlsVariant").replaceChildren(...options.map((_,i)=>new Option("",String(i))));
-      // Two renditions at the best height may have different languages or audio.
-      follow=autoEnabled() && options[0].height!==options[1]?.height;
-    }
-    await inspectSingle();
+    if(!valid()) return;
+    showChoice(input,result);
+    if(input.streams.length) await inspectSingle();
   }catch(error){
-    if(hlsRequest===request && href===location.href){
+    if(valid()){
       hlsError=error.message;
       if(error.issue?.status===412){
         if(!sharedPage && canShareOrigin() && !retryEnabled()) hlsError+=" To retry with the site name, enable Share below.";
         if(!hlsSources.some(item=>item.observed)) hlsError+=" Redetect can look for other streams during playback.";
       }
-      checked(debugFailure(error),error.issue?.retries412);
+      const row=rows.find(r=>r.info.id===input.row?.info.id);
+      if(row){row.checked=false;row.error=hlsError;}
     }
   }finally{
     if(hlsRequest===request){
       hlsRequest=null;
-      if(follow && !hlsError && visibleReview() && autoEnabled()) reviewHls(true,"automatic");
+      draw();
     }
-    selection();
   }
 }
 click($("reviewHls"),()=>reviewHls(false));
 click($("checkHls"),()=>reviewHls(true));
 function chooseSource(trigger){
+  manualStream=true;
   clearHls();
   logChoice("choose_source",{trigger});
   if(autoEnabled()) reviewHls(false,trigger);
@@ -1930,6 +2234,7 @@ function chooseSource(trigger){
 $("hlsSource").onchange=evt=>{if(evt.isTrusted) chooseSource("menu");};
 $("hlsVariant").onchange=evt=>{
   if(!evt.isTrusted) return;
+  manualStream=true;
   hlsReady=hlsException=lastCheck=null;
   $("selectHls").checked=false;
   hlsError="";
@@ -1944,6 +2249,7 @@ function pageControls(){
   $("redetect").disabled=busy;
   $("player").hidden=!local || !$("wide").checked || !$("player").textContent;
   showHls(local);
+  if(local && !autoChecked && pageInput && mayDiscover()) queueMicrotask(autoCheck);
 }
 // Queue position follows the live order, including running and paused jobs.
 // Keep navigation separate from submission even if a poll changes the footer.
@@ -1993,7 +2299,11 @@ function selection() {
   const direct=chosen.length===1?"1 direct file":chosen.length+" direct files";
   $("save").textContent="Download "+(stream?(hlsReady.height?hlsReady.height+"p HLS":"HLS"):
     !chosen.length?"selected":hasStream?direct:chosen.length);
-  $("save").disabled=!online || !snapshot?.destination?.path || busy || !(stream?hlsSelection():chosen).length ||
+  // appendReview updates selection for every incoming row. Wait for the
+  // final selection so shared destinations get one probe per batch.
+  if(!busy && !reviewTagBusy && permittedReview()) reviewDestinations();
+  const unresolved=routing() && (stream?[hlsRow]:chosen).some(row=>!row?.route?.selected);
+  $("save").disabled=!online || !snapshot?.destination?.path || unresolved || busy || reviewTagBusy || !!hlsRequest || !(stream?hlsSelection():chosen).length ||
     !$("rights").checked || !snapshot?.settings.rights;
   $("collect").disabled=busy;
   $("collect").hidden=!tabSupport && mode==="page";
@@ -2003,6 +2313,7 @@ function selection() {
   $("refreshTabs").disabled=busy;
   $("tabHelp").hidden=mode==="page" || savedReview;
   $("pasteGroup").disabled=busy;
+  reviewTagControls();
   $("reviewPending").disabled=busy || !online || !$("rights").checked || !snapshot?.settings.rights;
   $("clearPending").disabled=busy || !online;
   for(const btn of $("results").querySelectorAll(".loadDetails"))
@@ -2023,7 +2334,7 @@ function selection() {
   $("batchSize").hidden=$("save").hidden || (!unknown && !known.length);
   $("batchSize").textContent=[known.length && "Est. "+units(size),
     unknown && unknown+(known.length?" unknown":unknown===1?" size unknown":" sizes unknown")].filter(Boolean).join(" + ");
-  $("destination").hidden=$("batchSize").hidden || !snapshot?.destination.path;
+  $("destination").hidden=$("batchSize").hidden || !snapshot?.destination.path || routing();
   const folder=snapshot?.destination.path||"";
   $("destination").title=folder;
   $("destination").textContent="Save to "+(folder.split("/").pop()||folder);
@@ -2039,11 +2350,11 @@ function showExceptions(){
   const counts=new Map();
   let exceptions=0,checked=0,hidden=0;
   for(const row of rows){
-    if(row.matchReason==="embedded") matchLabel(row,row.match,row.matchReason,row.matchQuality);
+    if(row.matchReason==="embedded") showFolderHint(row);
     const reason=row.queued?"already queued":row.saved!=null?"downloaded before":
       row.issue?"to review on the original page":row.error || !chosenFile(row)?"unavailable":
       !bulkReady(row)?"to check for quality or link issues":
-      row.match?(row.matchReason && row.matchReason!=="name"?"with matching metadata":"with similar filenames"):"";
+      effectiveFolderMatch(row)?(row.matchReason && row.matchReason!=="name"?"with matching metadata":"with similar filenames"):"";
     if(reason){
       counts.set(reason,(counts.get(reason)||0)+1);
       exceptions++;
@@ -2062,7 +2373,7 @@ function showExceptions(){
   $("filterExceptions").hidden=!available;
   $("filterExceptions").textContent=filtering?"Show all":"Needs attention ("+exceptions+")";
   $("filterExceptions").setAttribute("aria-pressed",filtering);
-  $("skipMatches").hidden=!rows.some(r=>r.match && r.check?.checked && r.saved==null);
+  $("skipMatches").hidden=!rows.some(canSkipFolderMatch);
   $("undoMatches").hidden=!undo.length || streamPicked();
   $("exceptionSummary").hidden=!filtering;
   if(filtering){
@@ -2088,8 +2399,14 @@ function orderReviewCards(){
   }
 }
 click($("filterExceptions"),()=>{filtering=!filtering;showExceptions();});
+function effectiveFolderMatch(row){
+  return !row.ignoreFolderMatches && row.match;
+}
+function canSkipFolderMatch(row){
+  return effectiveFolderMatch(row) && row.check?.checked && row.saved==null;
+}
 click($("skipMatches"),()=>{
-  undo=rows.filter(r=>r.match && r.check?.checked && r.saved==null).map(row=>[row,exceptionKey(row)]);
+  undo=rows.filter(canSkipFolderMatch).map(row=>[row,exceptionKey(row)]);
   for(const [row] of undo) row.checked=row.check.checked=false;
   selection();
 });
@@ -2102,19 +2419,53 @@ click($("undoMatches"),()=>{
   selection();
 });
 
-function folderStatus(state){
+function scanLimitLabels(limits){
+  return [...new Set(limits)].filter(key=>Object.hasOwn(scanBounds,key)).map(key=>
+    scanBounds[key]+" limit reached ("+snapshot.settings[key].toLocaleString()+")");
+}
+function folderStatus(state,limits=[]){
   if(!state) return "Not checked";
   if(state==="checked") return "Checked";
-  if(state==="incomplete") return "Partial check · scan limit reached";
+  const reached=scanLimitLabels(limits);
+  if(state==="incomplete") return "Partial check · "+(reached.join(" · ")||"scan limit reached");
   const labels={changed:"folder changed, check the mount before adding it again",missing:"not found or not mounted",
     permission:"permission denied",network:"network unreachable",timeout:"timed out, try Refresh",
     mount:"add nested mounts separately",stale:"stale mount",unavailable:"unavailable or I/O error"};
   const partial=state.startsWith("partial-");
-  return (partial?"Partial check":"Skipped")+" · "+(labels[state.replace(/^partial-/,"")]||labels.unavailable);
+  return [partial?"Partial check":"Skipped",labels[state.replace(/^partial-/,"")]||labels.unavailable,...reached].join(" · ");
+}
+async function saveRoutes(tagRoutes,routeVersion){
+  await flush();
+  try{
+    await command({op:"settings",tagRoutes,routeVersion});
+  }catch(error){
+    await status();
+    throw error;
+  }
+}
+click($("addRoute"),async()=>{
+  const rule={tag:$("routeTag").value,folder:$("routeFolder").value};
+  await saveRoutes([...snapshot.settings.tagRoutes,rule],snapshot.routeVersion);
+  $("routeTag").value=$("routeFolder").value="";
+});
+function showRoutes(rules){
+  const version=snapshot.routeVersion;
+  $("tagRoutes").hidden=!version;
+  if(!version || $("routeList").dataset.version===version) return;
+  $("routeList").dataset.version=version;
+  $("routeList").replaceChildren(...rules.map((rule,index)=>{
+    const line=el("div"),path=el("small",rule.tag+" → "+rule.folder);
+    path.className="routePath";
+    const remove=el("button","Remove route");
+    click(remove,()=>saveRoutes(rules.filter((_,i)=>i!==index),version));
+    line.append(path,remove);
+    return line;
+  }));
 }
 let folderEditing=false;
 function folderScope(state){
-  return JSON.stringify([state?.settings.compareFolders,state?.settings.compareOptions]);
+  return JSON.stringify([state?.settings.compareFolders,state?.settings.compareOptions,
+    ...Object.keys(scanBounds).map(key=>state?.settings[key])]);
 }
 function folderControls(){
   $("addFolder").disabled=folderEditing || !online || !snapshot?.folderVersion;
@@ -2136,23 +2487,24 @@ async function editComparison(data,scope){
     await command({...data,op:"comparisonFolder",approved:true,folderVersion:fresh.folderVersion});
   }catch(error){
     await status();
-    folderRows(snapshot?.settings.compareFolders||[],folderStates);
+    folderRows(snapshot?.settings.compareFolders||[],folderStates,folderLimits);
     throw error;
   }finally{
     folderEditing=false;
     folderControls();
   }
 }
-let folderStates=[];
-function folderRows(roots,states=[]){
+let folderStates=[],folderLimits=[];
+function folderRows(roots,states=[],limits=[]){
   const options=snapshot?.settings.compareOptions;
   const scope=folderScope(snapshot);
   folderStates=states;
+  folderLimits=limits;
   $("comparisonHelp").hidden=!options;
   $("comparisonList").replaceChildren(...roots.map(({path},i)=>{
     const group=el("div"),line=el("div"),label=el("span",path),remove=el("button","Remove");
     line.className="item";
-    const state=el("small",folderStatus(states[i]));
+    const state=el("small",folderStatus(states[i],limits[i]));
     if(states[i] && states[i]!=="checked") state.className="problem";
     label.append(state);
     remove.setAttribute("aria-label","Remove "+path+" from duplicate checks");
@@ -2179,11 +2531,20 @@ function matchLabel(row,folder,reason,quality){
   row.matchQuality=quality;
   row.match=folder;
   row.matchReason=reason;
+  showFolderHint(row);
+}
+function showFolderHint(row){
   if(!row.hint) return;
+  const folder=effectiveFolderMatch(row),reason=row.matchReason,quality=row.matchQuality;
+  if(row.match || row.ignoreFolderMatches){
+    row.folderOverride.textContent=row.ignoreFolderMatches?"Use folder matches for this item":"Ignore folder matches for this item";
+    if(!row.folderOverride.parentNode)
+      (row.candidateDetails.parentNode?row.candidateDetails:row.hint).after(row.folderOverride);
+  }else row.folderOverride.remove();
   row.hint.hidden=!folder;
   const match=reason==="source"?"Same site and video ID":reason==="title"?"Same title and author":"Similar filename";
   row.hint.textContent=folder?match+" in "+(folder.split("/").pop()||folder)+" · Contents not checked":"";
-  if(reason==="embedded"){
+  if(folder && reason==="embedded"){
     const file=chosenFile(row);
     const message=quality?"Matching embedded video and source · "+quality+"p":
       "Possible embedded metadata match";
@@ -2191,7 +2552,83 @@ function matchLabel(row,folder,reason,quality){
     row.hint.textContent=message+" in "+(folder.split("/").pop()||folder)+
       (upgrade?" · "+file.height+"p upgrade available":"")+" · Review before skipping";
   }
-  row.hint.title=folder||"";
+  const paths=row.folderCandidates?.map(({path})=>displayCandidatePath(path)).join("\n");
+  row.hint.title=folder?(paths || folder):"";
+}
+function displayCandidatePath(path){
+  return path.replace(/[\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu,
+    ch=>"\\u"+ch.charCodeAt(0).toString(16).padStart(4,"0"));
+}
+const candidateEvidenceLabels={
+  name:"Similar filename",source:"Sidecar · same site and video ID",title:"Sidecar · same title and author",
+  "embedded-id":"Embedded video ID","embedded-source":"Embedded source identity",
+  "embedded-title":"Embedded title and author","embedded-exact":"Verified embedded video and source"
+};
+function updateFolderCandidates(row,hits=[],overflow=false,append=false){
+  const distinct=new Map(append?row.folderCandidates.map(hit=>[hit.path,hit]):[]);
+  for(const hit of hits){
+    const previous=distinct.get(hit.path);
+    distinct.set(hit.path,previous && previous.token===hit.token?{...previous,quality:hit.quality ?? previous.quality,
+      evidence:[...new Set([...previous.evidence,...hit.evidence])]}:hit);
+  }
+  row.folderCandidates=[...distinct.values()];
+  row.folderOverflow=overflow || (append && row.folderOverflow);
+  renderFolderCandidates(row);
+  showFolderHint(row);
+}
+function renderFolderCandidates(row){
+  if(!row.candidateList) return;
+  const hits=row.folderCandidates||[];
+  if(!hits.length && !row.folderOverflow){
+    row.candidateDetails.remove();
+    row.candidateList.replaceChildren();
+    return;
+  }
+  if(!row.candidateDetails.parentNode) row.hint.after(row.candidateDetails);
+  row.candidateSummary.textContent="Folder candidates"+(hits.length?" ("+hits.length+")":"");
+  const version=snapshot?.folderVersion;
+  row.candidateList.replaceChildren(...hits.map(({path,evidence,quality,token})=>{
+    const entry=el("div"),actions=el("div"),status=el("small");
+    const display=displayCandidatePath(path);
+    const full=el("code",display);
+    full.className="candidatePath";
+    full.tabIndex=0;
+    const copy=el("button","Copy path"),open=el("button","Open containing folder");
+    status.setAttribute("role","status");
+    actions.className="candidateActions";
+    click(copy,()=>copyText(path,display===path?()=>{
+      full.focus();
+      const range=document.createRange();
+      range.selectNodeContents(full);
+      const selected=window.getSelection();
+      selected.removeAllRanges();
+      selected.addRange(range);
+    }:null,"the selected path",status));
+    actions.append(copy);
+    if(token){
+      click(open,async()=>{
+        if(!online || !displayedRows().includes(row) || snapshot?.folderVersion!==version)
+          throw new Error("Refresh the folder check in Settings.");
+        open.disabled=true;
+        try{
+          const reply=await send({op:"openCandidateFolder",token});
+          status.textContent=reply.note;
+        }catch(error){
+          status.textContent=error.message;
+        }finally{open.disabled=false;}
+      });
+      actions.append(open);
+    }
+    const reasons=evidence.map(reason=>candidateEvidenceLabels[reason]).filter(Boolean);
+    if(quality) reasons.push(quality+"p");
+    entry.append(el("small",reasons.join(" · ")),full,actions,status);
+    return entry;
+  }));
+  if(row.folderOverflow) row.candidateList.append(el("small","Some matching paths could not be listed."));
+}
+function clearFolderEvidence(row){
+  matchLabel(row,null);
+  updateFolderCandidates(row);
 }
 function compareReview(refresh=false){
   const roots=snapshot?.settings.compareFolders||[];
@@ -2199,7 +2636,8 @@ function compareReview(refresh=false){
   folderControls();
   if(folderListKey!==version){
     folderListKey=version;
-    for(const row of displayedRows()) matchLabel(row,null);
+    undo=[];
+    for(const row of displayedRows()) clearFolderEvidence(row);
     clearTimeout(comparisonTimer);
     ++comparisonRun;
     comparisonKey=null;
@@ -2234,7 +2672,7 @@ function compareReview(refresh=false){
   clearTimeout(comparisonTimer);
   const run=++comparisonRun;
   comparisonKey=key;
-  for(const row of displayedRows()) matchLabel(row,null);
+  for(const row of displayedRows()) clearFolderEvidence(row);
   const hint=$("compareNote");
   hint.hidden=!roots.length || !names.length;
   if(!key && !(refresh && roots.length && online)){
@@ -2247,19 +2685,22 @@ function compareReview(refresh=false){
     if(run!==comparisonRun) return;
     if(suspended || panel.hidden){comparisonKey=null;return;}
     try{
-      const reply=await send({op:"compareNames",names,details,refresh});
+      const reply=await send({op:"compareNames",names,details,refresh,includeCandidates:true});
       if(run!==comparisonRun || suspended || panel.hidden) return;
       if(reply.folderVersion!==version){
         comparisonKey="";
         return status();
       }
-      const issues=reply.states.filter(s=>s!=="checked");
+      const issues=reply.states.flatMap((state,i)=>state==="checked"?[]:[folderStatus(state,reply.limits?.[i])]);
       hint.hidden=!issues.length || !names.length;
-      hint.textContent=issues.length?"Duplicate check · "+(issues.length===1?folderStatus(issues[0]):
-        issues.length+" folders need attention")+" · See Settings":"";
-      folderRows(roots,reply.states);
+      hint.textContent=issues.length?"Duplicate check · "+(issues.length===1?issues[0]:
+        [issues.length+" folders need attention",...scanLimitLabels(reply.limits?.flat()||[])].join(" · "))+" · See Settings":"";
+      folderRows(roots,reply.states,reply.limits);
       $("folderState").textContent="Last check · "+new Date(reply.checkedAt*1000).toLocaleTimeString();
-      candidates.forEach((row,i)=>matchLabel(row,roots[reply.matches[i]]?.path,reply.reasons?.[i]));
+      candidates.forEach((row,i)=>{
+        matchLabel(row,roots[reply.matches[i]]?.path,reply.reasons?.[i]);
+        updateFolderCandidates(row,reply.candidates?.[i],reply.candidateOverflow?.[i]);
+      });
       showExceptions();
       if(embedded){
         const basicNote=hint.hidden?"":hint.textContent+" · ";
@@ -2271,13 +2712,17 @@ function compareReview(refresh=false){
         };
         progress("Checking embedded tags…");
         try{
-          const tags=await send({op:"compareNames",names,details,embedded,folderVersion:version});
+          const tags=await send({op:"compareNames",names,details,embedded,folderVersion:version,
+            includeCandidates:!!reply.candidateScan,candidateScan:reply.candidateScan});
           if(run!==comparisonRun || suspended || panel.hidden || tags.folderVersion!==version) return;
           tags.embedded.forEach((hit,i)=>{
-            if(hit && (hit.quality || !candidates[i].match))
-              matchLabel(candidates[i],roots[hit.root].path,"embedded",hit.quality);
+            const row=candidates[i];
+            if(hit && (hit.quality || !row.match)) matchLabel(row,roots[hit.root].path,"embedded",hit.quality);
+            if(tags.candidates) updateFolderCandidates(row,tags.candidates[i],tags.candidateOverflow?.[i],true);
           });
-          progress(tags.states.every(s=>s==="checked")?"Embedded check complete":"Partial embedded check · Retry or select smaller folders");
+          const limits=scanLimitLabels(tags.limits?.flat()||[]);
+          progress(tags.states.every(s=>s==="checked")?"Embedded check complete":
+            ["Partial embedded check",...limits,"Retry or select smaller folders"].join(" · "));
           showExceptions();
         }catch{
           if(run===comparisonRun) progress("Embedded check unavailable · Refresh to retry");
@@ -2301,28 +2746,247 @@ click($("refreshFolders"),async()=>{
   compareReview(true);
 });
 click($("checkDestination"),()=>command({op:"status",refresh:true}));
+function tagEditor(id, apply){
+  const box=$(id);
+  box.className="tagEditor";
+  const mode=el("select");
+  mode.setAttribute("aria-label","Tag edit mode");
+  mode.add(new Option("Merge","merge"));
+  mode.add(new Option("Replace","replace"));
+  const input=el("textarea");
+  input.rows=3;
+  input.setAttribute("aria-label","Tags, one per line");
+  input.autocomplete="off";
+  input.spellcheck=false;
+  const button=el("button","Apply tags");
+  const help=el("small","One plain tag or key=value per line. Empty Replace clears the tags.");
+  const status=el("small");
+  status.setAttribute("role","status");
+  click(button,async()=>{
+    button.disabled=true;
+    status.textContent="";
+    try{
+      await apply({mode:mode.value,tags:input.value?input.value.split("\n"):[]});
+    }catch(error){
+      status.textContent=error.message;
+    }finally{
+      button.disabled=false;
+      reviewTagControls();
+      waitingTagControls();
+    }
+  });
+  box.append(help,input,mode,button,status);
+  return {mode,input,button,status};
+}
+
+let reviewTags={batch:new Map(),items:new Map()}, tagTarget=null, reviewTagBusy=false;
+const tagKey=row=>JSON.stringify([row.info.id,row.info.sourceId]);
+const readyTagRows=()=>displayedRows().filter(row=>!row.error && !row.deferred &&
+  (row===hlsRow?!$("hls").hidden:!!chosenFile(row)));
+function savedTags(row){
+  if(row.recovery) return row.recovery.savedTags;
+  if(mode!=="page" || autoStarted || !Object.hasOwn(snapshot?.pendingTags||{},row.info.id)) return;
+  const {id,sourceId,sourcePage}=row.info;
+  const saved=snapshot.pendingSources?.[id];
+  // A retained digest also identifies sources whose page URL could not be saved.
+  if(saved?.sourceId && saved.sourceId===sourceId && (!saved.sourcePage || saved.sourcePage===sourcePage))
+    return snapshot.pendingTags[id];
+}
+const baseTags=row=>savedTags(row) ?? row.info.tags ?? [];
+function editedTags(row){
+  if(!row) return;
+  const key=tagKey(row);
+  return reviewTags.items.get(key) ?? reviewTags.batch.get(key) ?? savedTags(row);
+}
+function reviewTagControls(){
+  const ready=readyTagRows();
+  const single=tagTarget && ready.find(row=>tagKey(row)===tagTarget);
+  $("reviewTags").hidden=!snapshot?.tagEditing || !ready.length;
+  $("allTags").hidden=!tagTarget;
+  $("tagScope").textContent=single?"Only "+single.info.title:
+    tagTarget?"This item is no longer ready.":ready.length===1?"This video":"All "+ready.length+" ready items";
+  reviewTagEditor.button.disabled=!online || busy || reviewTagBusy || !(tagTarget?single:ready.length);
+  $("resetTags").disabled=busy || reviewTagBusy || (tagTarget?
+    !reviewTags.items.has(tagTarget):!reviewTags.batch.size);
+}
+function setTagTarget(target){
+  tagTarget=target;
+  reviewTagEditor.input.value="";
+  reviewTagEditor.mode.value="merge";
+  reviewTagEditor.status.textContent="";
+  reviewTagControls();
+}
+function resetReviewTags(){
+  reviewTags={batch:new Map(),items:new Map()};
+  $("reviewTags").open=false;
+  setTagTarget(null);
+}
+const reviewTagEditor=tagEditor("reviewTagForm",async edit=>{
+  const review=reviewTags, target=tagTarget;
+  const items=readyTagRows().filter(row=>!target || tagKey(row)===target);
+  const identity=items.map(tagKey);
+  if(!items.length || busy) return;
+  reviewTagBusy=true;
+  selection();
+  try{
+    const {tags}=await send({op:"previewTags",edit,tags:items.map(baseTags)});
+    if(review!==reviewTags || location.href!==current || suspended || target!==tagTarget ||
+        JSON.stringify(identity)!==JSON.stringify(readyTagRows().filter(row=>!target || tagKey(row)===target).map(tagKey)))
+      throw new Error("The review changed. Apply the tags again.");
+    const effective=target?review.items:review.batch;
+    identity.forEach((key,index)=>effective.set(key,tags[index]));
+    updateReviewTags();
+    reviewTagEditor.status.textContent=edit.mode==="merge"?"Tags merged for review.":"Tags replaced for review.";
+  }finally{
+    reviewTagBusy=false;
+    selection();
+  }
+});
+click($("allTags"),()=>setTagTarget(null));
+click($("resetTags"),()=>{
+  if(tagTarget) reviewTags.items.delete(tagTarget);
+  else reviewTags.batch.clear();
+  reviewTagEditor.status.textContent="Tag edit reset.";
+  updateReviewTags();
+  selection();
+});
+
+const waitingTagTickets=new Set();
+let waitingTagBusy=false;
+function waitingTagControls(){
+  const showing=page==="jobs" && snapshot?.tagEditing && snapshot.jobs.some(j=>j.state==="Queued");
+  $("waitingTags").hidden=!showing;
+  waitingTagEditor.button.disabled=!showing || !online || waitingTagBusy || !waitingTagTickets.size;
+}
+const waitingTagEditor=tagEditor("waitingTagForm",async edit=>{
+  const tickets=[...waitingTagTickets];
+  if(!tickets.length) return;
+  waitingTagBusy=true;
+  waitingTagControls();
+  try{
+    const reply=await command({op:"editWaitingTags",tickets,edit});
+    waitingTagEditor.status.textContent=reply.note;
+  }finally{
+    waitingTagBusy=false;
+  }
+});
+$("waitingTags").ontoggle=()=>{
+  if(!$("waitingTags").open){
+    waitingTagTickets.clear();
+    waitingTagEditor.input.value="";
+    waitingTagEditor.status.textContent="";
+  }
+  renderQueue();
+};
+
+function routing(){
+  return !!snapshot?.settings.tagRoutes?.length;
+}
+function showDestination(row){
+  const box=row.routeBox, route=row.route;
+  box.replaceChildren();
+  if(!route) return;
+  const path=el("small");
+  path.className="routePath";
+  box.append(path);
+  if(route.error){
+    path.textContent=route.error;
+    const retry=el("button","Check destination again");
+    click(retry,async()=>{delete row.route;await status();});
+    box.append(retry);
+    return;
+  }
+  path.textContent=route.selected?"Save to "+route.selected.path:
+    route.options?"Choose a destination for this video":"Checking destination…";
+  if(route.options?.length>1){
+    for(const option of route.options){
+      const button=el("button",option.path);
+      button.className="routeChoice routePath";
+      button.setAttribute("aria-pressed",String(route.selected===option));
+      click(button,()=>{
+        if(busy || row.route!==route) return;
+        route.selected=option;
+        showDestination(row);
+        updatePreviews([row]);
+        selection();
+      });
+      box.append(button);
+    }
+  }
+}
+function reviewDestinations(){
+  const pending=[];
+  for(const row of readyTagRows()){
+    if(!row.routeBox) continue;
+    if(!routing()){
+      if(row.route){
+        delete row.route;
+        showDestination(row);
+        updatePreviews([row]);
+      }
+      continue;
+    }
+    const info={id:row.info.id,tags:row.info.tags??[]};
+    const input={info,editedTags:editedTags(row)};
+    const key=JSON.stringify([snapshot.routeVersion,snapshot.destination,input]);
+    if(row.route?.key===key) continue;
+    const route=row.route={key};
+    showDestination(row);
+    updatePreviews([row]);
+    pending.push({row,route,input});
+  }
+  if(!pending.length) return;
+  const review=reviewTags;
+  const apply=reviews=>{
+    const active=review===reviewTags && permittedReview();
+    for(const [i,{row,route}] of pending.entries()){
+      if(row.route!==route) continue;
+      if(!active){
+        delete row.route;
+        continue;
+      }
+      Object.assign(route,reviews[i]);
+      if(route.options?.length===1) route.selected=route.options[0];
+      showDestination(row);
+      updatePreviews([row]);
+    }
+    if(active) selection();
+  };
+  send({op:"previewRoutes",routeVersion:snapshot.routeVersion,rows:pending.map(item=>item.input)})
+    .then(reply=>apply(reply.routes),error=>apply(pending.map(()=>({error:error.message}))));
+}
 const fields = ["title","author","date","quality","id","playlist","height","published",
   "site","headline","duration","tags","genre","language","views","likes","comments","categories"];
 function metadata(row) {
   const h=chosenFile(row)?.height;
-  return {...row.info, date:row.info.published?.slice(0,10), quality:h?h+"p":null, height:h||null};
+  return {...row.info,tags:editedTags(row) ?? row.info.tags,date:row.info.published?.slice(0,10), quality:h?h+"p":null, height:h||null};
 }
 function displayValue(value) {
   if(Array.isArray(value)) return value.join(", ");
   return value==null?"":String(value);
+}
+function fallbackValue(value) {
+  // Match Python's metadata whitespace normalization, including U+0085.
+  const normalize=text=>text.replace(/[\p{White_Space}\u001c-\u001f]+/gu," ").replace(/^ | $/g,"");
+  if(Array.isArray(value)) return value.map(normalize).filter(Boolean).join(", ");
+  return normalize(displayValue(value));
 }
 // Match the helper's stem_for and safe_title without sending unselected data to it.
 function preview(row, pattern) {
   const file=chosenFile(row);
   if((!file?.height && file?.kind!=="hls") || row.error || !row.info.title) return "";
   const data=metadata(row), missing=new Set();
-  const token=/\{([a-z]+)\}/g;
-  const keys=[...pattern.matchAll(token)].map(m=>m[1]);
-  if(!keys.length || keys.some(k=>!fields.includes(k)) || /[{}]/.test(pattern.replace(token,"")))
+  const token=/\{([a-z]+)(?:\|\|([a-z]+))?\}/g;
+  const matches=[...pattern.matchAll(token)];
+  if(!matches.length || matches.some(([,first,second])=>!fields.includes(first) || (second && !fields.includes(second))) ||
+     /[{}]/.test(pattern.replace(token,"")))
     return "Check the filename pattern";
-  const raw=pattern.replace(token,(_,k)=>{
-    const text=displayValue(data[k]);
-    if(!text) missing.add(k);
+  const raw=pattern.replace(token,(_,first,second)=>{
+    const text=second?fallbackValue(data[first]) || fallbackValue(data[second]):displayValue(data[first]);
+    if(!text){
+      missing.add(first);
+      if(second) missing.add(second);
+    }
     return text || "Unknown";
   });
   const clean=raw.replace(/[<>:"/\\|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]/g,"_").replace(/\s+/gu," ").trim();
@@ -2330,7 +2994,8 @@ function preview(row, pattern) {
   if(/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(stem)) stem="_"+stem;
   const full=stem+"."+file.ext;
   const bytes=new TextEncoder().encode(stem);
-  const maximum=snapshot?.destination?.maxBytes;
+  const maximum=(routing()?row.route?.selected:snapshot?.destination)?.maxBytes;
+  if(routing() && !maximum) return "";
   const ext=Math.max(1+file.ext.length,$("metadata").checked?5:0);
   const limit=Math.min(Number($("nameLimit").value)||maximum,maximum-ext);
   if(limit<8) return "Not enough room for the filename";
@@ -2368,6 +3033,23 @@ function updatePreviews(items=displayedRows()){
     if(result.missing?.length) row.output.append(el("small","Unavailable · "+result.missing.join(", ")));
   }
 }
+function showEffectiveTags(row){
+  const tags=editedTags(row);
+  row.tagSummary.hidden=tags===undefined;
+  row.tagSummary.textContent=tags?.length?"Effective tags · "+tags.join(", "):"Effective tags · none";
+}
+function updateReviewTags(){
+  for(const row of displayedRows()){
+    if(!row.tagSummary) continue;
+    showEffectiveTags(row);
+    if(row.metadataDetails){
+      const details=showMetadata(row);
+      row.metadataDetails.replaceWith(details);
+      row.metadataDetails=details;
+    }
+  }
+  updatePreviews();
+}
 function showMetadata(row) {
   const details=el("details");
   details.className="metadata";
@@ -2403,14 +3085,54 @@ function showMetadata(row) {
 function appendFileDetails(card,row){
   row.hint=el("small");
   row.hint.className="match";
-  matchLabel(row,row.match,row.matchReason,row.matchQuality);
+  row.candidateDetails=el("details");
+  row.candidateDetails.open=!!row.showCandidates;
+  row.candidateDetails.ontoggle=()=>{row.showCandidates=row.candidateDetails.open;};
+  row.candidateSummary=el("summary");
+  row.candidateSummary.className="folderCandidates";
+  row.candidateSummary.tabIndex=0;
+  row.candidateList=el("div");
+  row.candidateDetails.append(row.candidateSummary,row.candidateList);
+  row.folderOverride=el("button");
+  row.folderOverride.className="folderOverride";
+  click(row.folderOverride,()=>{
+    row.ignoreFolderMatches=!row.ignoreFolderMatches;
+    showFolderHint(row);
+    showExceptions();
+    if(row.card?.hidden){
+      filtering=false;
+      showExceptions();
+      row.folderOverride.focus();
+    }
+  });
   card.append(row.hint);
+  showFolderHint(row);
+  renderFolderCandidates(row);
+  row.routeBox=el("div");
+  card.append(row.routeBox);
+  showDestination(row);
   row.output=el("details");
   row.output.open=row.showName??$("wide").checked;
   row.output.ontoggle=()=>{row.showName=row.output.open;};
   row.output.className="preview";
   card.append(row.output);
-  if(!row.error) card.append(showMetadata(row));
+  if(!row.error){
+    row.tagSummary=el("small");
+    row.tagSummary.className="effectiveTags";
+    showEffectiveTags(row);
+    card.append(row.tagSummary);
+    const edit=el("button","Edit item tags");
+    edit.className="editItemTags";
+    edit.hidden=!snapshot?.tagEditing || !chosenFile(row);
+    click(edit,()=>{
+      if(busy || reviewTagBusy) return;
+      setTagTarget(tagKey(row));
+      $("reviewTags").open=true;
+      reviewTagEditor.input.focus();
+    });
+    row.metadataDetails=showMetadata(row);
+    card.append(edit,row.metadataDetails);
+  }
   updatePreviews([row]);
 }
 function videoCard(row){
@@ -2437,7 +3159,7 @@ function videoCard(row){
     !h?"Unknown height":h+"p · "+file.ext.toUpperCase()+(h<$("minimum").valueAsNumber?" · below minimum":""));
   const hint=!check.disabled && !meetsMinimum(file)?" · Check to override":"";
   const size=file?.sizeBytes?" · Listed size "+units(file.sizeBytes):"";
-  const status=el("small",why+size+(row.queued?" · Already queued":goneFile(file)?" · HTTP 410 · Check to retry the same link":hint));
+  const status=el("small",why+size+(file?.partial?" · Best confirmed so far":"")+(row.queued?" · Already queued":goneFile(file)?" · HTTP 410 · Check to retry the same link":hint));
   if(row.error || row.deferred || row.queued || !row.info.title || !row.info.id || !meetsMinimum(file) || goneFile(file))
     status.className="exclusion";
   name.append(status);
@@ -2483,7 +3205,7 @@ function videoCard(row){
   }
   if(file){
     const media=new URL(file.url);
-    const direct=mode==="page" && hlsSources.length?"Direct file · ":"";
+    const direct=file.kind==="hls"?"HLS · "+file.audio+" · ":mode==="page" && hlsSources.length?"Direct file · ":"";
     const filename=media.pathname.split("/").filter(Boolean).pop();
     card.append(el("small",direct+[file.via||"File",media.hostname,filename].filter(Boolean).join(" · ")));
   }
@@ -2803,7 +3525,8 @@ click($("reviewPending"),async()=>{
   const list=snapshot.pending.slice(start,start+250).map(({id,height},i)=>({
     id,height,url:!snapshot?.pendingSources?.[id] && legacyHost && !webId(id)?location.origin+"/"+id+"/video/":null,
     title:snapshot.pendingTitles?.[id] || "Saved item "+(start+i+1),
-    unnamed:!snapshot.pendingTitles?.[id]
+    unnamed:!snapshot.pendingTitles?.[id],
+    savedTags:Object.hasOwn(snapshot.pendingTags||{},id)?snapshot.pendingTags[id]:undefined
   }));
   if(!list.length) return;
   const loaded=await loadedVideos(undefined,true);
@@ -2815,6 +3538,10 @@ click($("reviewPending"),async()=>{
 function renderQueue(){
   if(!snapshot) return;
   const {jobs:work,completed,events}=snapshot;
+  const waiting=new Set(work.filter(j=>j.state==="Queued").map(j=>j.ticket));
+  for(const ticket of waitingTagTickets) if(!waiting.has(ticket)) waitingTagTickets.delete(ticket);
+  waitingTagControls();
+  const selectingTags=!$("waitingTags").hidden && $("waitingTags").open;
   const pending=snapshot.pending||[];
   for(const [id,label,n] of [["work","Queue",work.length+pending.length],["done","Completed",completed.length]]){
     const suffix=" ("+n+")";
@@ -2864,7 +3591,11 @@ function renderQueue(){
     const pages=[...new Set(Object.values(snapshot.qualityHistory||{}).flatMap(item=>item.sourcePages||[item.sourcePage]).map(safeRecoveryPage).filter(Boolean))];
     list.replaceChildren(...pages.map(url=>new Option(url,url)));
     if(pages.includes(previous)) list.value=previous;
-    list.onchange=()=>{if(list.value) $("reopenSaved").href=list.value;else $("reopenSaved").removeAttribute("href");};
+    list.onchange=()=>{
+      $("fullSourceAddress").textContent=list.value;
+      if(list.value) $("reopenSaved").href=list.value;
+      else $("reopenSaved").removeAttribute("href");
+    };
     list.onchange();
     $("savedSources").hidden=!pages.length;
     list.dataset.revision=snapshot.seenVersion;
@@ -2894,7 +3625,8 @@ function renderQueue(){
     const queued=page==="jobs" && item.state==="Queued";
     const nextUp=queued && first===item;
     const cached=old.get(item.ticket);
-    const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes].join("/"):null;
+    const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
+      selectingTags,selectingTags?JSON.stringify(item.tags):""].join("/"):null;
     if(queued && cached?.waitingStamp===stamp){
       list.push(cached);
       continue;
@@ -2919,6 +3651,28 @@ function renderQueue(){
     const meta=el("small","#"+item.number+" · "+quality+" · "+state+(snapshot.solo===item.ticket?" · Running alone":""));
     if(nextUp) meta.className="nextUp";
     title.append(meta);
+    if(item.destination){
+      const path=el("small","Save to "+item.destination);
+      path.className="routePath";
+      title.append(path);
+    }
+    if(queued && selectingTags){
+      const pick=el("input");
+      pick.className="waitingTagPick";
+      pick.type="checkbox";
+      pick.checked=waitingTagTickets.has(item.ticket);
+      pick.onchange=event=>{
+        if(!event.isTrusted) return;
+        if(pick.checked) waitingTagTickets.add(item.ticket);
+        else waitingTagTickets.delete(item.ticket);
+        waitingTagControls();
+      };
+      const label=el("label");
+      label.append(pick,"Select #"+item.number+" for tag editing");
+      const tags=el("small",item.tags?.length?"Tags · "+item.tags.join(", "):"Tags · none");
+      tags.className="effectiveTags";
+      title.append(label,tags);
+    }
     if((item.segments || item.total) && !item.filename){
       const pct=Math.min(100,100*(item.segments?item.segmentsDone/item.segments:item.received/item.total));
       const text=pct>0 && pct<0.1?"<0.1%":pct<100&&pct>99.9?">99.9%":pct.toFixed(1)+"%";
@@ -3087,7 +3841,8 @@ function jobs(reply) {
   online=true;
   const location=reply.destination;
   const changedLimit=location.maxBytes!==snapshot?.destination?.maxBytes;
-  const newHelper=reply.heightOverride!==snapshot?.heightOverride;
+  const newHelper=reply.heightOverride!==snapshot?.heightOverride || reply.tagEditing!==snapshot?.tagEditing;
+  const previousTags=displayedRows().map(row=>[row,JSON.stringify(savedTags(row))]);
   snapshot=reply;
   inQueue=new Map(reply.jobs.filter(item=>!item.retry).map(item=>[item.id,item]));
   if(highlighted && !reply.jobs.some(item=>item.ticket===highlighted && !item.retry)) highlighted=null;
@@ -3105,7 +3860,8 @@ function jobs(reply) {
   $("checkDestination").hidden=!location.error;
   syncSettings(reply.settings);
   if(rows.map(matchHistory).some(Boolean) || newHelper) draw();
-  if(changedLimit) updatePreviews();
+  if(previousTags.some(([row,old])=>old!==JSON.stringify(savedTags(row)))) updateReviewTags();
+  else if(changedLimit) updatePreviews();
   const hold=reply.pendingError?"Could not save queue · ":reply.browserHold==="pause"?"Paused until Firefox opens · ":reply.browserHold==="finish"?"Finishing active downloads · ":"";
   const savedQueue=reply.pending?.length?"Queue · "+reply.pending.length+" awaiting review · ":"";
   $("online").title=$("online").textContent="Connected · "+savedQueue+hold+(reply.paused?"Queue paused · ":"")+
@@ -3224,7 +3980,7 @@ function suspendPanel(){
   pageTransfers.clear();
   stopDebug();
   clearOrigin();
-  playback=[];playbackMaster="";soloBlob=false;
+  resetDiscovery();
   setSources([]);
   ++inspection;
   clearTimeout(scanTimer);scanTimer=null;
@@ -3447,56 +4203,176 @@ click($("prune"),async()=>{
 });
 applyArt(typeof GM_getValue==="function"?GM_getValue("artwork","professional"):"professional");
 
-function registerTab(fresh,streamOnly=false){
+function registerTab(fresh,streamOnly=false,input){
   if(!tabSupport) return;
   const token=tabFor(fresh?.info?.id);
-  const signature=JSON.stringify(fresh?[fresh,token]:streamOnly || null);
+  const page=safeRecoveryPage(location.href);
+  // Per-tab data dies with the document. Never put source evidence in GM_setValue.
+  const evidence=autoEnabled() && $("rights").checked && input?.streams.length?input:undefined;
+  const signature=JSON.stringify([fresh,token,streamOnly,evidence,page]);
   if(signature===lastTab) return;
   lastTab=signature;
-  const page=safeRecoveryPage(location.href);
-  if(streamOnly) GM_saveTab({streamOnly:true,page});
+  if(streamOnly) GM_saveTab({streamOnly:true,page,...(evidence?{evidence}:{})});
   else if(Array.isArray(fresh)) GM_saveTab({directVideos:fresh,page});
-  else GM_saveTab(fresh?{tubePocket:{...fresh,token,page}}:{});
+  else GM_saveTab(fresh?{tubePocket:{...fresh,token,page},evidence}:{});
 }
-let inspection=0,singleId="",playback=[],pageStart=0,soloBlob=false,playbackMaster="",observing=false,observer;
+let inspection=0,singleId="",playback=[],pageStart=0,playbackMaster="",observer;
+let discoveryPlayer,attemptWindow,stopAttempt,playbackStatus="",discoveryController,resourcePlayer;
+let discoveryRefused=false;
+const listReads=new Map(),recent=new Map();
+function resetDiscovery(){
+  monitorPlayback(false);
+  discoveryPlayer=null;
+  resourcePlayer=null;
+  discoveryRefused=false;
+  attemptWindow=null;
+  playbackStatus=playbackMaster="";
+  playback=[];
+  recent.clear();
+  listReads.clear();
+}
 function mayDiscover(){
-  return visibleVideos() && autoEnabled() && snapshot.hls && !busy && !autoStarted && !autoChecked &&
+  return !discoveryRefused && visibleVideos() && autoEnabled() && !busy && !autoStarted && !autoChecked &&
     !directTouched && submitted!==current;
 }
 function monitorPlayback(local){
-  const needed=local && soloBlob && !hlsSources.length && mayDiscover();
-  if(observing===needed) return;
-  observing=needed;
-  observer?.disconnect();
-  if(!needed) return;
-  // The helper may have connected after the player started. A late
-  // playlist can also arrive without any further change to the DOM.
-  refreshSoon();
-  if(typeof PerformanceObserver==="function"){
-    observer=new PerformanceObserver(list=>{
-      if(observing && list.getEntries().some(entry=>timedPlaylist(entry))) refreshSoon();
+  if(!local || !mayDiscover()){
+    discoveryController?.abort();
+    discoveryController=null;
+    stopAttempt?.();
+    observer?.disconnect();
+    observer=null;
+    return;
+  }
+  if(!discoveryController){
+    discoveryController=new AbortController();
+    refreshSoon();
+  }
+  if(!discoveryPlayer){
+    stopAttempt?.();
+    observer?.disconnect();
+    observer=null;
+    return;
+  }
+  if(!observer && typeof PerformanceObserver==="function"){
+    const active=observer=new PerformanceObserver(list=>{
+      if(active!==observer || current!==location.href) return;
+      let changed=false;
+      for(const entry of list.getEntries()){
+        if(!timedMedia(entry) || recent.get(entry.name)?.startTime===entry.startTime) continue;
+        recent.set(entry.name,entry);
+        if(recent.size>16) recent.delete(recent.keys().next().value);
+        changed=true;
+      }
+      if(changed) refreshSoon();
     });
-    observer.observe({entryTypes:["resource"]});
+    observer.observe({type:"resource",buffered:true});
   }
 }
-function timedPlaylist({name,initiatorType,startTime}){
+function timedMedia({name,initiatorType,startTime}){
   return startTime>=pageStart && ["fetch","xmlhttprequest","video","other"].includes(initiatorType) &&
-    name.length<=8192 && /^https:\/\/[^?#]+\.m3u8(?:[?#]|$)/i.test(name);
+    name.length<=8192 && /^https:\/\/[^?#]+\.(?:m3u8|mp4|m4v|webm)(?:[?#]|$)/i.test(name);
 }
 function playbackStreams(){
-  const matches=new Set();
+  const matches=new Map();
   const entries=performance.getEntriesByType?.("resource")||[];
-  for(const entry of entries.slice(-1000)){
-    if(timedPlaylist(entry)) matches.add(entry.name);
+  for(const entry of [...entries.slice(-1000),...recent.values()]){
+    if(!timedMedia(entry)) continue;
+    const old=matches.get(entry.name);
+    if(!old || old.startTime<=entry.startTime) matches.set(entry.name,entry);
   }
-  // Keep the first occurrence of a master ahead of its child tracks.
-  return [...matches].slice(-16);
+  return [...matches.values()].slice(-16);
+}
+function attributedRequest(video,requests){
+  // Resource timing has no player ID. A blank player owns none of the
+  // page's previous fetches. Keep unexplained alternatives manual.
+  if(attemptWindow?.video===video){
+    const {start,end}=attemptWindow;
+    requests=requests.filter(entry=>entry.startTime>=start && entry.startTime<=end);
+  }else if(!video.currentSrc || (video.paused && !video.videoHeight)) return;
+  const media=requests.filter(entry=>entry.initiatorType==="video");
+  const candidates=media.length?media:requests;
+  if(candidates.length===1) return candidates[0].name;
+}
+function tryPlayback(video){
+  if(attemptWindow || !video?.isConnected || !video.paused || video.ended || video.srcObject ||
+     !mayDiscover() || !video.checkVisibility({opacityProperty:true,visibilityProperty:true})) return;
+  const rect=video.getBoundingClientRect();
+  if(rect.bottom<=0 || rect.right<=0 || rect.top>=innerHeight || rect.left>=innerWidth ||
+     (!video.controls && (rect.width<320 || rect.height<180))) return;
+  attemptWindow={video,start:performance.now(),end:Infinity};
+  const muted=video.muted,position=video.currentTime;
+  const listeners=new AbortController();
+  const options={capture:true,signal:listeners.signal};
+  function finish(message="",user=false){
+    if(stopAttempt!==finish) return;
+    attemptWindow.end=performance.now();
+    stopAttempt=null;
+    clearTimeout(timer);
+    listeners.abort();
+    if(!user){
+      video.pause();
+      if(video.currentTime!==position && Number.isFinite(position)){
+        try{video.currentTime=position;}catch{ /* The player may have detached its source. */ }
+      }
+      video.muted=muted;
+    }
+    playbackStatus=message;
+    if(message && current===location.href && visibleVideos()) note(message,"videos");
+  }
+  stopAttempt=finish;
+  const timer=setTimeout(()=>finish("Playback timed out without a usable source."),4000);
+  const takeOver=()=>finish("Playback is under your control.",true);
+  video.addEventListener("pointerdown",event=>{if(event.isTrusted) takeOver();},options);
+  document.addEventListener("keydown",event=>{
+    if(event.isTrusted && (event.target===video || [" ","k","MediaPlayPause"].includes(event.key))) takeOver();
+  },options);
+  const volume=video.volume;
+  video.addEventListener("volumechange",()=>{if(!video.muted || video.volume!==volume) takeOver();},options);
+  video.muted=true;
+  async function start(){
+    try{
+      await video.play();
+      if(stopAttempt===finish) refreshSoon();
+    }catch(error){
+      finish(error.name==="NotAllowedError"?"Firefox blocked automatic playback.":
+        "Playback failed before a usable source appeared.");
+    }
+  }
+  start();
 }
 click($("redetect"),()=>{
   if(busy || mode!=="page" || autoStarted) return;
   submitted="";
   return inspectSingle(true);
 });
+async function identify(videos,sources,href){
+  const page=await pageId(href);
+  const fields=await sourceFields(href);
+  if(videos.length>1 || sources.some(s=>s.scope==="source")) fields.multiple=true;
+  for(const item of [...videos,...sources]) Object.assign(item.info,fields);
+  await Promise.all(videos.map(async row=>{
+    row.info.id=videos.length>1?await pageId(href,row.best.url):page;
+    if(row.versions || row.alias){
+      const files=new Set([row.best.url,...row.alternates.map(file=>file.url)]);
+      if(row.alias) files.add(row.alias);
+      row.previousIds=await Promise.all([...files].map(url=>pageId(href,url)));
+    }
+  }));
+  const stream=sources.some(s=>s.scope==="stream")?await pageId(href,"hls"):null;
+  await Promise.all(sources.map(async source=>{
+    const exact=await pageId(href,"hls\n"+source.url);
+    if(source.scope==="source") source.info.id=exact;
+    else if(source.observed){
+      source.masterId=stream;
+      source.previousId=exact;
+      source.info.id=source.url===playbackMaster?stream:exact;
+    }else{
+      source.info.id=source.scope==="page"?page:stream;
+      source.previousId=exact;
+    }
+  }));
+}
 async function inspectSingle(force=false,includePlayback=false){
   if(suspended) return;
   if(current!==location.href){
@@ -3504,19 +4380,19 @@ async function inspectSingle(force=false,includePlayback=false){
     manualLinks();
     stopDebug();
     clearOrigin();
-    autoChecked=directTouched=false;
+    autoChecked=directTouched=manualStream=false;pageInput=null;reviewKey="";
     debugSnapshot={};debugCounts={};
     scanning?.abort();
     if(busy) return;
     setSources([]);
-    playback=[];playbackMaster="";soloBlob=false;
-    monitorPlayback(false);
+    resetDiscovery();
     if(current){
       pageStart=performance.now();
       if(new URL(current).pathname!==location.pathname) newVisit=true;
     }
     resetTab();pageToken=newPageToken();lastTab=undefined;
     current=location.href;
+    resetReviewTags();
     mode="page";autoStarted=false;submitted="";singleId="";
     rows=[];draw();registerTab(null);
   }
@@ -3528,47 +4404,42 @@ async function inspectSingle(force=false,includePlayback=false){
     }
   }
   const seq=++inspection,href=current,session=debugSession;
-  let videos,player,facts,decoded,sources,activePlayers,playerNumber,directFiles;
+  const signal=discoveryController?.signal;
+  let videos,player,facts,decoded,sources,activePlayers,playerNumber,directFiles,primaryPlayer,input;
   try{
-    ({videos,player,facts,decoded,sources,soloBlob,activePlayers,playerNumber,directFiles}=inspectPage(document,href,(listed,solo)=>{
+    const evidence=await discoverPage(document,href,(listed,owner)=>{
+      if(resourcePlayer && resourcePlayer!==owner){
+        playback=[];
+        recent.clear();
+        pageStart=performance.now();
+      }
+      resourcePlayer=owner;
       if((force && (includePlayback || !listed || playback.length || (hlsError && !hlsReady))) ||
-         (solo && !playback.length && mayDiscover())) playback=playbackStreams();
+         (owner && mayDiscover())) playback=playbackStreams();
       return playback;
-    }));
-    if(!sources.some(source=>source.observed)) playback=[];
-    const page=await pageId(href);
-    const fields=await sourceFields(href);
-    if(videos.length>1 || sources.some(s=>s.scope==="source")) fields.multiple=true;
-    for(const item of [...videos,...sources]) Object.assign(item.info,fields);
-    await Promise.all(videos.map(async row=>{
-      row.info.id=videos.length>1?await pageId(href,row.best.url):page;
-      if(row.versions || row.alias){
-        const files=new Set([row.best.url,...row.alternates.map(file=>file.url)]);
-        if(row.alias) files.add(row.alias);
-        row.previousIds=await Promise.all([...files].map(url=>pageId(href,url)));
-      }
-    }));
-    const stream=sources.some(s=>s.scope==="stream")?await pageId(href,"hls"):null;
-    await Promise.all(sources.map(async source=>{
-      const exact=await pageId(href,"hls\n"+source.url);
-      if(source.scope==="source") source.info.id=exact;
-      else if(source.observed){
-        source.masterId=stream;
-        source.previousId=exact;
-        source.info.id=source.url===playbackMaster?stream:exact;
-      }else{
-        source.info.id=source.scope==="page"?page:stream;
-        source.previousId=exact;
-      }
-    }));
+    },signal,listReads);
+    ({videos,player,facts,decoded,sources,primary:primaryPlayer,activePlayers,playerNumber,directFiles}=evidence);
+    input=candidates(evidence);
+    if(!sources.some(source=>source.observed) && !videos.some(row=>row.best?.via==="Playback")) playback=[];
+    await identify(videos,sources,href);
   }catch(error){
+    if(error.name==="AbortError" || href!==location.href) return;
     if(seq===inspection){
+      discoveryRefused=!!error.status;
+      monitorPlayback(false);
       resetTab();singleId="";registerTab(null);setSources([]);
-      if(mode==="page"){$("player").textContent=$("report").textContent="";rows=[];draw();note(error.message,"videos");}
+      if(mode==="page"){
+        $("player").textContent=$("report").textContent="";
+        rows=[];draw();
+        note(error.status?"Source list returned HTTP "+error.status+".":error.message,"videos");
+      }
     }
     return;
   }
   if(seq!==inspection || href!==location.href) return;
+  if(discoveryPlayer!==primaryPlayer) stopAttempt?.();
+  discoveryPlayer=directFiles || sources.some(source=>!source.ambiguous)?null:primaryPlayer;
+  if(!discoveryPlayer) playbackStatus="";
   const best=Math.max(0,...videos.map(row=>row.best?.height||0));
   debugSnapshot={decoded:decoded||null,direct:best||null,sources:sources.length,playback:sources.some(s=>s.observed)};
   debugCounts={directRows:videos.filter(v=>v.best).length,directFiles,
@@ -3606,15 +4477,26 @@ async function inspectSingle(force=false,includePlayback=false){
   singleId=id||"";
   if(singleId && !pageToken) pageToken=newPageToken();
   if(tabFor(videos[0]?.info.id)) videos[0].playerMax=Math.max(videos[0].playerMax,reviewedHeight());
-  registerTab(videos.length===1?videos[0]:videos.length?videos:null,!videos.length && sources.length>0);
+  const key=JSON.stringify([input?.files,input?.streams.map(s=>[s.url,s.height,s.scope,s.info.language])]);
+  if(key!==reviewKey && !manualStream && !directTouched && !inQueue.has(singleId)){
+    if(reviewKey && !hlsError) autoChecked=false;
+    if(hlsRequest) clearHls();
+  }
+  const unchanged=key===reviewKey;
+  reviewKey=key;
+  pageInput=input;
+  registerTab(videos.length===1?videos[0]:videos.length?videos:null,!videos.length && sources.length>0,input);
   if(mode!=="page" || busy || submitted===current) return;
   $("scan").hidden=!!videos.length || !autoStarted;
   pageControls();
+  if(!force && signal && !signal.aborted && discoveryPlayer) tryPlayback(discoveryPlayer);
   if(!videos.length){
     if(rows.length && !autoStarted){rows=[];draw();}
     if(force) recordDebug(session,"redetect");
+    // Passive rescans must not erase a replacement or submit notice.
+    if(!force && unchanged && hlsReady && !hlsRequest) return;
     if(!autoStarted && !panel.hidden){
-      if(force || !members(document,href)) note(playbackNote || (force && !changed?"No change. ":"")+
+      if(force || !members(document,href)) note(playbackStatus || playbackNote || (force && !changed?"No change. ":"")+
         (sources.length && autoEnabled()?"Review the stream below.":"No direct video found. "+
         (sources.length?"Use the HLS controls below.":"No supported HLS address found.")),"videos");
       if(!force) autoReview();
@@ -3624,7 +4506,10 @@ async function inspectSingle(force=false,includePlayback=false){
   const prior=new Map(rows.map(row=>[row.info.id,row]));
   const next=videos.map(fresh=>{
     const old=prior.get(fresh.info.id);
-    return {...old,...fresh,previousIds:fresh.previousIds,sourceTab:tabFor(fresh.info.id),checked:old?.checked??true};
+    const reviewed=unchanged && autoChecked && old && input?.row===fresh;
+    return {...old,...fresh,...(reviewed?{best:old.best,alternates:old.alternates}:{error:""}),
+      previousIds:fresh.previousIds,sourceTab:tabFor(fresh.info.id),
+      checked:old?.checked??(!input || input.row===fresh || !autoEnabled())};
   });
   const signature=row=>JSON.stringify([row.info,row.best,row.alternates,row.previousIds,row.sourceTab]);
   if(next.length===rows.length && next.every((row,i)=>signature(row)===signature(rows[i]))){
@@ -3652,11 +4537,26 @@ async function knownRecoveryPage(item,cached){
       (cached.best?.url && await pageId(page,cached.best.url,false)===item.id)) return page;
   return null;
 }
-async function loadedVideos(counts,recover=false){
+async function loadedVideos(counts,recover=false,evidence,labels){
   if(!tabSupport) return new Map();
   const tabs=await new Promise(resolve=>GM_getTabs(resolve));
   const list=new Map();
   for(const tab of Object.values(tabs)){
+    const row=tab?.tubePocket;
+    if(labels && (row?.page||tab?.page)?.startsWith(location.origin+"/")){
+      const {streams=[],files=[]}=tab.evidence||{};
+      const direct=(tab.directVideos||[]).flatMap(r=>[r.best,...r.alternates||[]]);
+      for(const f of [...streams,...files,...direct,row?.best,...row?.alternates||[]]){
+        if(!f?.height) continue;
+        const old=labels.get(f.url);
+        labels.set(f.url,old===undefined || old===f.height?f.height:null);
+      }
+    }
+    if(evidence && tab?.evidence){
+      // A withheld page has no reusable URL. An exact digest still binds the origin, path and query.
+      const identity=tab.evidence.streams[0]?.info.sourceId;
+      if(identity) evidence.set(identity,tab.evidence);
+    }
     if(counts && tab?.streamOnly){
       counts.streamOnly++;
       if(tab.page) counts.pages.push(tab.page);
@@ -3671,7 +4571,6 @@ async function loadedVideos(counts,recover=false){
     for(const direct of tab?.directVideos||[]){
       if(webId(direct.info.id)) list.set(direct.info.id,{...direct,checked:true,sources:[],recoveryPage:tab.page});
     }
-    const row=tab?.tubePocket;
     const id=row?.info?.id;
     if(!id) continue;
     if(counts && row.page && !row.best?.height) counts.pages.push(row.page);
@@ -3708,6 +4607,7 @@ async function collectTabs(refresh){
     if(!list.size){
       return note("No direct videos found. Choose Open TubePocket in the Tampermonkey menu on each tab first."+extra,"videos");
     }
+    resetReviewTags();
     dismissedTabs.clear();
     rows=[...list.values()];
   }else{
@@ -3738,6 +4638,7 @@ click($("collect"),()=>{
   if(busy) return;
   if(mode!=="page"){
     manualLinks();
+    resetReviewTags();
     mode="page";rows=[];submitted="";autoStarted=false;
     draw();inspectSingle();
     return;
@@ -3753,16 +4654,21 @@ function manualLinks(links=[]){
   $("manualUrls").value=urls.join("\n");
   $("copyStatus").textContent="";
 }
-click($("copyUrls"),async()=>{
-  const field=$("manualUrls");
-  field.focus();
-  field.select();
+async function copyText(text,select,label,status){
+  select?.();
   try{
-    await navigator.clipboard.writeText(field.value);
-    $("copyStatus").textContent="Copied.";
+    await navigator.clipboard.writeText(text);
+    status.textContent="Copied.";
   }catch{
-    $("copyStatus").textContent="Press Ctrl+C to copy the selected URLs.";
+    status.textContent=select?"Press Ctrl+C to copy "+label+".":"Clipboard unavailable.";
   }
+}
+click($("copyUrls"),()=>{
+  const field=$("manualUrls");
+  return copyText(field.value,()=>{
+    field.focus();
+    field.select();
+  },"the selected URLs",$("copyStatus"));
 });
 // Legacy playlist aliases identify the same video unless a query qualifies the page.
 function listIdentity(link,id){
@@ -3779,17 +4685,19 @@ function groupLinks(text){
     try{link=new URL(token);}catch{ignore("invalid URL");continue;}
     const id=videoId(link.pathname);
     if(!/^https?:$/.test(link.protocol) || link.username || link.password){ignore("unsupported scheme or embedded credentials");continue;}
-    const page=safeRecoveryPage(link.href);
-    const reason=link.origin!==location.origin?"different site origin":
-      legacyHost && !id?"unrecognized video path":!page?"address excluded by privacy checks":"";
+    const ext=link.pathname.match(/\.(mp4|webm|m4v|m3u8)$/i)?.[1].toLowerCase();
+    const page=pastedPage(link,ext);
+    const reason=link.origin!==(ext?pageOrigin:location.origin)?"different site origin":
+      ext && !autoEnabled()?"automatic checks off":
+      legacyHost && !id && !ext?"unrecognized video path":!page?"address excluded by privacy checks":"";
     if(reason){
       pendingLinks.set(link.href,link.href);
       ignore(reason);
       continue;
     }
-    const key=listIdentity(link,id);
+    const key=ext?page:listIdentity(link,id);
     if(unique.has(key)){duplicates++;continue;}
-    const item={id,url:page,title:"Group video "+(unique.size+1)};
+    const item={id,ext,url:page,title:"Group video "+(unique.size+1)};
     unique.set(key,item);
     pendingLinks.set(item,link.href);
     if(unique.size>250) throw new Error("More than 250 unique videos. Copy a smaller selection.");
@@ -3806,15 +4714,16 @@ click($("pasteGroup"),async()=>{
   if(!pasted?.trim()) return;
   const group=groupLinks(pasted);
   if(!group.list.length){
+    resetReviewTags();
     mode="group";rows=[];draw();
     $("scan").hidden=true;
     manualLinks(group.pendingLinks.values());
     return note("No video links eligible for review · "+group.ignored+" ignored"+group.ignoredSummary,"videos");
   }
-  const loaded=await loadedVideos();
+  const evidence=new Map(),labels=new Map(),loaded=await loadedVideos(null,false,evidence,labels);
   if(busy || panel.hidden || current!==location.href || !$("rights").checked) return;
   mode="group";
-  await review(group.list,{...group,loaded});
+  await review(group.list,{...group,loaded,evidence,labels});
 });
 function refreshSoon(){
   if(suspended || scanTimer) return;
@@ -3889,6 +4798,7 @@ async function refreshBadge(){
 document.addEventListener("visibilitychange",()=>{
   if(document.hidden){monitorPlayback(false);return stopBadge();}
   if(newVisit) inspectSingle();
+  if(routing()) selection();
   pageControls();
   if((singleId && autoClose()) || (deferredPoll && !panel.hidden)) status();
   deferredPoll=false;
@@ -3903,6 +4813,7 @@ for(const event of ["loadedmetadata","resize","playing","emptied","canplay"])
 // A player may replace the query or fragment when hidden. Focus and
 // position updates must never undo a dismissal in the current entry.
 function navigate(evt){
+  if(current!==location.href) monitorPlayback(false);
   const path=dismissed || hostVisit;
   if(evt.isTrusted && evt.navigationType==="push" && current!==location.href) newVisit=true;
   if(path && evt.isTrusted && (path!==location.pathname ||
@@ -3942,24 +4853,84 @@ function members(doc, href) {
   return [...found.values()];
 }
 async function readHtml(response){
+  return readText(response,{maxChars:8000000});
+}
+async function readText(response,{maxBytes=Infinity,maxChars=Infinity}){
   // Firefox can wrap fetched bytes from a different JS realm. Copy each
   // chunk into the extension's realm so the decoder accepts the buffer.
   const reader=response.body.getReader();
   const decoder=new TextDecoder();
-  let html="";
+  let result="",bytes=0;
   try{
     for(;;){
       const {value,done}=await reader.read();
+      bytes+=value?.byteLength||0;
+      if(bytes>maxBytes) throw new Error("Oversized page");
       const text=done?decoder.decode():decoder.decode(new Uint8Array(value),{stream:true});
-      if(html.length+text.length>8000000) throw new Error("Oversized page");
-      html+=text;
-      if(done) return html;
+      if(result.length+text.length>maxChars) throw new Error("Oversized page");
+      result+=text;
+      if(done) return result;
     }
   }finally{
     await reader.cancel().catch(()=>{});
   }
 }
-async function readOne(item,signal) {
+function sourceListAddress(file,base){
+  if(typeof file.videoUrl!=="string" || !file.videoUrl || file.videoUrl.length>2048 ||
+     typeof file.format!=="string" || !/^(mp4|hls)$/i.test(file.format)) return;
+  try{
+    const url=new URL(file.videoUrl,base);
+    if(url.origin===location.origin && !url.username && !url.password && !url.hash &&
+       /\/(?:get_media|source-list|sources|mediaDefinitions)(?:\.json)?\/?$/i.test(url.pathname)) return url.href;
+  }catch{}
+}
+async function readSourceList(url,signal){
+  const response=await fetch(url,{credentials:"omit",mode:"same-origin",redirect:"error",
+    referrerPolicy:"no-referrer",signal:AbortSignal.any([signal,AbortSignal.timeout(3500)])});
+  if(!response.ok || !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type"))){
+    await response.body?.cancel().catch(()=>{});
+    throw Object.assign(new Error("Source list unavailable"),{status:response.status});
+  }
+  const files=JSON.parse(await readText(response,{maxBytes:262144}));
+  if(!Array.isArray(files) || files.length>64 || !files.every(file=>file && !file.remote &&
+      typeof file.videoUrl==="string" && file.videoUrl.length<=8192 &&
+      typeof file.format==="string" && /^(mp4|hls)$/i.test(file.format) &&
+      /^https:\/\//i.test(file.videoUrl))) return [];
+  return files.map(({videoUrl,format,quality,height,width,fps,frameRate,codec,averageBitrate})=>
+    ({videoUrl,format,quality,height,width,fps,frameRate,codec,averageBitrate}));
+}
+// One explicitly declared list per review. Share the in-flight read across
+// DOM scans, including a refusal, to avoid polling the page's endpoint.
+async function discoverPage(doc,href,playback,signal,cache=new Map()){
+  const evidence=inspectPage(doc,href,playback);
+  if(evidence.endpoints.size!==1) return evidence;
+  const [url]=evidence.endpoints;
+  if(signal && !cache.size){
+    const read=readSourceList(url,signal);
+    cache.set(url,read);
+    read.catch(()=>{if(signal.aborted && cache.get(url)===read) cache.delete(url);});
+  }
+  if(!cache.has(url)) return evidence;
+  try{
+    const files=await cache.get(url);
+    signal?.throwIfAborted();
+    if(files.length) return inspectPage(doc,href,playback,new Map([[url,files]]));
+    evidence.facts.add("No supported media in the source list");
+  }catch(error){
+    signal?.throwIfAborted();
+    if([401,403,429].includes(error.status)) throw error;
+    evidence.facts.add("Source list unavailable");
+  }
+  return evidence;
+}
+async function readOne(item,signal,automatic=false,label) {
+  const {ext,url,title}=item;
+  if(ext){
+    const info={id:item.id,title,...await sourceFields(url)};
+    const hls=ext==="m3u8",height=label===undefined && !hls?heightOf(new URL(url).pathname):label;
+    if(!automatic || !hls && !height) return {info,issue:"noFile",error:"No confirmed quality"};
+    return {input:{row:{info},files:hls?[]:[{url,height,ext}],streams:hls?[{info,url,height}]:[]}};
+  }
   // Saved short IDs lack the page slug. Let Firefox resolve it, but constrain
   // every hop before sending the request and check the final identity below.
   const recover="height" in item && legacyHost && !webId(item.id);
@@ -3983,13 +4954,21 @@ async function readOne(item,signal) {
   const html=await readHtml(response);
   const doc=document.implementation.createHTMLDocument("");
   doc.documentElement.innerHTML=html;
-  const {videos,sources}=inspectPage(doc,href);
+  const evidence=await discoverPage(doc,href,null,signal);
+  const {videos,sources}=evidence;
+  if(automatic && !recover && videos.length<=1){
+    const input=candidates(evidence);
+    if(input){
+      await identify(videos,sources,href);
+      return {input};
+    }
+  }
   if(recover && tidy(doc.title)) item={...item,title:tidy(doc.title)};
   // A readable page can require an individual choice. Never guess a file for it.
   if(videos.length>1) return {info:item,issue:"multiple",error:"Multiple videos. Open the page to choose one."};
   if(!videos[0]?.best) return sources.length?
     {info:item,issue:"streamOnly",error:"Review HLS on the original page."}:
-    {info:item,issue:"noFile",error:"No direct file found. Open the page to check playback."};
+    {info:item,issue:"noFile",error:"Unavailable without playback on an activated tab."};
   const row=videos[0];
   Object.assign(row.info,{id},await sourceFields(href,item.url));
   if("height" in item){
@@ -4047,6 +5026,10 @@ async function loadDetails(row){
     else draw();
   }
 }
+function batchChoice(input,{best,stream}){
+  if(best.kind==="hls") return {input,best,info:stream.info,previousIds:stream.source.previousId?[stream.source.previousId]:[]};
+  return {...input.row,input,best,alternates:input.files.filter(f=>f.url!==best.url)};
+}
 async function review(list,group=null){
   autoStarted=true;
   $("scan").hidden=false;
@@ -4054,6 +5037,7 @@ async function review(list,group=null){
   manualLinks();
   // Remove confirmed choices as we go. A stop leaves the unvisited tail available.
   const pending=group?.pendingLinks || new Map(list.filter(item=>item.url).map(item=>[item,item.url]));
+  resetReviewTags();
   busy=true;
   rows=[];draw();
   scanning=new AbortController();
@@ -4065,7 +5049,7 @@ async function review(list,group=null){
     for(const item of list){
       if(scanning.signal.aborted || !$("rights").checked || location.href!==current) break;
       note("Reviewing "+(reviewed+1)+" of "+list.length+" videos…","videos");
-      if(!group?.recovered) item.id=await pageId(item.url);
+      if(!group?.recovered) item.id=await pageId(item.url,"",item.ext?false:undefined);
       const expectedPage=item.url||snapshot?.pendingSources?.[item.id]?.sourcePage;
       let cached=group?.loaded.get(item.id);
       if(cached?.conflict) cached=[...group.loaded.values()].find(row=>row.info.id===item.id && row.recoveryPage===expectedPage);
@@ -4093,25 +5077,34 @@ async function review(list,group=null){
       const exact=cached?.recoveryPage===item.url && (!cached?.info.sourcePage || cached.info.sourcePage===item.url);
       const sources=exact && matches.length===1 && matches[0].token===cached.sourceTab?matches:[];
       const sourceTab=sources[0]?.token;
-      if(cached?.best?.height && (!group?.pendingLinks || exact)){
+      const automatic=autoEnabled() && !group?.recovered;
+      const reuse=automatic && !item.ext && (group?.evidence?.get((await sourceFields(item.url)).sourceId) || (exact && cached.best &&
+        {row:cached,files:[cached.best,...cached.alternates||[]],streams:[]}));
+      if(!automatic && cached?.best?.height && (!group?.pendingLinks || exact)){
         appendReview({...cached,sourceTab,sources});
         pending.delete(item);
         reused++;reviewed++;
         continue;
       }
       const prior=snapshot?.qualityHistory?.[item.id];
-      if(Object.hasOwn(snapshot?.seen||{},item.id) && (!Number.isInteger(prior?.highest) || prior.unknown || prior.ambiguous)){
+      if(!reuse && Object.hasOwn(snapshot?.seen||{},item.id) && (!Number.isInteger(prior?.highest) || prior.unknown || prior.ambiguous)){
         appendReview({info:{id:item.id,title:item.title},deferred:item,checked:false,sourceTab,sources},savedChoice);
         pending.delete(item);
         skipped++;reviewed++;
         continue;
       }
-      if(fetched) await new Promise(resolve=>setTimeout(resolve,1000));
+      if(!reuse && fetched) await new Promise(resolve=>setTimeout(resolve,1000));
       if(scanning.signal.aborted || !$("rights").checked || location.href!==current) break;
-      fetched++;reviewed++;
+      if(reuse) reused++;else fetched++;
+      reviewed++;
       let row;
       try {
-        row=await readOne(item,AbortSignal.any([scanning.signal,AbortSignal.timeout(20000)]));
+        const deadline=performance.now()+40000;
+        row=reuse?{input:reuse}:await readOne(item,AbortSignal.any([scanning.signal,AbortSignal.timeout(20000)]),automatic,group?.labels?.get(item.url));
+        if(row.input){
+          const valid=()=>!scanning.signal.aborted && current===location.href && autoEnabled();
+          row=batchChoice(row.input,await reviewBest(row.input,valid,{deadline}));
+        }
       } catch(error){
         if(scanning.signal.aborted || location.href!==current || !$("rights").checked) break;
         const http=error.status;
@@ -4134,7 +5127,9 @@ async function review(list,group=null){
       if(!group) row.info.playlist=tidy(document.title);
       if(row.issue) issues[row.issue]++;
       const supported=!row.issue && row.best?.height>0 && row.best.height<=8640;
-      appendReview({...row,checked:supported && !group?.recovered,sourceTab,sources},savedChoice);
+      const linked=row.info.id===cached?.info.id;
+      appendReview({...row,checked:supported && !group?.recovered,
+        sourceTab:linked?sourceTab:undefined,sources:linked?sources:[]},savedChoice);
       if(supported) pending.delete(item);
     }
     const summary=group?.recovered?" saved choices":group?" group links · "+reused+" reused · "+group.duplicates+" duplicate"+(group.duplicates===1?"":"s")+" · "+group.ignored+" ignored"+group.ignoredSummary
@@ -4156,16 +5151,68 @@ async function review(list,group=null){
   }
 }
 click($("save"),()=>submit(streamPicked()));
+function approvedFile({kind,choice,rendition,ext,height,url}){
+  return kind?{kind,choice,rendition,ext,height}:{url,ext,height:height||null};
+}
+async function refreshReviews(selected,stream){
+  const choices=selected.filter(s=>s.best.rendition).map(s=>s.best.choice);
+  const {expired}=choices.length?await send({op:"expiredReviews",choices}):{expired:[]};
+  const valid=()=>!suspended && !panel.hidden && location.href===current && $("rights").checked;
+  let changed=false;
+  for(const item of selected){
+    const row=stream?null:rows.find(r=>r.info.id===item.info.id && r.checked &&
+      (item.best.choice?chosenFile(r)?.choice===item.best.choice:chosenFile(r)?.url===item.best.url));
+    const file=stream?hlsReady:row && chosenFile(row);
+    if(!file || !valid()) return false;
+    const stale=file.choice?expired.includes(file.choice):
+      performance.now()-file.checkedAt>=snapshot.reviewSeconds*1000;
+    if(!stale) continue;
+    const local=mode==="page" && !autoStarted;
+    const explicit=stream && manualStream;
+    const input=explicit?{files:[],streams:[hlsSource()]}:row?.quality || (local && directTouched && row)?
+      {row,files:[file],streams:[]}:local?pageInput:row.input;
+    if(!input) return false;
+    note("Refreshing availability…");
+    let result;
+    try{
+      result=await reviewBest(input,valid,{trigger:local?"automatic":undefined,
+        manual:explicit,preferred:explicit?file.preference:undefined});
+    }catch(error){
+      if(changed) draw();
+      throw error;
+    }
+    const {best}=result;
+    const same=best && file.url===best.url && file.height===best.height && file.ext===best.ext &&
+      file.rendition===best.rendition;
+    if(same){
+      Object.assign(file,best);
+      if(file.choice) item.best.choice=file.choice;
+      continue;
+    }
+    changed=true;
+    if(local){
+      clearHls();
+      showChoice(input,result);
+      if(!best && result.stream?.ready) $("selectHls").checked=false;
+    }else{
+      Object.assign(row,{alternates:[],previousIds:[]},batchChoice(input,result),
+        {override:null,explicitRepeat:false,quality:null,fileChoice:null});
+      row.checked=false;
+    }
+  }
+  if(changed) draw();
+  return !changed;
+}
 async function submit(stream){
-  if(busy || !$("rights").checked) return;
+  if(busy || reviewTagBusy || hlsRequest || !$("rights").checked) return;
   if(location.href!==current) return note("Page changed. Review again.");
   const selectedFiles=()=>stream?hlsSelection():selection().map(row=>({
-    info:row.info,best:{...chosenFile(row),height:chosenFile(row).height||null},
+    info:row.info,editedTags:editedTags(row),route:row.route?.selected?.choice,best:approvedFile(chosenFile(row)),
     decision:qualityDecision(row.info,chosenFile(row),row.explicitRepeat,priorFor(row.info)),
     override:!!row.override && !meetsMinimum(chosenFile(row)),repeat:row.saved,tab:autoClose()?row.sourceTab:undefined
   }));
   const selected=selectedFiles();
-  if(!selected.length) return;
+  if(!selected.length || (routing() && selected.some(item=>!item.route))) return;
   const session=debugSession,event=stream?"submit_hls":"submit_direct";
   const context=stream?debugSource(selected[0].best.height):{};
   if(stream && snapshot.hlsRetry){
@@ -4176,14 +5223,27 @@ async function submit(stream){
   busy=true; $("scan").disabled=true; selection();
   try {
     const reviewed=config();
+    const routeVersion=routing()?snapshot.routeVersion:undefined;
+    const folderVersion=snapshot.scanBounds && snapshot.settings.compareFolders.length?snapshot.folderVersion:undefined;
     const {path:destination,folderId}=snapshot.destination;
     note("Sending selection to the local queue…");
     await flush();
-    if(location.href!==current || !$("rights").checked || JSON.stringify(reviewed)!==JSON.stringify(config()) ||
-        JSON.stringify(selected)!==JSON.stringify(selectedFiles())) {
-      return note("Selection or settings changed. Review again.");
+    let reply;
+    for(let attempt=0; ;attempt++){
+      if(!await refreshReviews(selected,stream)) return note("Selection changed. Review the replacement before downloading.");
+      if(location.href!==current || !$("rights").checked || JSON.stringify(reviewed)!==JSON.stringify(config()) ||
+          (folderVersion && folderVersion!==snapshot.folderVersion) ||
+          JSON.stringify(selected)!==JSON.stringify(selectedFiles())) {
+        return note("Selection or settings changed. Review again.");
+      }
+      try{
+        reply=await send({op:"submit",version:3,approved:true,destination,folderId,folderVersion,routeVersion,...reviewed,rows:selected});
+        break;
+      }catch(error){
+        // Only an atomic expiry rejection guarantees nothing was queued.
+        if(attempt || error.issue?.reason!=="expired") throw error;
+      }
     }
-    const reply=await send({op:"submit",version:3,approved:true,destination,folderId,...reviewed,rows:selected});
     if(current===location.href && !suspended) trackTransfer(reply,session,context,!stream,selected);
     const result=reply.added?.length?"queued":"skipped";
     const link=reply.tabDiagnostics?{tabLink:Object.keys(reply.watch).length?"linked":result==="skipped"?"skipped":linkState()}:{};
@@ -4200,6 +5260,8 @@ async function submit(stream){
     if(reply.added?.length) reveal(reply.added[0]);
   } catch(error) {
     recordDebug(session,event,{...context,...debugFailure(error)});
+    if(routing()) for(const row of displayedRows()) delete row.route;
+    if(snapshot?.onDemand) await status();
     if(stream && location.href===current && selected[0].best.choice===hlsReady?.choice) hlsError=error.message;
     throw error;
   } finally {
