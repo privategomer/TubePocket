@@ -1171,7 +1171,7 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     until(lambda:js("return $('folderState').textContent.startsWith('Last check')"))
     click('videos')
     assert js("return $('results').firstChild.querySelector('input').checked && getComputedStyle($('results').firstChild.querySelector('.match')).color==='rgb(255, 218, 83)'")
-    assert js("return [...$('results').querySelectorAll('.folderCandidates')].every(n=>n.parentElement.hidden)")
+    assert js("return !$('results').querySelector('.folderCandidates')")
     clickNode('#results article:last-child input')
     assert js("return $('save').textContent==='Download 2' && $('results').lastChild.querySelector('.match').textContent.includes('Archive')")
     assert js("return $('results').lastChild.querySelector('.match').title")==str(archive)

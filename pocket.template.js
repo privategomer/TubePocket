@@ -2476,8 +2476,11 @@ function matchLabel(row,folder,reason,quality){
 function showFolderHint(row){
   if(!row.hint) return;
   const folder=effectiveFolderMatch(row),reason=row.matchReason,quality=row.matchQuality;
-  row.folderOverride.hidden=!row.match && !row.ignoreFolderMatches;
-  row.folderOverride.textContent=row.ignoreFolderMatches?"Use folder matches for this item":"Ignore folder matches for this item";
+  if(row.match || row.ignoreFolderMatches){
+    row.folderOverride.textContent=row.ignoreFolderMatches?"Use folder matches for this item":"Ignore folder matches for this item";
+    if(!row.folderOverride.parentNode)
+      (row.candidateDetails.parentNode?row.candidateDetails:row.hint).after(row.folderOverride);
+  }else row.folderOverride.remove();
   row.hint.hidden=!folder;
   const match=reason==="source"?"Same site and video ID":reason==="title"?"Same title and author":"Similar filename";
   row.hint.textContent=folder?match+" in "+(folder.split("/").pop()||folder)+" · Contents not checked":"";
@@ -2516,7 +2519,12 @@ function updateFolderCandidates(row,hits=[],overflow=false,append=false){
 function renderFolderCandidates(row){
   if(!row.candidateList) return;
   const hits=row.folderCandidates||[];
-  row.candidateDetails.hidden=!hits.length && !row.folderOverflow;
+  if(!hits.length && !row.folderOverflow){
+    row.candidateDetails.remove();
+    row.candidateList.replaceChildren();
+    return;
+  }
+  if(!row.candidateDetails.parentNode) row.hint.after(row.candidateDetails);
   row.candidateSummary.textContent="Folder candidates"+(hits.length?" ("+hits.length+")":"");
   const version=snapshot?.folderVersion;
   row.candidateList.replaceChildren(...hits.map(({path,evidence,quality,token})=>{
@@ -2800,9 +2808,9 @@ function appendFileDetails(card,row){
       row.folderOverride.focus();
     }
   });
+  card.append(row.hint);
   showFolderHint(row);
   renderFolderCandidates(row);
-  card.append(row.hint,row.candidateDetails,row.folderOverride);
   row.output=el("details");
   row.output.open=row.showName??$("wide").checked;
   row.output.ontoggle=()=>{row.showName=row.output.open;};
