@@ -4221,13 +4221,32 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                "const r=n.getBoundingClientRect();return [Math.round(r.x+r.width/2),Math.round(r.y+r.height/2)]")
         button=2 if edge is None else 0
         actions=[dict(type='pointerMove',x=x,y=y,duration=0),dict(type='pointerDown',button=button)]
-        if edge is not None:
-            end=js("return Math.round($('entries')."+("lastChild.getBoundingClientRect().bottom-10" if edge=='end'
-                                                        else "firstChild.getBoundingClientRect().top+10")+")")
-            actions.append(dict(type='pointerMove',x=x,y=end,duration=160))
-        actions.append(dict(type='pointerUp',button=button))
-        request('/actions',{'actions':[dict(type='pointer',id='mouse',parameters=dict(pointerType='mouse'),actions=actions)]})
-        request('/actions',method='DELETE')
+        def pointer(steps):
+            request('/actions',{'actions':[dict(type='pointer',id='mouse',parameters=dict(pointerType='mouse'),actions=steps)]})
+        try:
+            if edge is not None:
+                row_edge=("$('entries').lastChild.getBoundingClientRect().bottom-10" if edge=='end'
+                          else "$('entries').firstChild.getBoundingClientRect().top+10")
+                def geometry():
+                    return js("const view=$('jobs').getBoundingClientRect();"
+                              f"return [Math.round({row_edge}),Math.ceil(Math.max(0,view.top))+2,"
+                              "Math.floor(Math.min(innerHeight,view.bottom))-2]")
+                end,top,bottom=geometry()
+                if not top<=end<=bottom:
+                    # Scrolling the handle into view can clip the drop target. Keep the
+                    # pointer down at the scroll edge until the queue reveals that row.
+                    hover=top if edge=='start' else bottom
+                    pointer(actions+[dict(type='pointerMove',x=x,y=hover,duration=160)])
+                    actions=[]
+                    def visible():
+                        target,low,high=geometry()
+                        return low<=target<=high
+                    until(visible)
+                    end,_,_=geometry()
+                actions.append(dict(type='pointerMove',x=x,y=end,duration=160))
+            pointer(actions+[dict(type='pointerUp',button=button)])
+        finally:
+            request('/actions',method='DELETE')
         if edge is None:
             until(lambda:js("return $('rowMenu').matches(':popover-open')"))
             assert js("const r=$('rowMenu').getBoundingClientRect();return r.x>=0 && r.y>=0 && r.right<=innerWidth && r.bottom<=innerHeight")
