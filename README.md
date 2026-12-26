@@ -20,7 +20,7 @@ You need Firefox with [Tampermonkey](https://addons.mozilla.org/firefox/addon/ta
 
    For **manual startup** instead, run `/usr/bin/python3 pocket.py start` each session. Both commands prepare the paired script
 
-2. Open the generated **`private/TubePocket.user.js`** in a text editor. Keep `pocket.template.js` and `pocket.packed.js` together in the project folder. The Python helper prepares the installed copy using both files
+2. Open the generated **`private/TubePocket.user.js`** in a text editor. The Python helper pairs it directly from `pocket.template.js` in the project folder
 3. In Tampermonkey choose **Create a new script**, replace the template with the entire generated file and save with **Ctrl+S**. Review the grants for the local connection, tab information, preferences and tab closure
 4. Reload the relevant tabs. On an HTTPS page where you have permission, choose **Tampermonkey → Open TubePocket**. Check **Settings** for **Connected** and your intended destination
 
@@ -68,7 +68,7 @@ From 1.1.0, the queue and Completed already persist automatically. The one-time 
 1. Finish transfers whose progress you want to keep, or pause the queue and let active verification and saving settle. Check for individually resumed transfers. Note the displayed pending or unfinished choice count, Completed count and unique remembered history count before quitting Firefox. Quit Firefox and allow the idle helper to exit. If no work remains, use `/usr/bin/python3 pocket.py stop`
 2. Back up the entire installation, including `private/` and the paired userscript, in secure storage while stopped
 3. Update the project files together, preserving `private/`. For automatic startup run `/usr/bin/python3 pocket.py prepare`. For manual startup run `/usr/bin/python3 pocket.py start`
-4. Replace the existing Tampermonkey entry with the new paired script, keep one enabled copy and reload relevant tabs. Check the version, connection, destination, settings and counts. Use [Restarting a session](#restarting-a-session) to review unfinished choices before submitting them
+4. Replace the contents of the existing Tampermonkey entry with the entire freshly generated `private/TubePocket.user.js` and save. Keep one enabled copy and reload relevant tabs. Check the version, connection, destination, settings and counts. Use [Restarting a session](#restarting-a-session) to review unfinished choices before submitting them
 5. Optionally enable embedded-tag comparisons for selected folders. Existing comparison folders keep their options
 
 **Returning to 1.1.0** While idle, turn off **Check embedded tags** in every comparison folder, wait for **Comparison folders saved** and confirm the boxes remain off, then stop the helper. The 1.1.0 helper rejects settings containing the enabled embedded option. Archive the entire newer installation privately. Restore the matching 1.1.0 helper and script with the idle pre-upgrade backup, or retain current private state after disabling the option if you accept that older writers can discard newer history details, source locators and settings. Keep both backup generations. Reconcile downloads made since the backup before restoring or upgrading again. Check queue, Completed, history, destination and pairing before resuming.
@@ -300,15 +300,7 @@ For ordinary issues, include the version, Linux and Firefox versions, expected b
 
 Changes use feature branches and pull requests to main. Update `VERSION` for a new version. The helper reads it when generating the script. Run the offline checks with `/usr/bin/python3 -B -m unittest discover -s tests`. For UI changes, `/usr/bin/python3 -B tests/browser_check.py` uses Firefox, geckodriver, FFmpeg, temporary profiles and simulated Tampermonkey APIs.
 
-Edit `pocket.template.js` and regenerate the committed `pocket.packed.js` after each change.
-
-```sh
-npm ci --ignore-scripts --no-audit --no-fund
-/usr/bin/python3 -B build_userscript.py
-/usr/bin/python3 -B build_userscript.py --check
-```
-
-CI compares the committed file to a fresh build and tests the paired output below 200,000 bytes. Node and Terser are developer tools. Shipping the generated body lets the existing Python install use the full metadata header, insert the installed version and pair locally. Minifying during pairing would require a tool on each user's machine. Implementing JavaScript minification in the helper would require maintaining another compiler.
+Edit `pocket.template.js`, then run `/usr/bin/python3 pocket.py prepare` to refresh the local paired copy. CI checks JavaScript syntax and exercises the exact paired output in Firefox.
 
 ## License
 

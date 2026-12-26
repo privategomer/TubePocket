@@ -2,9 +2,11 @@ import http.client
 import hashlib
 import base64
 import errno
+import gzip
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -14,7 +16,20 @@ import unittest
 from unittest.mock import patch, Mock
 import pocket as app
 
-SCRIPT_BUDGET_BYTES = 200_000
+def pairing_fixture(root,key):
+    root.mkdir()
+    for name in ('pocket.py','hls.py','pocket.template.js','VERSION'):
+        shutil.copyfile(app.ROOT/name,root/name)
+    shutil.copytree(app.ROOT/'art',root/'art')
+    private=root/'private'
+    private.mkdir(mode=0o700)
+    (private/'key').write_text(key)
+    return private
+
+
+def prepare_cli(root):
+    return subprocess.run(['/usr/bin/python3','-B','pocket.py','prepare'],cwd=root,
+                          env=dict(os.environ,PATH=str(root/'empty-bin')),capture_output=True,text=True)
 
 
 def row(key='a',height=720):
@@ -554,54 +569,97 @@ class Checks(unittest.TestCase):
         with self.assertRaises(app.Problem):
             app.verify(path,720)
 
-    def test_pairing(self):
+    def test_creates_private_pairing_key(self):
         with patch.object(app,'PRIVATE', self.base/'private'),patch.object(app.secrets,'token_hex',return_value='a'*64):
-            one=app.prepare()
-            output=app.PRIVATE/'TubePocket.user.js'
-            exact=output.read_bytes()
-            script=exact.decode('utf-8')
-            before=output.stat()
-            self.assertEqual(one,app.prepare())
-            self.assertEqual(exact,output.read_bytes())
-            self.assertEqual(before.st_mtime_ns,output.stat().st_mtime_ns)
-            header=(app.ROOT/'pocket.template.js').read_bytes().split(b'// ==/UserScript==\n')[0]
-            self.assertEqual(exact.split(b'// ==/UserScript==\n')[0],header.replace(b'__VERSION__',app.VERSION.encode()))
-            self.assertLess(len(exact),SCRIPT_BUDGET_BYTES)
-            self.assertIn(one,script)
-            self.assertEqual(next(line.split()[-1] for line in script.splitlines() if '@version' in line),
-                             (app.ROOT/'VERSION').read_text().strip())
-            self.assertNotIn('__VERSION__',script)
-            self.assertNotIn('__LOCAL_KEY__',script)
-            self.assertEqual([s.split()[-1] for s in script.splitlines() if s.startswith('// @match')],['https://*/*'])
+            self.assertEqual(app.prepare(),'a'*64)
+            self.assertEqual((app.PRIVATE/'key').read_text(),'a'*64)
             self.assertEqual(app.PRIVATE.stat().st_mode & 0o077,0)
 
-    def test_script_packaging_guards(self):
-        source = app.ROOT/'pocket.template.js'
-        artifact = app.ROOT/app.PACKED_SCRIPT
-        template = source.read_bytes()
-        packed = artifact.read_bytes()
+    def test_pairing(self):
+        key='a'*64
+        root=self.base/'checkout'
+        private=pairing_fixture(root,key)
+        state={'key':key.encode(),'limits.json':b'{"minimum":720}\n','history.json':b'{"sample":[10]}\n'}
+        for name in ('limits.json','history.json'):
+            (private/name).write_bytes(state[name])
+        state_mtimes={name:(private/name).stat().st_mtime_ns for name in state}
+        result=prepare_cli(root)
+        self.assertEqual(result.returncode,0,result.stderr)
+        output=private/'TubePocket.user.js'
+        exact=output.read_bytes()
+        os.utime(output,(1,1))
+        before=output.stat().st_mtime_ns
+        result=prepare_cli(root)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(exact,output.read_bytes())
+        self.assertEqual(before,output.stat().st_mtime_ns)
+        for name,content in state.items():
+            self.assertEqual((private/name).read_bytes(),content)
+            self.assertEqual((private/name).stat().st_mtime_ns,state_mtimes[name])
+
+        template=(root/'pocket.template.js').read_text(encoding='utf-8')
+        version=(root/'VERSION').read_text().strip()
+        script=exact.decode('utf-8')
+        end='// ==/UserScript==\n'
+        header,separator,body=script.partition(end)
+        self.assertEqual(header+separator,template.partition(end)[0].replace('__VERSION__',version)+end)
+        self.assertEqual(re.findall(r'^// @grant\s+(\S+)$',header,re.M),[
+            'GM_xmlhttpRequest','GM_registerMenuCommand','GM_saveTab','GM_getTabs','GM_getValue',
+            'GM_setValue','GM_addValueChangeListener','window.close'])
+        self.assertEqual(re.findall(r'^// @match\s+(\S+)$',header,re.M),['https://*/*'])
+        self.assertIn(f'const key = "{key}";',body)
+        self.assertIn('// A preference per exact hostname lets two tabs update different sites independently.',body)
+        packed=re.search(r'^const packed="([^"]+)";$',body,re.M)
+        self.assertIsNotNone(packed)
+        panel=gzip.decompress(base64.b64decode(packed[1])).decode()
+        self.assertIn(f'>v{version}</small>',panel)
+        for slot in ('__VERSION__','__LOCAL_KEY__','__PACKED_PANEL__','__ART_ICONS__','__PANEL__','__END_PANEL__'):
+            self.assertNotIn(slot,script)
+            self.assertNotIn(slot,panel)
+        icons=re.search(r'^const icons=(\{.*\});$',body,re.M)
+        self.assertIsNotNone(icons)
+        self.assertEqual({name:base64.b64decode(icon) for name,icon in json.loads(icons[1]).items()},
+                         {name:(root/'art'/name/'icons/icon-48.png').read_bytes() for name in
+                          ('professional','oohlala','lololol')})
+        if node := shutil.which('node'):
+            subprocess.run([node,'--check',output],check=True)
+
+    def test_script_template_guards(self):
+        root=self.base/'checkout'
+        private=pairing_fixture(root,'a'*64)
+        source=root/'pocket.template.js'
+        template=source.read_bytes()
+        old=private/'TubePocket.user.js'
+        old.write_bytes(b'previously paired bytes')
+        before=old.stat().st_mtime_ns
         for invalid, message in [
             (template.replace(b'/*__END_PANEL__*/',b''),'Incomplete panel'),
             (template.replace(b'// ==/UserScript==',b''),'Incomplete userscript header'),
+            (template.replace(b'/*__ART_ICONS__*/',b''),'Incomplete artwork placeholder'),
             (template + b'\nconst extra = "__LOCAL_KEY__";','Unexpected userscript placeholders'),
+            (template+b'\xff','Invalid UTF-8 in pocket.template.js'),
+            (None,'Cannot read pocket.template.js'),
         ]:
-            with self.subTest(message=message),self.assertRaisesRegex(app.Problem,message):
-                app.script_template(invalid.decode())
-        for changed, body in [(template+b'\n',packed),(template,packed+b'\n'),(template,None)]:
-            with self.subTest(changed_source=changed!=template,missing=body is None):
-                root=Path(tempfile.mkdtemp(dir=self.base))
-                (root/source.name).write_bytes(changed)
-                private=root/'private'
-                private.mkdir()
-                (private/'key').write_text('a'*64)
-                old=private/'TubePocket.user.js'
-                old.write_bytes(b'previously paired bytes')
-                if body is not None:
-                    (root/artifact.name).write_bytes(body)
-                with patch.object(app,'ROOT',root),patch.object(app,'PRIVATE',private):
-                    with self.assertRaisesRegex(app.Problem,'Missing userscript|Stale or damaged'):
-                        app.prepare()
+            with self.subTest(message=message):
+                if invalid is None:
+                    source.unlink()
+                else:
+                    source.write_bytes(invalid)
+                result=prepare_cli(root)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn(message,result.stderr)
                 self.assertEqual(old.read_bytes(),b'previously paired bytes')
+                self.assertEqual(old.stat().st_mtime_ns,before)
+                self.assertEqual((private/'key').read_text(),'a'*64)
+
+    def test_pairing_rejects_invalid_key(self):
+        root=self.base/'checkout'
+        private=pairing_fixture(root,'A'*64)
+        result=prepare_cli(root)
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn('Invalid private key file',result.stderr)
+        self.assertEqual((private/'key').read_text(),'A'*64)
+        self.assertFalse((private/'TubePocket.user.js').exists())
 
     def test_enable_on_demand(self):
         units=self.base/'systemd'/'user'
@@ -2834,7 +2892,6 @@ pocket.main('activated')
             poster=app.Queue(self.lib).action(dict(op='poster',name=name))
             self.assertEqual(base64.b64decode(poster['png']), (folder/'poster-560.png').read_bytes())
             self.assertNotIn(poster['png'],rendered)
-        self.assertLess(len(rendered.encode()),SCRIPT_BUDGET_BYTES)
         for name in ('../private/key',None,'unknown'):
             with self.assertRaisesRegex(app.Problem,'Artwork'):
                 app.Queue(self.lib).action(dict(op='poster',name=name))

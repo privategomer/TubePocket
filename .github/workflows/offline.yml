@@ -72,7 +72,5 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends ffmpeg
           node --check pocket.template.js
-          npm ci --ignore-scripts --no-audit --no-fund
-          /usr/bin/python3 -B build_userscript.py --check
           /usr/bin/python3 -B -m unittest discover -s tests
           /usr/bin/python3 -B tests/browser_check.py
