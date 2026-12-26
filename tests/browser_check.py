@@ -1207,7 +1207,8 @@ def check_native_linked_close(js,click,web,request,url,tmp):
             until(lambda:len(request('/window/handles',method='GET'))==2)
             child,=set(request('/window/handles',method='GET'))-{owner}
             request('/window',{'handle':child})
-            until(lambda:js("return location.href === "+json.dumps(child_page)))
+            until(lambda:js("return location.href === "+json.dumps(child_page)+
+                            " && typeof window.openPocket==='function'"))
             click('toggle')
             until(lambda:js("return sessionStorage.getItem('registered')==='video'"))
             js('''let calls=0;
@@ -3656,7 +3657,8 @@ def run(tmp,paired_only=False):
         except ConnectionRefusedError:
             return False
     def js(body):
-        return request('/execute/sync',dict(script="const root=window.pairedRoot??document.documentElement.lastElementChild.shadowRoot;const $=id=>root.getElementById(id);"+body,args=[]))
+        panel="const root=window.pairedRoot??document.documentElement?.lastElementChild?.shadowRoot;"
+        return request('/execute/sync',dict(script=panel+"const $=id=>root.getElementById(id);"+body,args=[]))
     def click(key):
         if key=='close':
             click('dismiss')
