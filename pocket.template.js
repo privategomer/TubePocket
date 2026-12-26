@@ -787,6 +787,8 @@ section>*{flex:none}
 #folder{width:100%;background:#0c1017;color:white;border:1px solid #384356;border-radius:8px;padding:8px;margin:6px 0}
 #limitLabel{font-size:13px;margin:5px 0;display:flex;align-items:center;justify-content:space-between;gap:5px;flex-wrap:wrap}
 #pendingPage,#historyControls select,#nameLimit{font:13px system-ui;background:#202835;color:#f5f9ff;border:1px solid #52627b;padding:6px;border-radius:6px}
+#sourceList{width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis}
+#sourceAddress{width:100%}
 #options summary,#detection summary{color:var(--accent)}
 #report{white-space:pre-line}
 #pause[aria-pressed=true]{color:var(--fill);background:#30394a}
@@ -1021,7 +1023,11 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <details id="log" hidden><summary>Recent helper events</summary><pre id="events"></pre></details>
 <div id="historyControls" hidden>
 <strong>Download history</strong><small id="historyCount"></small>
-<div class="line" id="savedSources" hidden><select id="sourceList" aria-label="Previously saved source page"></select><a id="reopenSaved" target="_blank" rel="noopener noreferrer">Open source page</a></div>
+<div class="line" id="savedSources" hidden>
+<select id="sourceList" aria-label="Previously saved source page"></select>
+<a id="reopenSaved" target="_blank" rel="noopener noreferrer">Open source page</a>
+<details id="sourceAddress"><summary>Full source URL</summary><small id="fullSourceAddress"></small></details>
+</div>
 <div class="line"><select id="period" aria-label="Clear history for"><option value="hour">Last hour</option><option value="day">Last 24 hours</option><option value="all">All time</option></select>
 <button id="forget">Clear history</button></div>
 <small>Clears duplicate detection for this period. Saved files stay on disk.</small>
@@ -3117,7 +3123,11 @@ function renderQueue(){
     const pages=[...new Set(Object.values(snapshot.qualityHistory||{}).flatMap(item=>item.sourcePages||[item.sourcePage]).map(safeRecoveryPage).filter(Boolean))];
     list.replaceChildren(...pages.map(url=>new Option(url,url)));
     if(pages.includes(previous)) list.value=previous;
-    list.onchange=()=>{if(list.value) $("reopenSaved").href=list.value;else $("reopenSaved").removeAttribute("href");};
+    list.onchange=()=>{
+      $("fullSourceAddress").textContent=list.value;
+      if(list.value) $("reopenSaved").href=list.value;
+      else $("reopenSaved").removeAttribute("href");
+    };
     list.onchange();
     $("savedSources").hidden=!pages.length;
     list.dataset.revision=snapshot.seenVersion;
