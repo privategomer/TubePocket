@@ -21,7 +21,17 @@ import pocket
 from test_pocket import clip, row
 from test_hls import FakeHTTPS, MASTER, TRACK, Response
 
+LONG_VIDEO='/videos/a-long-synthetic-title-with-several-words-and-a-video-id-xhA1234'
+
 def fixture(path):
+    if path=='/web/discovery':
+        return '<title>Discovery</title><video controls></video><script defer src="/bridge.js"></script>'
+    if path==LONG_VIDEO:
+        return """<title>Declared list</title><video data-media-definitions='[
+            {"format":"mp4","remote":true,"videoUrl":"/source-list"}]'></video>"""
+    if path=='/videos/second':
+        return """<title>Second item</title><video></video>
+            <link rel="preload" as="video" href="https://media.example.org/second-720p.mp4">"""
     if path in ('/web/history?id=42','/web/history?id=43'):
         return ('<title>Saved source '+path[-2:]+'</title>'
                 '<a download href="https://media.example.org/main-1080p.mp4">1080p</a>'
@@ -147,6 +157,15 @@ def fixture(path):
 class Fixture(pocket.LocalHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
+        if self.path=='/source-list':
+            assert not self.headers.get('Cookie') and not self.headers.get('Referer')
+            raw=b'[{"format":"mp4","quality":"720","videoUrl":"https://media.example.org/first.mp4"}]'
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         content = fixture(self.path)
         if self.path in ('/template.js','/bridge.js'):
             script = ((pocket.ROOT/'pocket.template.js').read_text() if self.path=='/template.js'
@@ -301,11 +320,20 @@ def check_extension_reader(js,request,url,tmp):
     (async()=>{
         const url=location.origin+'/z/video/unloaded';
         const row=await readOne({url,id:await pageId(url)},AbortSignal.timeout(10000));
+        const long=location.origin+"""+json.dumps(LONG_VIDEO)+""";
+        const listed=await readOne({url:long,id:await pageId(long)},AbortSignal.timeout(10000));
+        const doc=document.implementation.createHTMLDocument('');
+        doc.body.innerHTML='<video data-hls="https://media.example.org/main.m3u8"></video>'+
+            '<video data-hls="https://media.example.org/other.m3u8"></video>';
+        const evidence=inspectPage(doc,url);
+        const groups=[...doc.querySelectorAll('video')].map(video=>
+            evidence.byPlayer.get(video).sources.map(source=>new URL(source.url).pathname));
         legacyHost=true;
         const recovered=await readOne({url:location.origin+'/recovered/video/',id:'recovered',height:720},
                                       AbortSignal.timeout(10000));
         document.body.dataset.result=JSON.stringify([row.info.title,row.best.height,
-            recovered.info.title,recovered.info.id,recovered.quality]);
+            recovered.info.title,recovered.info.id,recovered.quality,listed.best.height,
+            listed.info.sourceWithheld,!!listed.info.sourcePage,groups]);
     })().catch(e=>{document.body.dataset.result=JSON.stringify([e.name,e.message])});
     """
     package=tmp/'reader.xpi'
@@ -318,7 +346,8 @@ def check_extension_reader(js,request,url,tmp):
         request('/url',{'url':url+'/reader'})
         until(lambda:js("return document.body.dataset.result"))
         result=json.loads(js("return document.body.dataset.result"))
-        assert result==['Unloaded video',1080,'Third','recovered',720],result
+        assert result==['Unloaded video',1080,'Third','recovered',720,720,True,False,
+                        [['/main.m3u8'],['/other.m3u8']]],result
     finally:
         request('/moz/addon/uninstall',dict(id=addon))
     print('PASS · fetched page detection inside a Firefox extension')
@@ -1677,6 +1706,148 @@ def check_file_versions(js,click,clickNode,queue,request,url):
     queue.action(dict(op='clearQueue',tickets=[choice['ticket']]))
     print('PASS · grouped file versions, exact codec selection, stale choice, independent clip and direct diagnostics')
 
+def check_discovery(js,click,web,net,request,url,tmp):
+    original=web.queue
+    web.queue=queue=pocket.Queue(tmp/'discovery')
+    queue.action(dict(op='settings',rights=True))
+    master='https://media.example.org/primary.m3u8'
+    child='https://media.example.org/primary-720.m3u8'
+    preview='https://media.example.org/other.m3u8'
+    preview_child='https://media.example.org/other-1080.m3u8'
+    net.files[preview]=b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200,RESOLUTION=1920x1080\nother-1080.m3u8\n'
+    net.files[preview_child]=TRACK
+    net.files[master]=b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=1280x720\nprimary-720.m3u8\n'
+    net.files[child]=TRACK
+    start=len(net.requests)
+    def visit(setup):
+        request('/url',{'url':url+'/web/discovery'})
+        js("""window.player=document.querySelector('video');
+            window.attempts=window.stops=0;
+            window.entries=[];
+            window.manifest={name:'https://media.example.org/primary.m3u8',initiatorType:'fetch',startTime:1};
+            performance.getEntriesByType=()=>entries;
+            window.PerformanceObserver=class {
+              constructor(callback){window.emit=items=>callback({getEntries:()=>items})}
+              observe(options){window.observed=options}
+              disconnect(){window.emit=null}
+            };
+            player.currentTime=7;
+            player.pause=()=>window.stops++;
+            player.play=async()=>{
+              window.attempts++;
+              window.wasMuted=player.muted;
+              player.currentTime=9;
+              await window.onAttempt?.();
+            };
+            """+setup)
+        began=time.monotonic()
+        click('toggle')
+        until(lambda:js("return !!root && $('online').textContent.startsWith('Connected')"))
+        return began
+    def ready():
+        choice=js("return !$('save').disabled && $('save').textContent")
+        assert choice!='Download 1080p HLS','Selected the separate preview'
+        return choice=='Download 720p HLS'
+
+    began=visit("""document.body.insertAdjacentHTML('beforeend',
+        '<aside><video data-hls="https://media.example.org/other.m3u8" data-height="1080"></video></aside>');
+        entries.push({...manifest,name:'https://media.example.org/other.m3u8'});
+        window.onAttempt=()=>setTimeout(()=>window.emit?.([manifest]),50)""")
+    until(ready,6)
+    print('Automatic discovery ready in',round(time.monotonic()-began,2),'seconds')
+    assert js("""return observed.type==='resource' && observed.buffered && attempts===1 && wasMuted && !player.muted && stops===1 &&
+        player.currentTime===7 && $('selectHls').checked && $('hlsSource').options.length===1""")
+    assert net.requests[start:]==[master,child] and not queue.waiting
+
+    visit("entries.push(manifest)")
+    until(ready)
+    assert js("return attempts===0") and net.requests[start:]==[master,child]*2
+    visit("window.onAttempt=()=>{throw new DOMException('blocked','NotAllowedError')}")
+    until(lambda:js("return $('note').textContent.includes('blocked')"))
+    assert js("return attempts===1 && !player.muted && player.currentTime===7")
+    visit("""const schedule=window.setTimeout;
+        window.setTimeout=(fn,ms,...args)=>{
+          if(ms===4000){window.expire=fn;return 0}
+          return schedule(fn,ms,...args);
+        };
+        window.onAttempt=()=>new Promise(()=>{})""")
+    until(lambda:js("return attempts===1 && !!window.expire"))
+    js("window.expire();document.title='After timeout'")
+    until(lambda:js("return $('note').textContent.includes('timed out')"))
+    assert js("return stops===1 && !player.muted && player.currentTime===7")
+    visit("window.onAttempt=()=>{player.muted=false;player.currentTime=21}")
+    until(lambda:js("return $('note').textContent.includes('under your control')"))
+    assert js("return !stops && !player.muted && player.currentTime===21")
+    visit("document.body.append(document.createElement('video'));entries.push(manifest)")
+    until(lambda:js("return $('report').textContent.includes('Player 2')"))
+    js("""const control=document.createElement('button');
+        control.dataset.quality='720';document.body.append(control)""")
+    until(lambda:js("return $('report').textContent.includes('Quality controls')"))
+    assert js("return !attempts && $('save').disabled && !$('selectHls').checked")
+    visit("")
+    until(lambda:js("return attempts===1"))
+    js("""const late=window.emit;player.remove();
+        history.pushState(null,'','/web/next');late([manifest])""")
+    until(lambda:js("return stops===1 && !player.muted"))
+    assert js("return $('save').disabled") and net.requests[start:]==[master,child]*2
+    visit("""player.dataset.hls=manifest.name;
+        document.head.insertAdjacentHTML('beforeend',
+          '<meta property="og:video:secure_url" content="https://media.example.org/other.m3u8">'+
+          '<meta property="og:video:height" content="1080">')""")
+    until(ready)
+    assert js("return !attempts") and net.requests[start:]==[master,child]*3
+    visit("""Object.defineProperties(player,{currentSrc:{value:'https://media.example.org/actual'},
+            videoHeight:{value:720}});
+        player.setAttribute('type','video/mp4');
+        entries.push({...manifest,name:'https://media.example.org/other.m3u8'})""")
+    until(lambda:js("return $('results').textContent.includes('720p') && !$('save').disabled"))
+    assert js("return !attempts && !$('selectHls').checked") and net.requests[start:]==[master,child]*3
+    visit("""window.onAttempt=()=>window.emit([{...manifest,name:'https://media.example.org/late-720p.mp4'}])""")
+    until(lambda:js("return $('results').textContent.includes('late-720p.mp4') && !$('save').disabled"))
+    assert js("return attempts===1 && stops===1 && !player.muted")
+    config="""player.dataset.mediaDefinitions=JSON.stringify([
+        {remote:true,format:'mp4',videoUrl:'/source-list'},
+        {remote:true,format:'mp4',videoUrl:'/other'},
+        {remote:true,format:'mp4',videoUrl:'https://elsewhere.example.org/source-list'}]);"""
+    before=len(web.requests)
+    visit(config)
+    until(lambda:js("return !$('save').disabled && $('results').textContent.includes('first.mp4')"))
+    assert js("return attempts===0")
+    assert web.requests[before:]==['/web/discovery','/bridge.js','/source-list']
+    for status in (403,429,200):
+        visit(config+"""
+            const get=window.fetch;
+            window.reads=[];
+            window.fetch=(url,opts)=>{
+              if(opts.method==='POST') return get(url,opts);
+              reads.push([url,opts.credentials,opts.mode,opts.redirect,opts.referrerPolicy]);
+              return Promise.resolve(new Response('{"sources":[{"url":"https://media.example.org/bad.mp4"}]}',
+                {status:"""+str(status)+""",headers:{'Content-Type':'application/json'}}));
+            }""")
+        if status==200:
+            until(lambda:js("return $('report').textContent.includes('No supported media in the source list')"))
+        else:
+            until(lambda:js(f"return $('note').textContent.includes('HTTP {status}')"))
+            assert js("return !attempts")
+        assert js("return reads")==[[url+'/source-list','omit','same-origin','error','no-referrer']]
+        assert js("return $('save').disabled")
+    visit("player.hidden=true")
+    js("document.cookie='fixture=1; path=/'")
+    before=len(web.requests)
+    click('pasteGroup')
+    paths=[LONG_VIDEO,'/videos/second','/videos/'+'a'*48,LONG_VIDEO+'?token=secret',
+           LONG_VIDEO.replace('a-long','token-long')]
+    request('/alert/text',{'text':'\n'.join(url+p for p in paths)})
+    request('/alert/accept',{})
+    until(lambda:js("return !$('pasteGroup').disabled && !$('note').textContent.startsWith('Reviewing')"))
+    assert web.requests[before:]==[LONG_VIDEO,'/source-list','/videos/second'],web.requests[before:]
+    assert js("return !attempts && !$('save').disabled && $('save').textContent==='Download 2'")
+    js("document.cookie='fixture=; Max-Age=0; path=/'")
+    web.queue=original
+    del net.requests[start:]
+    del net.files[master],net.files[child],net.files[preview],net.files[preview_child]
+    print('PASS · unattended playback, buffered and late sources, preview isolation, blocking, navigation and pasted pages')
+
 def check_automatic(js,click,clickNode,queue,net,request,url,capture):
     original=net.files.copy()
     begin=start=len(net.requests)
@@ -2867,6 +3038,7 @@ def run(tmp):
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
+            check_discovery(js,click,web,net,request,url,tmp)
             check_extension_reader(js,request,url,tmp)
             request('/url',{'url':url+'/template'})
             js("window.openPocket()")
