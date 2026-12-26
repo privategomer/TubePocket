@@ -188,7 +188,10 @@ class EmbeddedComparison(unittest.TestCase):
              patch.object(pocket.os,'open',wraps=os.open) as opened:
             self.assertEqual(self.compare()['states'],['incomplete'])
             self.assertEqual(probe.call_count,128)
-            self.assertEqual(sum(1 for call in opened.call_args_list if "dir_fd" in call.kwargs),128)
+            media_opens = [call for call in opened.call_args_list if not call.args[1] & os.O_DIRECTORY]
+            self.assertEqual(len(media_opens),128)
+            self.assertTrue(all(call.kwargs.get('dir_fd') is not None and call.args[1] & os.O_NOFOLLOW
+                                for call in media_opens))
             self.assertEqual(self.compare()['states'],['checked'])
             self.assertEqual(probe.call_count,129)
 

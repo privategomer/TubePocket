@@ -720,6 +720,9 @@ label.item{cursor:pointer;font-size:13px;margin:9px 0}.item>div,.item>span{flex:
 #results .item input{margin-top:2px}
 .preview{padding:7px 10px;border-left:3px solid var(--accent);background:#0b1019;border-radius:4px;margin:8px 0}
 .preview code{display:block;overflow-wrap:anywhere;color:#f5f9ff;font:13px/1.5 monospace}
+.candidatePath{display:block;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:isolate;color:#f5f9ff;margin:4px 0}
+.candidateActions{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:9px}
+.folderOverride{margin:5px 0}
 .preview small:first-child{color:var(--accent);font-weight:600}
 .metadata{margin:6px 0 0}.metadata summary{color:#e7eef9;font-weight:600}
 .metadata dl{display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:baseline;margin:8px 0 0;font-size:13px}
@@ -1868,7 +1871,8 @@ function showHlsDetails(source,height){
   if(hlsRow?.info===source.info && hlsRow.best.height===height) return;
   const previous=hlsRow?.info.id===source.info.id?hlsRow:null;
   hlsRow={info:source.info,best:{kind:"hls",ext:"mp4",height},
-    expanded:previous?.expanded,showName:previous?.showName};
+    expanded:previous?.expanded,showName:previous?.showName,
+    ignoreFolderMatches:previous?.ignoreFolderMatches,showCandidates:previous?.showCandidates};
   $("hlsDetails").replaceChildren();
   appendFileDetails($("hlsDetails"),hlsRow);
 }
@@ -2314,11 +2318,11 @@ function showExceptions(){
   const counts=new Map();
   let exceptions=0,checked=0,hidden=0;
   for(const row of rows){
-    if(row.matchReason==="embedded") matchLabel(row,row.match,row.matchReason,row.matchQuality);
+    if(row.matchReason==="embedded") showFolderHint(row);
     const reason=row.queued?"already queued":row.saved!=null?"downloaded before":
       row.issue?"to review on the original page":row.error || !chosenFile(row)?"unavailable":
       !bulkReady(row)?"to check for quality or link issues":
-      row.match?(row.matchReason && row.matchReason!=="name"?"with matching metadata":"with similar filenames"):"";
+      effectiveFolderMatch(row)?(row.matchReason && row.matchReason!=="name"?"with matching metadata":"with similar filenames"):"";
     if(reason){
       counts.set(reason,(counts.get(reason)||0)+1);
       exceptions++;
@@ -2337,7 +2341,7 @@ function showExceptions(){
   $("filterExceptions").hidden=!available;
   $("filterExceptions").textContent=filtering?"Show all":"Needs attention ("+exceptions+")";
   $("filterExceptions").setAttribute("aria-pressed",filtering);
-  $("skipMatches").hidden=!rows.some(r=>r.match && r.check?.checked && r.saved==null);
+  $("skipMatches").hidden=!rows.some(canSkipFolderMatch);
   $("undoMatches").hidden=!undo.length || streamPicked();
   $("exceptionSummary").hidden=!filtering;
   if(filtering){
@@ -2363,8 +2367,14 @@ function orderReviewCards(){
   }
 }
 click($("filterExceptions"),()=>{filtering=!filtering;showExceptions();});
+function effectiveFolderMatch(row){
+  return !row.ignoreFolderMatches && row.match;
+}
+function canSkipFolderMatch(row){
+  return effectiveFolderMatch(row) && row.check?.checked && row.saved==null;
+}
 click($("skipMatches"),()=>{
-  undo=rows.filter(r=>r.match && r.check?.checked && r.saved==null).map(row=>[row,exceptionKey(row)]);
+  undo=rows.filter(canSkipFolderMatch).map(row=>[row,exceptionKey(row)]);
   for(const [row] of undo) row.checked=row.check.checked=false;
   selection();
 });
@@ -2461,11 +2471,20 @@ function matchLabel(row,folder,reason,quality){
   row.matchQuality=quality;
   row.match=folder;
   row.matchReason=reason;
+  showFolderHint(row);
+}
+function showFolderHint(row){
   if(!row.hint) return;
+  const folder=effectiveFolderMatch(row),reason=row.matchReason,quality=row.matchQuality;
+  if(row.match || row.ignoreFolderMatches){
+    row.folderOverride.textContent=row.ignoreFolderMatches?"Use folder matches for this item":"Ignore folder matches for this item";
+    if(!row.folderOverride.parentNode)
+      (row.candidateDetails.parentNode?row.candidateDetails:row.hint).after(row.folderOverride);
+  }else row.folderOverride.remove();
   row.hint.hidden=!folder;
   const match=reason==="source"?"Same site and video ID":reason==="title"?"Same title and author":"Similar filename";
   row.hint.textContent=folder?match+" in "+(folder.split("/").pop()||folder)+" · Contents not checked":"";
-  if(reason==="embedded"){
+  if(folder && reason==="embedded"){
     const file=chosenFile(row);
     const message=quality?"Matching embedded video and source · "+quality+"p":
       "Possible embedded metadata match";
@@ -2473,7 +2492,83 @@ function matchLabel(row,folder,reason,quality){
     row.hint.textContent=message+" in "+(folder.split("/").pop()||folder)+
       (upgrade?" · "+file.height+"p upgrade available":"")+" · Review before skipping";
   }
-  row.hint.title=folder||"";
+  const paths=row.folderCandidates?.map(({path})=>displayCandidatePath(path)).join("\n");
+  row.hint.title=folder?(paths || folder):"";
+}
+function displayCandidatePath(path){
+  return path.replace(/[\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu,
+    ch=>"\\u"+ch.charCodeAt(0).toString(16).padStart(4,"0"));
+}
+const candidateEvidenceLabels={
+  name:"Similar filename",source:"Sidecar · same site and video ID",title:"Sidecar · same title and author",
+  "embedded-id":"Embedded video ID","embedded-source":"Embedded source identity",
+  "embedded-title":"Embedded title and author","embedded-exact":"Verified embedded video and source"
+};
+function updateFolderCandidates(row,hits=[],overflow=false,append=false){
+  const distinct=new Map(append?row.folderCandidates.map(hit=>[hit.path,hit]):[]);
+  for(const hit of hits){
+    const previous=distinct.get(hit.path);
+    distinct.set(hit.path,previous && previous.token===hit.token?{...previous,quality:hit.quality ?? previous.quality,
+      evidence:[...new Set([...previous.evidence,...hit.evidence])]}:hit);
+  }
+  row.folderCandidates=[...distinct.values()];
+  row.folderOverflow=overflow || (append && row.folderOverflow);
+  renderFolderCandidates(row);
+  showFolderHint(row);
+}
+function renderFolderCandidates(row){
+  if(!row.candidateList) return;
+  const hits=row.folderCandidates||[];
+  if(!hits.length && !row.folderOverflow){
+    row.candidateDetails.remove();
+    row.candidateList.replaceChildren();
+    return;
+  }
+  if(!row.candidateDetails.parentNode) row.hint.after(row.candidateDetails);
+  row.candidateSummary.textContent="Folder candidates"+(hits.length?" ("+hits.length+")":"");
+  const version=snapshot?.folderVersion;
+  row.candidateList.replaceChildren(...hits.map(({path,evidence,quality,token})=>{
+    const entry=el("div"),actions=el("div"),status=el("small");
+    const display=displayCandidatePath(path);
+    const full=el("code",display);
+    full.className="candidatePath";
+    full.tabIndex=0;
+    const copy=el("button","Copy path"),open=el("button","Open containing folder");
+    status.setAttribute("role","status");
+    actions.className="candidateActions";
+    click(copy,()=>copyText(path,display===path?()=>{
+      full.focus();
+      const range=document.createRange();
+      range.selectNodeContents(full);
+      const selected=window.getSelection();
+      selected.removeAllRanges();
+      selected.addRange(range);
+    }:null,"the selected path",status));
+    actions.append(copy);
+    if(token){
+      click(open,async()=>{
+        if(!online || !displayedRows().includes(row) || snapshot?.folderVersion!==version)
+          throw new Error("Refresh the folder check in Settings.");
+        open.disabled=true;
+        try{
+          const reply=await send({op:"openCandidateFolder",token});
+          status.textContent=reply.note;
+        }catch(error){
+          status.textContent=error.message;
+        }finally{open.disabled=false;}
+      });
+      actions.append(open);
+    }
+    const reasons=evidence.map(reason=>candidateEvidenceLabels[reason]).filter(Boolean);
+    if(quality) reasons.push(quality+"p");
+    entry.append(el("small",reasons.join(" · ")),full,actions,status);
+    return entry;
+  }));
+  if(row.folderOverflow) row.candidateList.append(el("small","Some matching paths could not be listed."));
+}
+function clearFolderEvidence(row){
+  matchLabel(row,null);
+  updateFolderCandidates(row);
 }
 function compareReview(refresh=false){
   const roots=snapshot?.settings.compareFolders||[];
@@ -2482,7 +2577,7 @@ function compareReview(refresh=false){
   if(folderListKey!==version){
     folderListKey=version;
     undo=[];
-    for(const row of displayedRows()) matchLabel(row,null);
+    for(const row of displayedRows()) clearFolderEvidence(row);
     clearTimeout(comparisonTimer);
     ++comparisonRun;
     comparisonKey=null;
@@ -2517,7 +2612,7 @@ function compareReview(refresh=false){
   clearTimeout(comparisonTimer);
   const run=++comparisonRun;
   comparisonKey=key;
-  for(const row of displayedRows()) matchLabel(row,null);
+  for(const row of displayedRows()) clearFolderEvidence(row);
   const hint=$("compareNote");
   hint.hidden=!roots.length || !names.length;
   if(!key && !(refresh && roots.length && online)){
@@ -2530,7 +2625,7 @@ function compareReview(refresh=false){
     if(run!==comparisonRun) return;
     if(suspended || panel.hidden){comparisonKey=null;return;}
     try{
-      const reply=await send({op:"compareNames",names,details,refresh});
+      const reply=await send({op:"compareNames",names,details,refresh,includeCandidates:true});
       if(run!==comparisonRun || suspended || panel.hidden) return;
       if(reply.folderVersion!==version){
         comparisonKey="";
@@ -2542,7 +2637,10 @@ function compareReview(refresh=false){
         [issues.length+" folders need attention",...scanLimitLabels(reply.limits?.flat()||[])].join(" · "))+" · See Settings":"";
       folderRows(roots,reply.states,reply.limits);
       $("folderState").textContent="Last check · "+new Date(reply.checkedAt*1000).toLocaleTimeString();
-      candidates.forEach((row,i)=>matchLabel(row,roots[reply.matches[i]]?.path,reply.reasons?.[i]));
+      candidates.forEach((row,i)=>{
+        matchLabel(row,roots[reply.matches[i]]?.path,reply.reasons?.[i]);
+        updateFolderCandidates(row,reply.candidates?.[i],reply.candidateOverflow?.[i]);
+      });
       showExceptions();
       if(embedded){
         const basicNote=hint.hidden?"":hint.textContent+" · ";
@@ -2554,11 +2652,13 @@ function compareReview(refresh=false){
         };
         progress("Checking embedded tags…");
         try{
-          const tags=await send({op:"compareNames",names,details,embedded,folderVersion:version});
+          const tags=await send({op:"compareNames",names,details,embedded,folderVersion:version,
+            includeCandidates:!!reply.candidateScan,candidateScan:reply.candidateScan});
           if(run!==comparisonRun || suspended || panel.hidden || tags.folderVersion!==version) return;
           tags.embedded.forEach((hit,i)=>{
-            if(hit && (hit.quality || !candidates[i].match))
-              matchLabel(candidates[i],roots[hit.root].path,"embedded",hit.quality);
+            const row=candidates[i];
+            if(hit && (hit.quality || !row.match)) matchLabel(row,roots[hit.root].path,"embedded",hit.quality);
+            if(tags.candidates) updateFolderCandidates(row,tags.candidates[i],tags.candidateOverflow?.[i],true);
           });
           const limits=scanLimitLabels(tags.limits?.flat()||[]);
           progress(tags.states.every(s=>s==="checked")?"Embedded check complete":
@@ -2688,8 +2788,29 @@ function showMetadata(row) {
 function appendFileDetails(card,row){
   row.hint=el("small");
   row.hint.className="match";
-  matchLabel(row,row.match,row.matchReason,row.matchQuality);
+  row.candidateDetails=el("details");
+  row.candidateDetails.open=!!row.showCandidates;
+  row.candidateDetails.ontoggle=()=>{row.showCandidates=row.candidateDetails.open;};
+  row.candidateSummary=el("summary");
+  row.candidateSummary.className="folderCandidates";
+  row.candidateSummary.tabIndex=0;
+  row.candidateList=el("div");
+  row.candidateDetails.append(row.candidateSummary,row.candidateList);
+  row.folderOverride=el("button");
+  row.folderOverride.className="folderOverride";
+  click(row.folderOverride,()=>{
+    row.ignoreFolderMatches=!row.ignoreFolderMatches;
+    showFolderHint(row);
+    showExceptions();
+    if(row.card?.hidden){
+      filtering=false;
+      showExceptions();
+      row.folderOverride.focus();
+    }
+  });
   card.append(row.hint);
+  showFolderHint(row);
+  renderFolderCandidates(row);
   row.output=el("details");
   row.output.open=row.showName??$("wide").checked;
   row.output.ontoggle=()=>{row.showName=row.output.open;};
@@ -4184,16 +4305,21 @@ function manualLinks(links=[]){
   $("manualUrls").value=urls.join("\n");
   $("copyStatus").textContent="";
 }
-click($("copyUrls"),async()=>{
-  const field=$("manualUrls");
-  field.focus();
-  field.select();
+async function copyText(text,select,label,status){
+  select?.();
   try{
-    await navigator.clipboard.writeText(field.value);
-    $("copyStatus").textContent="Copied.";
+    await navigator.clipboard.writeText(text);
+    status.textContent="Copied.";
   }catch{
-    $("copyStatus").textContent="Press Ctrl+C to copy the selected URLs.";
+    status.textContent=select?"Press Ctrl+C to copy "+label+".":"Clipboard unavailable.";
   }
+}
+click($("copyUrls"),()=>{
+  const field=$("manualUrls");
+  return copyText(field.value,()=>{
+    field.focus();
+    field.select();
+  },"the selected URLs",$("copyStatus"));
 });
 // Legacy playlist aliases identify the same video unless a query qualifies the page.
 function listIdentity(link,id){

@@ -3,7 +3,7 @@
 from collections import deque
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import contextmanager, suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 import base64
 import configparser
@@ -96,6 +96,10 @@ SCAN_BOUNDS = {'scanDepth': (0, 24, 128), 'scanEntries': (1, 20000, 100000)}
 COMPARISON_SCOPE = ('compareFolders', 'compareOptions', *SCAN_BOUNDS)
 COMPARE_LIMIT = 8
 COMPARE_SECONDS = 60
+CANDIDATES_PER_ROW = 8
+CANDIDATE_RESPONSE_BYTES = 256 * 1024
+CANDIDATE_TOKENS = 4096
+DIRECTORY_FLAGS = os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
 FOLDER_SECONDS = 2
 MOUNT_RETRY_SECONDS = .3
 SIDECAR_LIMIT = 65536
@@ -234,12 +238,12 @@ def sidecar_keys(fd,name,size,check):
     # Only inspect a regular, adjacent sidecar for a nonempty video of the recorded size.
     info = os.stat(name,dir_fd=fd,follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode) or not 0<info.st_size<=SIDECAR_LIMIT:
-        return ()
+        return (),None
     check()
     file = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
     try:
-        if not os.path.samestat(info,os.fstat(file)):
-            return ()
+        if file_stamp(info)!=file_stamp(os.fstat(file)):
+            return (),None
         check()
         try:
             doc = json.loads(os.read(file,SIDECAR_LIMIT))
@@ -247,13 +251,14 @@ def sidecar_keys(fd,name,size,check):
                     or not re.fullmatch('[a-zA-Z0-9]{1,64}',doc['id'])
                     or not datetime.datetime.fromisoformat(doc['savedUTC']).tzinfo
                     or (doc['selectedHeight'] is not None and type(doc['selectedHeight']) is not int)):
-                return ()
+                return (),None
         except (KeyError,TypeError,ValueError,RecursionError,OverflowError):
-            return ()
+            return (),None
         measured = doc.get('measured')
         if isinstance(measured,dict) and type(measured.get('bytes')) is int and measured['bytes']==size:
-            return detail_keys(doc)
-        return ()
+            if file_stamp(info)==file_stamp(os.stat(name,dir_fd=fd,follow_symlinks=False)):
+                return tuple(detail_keys(doc)),file_stamp(info)
+        return (),None
     finally:
         os.close(file)
 
@@ -359,9 +364,8 @@ class EmbeddedCache:
         self.lock = threading.Lock()
         self.entries = {}
 
-    def inspect(self,root,fd,name,directory,check,budget):
+    def inspect(self,root,fd,name,directory,check,expected,budget):
         check()
-        expected = os.stat(name,dir_fd=fd,follow_symlinks=False)
         if not stat.S_ISREG(expected.st_mode) or expected.st_dev!=root['dev'] or not expected.st_size:
             return 'incomplete',()
         stamp = file_stamp(expected)
@@ -411,12 +415,57 @@ class EmbeddedCache:
             os.close(file)
 
 
+@dataclass(frozen=True,slots=True)
+class ComparisonDirectory:
+    name: str
+    identity: str
+    parent: 'ComparisonDirectory | None'
+
+    def location(self):
+        # Share ancestry across the index. Build the absolute path only for reported hits.
+        parts,identities = [],[]
+        directory = self
+        while directory is not None:
+            parts.append(directory.name)
+            identities.append(directory.identity)
+            directory = directory.parent
+        return Path(*reversed(parts)),tuple(reversed(identities))
+
+
+@dataclass(frozen=True,slots=True)
+class ComparisonFile:
+    directory: ComparisonDirectory
+    name: str
+    stamp: tuple
+    sidecar: tuple | None = None
+
+
+def open_directory_chain(path,check,identities=()):
+    # Opening every component relative to its parent also rejects links above the approved root.
+    parts = path.parts
+    expected = dict(zip(range(len(parts)-len(identities),len(parts)),identities))
+    fd = None
+    try:
+        for index,name in enumerate(parts):
+            check()
+            child = os.open(name,os.O_PATH|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+            if fd is not None:
+                os.close(fd)
+            fd = child
+            if index in expected and folder_identity(os.fstat(fd))!=expected[index]:
+                raise NotADirectoryError(errno.ENOTDIR,'Comparison folder changed')
+        return fd
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
+
+
 def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
-    names,visited = set(),set()
+    names,visited = {},set()
     limits = set()
     state = 'checked'
     max_depth,remaining = bounds
-    flags = os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
     # Leave time to return accumulated embedded matches at a cooperative deadline.
     stop_at = deadline-.05 if inspect else deadline
 
@@ -424,7 +473,18 @@ def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
         if revoked.is_set() or time.monotonic()>=stop_at:
             raise TimeoutError
 
-    def walk(fd,depth,path):
+    def record(key,hit):
+        first = names.setdefault(key,hit)
+        if first is hit:
+            return
+        if not isinstance(first,list):
+            names[key] = [first,hit]
+        elif len(first)<CANDIDATES_PER_ROW:
+            first.append(hit)
+        elif len(first)==CANDIDATES_PER_ROW:
+            first.append(None)
+
+    def walk(fd,depth,path,parent):
         nonlocal remaining,state
         info = os.fstat(fd)
         if not depth and (info.st_dev,info.st_ino)!=(root['dev'],root['ino']):
@@ -439,6 +499,7 @@ def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
             limits.add('scanDepth')
             return
         visited.add(info.st_ino)
+        directory = ComparisonDirectory(path.name if depth else str(path),folder_identity(info),parent)
         videos,sidecars = {},set()
         check()
         with os.scandir(fd) as entries:
@@ -453,9 +514,9 @@ def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
                 try:
                     if options.get('subfolders') and entry.is_dir(follow_symlinks=False):
                         check()
-                        child = os.open(entry.name,flags,dir_fd=fd)
+                        child = os.open(entry.name,DIRECTORY_FLAGS,dir_fd=fd)
                         try:
-                            walk(child,depth+1,path/entry.name)
+                            walk(child,depth+1,path/entry.name,directory)
                         finally:
                             os.close(child)
                         continue
@@ -465,20 +526,27 @@ def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
                         continue
                     if (ext.lower() not in ('.mp4','.m4v','.webm','.mov','.mkv','.avi')
                             or stem.lower().endswith(('.tmp','.part','.partial','.crdownload'))
-                            or not entry.is_file(follow_symlinks=False) or not entry.stat(follow_symlinks=False).st_size):
+                            or not entry.is_file(follow_symlinks=False)):
                         continue
+                    media = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(media.st_mode) or not media.st_size:
+                        continue
+                    hit = ComparisonFile(directory,entry.name,file_stamp(media))
                     if inspect:
-                        status,keys = inspect(root,fd,entry.name,path,check)
-                        names.update(keys)
+                        status,keys = inspect(root,fd,entry.name,path,check,media)
+                        for key in keys:
+                            record(key,hit)
                         if status!='checked':
                             state = status
                         continue
                     key = name_key(stem)
-                    names.add(key)
-                    names.add(re.sub(r' \([0-9]+\)$','',key))
+                    record(key,hit)
+                    numbered = re.sub(r' \([0-9]+\)$','',key)
+                    if numbered!=key:
+                        record(numbered,hit)
                     if options.get('metadata'):
                         # Two containers sharing a stem make ownership of one JSON ambiguous.
-                        videos[stem] = None if stem in videos else entry.stat(follow_symlinks=False).st_size
+                        videos[stem] = None if stem in videos else hit
                 except TimeoutError:
                     raise
                 except OSError as exc:
@@ -488,26 +556,93 @@ def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
             if videos[stem] is None:
                 continue
             try:
-                names.update(sidecar_keys(fd,stem+'.json',videos[stem],check))
+                hit = videos[stem]
+                keys,stamp = sidecar_keys(fd,stem+'.json',hit.stamp[2],check)
+                if keys and file_stamp(os.stat(hit.name,dir_fd=fd,follow_symlinks=False))==hit.stamp:
+                    hit = replace(hit,sidecar=stamp)
+                    for key in keys:
+                        record(key,hit)
             except TimeoutError:
                 raise
             except OSError as exc:
                 state = 'partial-'+folder_issue(exc)
 
     check()
-    fd = os.open(root['path'],flags)
+    path = Path(root['path'])
+    root_fd = open_directory_chain(path,check)
+    try:
+        fd = os.open('.',DIRECTORY_FLAGS,dir_fd=root_fd)
+    finally:
+        os.close(root_fd)
     try:
         try:
-            walk(fd,0,Path(root['path']))
+            walk(fd,0,path,None)
         except TimeoutError:
             if not inspect or revoked.is_set():
                 raise
             state = 'partial-timeout'
-        if inspect and not os.path.samestat(os.fstat(fd),os.stat(root['path'],follow_symlinks=False)):
-            return 'changed',set(),[]
+        if not os.path.samestat(os.fstat(fd),os.stat(root['path'],follow_symlinks=False)):
+            return 'changed',{},[]
     finally:
         os.close(fd)
     return ('incomplete' if limits and state=='checked' else state),names,sorted(limits)
+
+
+def candidate_evidence(lookups):
+    files = {}
+    overflow = False
+    for index,keys,reason,key,quality in lookups:
+        match = keys.get(key)
+        for hit in match if isinstance(match,list) else (match,) if match else ():
+            if hit is None:
+                overflow = True
+                continue
+            directory,_ = hit.directory.location()
+            path = str(directory/hit.name)
+            previous = files.get(path)
+            if previous is None:
+                if len(files)==CANDIDATES_PER_ROW:
+                    overflow = True
+                    continue
+                try:
+                    path.encode('utf-8')
+                except UnicodeEncodeError:
+                    overflow = True
+                    continue
+                previous = files[path] = [index,hit,[],None]
+            if hit.stamp!=previous[1].stamp:
+                continue
+            if hit.sidecar and not previous[1].sidecar:
+                previous[:2] = index,hit
+            if reason not in previous[2]:
+                previous[2].append(reason)
+            if quality is not None:
+                previous[3] = max(quality,previous[3] or 0)
+    return files,overflow
+
+
+def verified_candidate_parent(root,hit,deadline):
+    path,identities = hit.directory.location()
+    def check():
+        if time.monotonic()>=deadline:
+            raise TimeoutError
+    if (not path.is_relative_to(root['path']) or identities[0]!=f"{root['dev']}:{root['ino']}"):
+        raise NotADirectoryError(errno.ENOTDIR,'Comparison folder changed')
+    fd = open_directory_chain(path,check,identities)
+    try:
+        check()
+        info = os.stat(hit.name,dir_fd=fd,follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or file_stamp(info)!=hit.stamp:
+            raise FileNotFoundError(errno.ENOENT,'Candidate changed')
+        if hit.sidecar:
+            sidecar = Path(hit.name).with_suffix('.json').name
+            if file_stamp(os.stat(sidecar,dir_fd=fd,follow_symlinks=False))!=hit.sidecar:
+                raise FileNotFoundError(errno.ENOENT,'Candidate evidence changed')
+        if os.readlink(f'/proc/self/fd/{fd}')!=str(path):
+            raise NotADirectoryError(errno.ENOTDIR,'Comparison folder changed')
+        return str(path)
+    finally:
+        os.close(fd)
 
 
 def settings(data):
@@ -1794,6 +1929,8 @@ class Queue:
         self.embedded_cache = EmbeddedCache()
         self.delivery_checks = FolderChecks()
         self.name_cache = None
+        self.candidate_opens = {}
+        self.candidate_tokens = {}
         self.folder_version = secrets.token_hex(8)
         self.on_demand = on_demand
         self.debug_path = debug_path
@@ -2075,18 +2212,89 @@ class Queue:
                     or location['folderId'] != data.get('folderId')):
                 raise Problem(changed)
             self.observe_folder(location)
-            try:
-                process = subprocess.Popen(['/usr/bin/xdg-open',location['path']],
-                                           stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL,start_new_session=True)
-            except OSError:
-                raise Problem('Could not start the desktop folder opener. Check xdg-open.') from None
+            process = self.start_folder_opener(location['path'])
+        return self.folder_opened(process,'download folder')
+
+    @staticmethod
+    def start_folder_opener(path):
+        try:
+            return subprocess.Popen(['/usr/bin/xdg-open',path],
+                                    stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,start_new_session=True)
+        except OSError:
+            raise Problem('Could not start the desktop folder opener. Check xdg-open.') from None
+
+    @staticmethod
+    def folder_opened(process,label):
         try:
             if process.wait(timeout=.25):
-                raise Problem('Could not open the download folder. Check your desktop file manager.')
+                raise Problem(f'Could not open the {label}. Check your desktop file manager.')
         except subprocess.TimeoutExpired:
             threading.Thread(target=process.wait,daemon=True).start()
-        return dict(note='Requested opening the download folder.')
+        return dict(note=f'Requested opening the {label}.')
+
+    def open_candidate_folder(self,data):
+        changed = 'Duplicate candidate changed or expired. Refresh the folder check in Settings.'
+        if set(data)!={'op','token'} or not isinstance(data['token'],str) or len(data['token'])!=32:
+            raise Problem(changed)
+        token = data['token']
+        with self.guard:
+            scan = self.name_cache
+            evidence = self.candidate_opens.get(token)
+            if self.stopping or not scan or self.monotonic()>=scan[0] or evidence is None:
+                raise Problem(changed)
+            _,index,hit = evidence
+            root = self.config['compareFolders'][index]
+        try:
+            task = self.scan_checks.start(('open',root['path']),verified_candidate_parent,root,hit,share=False)
+            path = self.scan_checks.result(task)
+        except OSError:
+            raise Problem(changed) from None
+        with self.guard:
+            if (self.stopping or self.name_cache is not scan or self.monotonic()>=scan[0]
+                    or self.candidate_opens.get(token) is not evidence):
+                raise Problem(changed)
+            process = self.start_folder_opener(path)
+        return self.folder_opened(process,'candidate folder')
+
+    def present_candidates(self,rows,scan):
+        # Give each row a chance to show its first path before spending the remaining budget.
+        candidates = [list(files.items()) for files,_ in rows]
+        output = [[] for _ in rows]
+        overflow = [flag for _,flag in rows]
+        remaining = CANDIDATE_RESPONSE_BYTES
+        for position in range(CANDIDATES_PER_ROW):
+            for i,entries in enumerate(candidates):
+                if position>=len(entries):
+                    continue
+                path,(index,hit,evidence,quality) = entries[position]
+                identity = (path,hit.stamp)
+                token = self.candidate_tokens.get(identity) or secrets.token_hex(16)
+                candidate = dict(path=path,evidence=evidence,token=token)
+                if quality is not None:
+                    candidate['quality'] = quality
+                size = len(json.dumps(candidate))+2
+                if size>remaining:
+                    overflow[i] = True
+                    continue
+                remaining -= size
+                output[i].append(candidate)
+                prior = self.candidate_opens.get(token)
+                if prior is None:
+                    if len(self.candidate_opens)>=CANDIDATE_TOKENS:
+                        expired,_,_ = self.candidate_opens.pop(next(iter(self.candidate_opens)))
+                        del self.candidate_tokens[expired]
+                    self.candidate_tokens[identity] = token
+                # The passes share a token only for the same checked file. Keep its
+                # sidecar check when the embedded pass adds evidence for that file.
+                if prior is None or (hit.sidecar and not prior[2].sidecar):
+                    self.candidate_opens[token] = (identity,index,hit)
+        return dict(candidates=output,candidateOverflow=overflow,candidateScan=scan[3])
+
+    def clear_candidate_scan(self):
+        self.name_cache = None
+        self.candidate_opens.clear()
+        self.candidate_tokens.clear()
 
     def update(self, config):
         if self.prefs and config != self.config:
@@ -2108,7 +2316,7 @@ class Queue:
             self.embedded_cache = EmbeddedCache()
             self.scan_revoked.set()
             self.scan_revoked = threading.Event()
-            self.name_cache = None
+            self.clear_candidate_scan()
             self.folder_version = secrets.token_hex(8)
         self.config = config
         if changed:
@@ -2466,6 +2674,11 @@ class Queue:
             options = self.config['compareOptions']
             bounds = tuple(self.config[key] for key in SCAN_BOUNDS)
             scope,cache = self.scan_revoked,self.embedded_cache
+            scan = None
+            if data.get('includeCandidates') is True:
+                scan = self.name_cache
+                if not scan or data.get('candidateScan')!=scan[3] or self.monotonic()>=scan[0]:
+                    raise Problem('Comparison check changed. Refresh the check.')
         budget = [EMBEDDED_BATCH]
         inspect = partial(cache.inspect,budget=budget)
         tasks = {}
@@ -2478,34 +2691,48 @@ class Queue:
         matches = [None]*len(names)
         states = []
         limits = []
+        lookups = [[] for _ in names] if scan else None
         for i,task in tasks.items():
             try:
                 state,keys,reached = self.embedded_checks.result(task)
             except OSError as exc:
-                state,keys,reached = folder_issue(exc),set(),[]
+                state,keys,reached = folder_issue(exc),{},[]
             states.append(state)
             limits.append(reached)
             exact = {}
             for key in keys:
                 if key[0]=='embedded-exact':
                     pair = key[1:3]
-                    exact[pair] = max(exact.get(pair,0),key[3])
+                    exact.setdefault(pair,[]).append(key)
+            for hits in exact.values():
+                hits.sort(key=lambda key:key[3],reverse=True)
             for j,(info,c) in enumerate(zip(details,candidates)):
                 if not names[j]:
                     continue
                 pair = (info.get('id'),c.get('sourceId'))
-                quality = None if c.get('multiple') else exact.get(pair)
-                weak = (('embedded-id',pair[0]) in keys or ('embedded-source',pair[1]) in keys or
-                        any(('embedded-title',*k[1:]) in keys for k in detail_keys(info) if k[0]=='title'))
+                exact_keys = () if c.get('multiple') else exact.get(pair,())
+                quality = exact_keys[0][3] if exact_keys else None
+                weak_keys = [('embedded-id',pair[0]),('embedded-source',pair[1])]
+                weak_keys.extend(('embedded-title',*k[1:]) for k in detail_keys(info) if k[0]=='title')
+                weak = any(key in keys for key in weak_keys)
+                if lookups is not None:
+                    lookups[j].extend((i,keys,key[0],key,key[3]) for key in exact_keys)
+                    lookups[j].extend((i,keys,key[0],key,None) for key in weak_keys)
                 old = matches[j]
                 if quality and quality>(old or {}).get('quality',0):
                     matches[j] = dict(root=i,quality=quality)
                 elif weak and old is None:
                     matches[j] = dict(root=i)
+        rows = [candidate_evidence(row) for row in lookups] if lookups is not None else None
+        result = dict(folderVersion=version,embedded=matches,states=states,limits=limits)
         with self.guard:
             if scope.is_set():
                 raise Problem('Comparison folders changed. Refresh the check.')
-        return dict(folderVersion=version,embedded=matches,states=states,limits=limits)
+            if rows is not None:
+                if self.name_cache is not scan or self.monotonic()>=scan[0]:
+                    raise Problem('Comparison check changed. Refresh the check.')
+                result.update(self.present_candidates(rows,scan))
+        return result
 
     def compare_names(self, data):
         names = data.get('names')
@@ -2534,6 +2761,10 @@ class Queue:
                 version = self.folder_version
                 cached = self.name_cache
             if (data.get('refresh') and cached is before) or not cached or self.monotonic()>=cached[0]:
+                with self.guard:
+                    if scope.is_set():
+                        raise Problem('Comparison folders changed. Refresh the check.')
+                    self.clear_candidate_scan()
                 # Start every root before waiting. A stalled mount must not consume the
                 # time available to a healthy root, or be retried by every open tab.
                 tasks = [self.scan_checks.start(('scan',r['path']),scan_names,r,options.get(r['path'],{}),bounds,
@@ -2544,10 +2775,11 @@ class Queue:
                     try:
                         scans.append(self.scan_checks.result(task))
                     except OSError as exc:
-                        scans.append((folder_issue(exc),set(),[]))
-                cached = (self.monotonic()+COMPARE_SECONDS, scans, self.clock())
-            _, scans, checked = cached
+                        scans.append((folder_issue(exc),{},[]))
+                cached = (self.monotonic()+COMPARE_SECONDS,scans,self.clock(),secrets.token_hex(8))
+            _,scans,checked,_ = cached
             matches,reasons = [],[]
+            rows = [] if data.get('includeCandidates') is True else None
             for row,info in zip(names,details):
                 keys = [(key[0],key) for key in detail_keys(info)]
                 keys.extend(('name',name_key(stem)) for stem in row)
@@ -2555,12 +2787,18 @@ class Queue:
                                      for i,(_,files,_) in enumerate(scans) if key in files),(None,None))
                 matches.append(index)
                 reasons.append(reason)
+                if rows is not None:
+                    rows.append(candidate_evidence((i,files,reason,key,None) for reason,key in keys
+                                                   for i,(_,files,_) in enumerate(scans)))
+            result = dict(folderVersion=version,checkedAt=checked,matches=matches,reasons=reasons,
+                          states=[state for state,_,_ in scans],limits=[reached for _,_,reached in scans])
             with self.guard:
                 if version!=self.folder_version:
                     raise Problem('Comparison folders changed. Refresh the check.')
                 self.name_cache = cached
-            return dict(folderVersion=version,checkedAt=checked,matches=matches,reasons=reasons,
-                        states=[state for state,_,_ in scans],limits=[reached for _,_,reached in scans])
+                if rows is not None:
+                    result.update(self.present_candidates(rows,cached))
+            return result
         finally:
             self.scan_guard.release()
 
@@ -2607,6 +2845,8 @@ class Queue:
             return dict(png=artwork(data.get('name'),poster=True))
         if op == 'openFolder':
             return self.open_download_folder(data)
+        if op == 'openCandidateFolder':
+            return self.open_candidate_folder(data)
         # Validate the chosen destination outside the queue lock. If settings change during
         # the probe, the reviewed settings must not overwrite the newer choice.
         prepared = previous = None
