@@ -3808,7 +3808,11 @@ def check_filename_fallback(js,click,clickNode,web,request,url,tmp):
             assert not any('info' in data or 'rows' in data for data in calls[started:])
             count=len(q.history)
             click('save')
-            until(lambda:len(q.history)>count or bool(q.failed))
+            try:
+                until(lambda:len(q.history)>count or bool(q.failed))
+            except AssertionError as exc:
+                raise AssertionError((case,js("return $('note').textContent"),
+                                      [data['op'] for data in calls[started:]],q.browser_hold)) from exc
             saved=q.history[0]
             assert saved['filename']==expected,(case,saved)
             assert (output/expected).read_bytes()==source.read_bytes()
@@ -4966,6 +4970,11 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:'other' in web.queue.records)
             until(lambda:js("return $('spaceError').hidden && $('done').textContent==='Completed (1)'"))
             print('PASS · saved queue recovery, long queue jump, hold, solo, now, browser policy, fixed detail modes, pinned presets, picker and submitted URL, incremental cards, saved lookup on demand, badge, priority, poster fit, cross-tab success and navigation, low/unknown quality, artwork choices, close after save, ineligible cleanup, group links, unloaded tabs, page reflow, real pointer drags, restored width, version badge, visible pin buttons, steady frame at two viewport sizes, left and right dock, Firefox restart, explicit repeat, auto-review, saved permission, tabs, long names, history, pause, ETA, panels, retry, cancel, clear, permission gate, dedup, 720p floor, highest, unknown, batch, navigation, JSON, single, replay, two tabs, progress, auto-save, completed, clear')
+            # Start this fixture with fresh Firefox storage, like the focused run.
+            request('',method='DELETE')
+            session=''
+            resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
+            session='/session/'+resp['sessionId']
             check_filename_fallback(js,click,clickNode,web,request,url,tmp)
         finally:
             release.set()
