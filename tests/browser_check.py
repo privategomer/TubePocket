@@ -391,7 +391,7 @@ def until(fn, seconds=15):
 def check_extension_reader(js,request,url,tmp):
     # Page scripts and Firefox content scripts receive different fetch wrappers.
     # Use the generated reader and detector in an isolated extension on loopback.
-    script=source_script('a'*64)
+    script=pocket.render_script('a'*64)
     detector=script[script.index('const legacyHost'):script.index('const box =')]
     detector=detector.replace('const legacyHost =','let legacyHost =')
     reader=script[script.index('async function readHtml('):script.index('function autoReview(')]
