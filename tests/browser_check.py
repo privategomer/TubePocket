@@ -842,6 +842,75 @@ def check_presentation(js,click,clickNode,web,request,url,tmp):
     web.queue=original
     print('PASS · live Queue and Completed artwork after long lists, proportional 332px pinned and floating fit, authenticated folder opening and stale capability')
 
+def check_scan_limits(js,click,web,request,url,tmp):
+    archive=tmp/'Scan archive'
+    at24=archive.joinpath(*['x']*24)
+    at25=at24/'x'
+    at25.mkdir(parents=True)
+    (at24/'Downloads [720p].mp4').write_bytes(b'fixture')
+    (at25/'Downloads [1080p].mp4').write_bytes(b'fixture')
+    wide=tmp/'Wide archive'
+    wide.mkdir()
+    for i in range(28):
+        (wide/f'.{i}').touch()
+    previous=web.queue
+    web.queue=q=pocket.Queue(tmp/'scan-output',prefs=tmp/'scan-settings.json')
+    try:
+        q.action(dict(op='settings',rights=True,pattern='{title} [{quality}]'))
+        q.action(dict(op='pause',paused=True))
+        folder=dict(op='comparisonFolder',path=str(archive),approved=True)
+        q.action(dict(folder,add=True))
+        q.action(dict(folder,option='subfolders',enabled=True,folderVersion=q.folder_version))
+        q.action(dict(folder,path=str(wide),add=True))
+        request('/url',{'url':url+'/web/links#idle'})
+        click('toggle')
+        click('settings')
+        def matches():
+            return js("return [...$('results').querySelectorAll('.match')].map(n=>!n.hidden)")
+        def enter_limit(name,value):
+            field=js(f"return $({json.dumps(name)})")
+            target='/element/'+next(iter(field.values()))
+            request(target+'/clear',{})
+            request(target+'/value',{'text':value})
+        until(lambda:matches()==[True,False])
+        assert js("return !$('scanBounds').hidden && $('scanDepth').value==='24' && $('scanEntries').value==='20000'")
+        assert js("return $('comparisonList').textContent.includes('Depth limit reached (24)')")
+        js("""const send=window.GM_xmlhttpRequest;
+            window.GM_xmlhttpRequest=opts=>{
+              const data=JSON.parse(opts.data);
+              return data.op==='compareNames' && data.refresh
+                ?send({...opts,onload:reply=>{window.oldScan=()=>opts.onload(reply)}}):send(opts);
+            };""")
+        click('refreshFolders')
+        until(lambda:js("return !!window.oldScan"))
+        old=q.folder_version
+        enter_limit('scanDepth','25')
+        until(lambda:js("return $('saved').textContent==='Saved'") and matches()==[True,True])
+        assert q.config['scanDepth']==25 and q.folder_version!=old
+        js("window.oldScan()")
+        assert matches()==[True,True]
+        assert js("return !$('comparisonList').textContent.includes('limit reached')")
+        enter_limit('scanEntries','27')
+        until(lambda:js("return $('comparisonList').lastChild.textContent.includes('Entry limit reached (27)')"))
+        assert q.config['scanEntries']==27 and matches()==[True,True]
+        current_action=q.action
+        def churn_before_submit(data):
+            if data.get('op')=='submit':
+                current_action(dict(op='settings',scanDepth=26))
+                current_action(dict(op='settings',scanDepth=25))
+            return current_action(data)
+        q.action=churn_before_submit
+        click('videos')
+        click('save')
+        until(lambda:js("return $('note').textContent.includes('Comparison settings changed')") or len(q.waiting)>0)
+        assert not q.waiting
+        # The next fixture opens the same page and needs a fresh document.
+        request('/url',{'url':'about:blank'})
+        print('PASS · Settings scan bounds, retained matches, late evidence and stale approval')
+    finally:
+        web.queue=previous
+
+
 def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     original=web.queue
     archive=tmp/'Archive'
@@ -3722,6 +3791,7 @@ def run(tmp,packaged_only=False):
             check_presentation(js,click,clickNode,web,request,url,tmp)
             check_group_review(js,click,web,request,url,tmp)
             check_saved_redirects(js,click,web,request,url,tmp)
+            check_scan_limits(js,click,web,request,url,tmp)
             check_batch_panel(js,click,clickNode,web,request,url,tmp)
             check_quality_history(js,click,clickNode,web,request,url,tmp)
             check_video_queue(js,click,clickNode,web,request,url,tmp,capture)

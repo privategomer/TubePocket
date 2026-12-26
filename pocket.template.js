@@ -984,6 +984,11 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <div class="line"><button id="addFolder" disabled>+ Add folder</button><button id="refreshFolders" disabled>Refresh</button></div>
 </div>
 <div id="comparisonList"></div>
+<div id="scanBounds" hidden>
+<label>Maximum scan depth<input id="scanDepth" type="number" required disabled></label>
+<label>Maximum entries per folder scan<input id="scanEntries" type="number" required disabled></label>
+<small>Each comparison folder has its own budget. The root is depth 0. Skipped entries count toward the entry limit.</small>
+</div>
 <small id="folderState" role="status"></small><hr>
 <label class="item"><input type="checkbox" id="preallocate">Reserve disk space before each download</label>
 <small>Reserve the remaining space for a direct file or one segment at a time for HLS. A failed reservation pauses the queue. Assembling an MP4 and embedding tags can need extra space.</small>
@@ -1290,7 +1295,8 @@ click($("artShortcut"),()=>{
   $("poster").open=true;
 });
 
-const inputs=["closePolicy","minimum","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embeddingMode","exportSource","rights","wide","folder","nameLimit","dock","preallocate"];
+const scanBounds={scanDepth:"Depth",scanEntries:"Entry"};
+const inputs=["closePolicy","minimum","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embeddingMode","exportSource","rights","wide","folder","nameLimit","dock","preallocate",...Object.keys(scanBounds)];
 let rows=[], current="", busy=false, timer, scanning, online=false, polling=false;
 let dirty=new Set(), writing=null, saveTimer, page="videos", snapshot, sequence=0;
 let openingFolder=false;
@@ -1505,10 +1511,11 @@ function compatibleSettings(values){
     values.embedTags=values.embeddingMode==="keywords";
     delete values.embeddingMode;
   }
+  for(const name of Object.keys(scanBounds)) if($(name).disabled) delete values[name];
   return values;
 }
 function config(){
-  return compatibleSettings(Object.fromEntries(inputs.map(k=>[k,value(k)])));
+  return compatibleSettings(Object.fromEntries(inputs.filter(k=>!(k in scanBounds) || !$(k).disabled).map(k=>[k,value(k)])));
 }
 function syncSettings(cfg) {
   detailedEmbedding=typeof cfg.embeddingMode==="string";
@@ -1516,6 +1523,15 @@ function syncSettings(cfg) {
   if(!detailedEmbedding) cfg={...cfg,embeddingMode:cfg.embedTags?"keywords":"off"};
   $("exportSource").disabled=typeof cfg.exportSource!=="boolean";
   $("hlsParallel").disabled=!Number.isInteger(cfg.hlsParallel);
+  $("scanBounds").hidden=!snapshot.scanBounds;
+  for(const name of Object.keys(scanBounds)){
+    const field=$(name), range=snapshot.scanBounds?.[name];
+    field.disabled=!range;
+    if(range){
+      field.min=range[0];
+      field.max=range[2];
+    }
+  }
   let changed=false;
   for(const k of inputs){
     if(dirty.has(k) || !(k in cfg)) continue;
@@ -2361,19 +2377,25 @@ click($("undoMatches"),()=>{
   selection();
 });
 
-function folderStatus(state){
+function scanLimitLabels(limits){
+  return [...new Set(limits)].filter(key=>Object.hasOwn(scanBounds,key)).map(key=>
+    scanBounds[key]+" limit reached ("+snapshot.settings[key].toLocaleString()+")");
+}
+function folderStatus(state,limits=[]){
   if(!state) return "Not checked";
   if(state==="checked") return "Checked";
-  if(state==="incomplete") return "Partial check · scan limit reached";
+  const reached=scanLimitLabels(limits);
+  if(state==="incomplete") return "Partial check · "+(reached.join(" · ")||"scan limit reached");
   const labels={changed:"folder changed, check the mount before adding it again",missing:"not found or not mounted",
     permission:"permission denied",network:"network unreachable",timeout:"timed out, try Refresh",
     mount:"add nested mounts separately",stale:"stale mount",unavailable:"unavailable or I/O error"};
   const partial=state.startsWith("partial-");
-  return (partial?"Partial check":"Skipped")+" · "+(labels[state.replace(/^partial-/,"")]||labels.unavailable);
+  return [partial?"Partial check":"Skipped",labels[state.replace(/^partial-/,"")]||labels.unavailable,...reached].join(" · ");
 }
 let folderEditing=false;
 function folderScope(state){
-  return JSON.stringify([state?.settings.compareFolders,state?.settings.compareOptions]);
+  return JSON.stringify([state?.settings.compareFolders,state?.settings.compareOptions,
+    ...Object.keys(scanBounds).map(key=>state?.settings[key])]);
 }
 function folderControls(){
   $("addFolder").disabled=folderEditing || !online || !snapshot?.folderVersion;
@@ -2395,23 +2417,24 @@ async function editComparison(data,scope){
     await command({...data,op:"comparisonFolder",approved:true,folderVersion:fresh.folderVersion});
   }catch(error){
     await status();
-    folderRows(snapshot?.settings.compareFolders||[],folderStates);
+    folderRows(snapshot?.settings.compareFolders||[],folderStates,folderLimits);
     throw error;
   }finally{
     folderEditing=false;
     folderControls();
   }
 }
-let folderStates=[];
-function folderRows(roots,states=[]){
+let folderStates=[],folderLimits=[];
+function folderRows(roots,states=[],limits=[]){
   const options=snapshot?.settings.compareOptions;
   const scope=folderScope(snapshot);
   folderStates=states;
+  folderLimits=limits;
   $("comparisonHelp").hidden=!options;
   $("comparisonList").replaceChildren(...roots.map(({path},i)=>{
     const group=el("div"),line=el("div"),label=el("span",path),remove=el("button","Remove");
     line.className="item";
-    const state=el("small",folderStatus(states[i]));
+    const state=el("small",folderStatus(states[i],limits[i]));
     if(states[i] && states[i]!=="checked") state.className="problem";
     label.append(state);
     remove.setAttribute("aria-label","Remove "+path+" from duplicate checks");
@@ -2458,6 +2481,7 @@ function compareReview(refresh=false){
   folderControls();
   if(folderListKey!==version){
     folderListKey=version;
+    undo=[];
     for(const row of displayedRows()) matchLabel(row,null);
     clearTimeout(comparisonTimer);
     ++comparisonRun;
@@ -2512,11 +2536,11 @@ function compareReview(refresh=false){
         comparisonKey="";
         return status();
       }
-      const issues=reply.states.filter(s=>s!=="checked");
+      const issues=reply.states.flatMap((state,i)=>state==="checked"?[]:[folderStatus(state,reply.limits?.[i])]);
       hint.hidden=!issues.length || !names.length;
-      hint.textContent=issues.length?"Duplicate check · "+(issues.length===1?folderStatus(issues[0]):
-        issues.length+" folders need attention")+" · See Settings":"";
-      folderRows(roots,reply.states);
+      hint.textContent=issues.length?"Duplicate check · "+(issues.length===1?issues[0]:
+        [issues.length+" folders need attention",...scanLimitLabels(reply.limits?.flat()||[])].join(" · "))+" · See Settings":"";
+      folderRows(roots,reply.states,reply.limits);
       $("folderState").textContent="Last check · "+new Date(reply.checkedAt*1000).toLocaleTimeString();
       candidates.forEach((row,i)=>matchLabel(row,roots[reply.matches[i]]?.path,reply.reasons?.[i]));
       showExceptions();
@@ -2536,7 +2560,9 @@ function compareReview(refresh=false){
             if(hit && (hit.quality || !candidates[i].match))
               matchLabel(candidates[i],roots[hit.root].path,"embedded",hit.quality);
           });
-          progress(tags.states.every(s=>s==="checked")?"Embedded check complete":"Partial embedded check · Retry or select smaller folders");
+          const limits=scanLimitLabels(tags.limits?.flat()||[]);
+          progress(tags.states.every(s=>s==="checked")?"Embedded check complete":
+            ["Partial embedded check",...limits,"Retry or select smaller folders"].join(" · "));
           showExceptions();
         }catch{
           if(run===comparisonRun) progress("Embedded check unavailable · Refresh to retry");
@@ -4719,6 +4745,7 @@ async function submit(stream){
   busy=true; $("scan").disabled=true; selection();
   try {
     const reviewed=config();
+    const folderVersion=snapshot.scanBounds && snapshot.settings.compareFolders.length?snapshot.folderVersion:undefined;
     const {path:destination,folderId}=snapshot.destination;
     note("Sending selection to the local queue…");
     await flush();
@@ -4726,11 +4753,12 @@ async function submit(stream){
     for(let attempt=0; ;attempt++){
       if(!await refreshReviews(selected,stream)) return note("Selection changed. Review the replacement before downloading.");
       if(location.href!==current || !$("rights").checked || JSON.stringify(reviewed)!==JSON.stringify(config()) ||
+          (folderVersion && folderVersion!==snapshot.folderVersion) ||
           JSON.stringify(selected)!==JSON.stringify(selectedFiles())) {
         return note("Selection or settings changed. Review again.");
       }
       try{
-        reply=await send({op:"submit",version:3,approved:true,destination,folderId,...reviewed,rows:selected});
+        reply=await send({op:"submit",version:3,approved:true,destination,folderId,folderVersion,...reviewed,rows:selected});
         break;
       }catch(error){
         // Only an atomic expiry rejection guarantees nothing was queued.
