@@ -42,6 +42,10 @@ def fixture(path):
     if path=='/videos/second':
         return """<title>Second item</title><video></video>
             <link rel="preload" as="video" href="https://media.example.org/second-720p.mp4">"""
+    if path.startswith('/web/history-address/'):
+        return ('<title>Long saved source</title>'
+                '<a download href="https://media.example.org/main-1080p.mp4">1080p</a>'
+                '<script defer src="/bridge.js"></script>')
     if path in ('/web/history?id=42','/web/history?id=43'):
         return ('<title>Saved source '+path[-2:]+'</title>'
                 '<a download href="https://media.example.org/main-1080p.mp4">1080p</a>'
@@ -1108,6 +1112,186 @@ def check_quality_history(js,click,clickNode,web,request,url,tmp):
     assert js("return $('save').disabled")
     web.queue=original
     print('PASS · restarted quality history, exact query paste and tab identities, verified upgrade refusal and individual repeat')
+
+def check_native_linked_close(js,click,web,request,url,tmp):
+    original=web.queue
+    owner=request('/window',method='GET')
+    owner_page=url+'/other/video/title#focused'
+    web.queue=q=pocket.Queue(tmp/'native-close',lambda job,path,rate:shutil.copyfile(tmp/'test.mp4',path))
+    q.action(dict(op='settings',rights=True))
+    q.action(dict(op='pause',paused=True))
+    previous=None
+    try:
+        request('/url',{'url':owner_page})
+        until(lambda:js("return typeof window.openPocket==='function'"))
+        previous=js("return GM_getValue('closeSaved',false)")
+        js('''GM_setValue('closeSaved',true);
+            document.body.insertAdjacentHTML('afterbegin',
+              '<button id="openLinked">Open linked tab</button><a id="focusedLink" href="/blank">Stay here</a>');
+            window.anchorClicks=0;
+            document.querySelector('#focusedLink').onclick=()=>window.anchorClicks++;
+            document.querySelector('#openLinked').onclick=e=>{
+                if(e.isTrusted) window.linkedTab=window.open(window.linkedPage,'_blank');
+            };''')
+        click('toggle')
+        until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+        for vid in ('live','leave'):
+            child_page=url+'/'+vid+'/video/title'
+            js("window.linkedPage="+json.dumps(child_page))
+            button=js("return document.querySelector('#openLinked')")
+            request('/element/'+next(iter(button.values()))+'/click',{})
+            until(lambda:len(request('/window/handles',method='GET'))==2)
+            child,=set(request('/window/handles',method='GET'))-{owner}
+            request('/window',{'handle':child})
+            until(lambda:js("return location.href === "+json.dumps(child_page)))
+            click('toggle')
+            until(lambda:js("return sessionStorage.getItem('registered')==='video'"))
+            js('''let calls=0;
+                Object.defineProperty(window,'closeCalls',{get:()=>calls,set:value=>{
+                    calls=value;
+                    localStorage.setItem('nativeCloseCalls',String(calls));
+                    window.close();
+                }});''')
+            if vid=='leave':
+                js('''const send=window.GM_xmlhttpRequest;
+                    window.GM_xmlhttpRequest=opts=>send({...opts,onload:reply=>{
+                        if(JSON.parse(opts.data).op==='tabState' && JSON.parse(reply.responseText).state==='saved'){
+                            history.pushState({},'','/leave/video/title?video=98');
+                            window.navigatedOnReceipt=true;
+                        }
+                        opts.onload(reply);
+                    }});''')
+            request('/window',{'handle':owner})
+            js("window.testTabIds="+json.dumps([vid])+";localStorage.removeItem('nativeCloseCalls')")
+            click('videos')
+            if js("return $('collect').textContent==='Back to page'"):
+                click('collect')
+            click('collect')
+            until(lambda:js("return $('note').textContent.startsWith('Found 1 unique video') && !$('save').disabled"))
+            click('save')
+            until(lambda:len(q.waiting)==1)
+            job,=q.waiting
+            assert job['id']==vid and job['tab'],(vid,job['id'],bool(job['tab']))
+            request('/window',{'handle':child})
+            until(lambda:js("return window.receiptState==='waiting'"))
+            assert js("return window.closeCalls===0")
+            request('/window',{'handle':owner})
+            js("document.querySelector('#focusedLink').focus()")
+            def owner_state():
+                return js('''return [location.href,document.hasFocus(),document.hidden,
+                    document.activeElement?.id,window.anchorClicks,window.closeCalls]''')
+            assert owner_state()==[owner_page,True,False,'focusedLink',0,0]
+            assert js("return window.linkedTab.document.hidden")
+            q.action(dict(op='now',id=job['id'],ticket=job['ticket']))
+            until(lambda:job.get('filename'))
+            if vid=='live':
+                until(lambda:request('/window/handles',method='GET')==[owner])
+                assert js("return window.linkedTab.closed && localStorage.getItem('nativeCloseCalls')==='1'")
+                assert owner_state()==[owner_page,True,False,'focusedLink',0,0]
+            else:
+                request('/window',{'handle':child})
+                until(lambda:js("return window.navigatedOnReceipt && window.receiptState==='saved'"))
+                assert js("return [location.href,window.closeCalls]")==[child_page+'?video=98',0]
+                request('/window',method='DELETE')
+                request('/window',{'handle':owner})
+                assert js("return localStorage.getItem('nativeCloseCalls')") is None
+        print('PASS · native background tab closed once, owner URL and focused link retained, zero link clicks, stale receipt after navigation rejected')
+    finally:
+        for handle in request('/window/handles',method='GET'):
+            if handle!=owner:
+                request('/window',{'handle':handle})
+                request('/window',method='DELETE')
+        request('/window',{'handle':owner})
+        if previous is not None:
+            js("GM_setValue('closeSaved',"+json.dumps(previous)+");localStorage.removeItem('nativeCloseCalls'); delete window.testTabIds")
+        web.queue=original
+
+
+def check_history_address(js,click,clickNode,web,request,url,tmp):
+    original=web.queue
+    owner=request('/window',method='GET')
+    prefix='/web/history-address/'
+    long=url+prefix+'example/'*75+'x'*(646-len(url+prefix)-75*8)
+    short=url+'/web/history?id=43'
+    assert len(long)==646
+    web.queue=q=pocket.Queue(tmp/'history-address',lambda job,path,rate:shutil.copyfile(tmp/'test.mp4',path))
+    q.action(dict(op='settings',rights=True,dock='left'))
+    q.action(dict(op='pause',paused=True))
+    previous=None
+    try:
+        for address in (long,short):
+            request('/url',{'url':address})
+            until(lambda:js("return typeof window.openPocket==='function'"))
+            if previous is None:
+                previous=js("return GM_getValue('panelPixels',{})")
+            js("GM_setValue('panelPixels',{pinned:332})")
+            click('toggle')
+            until(lambda:js("return !$('save').disabled"))
+            click('save')
+            until(lambda:len(q.waiting)==1)
+            job,=q.waiting
+            q.action(dict(op='now',id=job['id'],ticket=job['ticket']))
+            until(lambda:job.get('filename'))
+            assert q.details[job['id']][-1]['sourcePage']==address
+        until(lambda:js("return $('done').textContent==='Completed (2)'"))
+        click('done')
+        until(lambda:js("return $('sourceList').options.length===2"))
+        assert set(map(tuple,js("return [...$('sourceList').options].map(o=>[o.label,o.value])")))=={
+            (long,long),(short,short)}
+        def select(address):
+            clickNode('#sourceList option[value='+json.dumps(address)+']')
+            assert js("return [$('sourceList').value,$('reopenSaved').href]")==[address,address]
+        def layout():
+            sizes=js('''const panel=root.querySelector('section'), queue=$('queue'), list=$('sourceList');
+                const p=panel.getBoundingClientRect(), q=queue.getBoundingClientRect(), s=list.getBoundingClientRect();
+                return {panel:p.width,left:p.left,right:p.right,vw:innerWidth,top:p.top,bottom:p.bottom,vh:innerHeight,
+                    selector:s.width,selectorLeft:s.left,selectorRight:s.right,
+                    viewportLeft:q.left,viewportRight:q.left+queue.clientWidth,
+                    overflow:[panel,queue].map(n=>n.scrollWidth-n.clientWidth)};''')
+            assert sizes['panel']==332 and 0<=sizes['left']<sizes['right']<=sizes['vw'],sizes
+            assert 0<=sizes['top']<sizes['bottom']<=sizes['vh'],sizes
+            assert sizes['viewportLeft']<=sizes['selectorLeft']<sizes['selectorRight']<=sizes['viewportRight'],sizes
+            assert max(sizes['overflow'])<=1,sizes
+        layout()
+        select(short)
+        select(long)
+        reopen=js("return $('reopenSaved')")
+        request('/element/'+next(iter(reopen.values()))+'/value',{'text':'\ue004'})
+        assert js("return root.activeElement===$('sourceAddress').querySelector('summary')")
+        def key_return():
+            request('/actions',{'actions':[{'type':'key','id':'history-keys','actions':[
+                {'type':'keyDown','value':'\ue007'},{'type':'keyUp','value':'\ue007'}]}]})
+        def revealed(address):
+            assert js('''const n=$('fullSourceAddress');
+                return [$('sourceAddress').open,n.checkVisibility(),n.textContent]''')==[True,True,address]
+            layout()
+        assert js("return !$('sourceAddress').open")
+        key_return()
+        revealed(long)
+        key_return()
+        assert js("return !$('sourceAddress').open")
+        clickNode('#sourceAddress summary')
+        revealed(long)
+        select(short)
+        revealed(short)
+        select(long)
+        revealed(long)
+        click('reopenSaved')
+        until(lambda:len(request('/window/handles',method='GET'))==2)
+        child,=set(request('/window/handles',method='GET'))-{owner}
+        request('/window',{'handle':child})
+        assert request('/url',method='GET')==long
+        print('PASS · 646-character saved URL fits at 332 px, reveals by keyboard and pointer, updates on selection and reopens exactly')
+    finally:
+        for handle in request('/window/handles',method='GET'):
+            if handle!=owner:
+                request('/window',{'handle':handle})
+                request('/window',method='DELETE')
+        request('/window',{'handle':owner})
+        if previous is not None:
+            js("GM_setValue('panelPixels',"+json.dumps(previous)+")")
+        web.queue=original
+
 
 def check_video_queue(js,click,clickNode,web,request,url,tmp,capture):
     original=web.queue
@@ -3524,6 +3708,8 @@ def run(tmp,packaged_only=False):
             check_best_quality(js,click,clickNode,web,net,request,url,tmp,packaged=True)
             if packaged_only:
                 return
+            check_native_linked_close(js,click,web,request,url,tmp)
+            check_history_address(js,click,clickNode,web,request,url,tmp)
             check_best_quality(js,click,clickNode,web,net,request,url,tmp)
             check_discovery(js,click,web,net,request,url,tmp)
             check_extension_reader(js,request,url,tmp)
