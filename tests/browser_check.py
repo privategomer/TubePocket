@@ -1346,7 +1346,7 @@ def check_history_address(js,click,clickNode,web,request,url,tmp):
         until(lambda:len(request('/window/handles',method='GET'))==2)
         child,=set(request('/window/handles',method='GET'))-{owner}
         request('/window',{'handle':child})
-        assert request('/url',method='GET')==long
+        until(lambda:request('/url',method='GET')==long)
         print('PASS · 646-character saved URL fits at 332 px, reveals by keyboard and pointer, updates on selection and reopens exactly')
     finally:
         for handle in request('/window/handles',method='GET'):
