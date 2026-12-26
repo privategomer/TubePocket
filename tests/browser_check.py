@@ -4106,8 +4106,113 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
         web.queue=original
 
 
+def check_tag_routing(js,click,clickNode,web,request,url,tmp):
+    original=web.queue
+    state=tmp/'tag-routing'
+    library=state/'library'
+    trips=library/'Trips'
+    cities=state/'Cities'
+    trips.mkdir(parents=True)
+    cities.mkdir()
+    stages={}
+    def fetch(job,path,rate):
+        stages[job['id']]=path.parent.parent
+        shutil.copyfile(tmp/'test.mp4',path)
+    queue=pocket.Queue(library,fetch,prefs=state/'settings.json')
+    assert not (queue.paused or queue.pending or queue.history)
+    batches=[]
+    action=queue.action
+    def record(data):
+        if data['op']=='previewRoutes':
+            batches.append([row['info']['id'] for row in data['rows']])
+        return action(data)
+    queue.action=record
+    queue.action(dict(op='settings',rights=True,metadata=True,embeddingMode='off'))
+    queue.action(dict(op='pause',paused=True))
+
+    def edit(form,tags):
+        js(f"$('{form}').querySelector('select').value='replace';"
+           f"$('{form}').querySelector('textarea').value={json.dumps(tags)}")
+        clickNode(f'#{form} button')
+        until(lambda:js(f"return !!$('{form}').querySelector('[role=status]').textContent"))
+
+    def paths(container):
+        return js(f"return [...$('{container}').querySelectorAll('small.routePath')].map(n=>n.textContent)")
+
+    # Simulate a tighter filename limit on just one filesystem, through
+    # both the path preview and the descriptor used to publish the files.
+    pathconf,fpathconf=os.pathconf,os.fpathconf
+    def limit(path,key):
+        return 21 if path==trips and key=='PC_NAME_MAX' else pathconf(path,key)
+    def fd_limit(fd,key):
+        return 21 if os.path.samestat(os.fstat(fd),trips.stat()) and key=='PC_NAME_MAX' else fpathconf(fd,key)
+
+    web.queue=queue
+    try:
+        with patch.object(os,'pathconf',limit),patch.object(os,'fpathconf',fd_limit):
+            request('/url',{'url':url+'/streamonly/video/test'})
+            click('toggle')
+            until(lambda:js("return !$('tagRoutes').hidden"))
+            click('settings')
+            clickNode('#tagRoutes summary')
+            for count,(tag,folder) in enumerate([('travel','Trips'),('city',str(cities)),('forest',str(trips))],1):
+                js(f"$('routeTag').value='{tag}';$('routeFolder').value={json.dumps(folder)}")
+                click('addRoute')
+                until(lambda:js("return $('routeList').childElementCount")==count)
+            assert not batches,batches
+            click('videos')
+            click('pasteGroup')
+            request('/alert/text',{'text':'\n'.join(url+f'/tag00{i}/video/test' for i in range(6))})
+            request('/alert/accept',{})
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 6 of 6 group')"))
+            until(lambda:paths('results')==['Save to '+str(trips)]*6)
+            pasted=[ids for ids in batches if any(key.startswith('tag00') for key in ids)]
+            assert pasted==[[f'tag00{i}' for i in range(6)]],batches
+            assert js("return !$('save').disabled && !root.querySelector('.routeChoice')")
+            for index,tags in enumerate(['city','travel\ncity','travel\ncity','other'],3):
+                clickNode(f'#results article:nth-child({index}) .editItemTags')
+                edit('reviewTagForm',tags)
+            until(lambda:js("return root.querySelectorAll('.routeChoice').length===4 && $('save').disabled"))
+            clickNode('#results article:nth-child(4) .routeChoice')
+            assert js("return $('save').disabled")
+            clickNode('#results article:nth-child(5) .routeChoice:last-child')
+            expected=[trips,trips,cities,trips,cities,library]
+            destinations=['Save to '+str(folder) for folder in expected]
+            until(lambda:paths('results')==destinations and js("return !$('save').disabled"))
+            names=['Tag fixtu…g000','Tag fixtu…g001','Tag fixture tag002',
+                   'Tag fixtu…g003','Tag fixture tag004','Tag fixture tag005']
+            previews=js("return [...$('results').querySelectorAll('.preview summary code')].map(n=>n.textContent)")
+            assert previews==[name+'.mp4' for name in names],previews
+            click('save')
+            until(lambda:len(queue.waiting)==6)
+            click('work')
+            clickNode('#waitingTags summary')
+            until(lambda:js("return $('entries').querySelectorAll('.waitingTagPick').length===6"))
+            clickNode('#entries .item:first-child .waitingTagPick')
+            edit('waitingTagForm','city')
+            assert queue.waiting[0]['info']['tags']==['city']
+            assert paths('entries')==destinations
+            click('settings')
+            clickNode('#routeList button')
+            until(lambda:len(queue.config['tagRoutes'])==2)
+            click('work')
+            assert paths('entries')==destinations
+            click('pause')
+            until(lambda:len(queue.history)==6)
+            for i,(folder,name) in enumerate(zip(expected,names)):
+                assert stages[f'tag00{i}']==folder.parent
+                assert (folder/(name+'.mp4')).read_bytes()==(tmp/'test.mp4').read_bytes()
+                metadata=json.loads((folder/(name+'.json')).read_text())
+                assert metadata['id']==f'tag00{i}'
+                if i==0:
+                    assert metadata['tags']==['city']
+            print('PASS · tag route settings, per-item review, waiting edits, staging, six media and sidecar pairs')
+    finally:
+        web.queue=original
+
+
 def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_only=False,
-        tag_editing_only=False):
+        tag_editing_only=False,tag_routing_only=False):
     source=tmp/'test.mp4'
     clip(source)
     release=threading.Event()
@@ -4293,6 +4398,8 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 return check_duplicate_candidates(js,click,clickNode,web,request,url,tmp)
             if tag_editing_only:
                 return check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
+            if tag_routing_only:
+                return check_tag_routing(js,click,clickNode,web,request,url,tmp)
             if filename_fallback_only:
                 prepare_paired(web,tmp)
                 return check_filename_fallback(js,click,clickNode,web,request,url,tmp)
@@ -5237,6 +5344,11 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
             session='/session/'+resp['sessionId']
             check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
+            request('',method='DELETE')
+            session=''
+            resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
+            session='/session/'+resp['sessionId']
+            check_tag_routing(js,click,clickNode,web,request,url,tmp)
         finally:
             release.set()
             if session:
@@ -5250,5 +5362,6 @@ if __name__=='__main__':
         run(Path(root),paired_only=sys.argv[1:] in (['--paired-only'],['--packaged-only']),
             duplicate_candidates_only=sys.argv[1:]==['--duplicate-candidates-only'],
             filename_fallback_only=sys.argv[1:]==['--filename-fallback-only'],
-            tag_editing_only=sys.argv[1:]==['--tag-editing-only'])
+            tag_editing_only=sys.argv[1:]==['--tag-editing-only'],
+            tag_routing_only=sys.argv[1:]==['--tag-routing-only'])
 

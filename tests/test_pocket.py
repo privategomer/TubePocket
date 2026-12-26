@@ -54,6 +54,161 @@ class Checks(unittest.TestCase):
         self.base = Path(tmp.name)
         self.lib = self.base/'library'
 
+    def test_tag_routing_settings_and_containment(self):
+        self.lib.mkdir()
+        outside=self.base/'library-other'
+        outside.mkdir()
+        (self.lib/'escape').symlink_to(outside)
+        (self.lib/'file').write_text('test')
+        queue=app.Queue(self.lib)
+        status=queue.action(dict(op='status'))
+        self.assertEqual(status['settings']['tagRoutes'],[])
+        save=dict(op='settings',routeVersion=status['routeVersion'])
+        for rules in (None,{},[None],[{'tag':'x'}],[dict(tag='bad=',folder=str(outside))],
+                      [dict(tag='',folder='Trips')],[dict(tag='x',folder=10)],
+                      [dict(tag='x',folder='../library-other')],[dict(tag='x',folder='escape')],
+                      [dict(tag='x',folder='file')],[dict(tag='x',folder='missing')],
+                      [dict(tag='x',folder=str(outside/'missing'))]):
+            with self.subTest(rules=rules),self.assertRaisesRegex(app.Problem,'tagRoutes'):
+                queue.action(dict(save,tagRoutes=rules))
+        self.assertFalse((self.lib/'missing').exists())
+        self.assertFalse((outside/'missing').exists())
+        self.assertEqual(queue.config['tagRoutes'],[])
+        trips=self.lib/'Trips'
+        trips.mkdir()
+        rule=dict(tag='trip = new',folder='Trips')
+        reply=queue.action(dict(save,tagRoutes=[rule,rule],rights=True))
+        self.assertEqual(queue.config['tagRoutes'],[dict(tag='trip=new',folder='Trips')])
+        with self.assertRaisesRegex(app.Problem,'routes changed'):
+            queue.action(dict(save,tagRoutes=[]))
+        trips.rename(self.lib/'moved')
+        trips.symlink_to(outside)
+        rows=[dict(info=dict(id='a',tags=['trip=new'])),dict(info=dict(id='b',tags=['Trip=new']))]
+        reviews=queue.action(dict(op='previewRoutes',rows=rows,routeVersion=reply['routeVersion']))['routes']
+        self.assertIn('subfolder',reviews[0]['error'])
+        self.assertEqual(reviews[1]['options'][0]['path'],str(self.lib))
+        queue.action(dict(op='settings',tagRoutes=[],routeVersion=reply['routeVersion']))
+
+    def test_tag_routing_shared_folder_batch(self):
+        trips=self.lib/'Trips'
+        trips.mkdir(parents=True)
+        queue=app.Queue(self.lib)
+        rules=[dict(tag='travel',folder='Trips'),dict(tag='alias',folder=str(trips))]
+        status=queue.action(dict(op='settings',tagRoutes=rules,routeVersion=queue.route_version))
+        rows=[dict(row(str(i)),editedTags=['travel']) for i in range(100)]
+        rows[-1]['editedTags']=['travel','alias']
+        preview=dict(op='previewRoutes',routeVersion=status['routeVersion'],rows=rows)
+        with self.assertRaisesRegex(app.Problem,'permission'):
+            queue.action(preview)
+        queue.action(dict(op='settings',rights=True))
+        queue.action(dict(op='pause',paused=True))
+        with patch.object(queue,'check_destination',wraps=queue.check_destination) as probe:
+            def route_probes():
+                return [call.args[0] for call in probe.call_args_list if call.args[1]=='Tag route']
+            reviews=queue.action(preview)['routes']
+            self.assertEqual(route_probes(),[trips])
+            for item,review in zip(rows,reviews):
+                item['route']=review['options'][0]['choice']
+            reply=queue.action(dict(preview,op='submit',version=3,approved=True,
+                                    destination=str(self.lib),folderId=status['destination']['folderId']))
+            self.assertEqual(route_probes(),[trips,trips])
+        self.assertEqual([job['destination'] for job in reply['jobs']],[str(trips)]*100)
+
+    def test_tag_routing_choices_and_stale_approval(self):
+        trips=self.lib/'Trips'
+        cities=self.base/'Cities'
+        trips.mkdir(parents=True)
+        cities.mkdir()
+        (self.lib/'alias').symlink_to(trips)
+        queue=app.Queue(self.base/'other-default')
+        rules=[dict(tag='travel',folder='Trips'),dict(tag='city',folder=str(cities)),
+               dict(tag='alias',folder='alias')]
+        status=queue.action(dict(op='settings',rights=True,folder=str(self.lib),
+                                 tagRoutes=rules,routeVersion=queue.route_version))
+        queue.action(dict(op='pause',paused=True))
+        rows=[row(key) for key in ('a','b','c','d')]
+        rows[0]['info']['tags']=['travel','alias']
+        rows[1]['editedTags']=['travel','city']
+        rows[2]['editedTags']=['travel','city']
+        rows[3]['info']['tags']=['other']
+        version=status['routeVersion']
+        reviews=queue.action(dict(op='previewRoutes',routeVersion=version,rows=rows))['routes']
+        self.assertEqual([[option['path'] for option in review['options']] for review in reviews],
+                         [[str(trips)],[str(trips),str(cities)],[str(trips),str(cities)],[str(self.lib)]])
+        submit=dict(op='submit',version=3,approved=True,rows=rows,routeVersion=version,
+                    destination=str(self.lib),folderId=status['destination']['folderId'])
+        for item,review,index in zip(rows,reviews,[0,1,0,0]):
+            item['route']=review['options'][index]['choice']
+        for index,change in [(1,dict(route=None)),(2,dict(route=rows[1]['route'])),
+                             (1,dict(route=str(cities))),(2,dict(editedTags=['travel','city','new'])),
+                             (0,dict(info=dict(rows[0]['info'],tags=['travel'])))]:
+            changed=rows.copy()
+            changed[index]=dict(rows[index],**change)
+            with self.subTest(index=index,change=change),self.assertRaisesRegex(app.Problem,'destination'):
+                queue.action(dict(submit,rows=changed))
+            self.assertFalse(queue.waiting)
+        queue.action(dict(op='settings',tagRoutes=rules[:-1],routeVersion=version))
+        queue.action(dict(op='settings',tagRoutes=rules,routeVersion=queue.route_version))
+        with self.assertRaisesRegex(app.Problem,'routes changed'):
+            queue.action(submit)
+        self.assertFalse(queue.waiting)
+        submit['routeVersion']=queue.route_version
+        with self.assertRaisesRegex(app.Problem,'destination'):
+            queue.action(submit)
+        reviews=queue.action(dict(op='previewRoutes',routeVersion=queue.route_version,rows=rows))['routes']
+        for item,review,index in zip(rows,reviews,[0,1,0,0]):
+            item['route']=review['options'][index]['choice']
+        reply=queue.action(submit)
+        self.assertEqual([job['destination'] for job in reply['jobs']],list(map(str,[trips,cities,trips,self.lib])))
+        self.assertFalse(queue.action(submit)['added'])
+
+    def test_tag_routing_identity_waiting_and_restart(self):
+        trips=self.lib/'Trips'
+        trips.mkdir(parents=True)
+        cities=self.base/'Cities'
+        cities.mkdir()
+        prefs=self.base/'settings.json'
+        prefs.write_text(json.dumps(dict(minimum=720,parallel=2,kib=0,metadata=True)))
+        queue=app.Queue(self.lib,prefs=prefs)
+        rules=[dict(tag='travel',folder='Trips'),dict(tag='city',folder=str(cities))]
+        status=queue.action(dict(op='settings',rights=True,tagRoutes=rules,routeVersion=queue.route_version))
+        queue.action(dict(op='pause',paused=True))
+        item=dict(row(),editedTags=['travel'])
+        submit=dict(op='submit',approved=True,version=3,rows=[item],destination=str(self.lib),
+                    folderId=status['destination']['folderId'],routeVersion=status['routeVersion'])
+        preview=dict(op='previewRoutes',rows=[item],routeVersion=status['routeVersion'])
+        item['route']=queue.action(preview)['routes'][0]['options'][0]['choice']
+        trips.rename(self.lib/'original')
+        trips.mkdir()
+        with self.assertRaisesRegex(app.Problem,'destination'):
+            queue.action(submit)
+        self.assertFalse(queue.waiting)
+        item['route']=queue.action(preview)['routes'][0]['options'][0]['choice']
+        queue.action(submit)
+        job=queue.waiting[0]
+        queue.action(dict(op='editWaitingTags',tickets=[job['ticket']],edit=dict(mode='replace',tags=['city'])))
+        self.assertEqual(job['info']['tags'],['city'])
+        self.assertEqual(job['location']['path'],str(trips))
+        trips.rename(self.lib/'approved')
+        trips.mkdir()
+        stage=self.base/'video'
+        stage.write_bytes(b'fixture')
+        with self.assertRaisesRegex(app.Problem,'folder changed'):
+            queue.publish(job,stage,dict(height=720))
+        self.assertFalse(list(trips.iterdir()))
+        self.assertNotIn(str(trips),queue.session_path.read_text())
+        restored=app.Queue(self.lib,prefs=prefs)
+        self.assertFalse(restored.waiting)
+        self.assertEqual(restored.pending_tags,{'a':['city']})
+        with self.assertRaisesRegex(app.Problem,'routes changed'):
+            restored.action(submit)
+        item['editedTags']=restored.pending_tags['a']
+        preview['routeVersion']=submit['routeVersion']=restored.route_version
+        with self.assertRaisesRegex(app.Problem,'destination'):
+            restored.action(submit)
+        item['route']=restored.action(preview)['routes'][0]['options'][0]['choice']
+        self.assertEqual(restored.action(submit)['jobs'][0]['destination'],str(cities))
+
     def test_tag_editing_policy_and_validation(self):
         q=app.Queue(self.lib)
         def preview(detected, mode, user):
