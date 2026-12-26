@@ -87,6 +87,18 @@ function safeRecoveryPage(value){
     return u.href;
   }catch{return null;}
 }
+function pastedPage(link){
+  const page=safeRecoveryPage(link.href);
+  if(page) return page;
+  // A word-separated title can trip the opaque-token length guard. Allow
+  // just this route for an anonymous read, never for saved source locators.
+  if(link.href.length>2048 || link.search ||
+     !/^\/videos\/(?:[a-z0-9]{1,24}-){3,}xh[a-z0-9]{4,16}\/?$/i.test(link.pathname)) return null;
+  const check=new URL(link);
+  check.pathname=link.pathname.replaceAll("-","/");
+  if(!safeRecoveryPage(check.href)) return null;
+  return link.href.split("#")[0];
+}
 async function sourceFields(href,original=href){
   const sourcePage=safeRecoveryPage(href);
   const page=new URL(href);
@@ -211,7 +223,7 @@ function playerSettings(text,add,addFiles,facts){
         continue;
       }
       const fileList=key==="sources" || key==="mediaDefinitions" || (parent==="files" && key==="progressive");
-      if(fileList && Array.isArray(value)) addFiles(value);
+      if(fileList && Array.isArray(value)) addFiles(value,false,key);
       if(key==="mediaDefinitions") continue;
       if(key==="sources" && !value?.remote && !value?.standard?.remote){
         const entries=value?.standard?.h264;
@@ -278,7 +290,7 @@ function groupFileVersions(variants,activePlayers){
        links.some(f=>f.height===metadata[0].height)) metadata[0].group=family;
   }
 }
-function inspectPage(doc, href, playback){
+function inspectPage(doc,href,playback,lists=new Map()){
   const player=new Set(),facts=new Set();
   const base = new URL(href);
   // Detached playlist pages have no browsing context of their own.
@@ -295,7 +307,9 @@ function inspectPage(doc, href, playback){
       for (const data of [].concat(JSON.parse(tag.textContent))) nodes.push(...[].concat(data?.["@graph"] || data));
     } catch { /* A malformed block must not hide later video metadata. */ }
   }
-  const ld = nodes.find(x => [].concat(x?.["@type"]).includes("VideoObject")) || {};
+  const objects=nodes.filter(x=>[].concat(x?.["@type"]).includes("VideoObject"));
+  const ld=objects.find(x=>[x.url,x.mainEntityOfPage?.["@id"]].includes(base.href)) ||
+    (objects.length===1?objects[0]:{});
   const title = tidy(doc.title) || meta("og:title") || tidy(ld.name) || tidy(doc.querySelector("h1")?.textContent) || base.hostname;
   const author = ld.author || ld.creator || ld.publisher;
   const keywords = ld.keywords || meta("keywords");
@@ -321,7 +335,7 @@ function inspectPage(doc, href, playback){
     categories:Array.from(doc.querySelectorAll('a[href*="/category/"]'), a=>tidy(a.textContent,100)).filter(Boolean).slice(0,20)
   };
   const variants = new Map(), playlists=new Map();
-  const skip='aside,[data-ad],.advertisement,.related-videos,.recommendations,[data-preview],.video-preview,.thumb,.thumbnail,.video-thumb,.video-thumbnail';
+  const skip='aside,[data-ad],.advertisement,.related-videos,.recommendations,[data-preview],.preview,.video-preview,.thumb,.thumbnail,.video-thumb,.video-thumbnail';
   function previewCard(el){
     if(el.closest(skip)) return true;
     const card=el.closest(".video-item,.video-card,[data-video-id]");
@@ -337,6 +351,27 @@ function inspectPage(doc, href, playback){
     const h=heightOf(label);
     if(h && h<=8640 && player.size<20) player.add(h);
   }
+  function settings(data){
+    return [data.setup,data.sources && "sources="+data.sources,
+      data.mediaDefinitions && "mediaDefinitions="+data.mediaDefinitions];
+  }
+  const endpoints=new Set(),excluded=new Set(),players=[];
+  function exclude(src){
+    if(!src || typeof src!=="string") return;
+    try{excluded.add(new URL(src,mediaBase).href.split("#")[0]);}catch{}
+  }
+  for(const video of doc.querySelectorAll("video")){
+    if(!previewCard(video)){players.push(video);continue;}
+    exclude(video.currentSrc);
+    for(const el of [video,...video.querySelectorAll("source")]){
+      for(const src of [el.getAttribute("src"),el.dataset.src,el.dataset.hls,el.dataset.hlsUrl]) exclude(src);
+      for(const config of settings(el.dataset))
+        playerSettings(config,exclude,files=>{
+          for(const file of files) exclude(file?.videoUrl||file?.file||file?.src||file?.url);
+        },new Set());
+    }
+  }
+  const primary=players.length===1?players[0]:null;
   for(const el of doc.querySelectorAll(controls)){
     if(!el.closest("video") && !previewCard(el)) option(el.dataset.quality||el.dataset.resolution||tidy(el.textContent)||el.dataset.value);
   }
@@ -352,7 +387,7 @@ function inspectPage(doc, href, playback){
     if(/(?:^|[/_.-])(?:previews?|thumbs?|thumbnails?)(?:[/_.-]|$)/i.test(url.pathname)) return;
     url.hash="";
     const hls=/\.m3u8$/i.test(url.pathname) || /hls|mpegurl/i.test(type);
-    if(via==="Preload" && !hls) return;
+    if(excluded.has(url.href) && via!=="Player") return;
     if(hls || /\.mpd$/i.test(url.pathname)){
       facts.add(hls?"HLS":"DASH");
       for(const q of [].concat(hint)) option(q);
@@ -387,8 +422,7 @@ function inspectPage(doc, href, playback){
   // An empty player and a playing blob can coexist. Only the current URL
   // can inherit a video's measured height, never a separate metadata file.
   let decoded=0,playerNumber=0,activePlayers=0,blob=false;
-  for(const v of doc.querySelectorAll("video")){
-    if(previewCard(v)) continue;
+  for(const v of players){
     const h=v.videoHeight,src=v.currentSrc;
     if(src || v.getAttribute("src") || v.dataset.src || v.matches(configs) ||
        v.querySelector("source[src],source[data-src]")) activePlayers++;
@@ -396,7 +430,7 @@ function inspectPage(doc, href, playback){
     const kind=/^blob:/i.test(src)?"blob":src?"source set":"no current source";
     if(kind==="blob") blob=true;
     if(++playerNumber<=10) facts.add("Player "+playerNumber+" · "+kind+(h?" · "+h+"p decoded":""));
-    if(src) add(src,h,"",v,"Player",!!h);
+    if(src) add(src,h,v.getAttribute("type"),v,"Player",!!h);
   }
   for (const el of [...doc.querySelectorAll('video,video source'),...doc.querySelectorAll('a[href]')]) {
     if(previewCard(el)) continue;
@@ -409,22 +443,30 @@ function inspectPage(doc, href, playback){
     add(src,hint,el.getAttribute("type"),group,el.matches("a")?"Link":"Player",false,size);
     if(group?.localName==="video") add(el.dataset.src,hint,el.getAttribute("type"),group,"Player",false,src?undefined:size);
   }
-  for(const enc of [ld].concat(ld.encoding||[]))
-    add(enc?.contentUrl,enc?.height?.value || enc?.height,enc?.encodingFormat,null,"JSON-LD",false,enc?.contentSize);
-  add(meta("og:video:url")||meta("og:video"),meta("og:video:height"),meta("og:video:type"),null,"Open Graph");
+  for(const enc of [ld].concat(ld.encoding||[],ld.associatedMedia||[])){
+    for(const src of [].concat(enc?.contentUrl||[]))
+      add(src,enc?.height?.value || enc?.height,enc?.encodingFormat,null,"JSON-LD",false,enc?.contentSize);
+  }
+  add(meta("og:video:secure_url")||meta("og:video:url")||meta("og:video"),meta("og:video:height"),meta("og:video:type"),null,"Open Graph");
   for(const el of doc.querySelectorAll("script:not([src]),"+configs)) {
     if(previewCard(el)) continue;
     const data=el.dataset;
     const explicit=data.hlsUrl||data.hls;
     if(explicit && streamAddress.test(explicit))
       add(explicit,data.height||data.quality,"hls",el,"Player settings");
-    const addFiles=(files,encodings=false)=>{
+    const addFiles=(files,encodings=false,field)=>{
       const owners=new Set(),list={owner:el.closest("video")};
       for(const f of files){
         if(!f || typeof f!=="object") continue;
+        const endpoint=field==="mediaDefinitions" && f.remote===true && sourceListAddress(f,mediaBase);
+        if(endpoint && players.length<=1){
+          endpoints.add(endpoint);
+          if(lists.has(endpoint)) addFiles(lists.get(endpoint));
+          continue;
+        }
         const label=f.height||f.quality||f.label||(encodings && f.name);
         const type=f.format||f.type;
-        const src=f.videoUrl||f.file||f.src||f.url||(encodings && f.filename);
+        const src=f.videoUrl||f.file||f.src||f.url||f.link||(encodings && f.filename);
         if(!f.remote && /hls|mpegurl/i.test(type)){
           facts.add("HLS");
           for(const q of [].concat(label)) option(q);
@@ -436,14 +478,14 @@ function inspectPage(doc, href, playback){
           for(const q of [].concat(label)) option(q);
           continue;
         }
-        const owner=add(src,label,"",list,"Player list",false,f.sizeBytes ?? f.fileSize ?? f.filesize ?? f.contentSize);
+        const owner=add(src,label,type,list,"Player list",false,f.sizeBytes ?? f.fileSize ?? f.filesize ?? f.contentSize);
         if(owner && owner!==list) owners.add(owner);
       }
       if(owners.size===1) list.owner=[...owners][0];
     };
-    for(const config of [data.setup,data.sources && "sources="+data.sources,
-                         data.mediaDefinitions && "mediaDefinitions="+data.mediaDefinitions])
-      playerSettings(config,add,addFiles,facts);
+    const addSetting=(src,height,type,group,via)=>add(src,height,type,el.closest("video")||group,via);
+    for(const config of settings(data))
+      playerSettings(config,addSetting,addFiles,facts);
     if(el.localName!=="script") continue;
     const text=el.textContent;
     playerSettings(text,add,addFiles,facts);
@@ -452,12 +494,26 @@ function inspectPage(doc, href, playback){
   }
   // Hints may belong to another player. Never infer their height from it.
   const listed=playlists.size;
-  if(playback){
-    for(const link of doc.querySelectorAll(preloads)){
-      if(!previewCard(link) && ["","fetch","video"].includes(link.as))
-        add(link.getAttribute("href"),0,playlistType.test(link.type)?"hls":"",null,"Preload");
+  for(const link of doc.querySelectorAll(preloads)){
+    if(previewCard(link) || !["","fetch","video"].includes(link.as)) continue;
+    const src=link.getAttribute("href");
+    const stream=playlistType.test(link.type) || /^[^?#]+\.m3u8(?:[?#]|$)/i.test(src);
+    if(stream || (link.as==="video" && !variants.size && !listed && players.length<=1))
+      add(src,link.dataset.height,stream?"hls":link.type,stream?null:primary,"Preload");
+  }
+  if(playlists.size>listed) facts.add("HLS preload link · player unconfirmed");
+  const solo=!!primary && !playlists.size && (!variants.size ||
+    (blob && [...variants.values()].every(file=>file.via==="Link")));
+  let attributed;
+  if(playback && (primary || blob)){
+    const before=playlists.size;
+    const requests=playback(listed,primary).filter(entry=>!excluded.has(entry.name.split("#")[0]));
+    if(solo) attributed=attributedRequest(primary,requests);
+    for(const {name} of requests){
+      if(/^[^?#]+\.m3u8(?:[?#]|$)/i.test(name)) add(name,0,"hls",null,"Playback");
+      else if(name===attributed && !variants.size) add(name,0,"",primary,"Playback");
     }
-    if(playlists.size>listed) facts.add("HLS preload link · player unconfirmed");
+    if(playlists.size>before) facts.add("HLS address seen during playback · player unconfirmed");
   }
   // Group sources from one player. Separate players and distinct links at
   // the same height must never disappear into a quality picker.
@@ -472,20 +528,26 @@ function inspectPage(doc, href, playback){
   }
   if(!groups.size && info.id && !playlists.size) groups.set(null,[]);
   const playerMax=Math.max(decoded,...player);
+  // Keep DOM references out of rows sent to the helper and GM_saveTab.
+  const byPlayer=new Map();
+  function evidenceFor(owner){
+    if(!byPlayer.has(owner)) byPlayer.set(owner,{videos:[],sources:[]});
+    return byPlayer.get(owner);
+  }
   const videos=[...groups].map(([group,files])=>{
     const rank=f=>f.via!=="Link"?2:f.codec?1:0;
     files.sort((a,b)=>bestFirst(a,b) || (group?.versions?rank(a)-rank(b):0));
     const heights=[...new Set(files.map(f=>f.height).filter(Boolean))];
     const versions=!!group?.versions || files.filter(f=>f.height).length>heights.length;
-    return {info:{...info,heights},playerMax,best:files[0],versions,alias:files.find(f=>f.playerAlias)?.url,
+    const row={info:{...info,heights},playerMax,best:files[0],versions,alias:files.find(f=>f.playerAlias)?.url,
       alternates:versions?files.slice(1):heights.slice(1).map(h=>files.find(f=>f.height===h))};
+    // A page-wide metadata file can be the only evidence for an empty
+    // player. It cannot join a separate group that already owns a file.
+    const metadataOnly=!group && groups.size===1 && !playlists.size &&
+      files.every(file=>["JSON-LD","Open Graph"].includes(file.via));
+    evidenceFor(metadataOnly?primary:group).videos.push(row);
+    return row;
   });
-  const soloBlob=blob && activePlayers===1 && !playlists.size && groups.size<=1;
-  if(blob && playback){
-    const before=playlists.size;
-    for(const url of playback(listed,soloBlob)) add(url,0,"hls",null,"Playback");
-    if(playlists.size>before) facts.add("HLS address seen during playback · player unconfirmed");
-  }
   // One player can publish several signed playlists. Count independent
   // owners, not quality labels, empty video placeholders or playback hints.
   const entries=[...playlists.values()];
@@ -493,10 +555,15 @@ function inspectPage(doc, href, playback){
   const onePlayer=activePlayers===1 || playerNumber===1;
   const lonePreload=!listed && onePlayer && entries.filter(s=>s.preload).length===1;
   const fileOwner=groups.keys().next().value;
-  const sources=entries.sort(bestFirst).map(({url,height,group,observed,preload})=>{
+  function priority(entry){
+    if(entry.observed && entry.url===attributed) return 1;
+    if(entry.observed || entry.preload) return 0;
+    return primary && (entry.group?.owner||entry.group)===primary?2:1;
+  }
+  const sources=entries.sort((a,b)=>priority(b)-priority(a)||bestFirst(a,b)).map(({url,height,group,observed,preload})=>{
     const owner=group?.owner||group;
     let scope="source";
-    if(soloBlob && observed && url===entries[0].url) scope="stream";
+    if(observed && url===attributed) scope="stream";
     if(!observed && groups.size<=1 && activePlayers<=1){
       if(preload){
         if(lonePreload && (!fileOwner || fileOwner.localName==="a")) scope="stream";
@@ -505,10 +572,14 @@ function inspectPage(doc, href, playback){
         else if(onePlayer && fileOwner?.localName==="a" && owner?.localName!=="a") scope="stream";
       }
     }
-    return {url,height,info:{...info},scope,observed,preload};
+    const ambiguous=(observed && scope!=="stream") || activePlayers>1 || (preload && (!lonePreload || fileOwner===primary)) ||
+      (owners.size>1 && (!primary || owner!==primary));
+    const source={url,height,info:{...info},scope,observed,preload,ambiguous};
+    evidenceFor(primary && !ambiguous && scope!=="source"?primary:owner).sources.push(source);
+    return source;
   });
   if(facts.has("HLS") && !sources.length) facts.add("No usable HLS playlist address");
-  return {videos,player,facts,decoded,sources,soloBlob,activePlayers,playerNumber,directFiles:variants.size};
+  return {videos,player,facts,decoded,sources,primary,byPlayer,endpoints,activePlayers,playerNumber,directFiles:variants.size};
 }
 const box = document.createElement("div");
 box.style.cssText = "all:initial!important;position:fixed!important;right:18px!important;bottom:20px!important;z-index:2147483646!important";
@@ -1696,7 +1767,8 @@ function setSources(sources){
   });
   $("hlsSource").replaceChildren(...labels.map((label,i)=>
     new Option(labels.indexOf(label)===labels.lastIndexOf(label)?label:label.replace(" · "," #"+(i+1)+" · "),String(i))));
-  if(index>=0) $("hlsSource").selectedIndex=index;
+  const promote=selected?.ambiguous && !sources[0]?.ambiguous && mayDiscover();
+  if(index>=0 && !promote) $("hlsSource").selectedIndex=index;
   return true;
 }
 function reviewedHeight(){
@@ -1856,7 +1928,7 @@ function visibleReview(){return visibleVideos() && !$("hls").hidden;}
 function autoCheck(){
   const source=hlsSource();
   if(autoChecked || !autoEnabled() || !visibleReview() || busy || hlsRequest || hlsError || hlsReady ||
-     hlsOptions.length || !source || (source.observed && source.scope!=="stream") || hlsBlock() || submitted===current) return;
+     hlsOptions.length || !source || source.ambiguous || (source.observed && source.scope!=="stream") || hlsBlock() || submitted===current) return;
   reviewHls(false,"automatic");
 }
 async function reviewHls(variant,trigger="button"){
@@ -3224,7 +3296,7 @@ function suspendPanel(){
   pageTransfers.clear();
   stopDebug();
   clearOrigin();
-  playback=[];playbackMaster="";soloBlob=false;
+  resetDiscovery();
   setSources([]);
   ++inspection;
   clearTimeout(scanTimer);scanTimer=null;
@@ -3458,39 +3530,130 @@ function registerTab(fresh,streamOnly=false){
   else if(Array.isArray(fresh)) GM_saveTab({directVideos:fresh,page});
   else GM_saveTab(fresh?{tubePocket:{...fresh,token,page}}:{});
 }
-let inspection=0,singleId="",playback=[],pageStart=0,soloBlob=false,playbackMaster="",observing=false,observer;
+let inspection=0,singleId="",playback=[],pageStart=0,playbackMaster="",observer;
+let discoveryPlayer,attemptWindow,stopAttempt,playbackStatus="",discoveryController,resourcePlayer;
+let discoveryRefused=false;
+const listReads=new Map(),recent=new Map();
+function resetDiscovery(){
+  monitorPlayback(false);
+  discoveryPlayer=null;
+  resourcePlayer=null;
+  discoveryRefused=false;
+  attemptWindow=null;
+  playbackStatus=playbackMaster="";
+  playback=[];
+  recent.clear();
+  listReads.clear();
+}
 function mayDiscover(){
-  return visibleVideos() && autoEnabled() && snapshot.hls && !busy && !autoStarted && !autoChecked &&
+  return !discoveryRefused && visibleVideos() && autoEnabled() && !busy && !autoStarted && !autoChecked &&
     !directTouched && submitted!==current;
 }
 function monitorPlayback(local){
-  const needed=local && soloBlob && !hlsSources.length && mayDiscover();
-  if(observing===needed) return;
-  observing=needed;
-  observer?.disconnect();
-  if(!needed) return;
-  // The helper may have connected after the player started. A late
-  // playlist can also arrive without any further change to the DOM.
-  refreshSoon();
-  if(typeof PerformanceObserver==="function"){
-    observer=new PerformanceObserver(list=>{
-      if(observing && list.getEntries().some(entry=>timedPlaylist(entry))) refreshSoon();
+  if(!local || !mayDiscover()){
+    discoveryController?.abort();
+    discoveryController=null;
+    stopAttempt?.();
+    observer?.disconnect();
+    observer=null;
+    return;
+  }
+  if(!discoveryController){
+    discoveryController=new AbortController();
+    refreshSoon();
+  }
+  if(!discoveryPlayer){
+    stopAttempt?.();
+    observer?.disconnect();
+    observer=null;
+    return;
+  }
+  if(!observer && typeof PerformanceObserver==="function"){
+    const active=observer=new PerformanceObserver(list=>{
+      if(active!==observer || current!==location.href) return;
+      let changed=false;
+      for(const entry of list.getEntries()){
+        if(!timedMedia(entry) || recent.get(entry.name)?.startTime===entry.startTime) continue;
+        recent.set(entry.name,entry);
+        if(recent.size>16) recent.delete(recent.keys().next().value);
+        changed=true;
+      }
+      if(changed) refreshSoon();
     });
-    observer.observe({entryTypes:["resource"]});
+    observer.observe({type:"resource",buffered:true});
   }
 }
-function timedPlaylist({name,initiatorType,startTime}){
+function timedMedia({name,initiatorType,startTime}){
   return startTime>=pageStart && ["fetch","xmlhttprequest","video","other"].includes(initiatorType) &&
-    name.length<=8192 && /^https:\/\/[^?#]+\.m3u8(?:[?#]|$)/i.test(name);
+    name.length<=8192 && /^https:\/\/[^?#]+\.(?:m3u8|mp4|m4v|webm)(?:[?#]|$)/i.test(name);
 }
 function playbackStreams(){
-  const matches=new Set();
+  const matches=new Map();
   const entries=performance.getEntriesByType?.("resource")||[];
-  for(const entry of entries.slice(-1000)){
-    if(timedPlaylist(entry)) matches.add(entry.name);
+  for(const entry of [...entries.slice(-1000),...recent.values()]){
+    if(!timedMedia(entry)) continue;
+    const old=matches.get(entry.name);
+    if(!old || old.startTime<=entry.startTime) matches.set(entry.name,entry);
   }
-  // Keep the first occurrence of a master ahead of its child tracks.
-  return [...matches].slice(-16);
+  return [...matches.values()].slice(-16);
+}
+function attributedRequest(video,requests){
+  // Resource timing has no player ID. A blank player owns none of the
+  // page's previous fetches. Keep unexplained alternatives manual.
+  if(attemptWindow?.video===video){
+    const {start,end}=attemptWindow;
+    requests=requests.filter(entry=>entry.startTime>=start && entry.startTime<=end);
+  }else if(!video.currentSrc || (video.paused && !video.videoHeight)) return;
+  const media=requests.filter(entry=>entry.initiatorType==="video");
+  const candidates=media.length?media:requests;
+  if(candidates.length===1) return candidates[0].name;
+}
+function tryPlayback(video){
+  if(attemptWindow || !video?.isConnected || !video.paused || video.ended || video.srcObject ||
+     !mayDiscover() || !video.checkVisibility({opacityProperty:true,visibilityProperty:true})) return;
+  const rect=video.getBoundingClientRect();
+  if(rect.bottom<=0 || rect.right<=0 || rect.top>=innerHeight || rect.left>=innerWidth ||
+     (!video.controls && (rect.width<320 || rect.height<180))) return;
+  attemptWindow={video,start:performance.now(),end:Infinity};
+  const muted=video.muted,position=video.currentTime;
+  const listeners=new AbortController();
+  const options={capture:true,signal:listeners.signal};
+  function finish(message="",user=false){
+    if(stopAttempt!==finish) return;
+    attemptWindow.end=performance.now();
+    stopAttempt=null;
+    clearTimeout(timer);
+    listeners.abort();
+    if(!user){
+      video.pause();
+      if(video.currentTime!==position && Number.isFinite(position)){
+        try{video.currentTime=position;}catch{ /* The player may have detached its source. */ }
+      }
+      video.muted=muted;
+    }
+    playbackStatus=message;
+    if(message && current===location.href && visibleVideos()) note(message,"videos");
+  }
+  stopAttempt=finish;
+  const timer=setTimeout(()=>finish("Playback timed out without a usable source."),4000);
+  const takeOver=()=>finish("Playback is under your control.",true);
+  video.addEventListener("pointerdown",event=>{if(event.isTrusted) takeOver();},options);
+  document.addEventListener("keydown",event=>{
+    if(event.isTrusted && (event.target===video || [" ","k","MediaPlayPause"].includes(event.key))) takeOver();
+  },options);
+  const volume=video.volume;
+  video.addEventListener("volumechange",()=>{if(!video.muted || video.volume!==volume) takeOver();},options);
+  video.muted=true;
+  async function start(){
+    try{
+      await video.play();
+      if(stopAttempt===finish) refreshSoon();
+    }catch(error){
+      finish(error.name==="NotAllowedError"?"Firefox blocked automatic playback.":
+        "Playback failed before a usable source appeared.");
+    }
+  }
+  start();
 }
 click($("redetect"),()=>{
   if(busy || mode!=="page" || autoStarted) return;
@@ -3509,8 +3672,7 @@ async function inspectSingle(force=false,includePlayback=false){
     scanning?.abort();
     if(busy) return;
     setSources([]);
-    playback=[];playbackMaster="";soloBlob=false;
-    monitorPlayback(false);
+    resetDiscovery();
     if(current){
       pageStart=performance.now();
       if(new URL(current).pathname!==location.pathname) newVisit=true;
@@ -3528,14 +3690,22 @@ async function inspectSingle(force=false,includePlayback=false){
     }
   }
   const seq=++inspection,href=current,session=debugSession;
-  let videos,player,facts,decoded,sources,activePlayers,playerNumber,directFiles;
+  const signal=discoveryController?.signal;
+  let videos,player,facts,decoded,sources,activePlayers,playerNumber,directFiles,primaryPlayer;
   try{
-    ({videos,player,facts,decoded,sources,soloBlob,activePlayers,playerNumber,directFiles}=inspectPage(document,href,(listed,solo)=>{
+    const evidence=await discoverPage(document,href,(listed,owner)=>{
+      if(resourcePlayer && resourcePlayer!==owner){
+        playback=[];
+        recent.clear();
+        pageStart=performance.now();
+      }
+      resourcePlayer=owner;
       if((force && (includePlayback || !listed || playback.length || (hlsError && !hlsReady))) ||
-         (solo && !playback.length && mayDiscover())) playback=playbackStreams();
+         (owner && mayDiscover())) playback=playbackStreams();
       return playback;
-    }));
-    if(!sources.some(source=>source.observed)) playback=[];
+    },signal,listReads);
+    ({videos,player,facts,decoded,sources,primary:primaryPlayer,activePlayers,playerNumber,directFiles}=evidence);
+    if(!sources.some(source=>source.observed) && !videos.some(row=>row.best?.via==="Playback")) playback=[];
     const page=await pageId(href);
     const fields=await sourceFields(href);
     if(videos.length>1 || sources.some(s=>s.scope==="source")) fields.multiple=true;
@@ -3562,13 +3732,23 @@ async function inspectSingle(force=false,includePlayback=false){
       }
     }));
   }catch(error){
+    if(error.name==="AbortError" || href!==location.href) return;
     if(seq===inspection){
+      discoveryRefused=!!error.status;
+      monitorPlayback(false);
       resetTab();singleId="";registerTab(null);setSources([]);
-      if(mode==="page"){$("player").textContent=$("report").textContent="";rows=[];draw();note(error.message,"videos");}
+      if(mode==="page"){
+        $("player").textContent=$("report").textContent="";
+        rows=[];draw();
+        note(error.status?"Source list returned HTTP "+error.status+".":error.message,"videos");
+      }
     }
     return;
   }
   if(seq!==inspection || href!==location.href) return;
+  if(discoveryPlayer!==primaryPlayer) stopAttempt?.();
+  discoveryPlayer=directFiles || sources.some(source=>!source.ambiguous)?null:primaryPlayer;
+  if(!discoveryPlayer) playbackStatus="";
   const best=Math.max(0,...videos.map(row=>row.best?.height||0));
   debugSnapshot={decoded:decoded||null,direct:best||null,sources:sources.length,playback:sources.some(s=>s.observed)};
   debugCounts={directRows:videos.filter(v=>v.best).length,directFiles,
@@ -3610,11 +3790,12 @@ async function inspectSingle(force=false,includePlayback=false){
   if(mode!=="page" || busy || submitted===current) return;
   $("scan").hidden=!!videos.length || !autoStarted;
   pageControls();
+  if(!force && signal && !signal.aborted && discoveryPlayer) tryPlayback(discoveryPlayer);
   if(!videos.length){
     if(rows.length && !autoStarted){rows=[];draw();}
     if(force) recordDebug(session,"redetect");
     if(!autoStarted && !panel.hidden){
-      if(force || !members(document,href)) note(playbackNote || (force && !changed?"No change. ":"")+
+      if(force || !members(document,href)) note(playbackStatus || playbackNote || (force && !changed?"No change. ":"")+
         (sources.length && autoEnabled()?"Review the stream below.":"No direct video found. "+
         (sources.length?"Use the HLS controls below.":"No supported HLS address found.")),"videos");
       if(!force) autoReview();
@@ -3779,7 +3960,7 @@ function groupLinks(text){
     try{link=new URL(token);}catch{ignore("invalid URL");continue;}
     const id=videoId(link.pathname);
     if(!/^https?:$/.test(link.protocol) || link.username || link.password){ignore("unsupported scheme or embedded credentials");continue;}
-    const page=safeRecoveryPage(link.href);
+    const page=pastedPage(link);
     const reason=link.origin!==location.origin?"different site origin":
       legacyHost && !id?"unrecognized video path":!page?"address excluded by privacy checks":"";
     if(reason){
@@ -3903,6 +4084,7 @@ for(const event of ["loadedmetadata","resize","playing","emptied","canplay"])
 // A player may replace the query or fragment when hidden. Focus and
 // position updates must never undo a dismissal in the current entry.
 function navigate(evt){
+  if(current!==location.href) monitorPlayback(false);
   const path=dismissed || hostVisit;
   if(evt.isTrusted && evt.navigationType==="push" && current!==location.href) newVisit=true;
   if(path && evt.isTrusted && (path!==location.pathname ||
@@ -3942,22 +4124,74 @@ function members(doc, href) {
   return [...found.values()];
 }
 async function readHtml(response){
+  return readText(response,{maxChars:8000000});
+}
+async function readText(response,{maxBytes=Infinity,maxChars=Infinity}){
   // Firefox can wrap fetched bytes from a different JS realm. Copy each
   // chunk into the extension's realm so the decoder accepts the buffer.
   const reader=response.body.getReader();
   const decoder=new TextDecoder();
-  let html="";
+  let result="",bytes=0;
   try{
     for(;;){
       const {value,done}=await reader.read();
+      bytes+=value?.byteLength||0;
+      if(bytes>maxBytes) throw new Error("Oversized page");
       const text=done?decoder.decode():decoder.decode(new Uint8Array(value),{stream:true});
-      if(html.length+text.length>8000000) throw new Error("Oversized page");
-      html+=text;
-      if(done) return html;
+      if(result.length+text.length>maxChars) throw new Error("Oversized page");
+      result+=text;
+      if(done) return result;
     }
   }finally{
     await reader.cancel().catch(()=>{});
   }
+}
+function sourceListAddress(file,base){
+  if(typeof file.videoUrl!=="string" || !file.videoUrl || file.videoUrl.length>2048 ||
+     typeof file.format!=="string" || !/^(mp4|hls)$/i.test(file.format)) return;
+  try{
+    const url=new URL(file.videoUrl,base);
+    if(url.origin===location.origin && !url.username && !url.password && !url.hash &&
+       /\/(?:get_media|source-list|sources|mediaDefinitions)(?:\.json)?\/?$/i.test(url.pathname)) return url.href;
+  }catch{}
+}
+async function readSourceList(url,signal){
+  const response=await fetch(url,{credentials:"omit",mode:"same-origin",redirect:"error",
+    referrerPolicy:"no-referrer",signal:AbortSignal.any([signal,AbortSignal.timeout(3500)])});
+  if(!response.ok || !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type"))){
+    await response.body?.cancel().catch(()=>{});
+    throw Object.assign(new Error("Source list unavailable"),{status:response.status});
+  }
+  const files=JSON.parse(await readText(response,{maxBytes:262144}));
+  if(!Array.isArray(files) || files.length>64 || !files.every(file=>file && !file.remote &&
+      typeof file.videoUrl==="string" && file.videoUrl.length<=8192 &&
+      typeof file.format==="string" && /^(mp4|hls)$/i.test(file.format) &&
+      /^https:\/\//i.test(file.videoUrl))) return [];
+  return files.map(({videoUrl,format,quality,height})=>({videoUrl,format,quality,height}));
+}
+// One explicitly declared list per review. Share the in-flight read across
+// DOM scans, including a refusal, to avoid polling the page's endpoint.
+async function discoverPage(doc,href,playback,signal,cache=new Map()){
+  const evidence=inspectPage(doc,href,playback);
+  if(evidence.endpoints.size!==1) return evidence;
+  const [url]=evidence.endpoints;
+  if(signal && !cache.size){
+    const read=readSourceList(url,signal);
+    cache.set(url,read);
+    read.catch(()=>{if(signal.aborted && cache.get(url)===read) cache.delete(url);});
+  }
+  if(!cache.has(url)) return evidence;
+  try{
+    const files=await cache.get(url);
+    signal?.throwIfAborted();
+    if(files.length) return inspectPage(doc,href,playback,new Map([[url,files]]));
+    evidence.facts.add("No supported media in the source list");
+  }catch(error){
+    signal?.throwIfAborted();
+    if([401,403,429].includes(error.status)) throw error;
+    evidence.facts.add("Source list unavailable");
+  }
+  return evidence;
 }
 async function readOne(item,signal) {
   // Saved short IDs lack the page slug. Let Firefox resolve it, but constrain
@@ -3983,7 +4217,7 @@ async function readOne(item,signal) {
   const html=await readHtml(response);
   const doc=document.implementation.createHTMLDocument("");
   doc.documentElement.innerHTML=html;
-  const {videos,sources}=inspectPage(doc,href);
+  const {videos,sources}=await discoverPage(doc,href,null,signal);
   if(recover && tidy(doc.title)) item={...item,title:tidy(doc.title)};
   // A readable page can require an individual choice. Never guess a file for it.
   if(videos.length>1) return {info:item,issue:"multiple",error:"Multiple videos. Open the page to choose one."};
