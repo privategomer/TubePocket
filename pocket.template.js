@@ -719,7 +719,10 @@ label.item{cursor:pointer;font-size:13px;margin:9px 0}.item>div,.item>span{flex:
 #results article .item{padding:0;border:0;align-items:flex-start}
 #results .item input{margin-top:2px}
 .tagEditor textarea{box-sizing:border-box;width:100%;resize:vertical}
-.effectiveTags{overflow-wrap:anywhere;white-space:pre-wrap}
+.effectiveTags,.routePath{overflow-wrap:anywhere;white-space:pre-wrap}
+.routePath{unicode-bidi:isolate}
+.routeChoice{display:block;width:100%;text-align:left;margin-top:4px}
+.routeChoice[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
 .preview{padding:7px 10px;border-left:3px solid var(--accent);background:#0b1019;border-radius:4px;margin:8px 0}
 .preview code{display:block;overflow-wrap:anywhere;color:#f5f9ff;font:13px/1.5 monospace}
 .candidatePath{display:block;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:isolate;color:#f5f9ff;margin:4px 0}
@@ -987,6 +990,13 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <small id="location"></small>
 <button id="checkDestination" hidden>Check download folder again</button>
 <small>Use an existing writable path or clear this field to follow Firefox. Queued items keep their folder.</small>
+<details id="tagRoutes" hidden><summary>Route downloads by tag</summary>
+<small>Match an exact tag, including case. Use an existing subfolder of the download folder or an absolute path. Choose between matches on each video.</small>
+<div id="routeList"></div>
+<label>Tag<input id="routeTag" type="text" placeholder="travel" autocomplete="off"></label>
+<label>Folder<input id="routeFolder" type="text" placeholder="Trips or /archive/Trips" autocomplete="off"></label>
+<button id="addRoute">Add route</button>
+</details>
 <hr><strong>Check for duplicates in</strong>
 <small>Similar filenames are flagged. You decide which files to download. Skipped folders don’t block downloads.</small>
 <small id="comparisonHelp">Include subfolders for nested libraries. Check metadata to find renamed videos using matching TubePocket JSON files.</small>
@@ -1509,7 +1519,10 @@ function switchPanel(name,ticket){
   renderQueue();
   panel.scrollTop=0;
   if(name==="videos" || name==="settings") compareReview();
-  if(name==="videos") autoReview();
+  if(name==="videos"){
+    selection();
+    autoReview();
+  }
   previewPoster();
 }
 function value(name) {
@@ -1532,6 +1545,7 @@ function config(){
   return compatibleSettings(Object.fromEntries(inputs.filter(k=>!(k in scanBounds) || !$(k).disabled).map(k=>[k,value(k)])));
 }
 function syncSettings(cfg) {
+  showRoutes(cfg.tagRoutes);
   detailedEmbedding=typeof cfg.embeddingMode==="string";
   $("embeddingMode").options[0].disabled=!detailedEmbedding;
   if(!detailedEmbedding) cfg={...cfg,embeddingMode:cfg.embedTags?"keywords":"off"};
@@ -1872,7 +1886,8 @@ function hlsSelection(){
   if(!streamPicked()) return [];
   const {choice,height,rendition}=hlsReady;
   const decision=qualityDecision(info,hlsReady,hlsManual,priorFor(info));
-  return [{info,editedTags:editedTags(hlsRow),best:{kind:"hls",choice,height,rendition,ext:"mp4"},override,repeat,decision,
+  return [{info,editedTags:editedTags(hlsRow),route:hlsRow?.route?.selected?.choice,
+    best:{kind:"hls",choice,height,rendition,ext:"mp4"},override,repeat,decision,
     tab:autoClose()?tabFor(info.id):undefined}];
 }
 function hlsExceptionFor(id){
@@ -1999,10 +2014,11 @@ click($("hlsSettings"),()=>{
   $(setting).focus();
   $(setting).scrollIntoView({block:"center"});
 });
-function visibleVideos(){
-  return !document.hidden && !panel.hidden && !suspended && mode==="page" && page==="videos" &&
+function permittedReview(){
+  return !document.hidden && !panel.hidden && !suspended && page==="videos" &&
     current===location.href && online && $("rights").checked && snapshot?.settings.rights;
 }
+function visibleVideos(){return mode==="page" && permittedReview();}
 function visibleReview(){return visibleVideos() && !$("hls").hidden;}
 function candidates(evidence){
   const {primary,byPlayer,videos,sources}=evidence;
@@ -2283,7 +2299,11 @@ function selection() {
   const direct=chosen.length===1?"1 direct file":chosen.length+" direct files";
   $("save").textContent="Download "+(stream?(hlsReady.height?hlsReady.height+"p HLS":"HLS"):
     !chosen.length?"selected":hasStream?direct:chosen.length);
-  $("save").disabled=!online || !snapshot?.destination?.path || busy || reviewTagBusy || !!hlsRequest || !(stream?hlsSelection():chosen).length ||
+  // appendReview updates selection for every incoming row. Wait for the
+  // final selection so shared destinations get one probe per batch.
+  if(!busy && !reviewTagBusy && permittedReview()) reviewDestinations();
+  const unresolved=routing() && (stream?[hlsRow]:chosen).some(row=>!row?.route?.selected);
+  $("save").disabled=!online || !snapshot?.destination?.path || unresolved || busy || reviewTagBusy || !!hlsRequest || !(stream?hlsSelection():chosen).length ||
     !$("rights").checked || !snapshot?.settings.rights;
   $("collect").disabled=busy;
   $("collect").hidden=!tabSupport && mode==="page";
@@ -2314,7 +2334,7 @@ function selection() {
   $("batchSize").hidden=$("save").hidden || (!unknown && !known.length);
   $("batchSize").textContent=[known.length && "Est. "+units(size),
     unknown && unknown+(known.length?" unknown":unknown===1?" size unknown":" sizes unknown")].filter(Boolean).join(" + ");
-  $("destination").hidden=$("batchSize").hidden || !snapshot?.destination.path;
+  $("destination").hidden=$("batchSize").hidden || !snapshot?.destination.path || routing();
   const folder=snapshot?.destination.path||"";
   $("destination").title=folder;
   $("destination").textContent="Save to "+(folder.split("/").pop()||folder);
@@ -2413,6 +2433,34 @@ function folderStatus(state,limits=[]){
     mount:"add nested mounts separately",stale:"stale mount",unavailable:"unavailable or I/O error"};
   const partial=state.startsWith("partial-");
   return [partial?"Partial check":"Skipped",labels[state.replace(/^partial-/,"")]||labels.unavailable,...reached].join(" · ");
+}
+async function saveRoutes(tagRoutes,routeVersion){
+  await flush();
+  try{
+    await command({op:"settings",tagRoutes,routeVersion});
+  }catch(error){
+    await status();
+    throw error;
+  }
+}
+click($("addRoute"),async()=>{
+  const rule={tag:$("routeTag").value,folder:$("routeFolder").value};
+  await saveRoutes([...snapshot.settings.tagRoutes,rule],snapshot.routeVersion);
+  $("routeTag").value=$("routeFolder").value="";
+});
+function showRoutes(rules){
+  const version=snapshot.routeVersion;
+  $("tagRoutes").hidden=!version;
+  if(!version || $("routeList").dataset.version===version) return;
+  $("routeList").dataset.version=version;
+  $("routeList").replaceChildren(...rules.map((rule,index)=>{
+    const line=el("div"),path=el("small",rule.tag+" → "+rule.folder);
+    path.className="routePath";
+    const remove=el("button","Remove route");
+    click(remove,()=>saveRoutes(rules.filter((_,i)=>i!==index),version));
+    line.append(path,remove);
+    return line;
+  }));
 }
 let folderEditing=false;
 function folderScope(state){
@@ -2831,6 +2879,82 @@ $("waitingTags").ontoggle=()=>{
   renderQueue();
 };
 
+function routing(){
+  return !!snapshot?.settings.tagRoutes?.length;
+}
+function showDestination(row){
+  const box=row.routeBox, route=row.route;
+  box.replaceChildren();
+  if(!route) return;
+  const path=el("small");
+  path.className="routePath";
+  box.append(path);
+  if(route.error){
+    path.textContent=route.error;
+    const retry=el("button","Check destination again");
+    click(retry,async()=>{delete row.route;await status();});
+    box.append(retry);
+    return;
+  }
+  path.textContent=route.selected?"Save to "+route.selected.path:
+    route.options?"Choose a destination for this video":"Checking destination…";
+  if(route.options?.length>1){
+    for(const option of route.options){
+      const button=el("button",option.path);
+      button.className="routeChoice routePath";
+      button.setAttribute("aria-pressed",String(route.selected===option));
+      click(button,()=>{
+        if(busy || row.route!==route) return;
+        route.selected=option;
+        showDestination(row);
+        updatePreviews([row]);
+        selection();
+      });
+      box.append(button);
+    }
+  }
+}
+function reviewDestinations(){
+  const pending=[];
+  for(const row of readyTagRows()){
+    if(!row.routeBox) continue;
+    if(!routing()){
+      if(row.route){
+        delete row.route;
+        showDestination(row);
+        updatePreviews([row]);
+      }
+      continue;
+    }
+    const info={id:row.info.id,tags:row.info.tags??[]};
+    const input={info,editedTags:editedTags(row)};
+    const key=JSON.stringify([snapshot.routeVersion,snapshot.destination,input]);
+    if(row.route?.key===key) continue;
+    const route=row.route={key};
+    showDestination(row);
+    updatePreviews([row]);
+    pending.push({row,route,input});
+  }
+  if(!pending.length) return;
+  const review=reviewTags;
+  const apply=reviews=>{
+    const active=review===reviewTags && permittedReview();
+    for(const [i,{row,route}] of pending.entries()){
+      if(row.route!==route) continue;
+      if(!active){
+        delete row.route;
+        continue;
+      }
+      Object.assign(route,reviews[i]);
+      if(route.options?.length===1) route.selected=route.options[0];
+      showDestination(row);
+      updatePreviews([row]);
+    }
+    if(active) selection();
+  };
+  send({op:"previewRoutes",routeVersion:snapshot.routeVersion,rows:pending.map(item=>item.input)})
+    .then(reply=>apply(reply.routes),error=>apply(pending.map(()=>({error:error.message}))));
+}
 const fields = ["title","author","date","quality","id","playlist","height","published",
   "site","headline","duration","tags","genre","language","views","likes","comments","categories"];
 function metadata(row) {
@@ -2870,7 +2994,8 @@ function preview(row, pattern) {
   if(/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(stem)) stem="_"+stem;
   const full=stem+"."+file.ext;
   const bytes=new TextEncoder().encode(stem);
-  const maximum=snapshot?.destination?.maxBytes;
+  const maximum=(routing()?row.route?.selected:snapshot?.destination)?.maxBytes;
+  if(routing() && !maximum) return "";
   const ext=Math.max(1+file.ext.length,$("metadata").checked?5:0);
   const limit=Math.min(Number($("nameLimit").value)||maximum,maximum-ext);
   if(limit<8) return "Not enough room for the filename";
@@ -2983,6 +3108,9 @@ function appendFileDetails(card,row){
   card.append(row.hint);
   showFolderHint(row);
   renderFolderCandidates(row);
+  row.routeBox=el("div");
+  card.append(row.routeBox);
+  showDestination(row);
   row.output=el("details");
   row.output.open=row.showName??$("wide").checked;
   row.output.ontoggle=()=>{row.showName=row.output.open;};
@@ -3523,6 +3651,11 @@ function renderQueue(){
     const meta=el("small","#"+item.number+" · "+quality+" · "+state+(snapshot.solo===item.ticket?" · Running alone":""));
     if(nextUp) meta.className="nextUp";
     title.append(meta);
+    if(item.destination){
+      const path=el("small","Save to "+item.destination);
+      path.className="routePath";
+      title.append(path);
+    }
     if(queued && selectingTags){
       const pick=el("input");
       pick.className="waitingTagPick";
@@ -4665,6 +4798,7 @@ async function refreshBadge(){
 document.addEventListener("visibilitychange",()=>{
   if(document.hidden){monitorPlayback(false);return stopBadge();}
   if(newVisit) inspectSingle();
+  if(routing()) selection();
   pageControls();
   if((singleId && autoClose()) || (deferredPoll && !panel.hidden)) status();
   deferredPoll=false;
@@ -5073,12 +5207,12 @@ async function submit(stream){
   if(busy || reviewTagBusy || hlsRequest || !$("rights").checked) return;
   if(location.href!==current) return note("Page changed. Review again.");
   const selectedFiles=()=>stream?hlsSelection():selection().map(row=>({
-    info:row.info,editedTags:editedTags(row),best:approvedFile(chosenFile(row)),
+    info:row.info,editedTags:editedTags(row),route:row.route?.selected?.choice,best:approvedFile(chosenFile(row)),
     decision:qualityDecision(row.info,chosenFile(row),row.explicitRepeat,priorFor(row.info)),
     override:!!row.override && !meetsMinimum(chosenFile(row)),repeat:row.saved,tab:autoClose()?row.sourceTab:undefined
   }));
   const selected=selectedFiles();
-  if(!selected.length) return;
+  if(!selected.length || (routing() && selected.some(item=>!item.route))) return;
   const session=debugSession,event=stream?"submit_hls":"submit_direct";
   const context=stream?debugSource(selected[0].best.height):{};
   if(stream && snapshot.hlsRetry){
@@ -5089,6 +5223,7 @@ async function submit(stream){
   busy=true; $("scan").disabled=true; selection();
   try {
     const reviewed=config();
+    const routeVersion=routing()?snapshot.routeVersion:undefined;
     const folderVersion=snapshot.scanBounds && snapshot.settings.compareFolders.length?snapshot.folderVersion:undefined;
     const {path:destination,folderId}=snapshot.destination;
     note("Sending selection to the local queue…");
@@ -5102,7 +5237,7 @@ async function submit(stream){
         return note("Selection or settings changed. Review again.");
       }
       try{
-        reply=await send({op:"submit",version:3,approved:true,destination,folderId,folderVersion,...reviewed,rows:selected});
+        reply=await send({op:"submit",version:3,approved:true,destination,folderId,folderVersion,routeVersion,...reviewed,rows:selected});
         break;
       }catch(error){
         // Only an atomic expiry rejection guarantees nothing was queued.
@@ -5125,6 +5260,8 @@ async function submit(stream){
     if(reply.added?.length) reveal(reply.added[0]);
   } catch(error) {
     recordDebug(session,event,{...context,...debugFailure(error)});
+    if(routing()) for(const row of displayedRows()) delete row.route;
+    if(snapshot?.onDemand) await status();
     if(stream && location.href===current && selected[0].best.choice===hlsReady?.choice) hlsError=error.message;
     throw error;
   } finally {

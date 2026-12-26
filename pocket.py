@@ -700,6 +700,7 @@ def settings(data):
                    or any(type(flag) is not bool for flag in v.values()) for v in options.values())):
         raise Problem(f'compareOptions received {str(options)[:80]!r}. Use subfolders, metadata or embedded booleans for selected folders')
     return dict(limits, compareFolders=roots,compareOptions=options,
+                tagRoutes=checked_routes(data.get('tagRoutes',[])),
                 metadata=data['metadata'], pattern=validate_pattern(data.get('pattern', '{title}')),
                 nameLimit=limit, folder=folder)
 
@@ -829,7 +830,7 @@ def destination(path, source, deadline=None):
             path = path.resolve(strict=True)
             check = path
         except FileNotFoundError:
-            if source in ('Custom folder','Firefox custom folder') or path.is_symlink():
+            if source in ('Custom folder','Firefox custom folder','Tag route') or path.is_symlink():
                 raise
             check = path.parent.resolve(strict=True)
             path = check/path.name
@@ -1066,6 +1067,31 @@ def checked_edited_tags(tags):
     if resolve_tags([],tag_edit(dict(mode='replace',tags=tags)))!=tags:
         raise Problem('Edited tags changed. Apply the edit again')
     return tags.copy()
+
+
+def checked_routes(rules):
+    if not isinstance(rules,list) or len(rules)>MAX_TAGS:
+        raise Problem(f'tagRoutes received {str(rules)[:60]!r}. Use up to {MAX_TAGS} tag and folder pairs')
+    result = []
+    for index,rule in enumerate(rules,1):
+        label = f'tagRoutes[{index}]'
+        if not isinstance(rule,dict) or set(rule)!={'tag','folder'}:
+            raise Problem(f'{label} received {str(rule)[:60]!r}. Use a tag and folder')
+        tag, folder = rule['tag'], rule['folder']
+        try:
+            tags = resolve_tags([],tag_edit(dict(mode='replace',tags=[tag])))
+        except Problem:
+            tags = []
+        if not tags:
+            raise Problem(f'{label}.tag received {str(tag)[:60]!r}. Use a plain tag or key=value')
+        if (not isinstance(folder,str) or not folder.strip() or len(folder)>4096
+                or re.search(r'[\x00-\x1f\x7f\ud800-\udfff]',folder) or folder.startswith('~')
+                or '..' in Path(folder).parts or Path(folder)==Path('.')):
+            raise Problem(f'{label}.folder received {str(folder)[:60]!r}. Use a relative subfolder or absolute path')
+        pair = dict(tag=tags[0],folder=folder)
+        if pair not in result:
+            result.append(pair)
+    return result
 
 
 def page_metadata(info):
@@ -2008,6 +2034,7 @@ class Queue:
         self.candidate_opens = {}
         self.candidate_tokens = {}
         self.folder_version = secrets.token_hex(8)
+        self.route_version = secrets.token_hex(8)
         self.on_demand = on_demand
         self.debug_path = debug_path
         self.log_guard = threading.Lock()
@@ -2280,6 +2307,54 @@ class Queue:
             raise Problem('Download folder changed. Check the mount and reselect the folder in Settings.')
         self.observed_folder = location
 
+    def route_folder(self,base,folder,checked):
+        root = Path(base['path'])
+        target = root/folder
+        if target not in checked:
+            try:
+                checked[target] = self.check_destination(target,'Tag route',scope=object())
+            except Problem as exc:
+                checked[target] = dict(error=str(exc))
+        location = checked[target]
+        if 'error' in location:
+            raise Problem(f"tagRoutes.folder received {folder!r}. Use an existing writable folder. {location['error']}")
+        # An absolute rule can authorize a link outside the base. Check
+        # containment for each relative rule even on a shared probe.
+        path = Path(location['path'])
+        if not Path(folder).is_absolute() and (path==root or not path.is_relative_to(root)):
+            raise Problem(f'tagRoutes.folder received {folder!r}. Use a subfolder of {root} or an absolute path')
+        return location
+
+    def route_reviews(self,rows,config,base,version):
+        # Probe each matching folder once per request, outside the queue lock.
+        checked = {}
+        reviews = []
+        for row in rows:
+            info = row.get('info') if isinstance(row,dict) else None
+            if (not isinstance(info,dict) or not isinstance(info.get('id'),str)
+                    or not re.fullmatch('[a-zA-Z0-9]{1,64}',info['id'])):
+                raise Problem('Expected video ID and tags for destination review')
+            validate_tags(info.get('tags',[]),'Detected tags')
+            tags = (checked_edited_tags(row['editedTags']) if 'editedTags' in row
+                    else page_metadata(info).get('tags',[]))
+            options = {}
+            try:
+                for rule in config['tagRoutes']:
+                    if rule['tag'] in tags:
+                        location = self.route_folder(base,rule['folder'],checked)
+                        options.setdefault(location['folderId'],location)
+            except Problem as exc:
+                reviews.append(dict(error=str(exc)))
+                continue
+            locations = list(options.values()) or [base]
+            # A choice expires even if a changed tag or another option
+            # would still lead to the same path.
+            context = [version,info['id'],tags,base,locations]
+            revision = hashlib.sha256(json.dumps(context,sort_keys=True).encode()).hexdigest()
+            reviews.append(dict(options=[dict(loc,choice=f'{revision}:{i}')
+                                         for i,loc in enumerate(locations)]))
+        return reviews
+
     def open_download_folder(self,data):
         changed = 'Download folder changed. Refresh Completed or reselect the folder in Settings.'
         if set(data)!={'op','folder','destination','folderId'}:
@@ -2396,6 +2471,8 @@ class Queue:
             self.choices.clear()
         if self.config['folder']!=config['folder']:
             self.observed_folder = self.folder_error = None
+        if any(self.config[key]!=config[key] for key in ('tagRoutes','folder')):
+            self.route_version = secrets.token_hex(8)
         if self.config['exportSource'] and not config['exportSource']:
             self.source_export_epoch += 1
         if any(config[key]!=self.config[key] for key in COMPARISON_SCOPE):
@@ -2976,11 +3053,18 @@ class Queue:
             return self.open_candidate_folder(data)
         # Validate the chosen destination outside the queue lock. If settings change during
         # the probe, the reviewed settings must not overwrite the newer choice.
-        prepared = previous = None
-        if op=='submit' or (op=='settings' and 'folder' in data):
+        prepared = previous = routes = None
+        if op in ('submit','previewRoutes') or (op=='settings' and ('folder' in data or 'tagRoutes' in data)):
             with self.guard:
                 previous = self.config
-            cfg = updated_settings(previous,data)
+                version = self.route_version
+            cfg = previous if op=='previewRoutes' else updated_settings(previous,data)
+            if op=='previewRoutes' and not previous['rights']:
+                raise Problem('Confirm permission before reviewing destinations')
+            needs_version = (op=='previewRoutes' or 'tagRoutes' in data or 'routeVersion' in data
+                             or (op=='submit' and previous['tagRoutes']))
+            if needs_version and data.get('routeVersion')!=version:
+                raise Problem('Tag routes changed. Review the current destinations again.')
             if op=='submit':
                 if data.get('approved') is not True:
                     raise Problem('Explicit approval required')
@@ -2988,15 +3072,30 @@ class Queue:
                     raise Problem('Confirm permission before downloading')
                 if data.get('version') in (2,3) and cfg!=previous:
                     raise Problem('Settings changed in another tab. Review the current selection again.')
-            if op=='submit' or previous['folder']!=cfg['folder']:
+                if cfg['tagRoutes']!=previous['tagRoutes'] or (cfg['tagRoutes'] and data.get('version')!=3):
+                    raise Problem('Review tag routes with the updated script before downloading')
+            additions = [rule for rule in cfg['tagRoutes'] if rule not in previous['tagRoutes']]
+            if op in ('submit','previewRoutes') or previous['folder']!=cfg['folder'] or additions:
                 prepared = self.folder(cfg,refresh=True)
+            checked = {}
+            for rule in additions:
+                self.route_folder(prepared,rule['folder'],checked)
+            if op=='previewRoutes' or (op=='submit' and cfg['tagRoutes']):
+                rows = data.get('rows')
+                limit = 500 if op=='previewRoutes' else 250
+                if not isinstance(rows,list) or not 1<=len(rows)<=limit:
+                    raise Problem(f'Expected 1 to {limit} items for destination review')
+                routes = self.route_reviews(rows,cfg,prepared,version)
             if op=='submit' and data.get('version')==2 and not self.library and not cfg['folder']:
                 prepared = self.check_destination(LIBRARY,'Previous script')
         with self.guard:
             if self.stopping:
                 raise Problem('Helper is stopping. Start it again to continue.')
-            if previous is not None and previous!=self.config:
+            if previous is not None and (previous!=self.config or version!=self.route_version):
                 raise Problem('Settings changed in another tab. Review the current selection again.')
+            if op=='previewRoutes':
+                self.observe_folder(prepared)
+                return dict(routes=routes)
             if op=='submit' and 'folderVersion' in data and data['folderVersion']!=self.folder_version:
                 raise Problem('Comparison settings changed. Review the current selection again.')
             for key in ('compareFolders','compareOptions'):
@@ -3041,6 +3140,17 @@ class Queue:
                     self.observe_folder(location)
                 jobs = [dict(validate(row,cfg,reviewed=data.get('version')==3,
                                       resolve_choice=self.resolve_choice),location=location) for row in rows]
+                if routes is not None:
+                    for job,row,review in zip(jobs,rows,routes):
+                        if 'error' in review:
+                            raise Problem(review['error'])
+                        selected = next((option for option in review['options']
+                                         if option['choice']==row.get('route')),None)
+                        if not selected:
+                            raise Problem('Tag destination changed or missing. Review and choose a folder for this item.')
+                        job['location'] = {k:v for k,v in selected.items() if k!='choice'}
+                elif any('route' in row for row in rows):
+                    raise Problem('Tag routes changed. Review the current destinations again.')
                 seen = set(self.active) | {j['id'] for j in self.waiting}
                 fresh = []
                 for job, row in zip(jobs, rows):
@@ -3332,7 +3442,8 @@ class Queue:
                         onDemand=self.on_demand, note=note, events=list(self.events), watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
                         pendingTitles=self.pending_titles, pendingSources=self.pending_sources, pendingTags=self.pending_tags,
-                        tagEditing=True, canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
+                        tagEditing=True, routeVersion=self.route_version,
+                        canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
                         sessionRetry=self.session_error and self.session_path is not None,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
                         canClearInactive=True, canClearPartials=True, playbackMaster=True, reviewSeconds=hls.REVIEW_SECONDS,
@@ -3355,6 +3466,8 @@ class Queue:
     @staticmethod
     def summary(job):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
+        if 'location' in job and not job.get('filename'):
+            data['destination'] = job['location']['path']
         if job['state']=='Queued':
             data['tags'] = job['info'].get('tags',[])
         if job.get('redirects'):
