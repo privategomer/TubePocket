@@ -579,6 +579,10 @@ class Checks(unittest.TestCase):
         key='a'*64
         root=self.base/'checkout'
         private=pairing_fixture(root,key)
+        source=root/'pocket.template.js'
+        comment='// Synthetic marker for direct pairing'
+        template=source.read_text(encoding='utf-8')+'\n'+comment+'\n'
+        source.write_text(template,encoding='utf-8')
         state={'key':key.encode(),'limits.json':b'{"minimum":720}\n','history.json':b'{"sample":[10]}\n'}
         for name in ('limits.json','history.json'):
             (private/name).write_bytes(state[name])
@@ -597,7 +601,6 @@ class Checks(unittest.TestCase):
             self.assertEqual((private/name).read_bytes(),content)
             self.assertEqual((private/name).stat().st_mtime_ns,state_mtimes[name])
 
-        template=(root/'pocket.template.js').read_text(encoding='utf-8')
         version=(root/'VERSION').read_text().strip()
         script=exact.decode('utf-8')
         end='// ==/UserScript==\n'
@@ -608,7 +611,7 @@ class Checks(unittest.TestCase):
             'GM_setValue','GM_addValueChangeListener','window.close'])
         self.assertEqual(re.findall(r'^// @match\s+(\S+)$',header,re.M),['https://*/*'])
         self.assertIn(f'const key = "{key}";',body)
-        self.assertIn('// A preference per exact hostname lets two tabs update different sites independently.',body)
+        self.assertIn(comment,body.splitlines())
         packed=re.search(r'^const packed="([^"]+)";$',body,re.M)
         self.assertIsNotNone(packed)
         panel=gzip.decompress(base64.b64decode(packed[1])).decode()

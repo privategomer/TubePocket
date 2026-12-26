@@ -4713,5 +4713,5 @@ def run(tmp,paired_only=False):
 
 if __name__=='__main__':
     with tempfile.TemporaryDirectory(dir=pocket.ROOT) as root:
-        run(Path(root),paired_only=sys.argv[1:]==['--paired-only'])
+        run(Path(root),paired_only=sys.argv[1:] in (['--paired-only'],['--packaged-only']))
 
