@@ -32,6 +32,36 @@ const review=input=>context.reviewBest(input,()=>true);
 const input=height=>({row:{info},files:[file(height)],streams:[],fallbackPage:"https://example.org/watch/demo"});
 
 async function run(){
+  // No real waiting. Simulate local contention separately from HTTP refusals.
+  let elapsed=0,active=true;
+  const budgets=[],waits=[];
+  Object.assign(context,{busy:false,notices:{videos:"Ready"},note:text=>context.notices.videos=text,
+    Math:Object.assign(Object.create(Math),{random:()=>0.5}),performance:{now:()=>elapsed},
+    setTimeout:(resume,delay)=>{waits.push(delay);elapsed+=delay;resume();}});
+  const occupied=new Error("Two media reviews in progress. Try again shortly");
+  context.send=async data=>{
+    budgets.push(data.budgetMs);
+    if(budgets.length<3) throw occupied;
+    return {};
+  };
+  const lookup=deadline=>context.sendReview({op:"discover"},deadline,()=>active);
+  await lookup(1000);
+  assert.deepEqual(budgets,[1000,875,625]);
+  assert.deepEqual(waits,[125,250]);
+  assert.equal(context.notices.videos,"Ready");
+  let refused=0;
+  context.send=async()=>{refused++;throw occupied};
+  await assert.rejects(lookup(elapsed+100),{reviewBusy:true});
+  context.setTimeout=resume=>{active=false;resume()};
+  await assert.rejects(lookup(elapsed+1000),{name:"AbortError"});
+  assert.equal(refused,2);
+  active=true;
+  context.send=async()=>{throw new Error("Confirm permission before reviewing media")};
+  await assert.rejects(lookup(elapsed+1000),/Confirm permission/);
+  context.send=async()=>{throw error(429)};
+  await assert.rejects(lookup(elapsed+1000),/HTTP 429/);
+  assert.equal(active,true);
+  elapsed=0;
   context.rows=[low];
   assert.equal(context.cleanupList().targets.token,"low");
   context.rows=[{...low,checked:true,override:"480"}];

@@ -4128,8 +4128,14 @@ unified-mid.m3u8
     html=(f'<link rel="canonical" href="{page}"><title>Time</title><script type="application/ld+json">'+
           json.dumps(info)+'</script><script>window.initials='+json.dumps(dict(
           videoModel=dict(idHashSlug='xhA1234',sources={'1080p':base+'1080.mp4','hls':master})))+'</script>')
-    def visit(href):
+    def visit(href,players=False):
         request('/url',{'url':url+'/web/provider-unified'+('single' if href==page else 'home')+'#'+quote(href,safe='')})
+        if players:
+            js("""document.head.insertAdjacentHTML('beforeend',
+                '<meta property="og:video" content="https://media.example.org/clip-360p.mp4">');
+                document.body.insertAdjacentHTML('beforeend',
+                '<video data-src="https://media.example.org/unified-master.m3u8"></video>'+
+                '<video data-src="blob:preview"></video>')""")
         js("return window.openPocket()")
         until(lambda:js("return root && $('rights').checked"))
     try:
@@ -4232,6 +4238,9 @@ unified-mid.m3u8
         archive.mkdir()
         local=archive/'Night train through the mountains.mkv'
         sample(local)
+        second=tmp/'second-archive'/local.name
+        second.parent.mkdir()
+        shutil.copyfile(local,second)
         output=tmp/'stream-output'
         (output/'Trips').mkdir(parents=True)
         now=[0]
@@ -4241,6 +4250,7 @@ unified-mid.m3u8
         q.action(dict(op='pause',paused=True))
         folder=dict(op='comparisonFolder',approved=True,path=str(archive))
         q.action(dict(folder,add=True))
+        q.action(dict(folder,add=True,path=str(second.parent)))
         q.action(dict(folder,option='embedded',enabled=True,folderVersion=q.folder_version))
         visit('https://example.org/home')
         page=f'https://www.{HOSTS["ph"]}/view_video.php?viewkey=abc123&pkey=123'
@@ -4248,10 +4258,61 @@ unified-mid.m3u8
         html=('<title>Night train through the mountains</title><script type="application/ld+json">'+
               json.dumps(data)+'</script><script>var flashvars_1='+json.dumps(dict(
               mediaDefinitions=[dict(format='hls',videoUrl=master)]))+'</script>')
-        with patch.object(pocket.discovery,'read',return_value=html):
-            visit(page)
+        started_last=threading.Event()
+        release_last=threading.Event()
+        def slow_last(client,url,**kwargs):
+            if url.endswith('last123'):
+                started_last.set()
+                assert release_last.wait(12)
+                return html.replace('Night train through the mountains','Last stop')
+            return html
+        with patch.object(pocket.discovery,'read',side_effect=slow_last):
+            first=page.replace('abc123','first123')
+            last=page.replace('abc123','last123')
+            js('window.prompt=()=>'+json.dumps(first+' '+last))
+            click('pasteGroup')
             try:
-                until(lambda:js("return !!$('results').querySelector('.checkQuality') && !$('save').disabled"))
+                assert started_last.wait(5)
+                until(lambda:js("return $('results').querySelectorAll('article').length===1"),5)
+                until(lambda:js("return $('results').querySelectorAll('.checkQuality').length===2"),4)
+                assert js("return $('save').disabled && $('pasteGroup').disabled")
+                clickNode('#results .folderCandidates')
+            finally:
+                release_last.set()
+            until(lambda:js("""return !$('pasteGroup').disabled && $('results').querySelectorAll('article').length===2
+                && !!$('results').querySelector('article:first-of-type details[open] .checkQuality')"""))
+            print('PASS · first folder match visible and retained while a later video is still being reviewed')
+        occupied={'discover','reviewHls'}
+        review=q.review_media
+        def competing_review(data):
+            if data['op'] in occupied:
+                occupied.remove(data['op'])
+                with q.guard:
+                    q.reviewing+=2
+                    try:
+                        return review(data)
+                    finally:
+                        q.reviewing-=2
+            return review(data)
+        with patch.object(pocket.discovery,'read',return_value=html) as read, patch.object(
+                q,'review_media',side_effect=competing_review) as calls:
+            visit(page,players=True)
+            try:
+                until(lambda:js("""return $('results').querySelectorAll('.checkQuality').length===2 &&
+                    !$('save').disabled && $('save').textContent==='Download 1080p'"""),5)
+                assert read.call_count==1 and not occupied
+                assert all(call.args[0]['op']!='reviewDirect' for call in calls.call_args_list)
+                clickNode('#results .folderCandidates')
+                for i in (1,2):
+                    clickNode(f'#results .candidateEntry:nth-child({i}) .checkQuality')
+                    until(lambda:js("return $('results').querySelectorAll('.upgradeCandidate:enabled').length")==i)
+                assert js("""return [...$('results').querySelectorAll('.measurement')].map(n=>n.textContent)""")==[
+                    '720p on disk · 1080p available']*2
+                print('PASS · automatic 1080p and two upgrade choices despite multiple players and busy review slots')
+                clickNode('#results .folderCandidates')
+                click('redetect')
+                until(lambda:read.call_count==2,3)
+                until(lambda:js("return !$('save').disabled && $('save').textContent==='Download 1080p'"))
                 clickNode('#results article .item input')
                 assert js("return $('save').disabled && $('count').textContent.startsWith('0 selected')")
                 clickNode('#results .folderCandidates')

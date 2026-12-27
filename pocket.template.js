@@ -2528,9 +2528,32 @@ function audioRank(option,language){
   return language && primary(language)===primary(option.language)?1:2;
 }
 
+const REVIEW_BUDGET_MS=40000;
+// Another tab can occupy both helper slots. Only wait on a local admission
+// refusal, before the helper has contacted a provider or consumed a choice.
+async function sendReview(data,deadline,valid){
+  for(let attempt=0;;attempt++){
+    if(!valid() || !$("rights").checked || !snapshot?.settings.rights) throw new DOMException("Stopped","AbortError");
+    const budgetMs=Math.floor(deadline-performance.now());
+    if(budgetMs<=0) throw new DOMException("Review timed out","TimeoutError");
+    try{return await send({version:3,approved:true,budgetMs,...data});}
+    catch(error){
+      if(error.issue?.status || error.message!=="Two media reviews in progress. Try again shortly") throw error;
+      const delay=Math.floor(Math.random()*Math.min(2000,250*2**attempt));
+      if(attempt>=32 || performance.now()+delay>=deadline)
+        throw Object.assign(new Error("Review slots still busy. Try again after the other reviews finish."),{reviewBusy:true});
+      if(!valid()) throw new DOMException("Stopped","AbortError");
+      const message="Waiting for a review slot · Retry "+(attempt+1)+" in "+delay+" ms";
+      console.debug("TubePocket",message);
+      const previous=notices.videos;
+      if(!busy) note(message,"videos");
+      await new Promise(resolve=>setTimeout(resolve,delay));
+      if(notices.videos===message) note(previous,"videos");
+    }
+  }
+}
 // Confirm a baseline first. A later timeout must not erase a usable result.
 // Each await is also a cancellation point before the next media request.
-const REVIEW_BUDGET_MS=40000;
 async function reviewBest(input,valid,{deadline=performance.now()+REVIEW_BUDGET_MS,trigger,selected,manual=false,preferred}={}){
   const {row,files,streams}=input;
   const heights=new Set(input.heights||[]);
@@ -2541,18 +2564,15 @@ async function reviewBest(input,valid,{deadline=performance.now()+REVIEW_BUDGET_
     if(!valid() || !$("rights").checked || !snapshot?.settings.rights) throw new DOMException("Stopped","AbortError");
   };
   async function request(data){
-    check();
-    const budgetMs=Math.floor(deadline-performance.now());
-    if(budgetMs<=0) throw new DOMException("Review timed out","TimeoutError");
-    const reply=await send({version:3,approved:true,budgetMs,...data});
+    const reply=await sendReview(data,deadline,valid);
     check();
     return reply;
   }
   function failed(error){
     check();
     const {status,reason}=error.issue||{};
-    if(error.offline || reason==="cancelled" || [401,403,407,429,451].includes(status)) throw Object.assign(error,{status});
-    if(error.name==="TimeoutError" || ["request_failed","request_timeout","expired"].includes(reason) || status===412 || status>=500)
+    if(error.reviewBusy && !best || error.offline || reason==="cancelled" || [401,403,407,429,451].includes(status)) throw Object.assign(error,{status});
+    if(error.reviewBusy || error.name==="TimeoutError" || ["request_failed","request_timeout","expired"].includes(reason) || status===412 || status>=500)
       partial=true;
     failure=error;
   }
@@ -2661,7 +2681,7 @@ async function reviewBest(input,valid,{deadline=performance.now()+REVIEW_BUDGET_
     const page=input.fallbackPage;
     input.fallbackPage=null;
     try{
-      const extra=await publicPlayer(page,true,Math.floor(deadline-performance.now()) || 1);
+      const extra=await publicPlayer(page,valid,deadline,true);
       check();
       let retry=candidates(extra);
       if(retry && input.savedId) retry=await bindSavedIdentity(retry,input.savedId);
@@ -2724,6 +2744,9 @@ function showChoice(input,{best,stream}){
 
 function autoCheck(){
   if(!pageInput || !mayDiscover() || hlsRequest || manualStream || inQueue.has(singleId)) return;
+  // A DOM scan can finish before the first status response. Let the public
+  // lookup establish which player belongs to this page before checking it.
+  if(snapshot.discovery && pageInput.awaitingDiscovery) return;
   reviewHls(false,"automatic");
 }
 async function reviewHls(variant,trigger="button"){
@@ -2897,7 +2920,8 @@ function selection() {
 }
 
 let filtering=false,undo=[],reviewRows,comparisonKey="",comparisonTimer,comparisonRun=0,folderListKey;
-let comparedRows=[];
+let comparedRows=[],pendingComparison,indexingFolders=false;
+const comparedInputs=new WeakMap();
 function showExceptions(){
   if(reviewRows!==rows){reviewRows=rows;filtering=false;undo=[];}
   const counts=new Map();
@@ -3200,8 +3224,9 @@ async function checkCandidate(row,hit,version){
 }
 function sourceIssue(row){
   if(!online || !$("rights").checked || !snapshot.settings.rights) return "Connect and confirm permission.";
-  if(row.info.multiple || !row.info.sourcePage || !row.info.sourceId || row.info.sourceWithheld)
-    return "Open a single video with a public source page to tag or upgrade.";
+  if(row.info.multiple) return "Multiple players found. TubePocket could not verify which one belongs to this page. Try Redetect.";
+  if(!row.info.sourcePage || !row.info.sourceId || row.info.sourceWithheld)
+    return "A verified public source URL is required to tag or upgrade.";
   return "";
 }
 function upgradeIssue(row){
@@ -3326,7 +3351,7 @@ function candidateControls(row,hit,version,entry,status){
   const file=chosenFile(row);
   const quality=data?.quality??hit.quality;
   const linked=hit.quality || data?.exact;
-  const blocked=upgradeIssue(row) || data?.blocked;
+  const blocked=upgradeIssue(row) || data?.blocked || (scanning && "Wait for review to finish before upgrading.");
   const tagIssue=sourceIssue(row) || data?.blocked || (!snapshot?.candidateTagging?"Update the helper and install FFmpeg to tag.":
     linked?"Source already linked":data?.tagIssue || (!/\.(mkv|mp4|m4v|webm)$/i.test(hit.path)?"Unsupported tagging format":""));
   const issue=blocked || (!quality?"Check quality before upgrading.":!upgradeSelection(row)?
@@ -3442,6 +3467,7 @@ function renderFolderCandidates(row){
   if(row.folderOverflow) row.candidateList.append(el("small","Some matching paths could not be listed."));
 }
 function clearFolderEvidence(row){
+  comparedInputs.delete(row);
   matchLabel(row,null);
   updateFolderCandidates(row);
 }
@@ -3499,13 +3525,24 @@ function compareReview(refresh=false,poll=false){
     $("folderState").textContent=!version?"Update the helper to compare filenames.":
       snapshot.settings.compareOptions?"":"Update the helper when idle for subfolder and metadata checks.";
   }
-  if(busy && !refresh && !submittingUpgrade){
+  const incremental=!!(busy && scanning && autoStarted);
+  if(busy && !incremental && !refresh && !submittingUpgrade){
     clearTimeout(comparisonTimer);
     ++comparisonRun;
     comparisonKey=null;
     return;
   }
-  const candidates=roots.length?displayedRows().filter(row=>row.names?.length):[];
+  // Appending a row must not restart the timer or discard a slow NAS response.
+  // Drain newly published rows after this batch, then reconcile all rows at completion.
+  if(incremental && online && !refresh && !poll && pendingComparison===comparisonRun) return;
+  let candidates=roots.length?displayedRows().filter(row=>row.names?.length):[];
+  if(incremental && online && !refresh && !poll){
+    const changed=candidates.filter(row=>comparedInputs.get(row)!==row.names);
+    if(!changed.length) return;
+    // A new batch replaces the scheduled poll. Include earlier rows if
+    // their matches were based on an unfinished folder index.
+    if(!indexingFolders) candidates=changed;
+  }
   const names=candidates.map(row=>row.names);
   const options=Object.values(snapshot?.settings.compareOptions||{});
   const embedded=snapshot?.embeddedComparison===true && options.some(v=>v.embedded)?
@@ -3522,13 +3559,15 @@ function compareReview(refresh=false,poll=false){
       }
       return fields;
     }):undefined;
-  const key=roots.length && online && names.length?JSON.stringify([version,names,details,embedded]):"";
+  const key=roots.length && online && names.length?JSON.stringify([version,incremental,names,details,embedded]):"";
   if(!refresh && !poll && key===comparisonKey && (!key || candidates.every((r,i)=>r===comparedRows[i]))) return;
   comparedRows=candidates;
   clearTimeout(comparisonTimer);
   const run=++comparisonRun;
   comparisonKey=key;
-  if(!poll && !refresh) for(const row of displayedRows()) clearFolderEvidence(row);
+  if(!poll && !refresh) for(const row of displayedRows()){
+    if(!key || comparedInputs.get(row)!==row.names) clearFolderEvidence(row);
+  }
   const hint=$("compareNote");
   hint.hidden=!roots.length || !names.length;
   if(!key && !((refresh || poll) && roots.length && online)){
@@ -3539,9 +3578,10 @@ function compareReview(refresh=false,poll=false){
     hint.textContent="Checking for duplicates…";
     $("folderState").textContent="Checking folders…";
   }
+  if(incremental) pendingComparison=run;
   comparisonTimer=setTimeout(async()=>{
     if(run!==comparisonRun) return;
-    if(suspended || panel.hidden){comparisonKey=null;return;}
+    if(suspended || panel.hidden){comparisonKey=null;pendingComparison=undefined;return;}
     const query={op:"compareNames",names,details,refresh,indexMode:poll?"poll":"review"};
     try{
       const reply=await send({...query,includeCandidates:true});
@@ -3569,6 +3609,12 @@ function compareReview(refresh=false,poll=false){
         hint.hidden=!names.length;
       }
       candidates.forEach((row,i)=>{
+        if(incremental && row.names!==names[i]){
+          comparisonKey=null;
+          return;
+        }
+        if(incremental) comparedInputs.set(row,names[i]);
+        else comparedInputs.delete(row);
         const hit=tags?.embedded[i],folder=roots[reply.matches[i]]?.path;
         if(!hit?.quality && !unavailable) row.folderDuplicate=false;
         if(hit && (hit.quality || !folder)) matchLabel(row,roots[hit.root].path,"embedded",hit.quality);
@@ -3580,16 +3626,22 @@ function compareReview(refresh=false,poll=false){
         for(const [key,state] of row.inspections||[]) if(!retained.has(state)) row.inspections.delete(key);
         matchLabel(row,row.match,row.matchReason,row.matchQuality);
       });
+      indexingFolders=records.some(item=>!item.complete);
       if(embedded) selection();
       else showExceptions();
-      if(records.some(item=>!item.complete) && run===comparisonRun) comparisonTimer=setTimeout(()=>{
-        if(run!==comparisonRun || panel.hidden || suspended || (busy && !submittingUpgrade)) return;
+      if(indexingFolders && run===comparisonRun) comparisonTimer=setTimeout(()=>{
+        if(run!==comparisonRun || panel.hidden || suspended || (busy && !scanning && !submittingUpgrade)) return;
         compareReview(false,true);
       },850);
     }catch{
       if(run!==comparisonRun) return;
       hint.hidden=!names.length;
       $("folderState").textContent=hint.textContent="Duplicate check failed · Refresh in Settings";
+    }finally{
+      if(pendingComparison===run){
+        pendingComparison=undefined;
+        if(run===comparisonRun && online && scanning && !panel.hidden && !suspended) compareReview();
+      }
     }
   },refresh || poll?0:180);
 }
@@ -5786,8 +5838,9 @@ function tryPlayback(video){
 click($("redetect"),()=>{
   if(busy || mode!=="page" || autoStarted) return;
   submitted="";
-  if(!discoveryRefused && publicVideoPage(new URL(current))){
-    listReads.delete(videoPageURL(current).href);
+  const link=videoPageURL(current);
+  if(!discoveryRefused && publicVideoPage(link)){
+    listReads.delete(link.href);
     if(pageInput?.unified && hlsError && !directTouched && !hlsRequest) autoChecked=false;
   }
   return inspectSingle(true);
@@ -5854,6 +5907,7 @@ async function inspectSingle(force=false,includePlayback=false){
   const signal=discoveryController?.signal;
   let videos,player,facts,decoded,sources,activePlayers,playerNumber,directFiles,primaryPlayer,input;
   try{
+    const provisional=!snapshot?.discovery || !autoEnabled();
     const evidence=await discoverPage(document,href,(listed,owner)=>{
       if(resourcePlayer && resourcePlayer!==owner){
         playback=[];
@@ -5867,6 +5921,7 @@ async function inspectSingle(force=false,includePlayback=false){
     },signal,listReads);
     ({videos,player,facts,decoded,sources,primary:primaryPlayer,activePlayers,playerNumber,directFiles}=evidence);
     input=candidates(evidence);
+    if(input && provisional && publicVideoPage(videoPageURL(href)) && safeRecoveryPage(href)) input.awaitingDiscovery=true;
     if(!sources.some(source=>source.observed) && !videos.some(row=>row.best?.via==="Playback")) playback=[];
     if(!evidence.identified) await identify(videos,sources,href);
     if(input && autoEnabled() && videos.length<=1 && !inputInfo(input)?.multiple &&
@@ -6445,7 +6500,7 @@ async function discoverPage(doc,href,playback,signal,cache=new Map()){
     if(!cache.has(href) && !visibleVideos()) return emptyEvidence();
     const previous=cache.get(href);
     if(!previous || !discoveryRefused && visibleVideos() && performance.now()-previous.started>=snapshot.reviewSeconds*1000){
-      const task=publicPlayer(href);
+      const task=publicPlayer(href,()=>visibleVideos() && autoEnabled() && cache.get(href)===task);
       task.started=performance.now();
       cache.set(href,task);
     }
@@ -6464,7 +6519,8 @@ async function discoverPage(doc,href,playback,signal,cache=new Map()){
       if(remote.info) return {...remote,videos:[{info:{...remote.info,id:await pageId(href),...await sourceFields(href)},
         error:"No available source",alternates:[]}]};
     }catch(error){
-      if(error.status || error.issue?.reason==="identity") throw error;
+      if(error.name==="AbortError" && cache.get(href)===task) cache.delete(href);
+      if(error.name==="AbortError" || error.reviewBusy || error.status || error.issue?.reason==="identity") throw error;
       // Keep the failed read until explicit Redetect or expiry. DOM mutations
       // on a playing page must not create a request loop.
     }
@@ -6512,9 +6568,9 @@ function emptyEvidence(){
   return {videos:[],sources:[],facts:new Set(),player:new Set(),decoded:0,byPlayer:new Map(),
     activePlayers:0,playerNumber:0,directFiles:0};
 }
-async function publicPlayer(url,fallback=false,budgetMs=REVIEW_BUDGET_MS){
+async function publicPlayer(url,valid,deadline=performance.now()+REVIEW_BUDGET_MS,fallback=false){
   url=videoPageURL(url).href;
-  const data=await send({op:"discover",id:await pageId(url),url,version:3,approved:true,budgetMs,fallback})
+  const data=await sendReview({op:"discover",id:await pageId(url),url,fallback},deadline,valid)
     .catch(error=>{throw Object.assign(error,{status:error.issue?.status});});
   const {files,streams}=data;
   const result=emptyEvidence(),info={heights:[]};
@@ -6536,7 +6592,7 @@ async function publicPlayer(url,fallback=false,budgetMs=REVIEW_BUDGET_MS){
   result.directFiles=files.length;
   return result;
 }
-async function readOne(item,signal,automatic,label) {
+async function readOne(item,signal,automatic,label,valid,deadline) {
   const {ext,url,title}=item;
   if(ext){
     const info={id:item.id,title,...await sourceFields(url)};
@@ -6546,7 +6602,7 @@ async function readOne(item,signal,automatic,label) {
   }
   const link=new URL(url);
   if(snapshot.discovery && publicVideoPage(link)){
-    const evidence=await publicPlayer(url);
+    const evidence=await publicPlayer(url,valid,deadline);
     signal.throwIfAborted();
     const input=candidates(evidence);
     if(automatic && input) return {input};
@@ -6705,7 +6761,7 @@ async function checkVideo(item,{signal,valid,automatic=autoEnabled(),reuse,reque
   const publicPage=!item.ext && snapshot.discovery && publicVideoPage(new URL(item.url));
   const stale=reuse?.capturedAt && Date.now()-reuse.capturedAt>=snapshot.reviewSeconds*1000;
   const remote=publicPage && (!reuse || stale || !reuse.publicPage && (reuse.row?.info.sourceId || requested));
-  const row=!remote && reuse?{input:reuse}:await readOne(item,timeout,automatic,label);
+  const row=!remote && reuse?{input:reuse}:await readOne(item,timeout,automatic,label,valid,deadline);
   if(!row.input && !reuse) return row;
   let input={...combineEvidence(row.input,reuse),requested};
   if("height" in item && publicPage) input=await bindSavedIdentity(input,item.id);
@@ -6908,7 +6964,7 @@ async function review(list,group=null){
           const known=["Page request failed","Redirect not followed","Expected HTML","Oversized page","Item changed"];
           const timeout=error.name==="TimeoutError" || error.issue?.reason==="request_timeout";
           const why=http?"HTTP "+http:timeout?"Page timed out":error.offline?"Helper offline":
-            known.includes(error.message)?error.message:"Could not read page";
+            error.reviewBusy || known.includes(error.message)?error.message:"Could not read page";
           const help=group?.recovered && !http?". Open TubePocket on the original tab and review the saved queue again.":"";
           const info=progress.info || item;
           const missing=http===410?"gone":http===404?"not found":"";

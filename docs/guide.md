@@ -30,9 +30,13 @@ On a supported video page, open TubePocket, check the selected quality and click
 
 For a batch of public video pages on one site, TubePocket can check two videos at once. Page lookups start at least a second apart. A later video can finish first, so the counter can advance before its card appears in list order. TubePocket submits up to 64 selections at a time.
 
+If both checks are in use, a video opened in another tab waits for a slot within its review time limit. TubePocket uses the public source page to identify the video when several players are present. If it cannot verify which player belongs to the page, tagging and upgrades stay disabled. **Redetect** checks the page again.
+
 During a slow lookup, **Videos** shows the hostname, elapsed seconds and whether TubePocket is reading the page or checking quality. The page and quality checks share a 40-second budget per video. In a mixed collection, a refusal or rate limit skips the remaining requests to that site for this review. Other sites can finish. Skipped pages remain unchecked and available for manual review.
 
 ## Duplicate checks
+
+Folder matches appear as cards arrive during a playlist or group review. TubePocket checks the full list again when the review ends. You can inspect a match while the review runs and queue an upgrade after it finishes.
 
 | Setting or result | What to check |
 | --- | --- |
