@@ -1,0 +1,27 @@
+{
+  "valid": [
+    {"name":"separate dates and timestamp", "pattern":"{author}-{uploader}-{date}-{uploaddate}-{published}", "info":{"title":"Time","author":"Artist","uploader":"Channel","published":"2024-02-29T12:34:56Z","uploaded":"2023-12-31T03:04:05Z"}, "stem":"Artist-Channel-2024-02-29-2023-12-31-2024-02-29T12_34_56Z"},
+    {"name":"remaining metadata tokens", "pattern":"{title}-{id}-{quality}-{height}-{site}-{playlist}-{headline}-{duration}-{tags}-{genre}-{language}-{views}-{likes}-{comments}-{categories}", "info":{"title":"Time","id":"ABC","site":"example.org","playlist":"Music","headline":"Live","duration":"PT1M","tags":["a","b"],"genre":"Rock","language":"en","views":7,"likes":2,"comments":0,"categories":["Live","Concert"]}, "stem":"Time-ABC-1080p-1080-example.org-Music-Live-PT1M-a, b-Rock-en-7-2-0-Live, Concert"},
+    {"name":"invalid upload date", "pattern":"{title}{? ({uploaddate})}", "info":{"title":"Time","uploaded":"2023-02-29"}, "stem":"Time", "omitted":["uploaddate"]},
+    {"name":"leap day", "pattern":"{title}{? ({date||uploaddate})}", "info":{"title":"Time","published":"2023-04-31","uploaded":"2024-02-29T10:30:00+01:00"}, "stem":"Time (2024-02-29)"},
+    {"name":"all fields", "pattern":"{author||uploader||site}-{title}{? ({date})} [{quality}]", "info":{"title":"Time","author":"Pink Floyd","uploader":"Official Channel","published":"1973-03-01","uploaded":"2009-11-02","site":"example.com"}, "stem":"Pink Floyd-Time (1973-03-01) [1080p]"},
+    {"name":"uploader fallback", "pattern":"{author||uploader||site}-{title}{? ({date})} [{quality}]", "info":{"title":"Time","author":" \u0085\u2003","uploader":"Official Channel","uploaded":"2009-11-02","site":"example.com"}, "stem":"Official Channel-Time [1080p]", "omitted":["date"]},
+    {"name":"site fallback", "pattern":"{author||uploader||site}-{title}{? ({date})} [{quality}]", "info":{"title":"Time","site":"example.com"}, "stem":"example.com-Time [1080p]", "omitted":["date"]},
+    {"name":"explicit upload fallback", "pattern":"{title}{? ({date||uploaddate})}{? - {playlist}}{? [{quality}]}", "info":{"title":"Time","uploaded":"2009-11-02T14:00:00Z","playlist":"Live"}, "stem":"Time (2009-11-02) - Live [1080p]"},
+    {"name":"upload date remains distinct", "pattern":"{title}{? ({uploaddate})}", "info":{"title":"Time","published":"1973-03-01"}, "stem":"Time", "omitted":["uploaddate"]},
+    {"name":"group requires every expression", "pattern":"{title}{? - {author||uploader} ({date})}{? [{views}]}", "info":{"title":"Time","date":"1973-03-01","uploader":"Channel","views":0}, "stem":"Time [0]", "omitted":["date"]},
+    {"name":"zero in fallback", "pattern":"{title} - {views||author||site}", "info":{"title":"Time","views":0,"author":"Channel"}, "stem":"Time - 0"},
+    {"name":"required and optional missing", "pattern":"{title} - {author||uploader||site}{? ({date})}", "info":{"title":"Time"}, "stem":"Time - Unknown", "missing":["author","uploader","site"], "omitted":["date"]},
+    {"name":"empty stem fallback", "pattern":"{? ({date})}", "info":{"title":"Time"}, "stem":"Video", "omitted":["date"]},
+    {"name":"legacy single and double fields", "pattern":"{author||site} - {title} ({date})", "info":{"title":"Time","site":"example.com"}, "stem":"example.com - Time (Unknown)", "missing":["date"]},
+    {"name":"legacy tags", "pattern":"{tags} - {title}", "info":{"title":"Time","tags":["rock","live"]}, "stem":"rock, live - Time"},
+    {"name":"unicode and sanitization", "pattern":"{title} - {author}{? {playlist}}", "info":{"title":"Échos\u0085à\u2003Paris/東京","author":"Björk"}, "stem":"Échos à Paris_東京 - Björk", "omitted":["playlist"]},
+    {"name":"UTF-8 byte budget", "pattern":"{title}{? ({date})} [{quality}]", "info":{"title":"波波波波波波波波波波波波波波波波波波波波波波波波","published":"1973-03-01"}, "limit":64, "stem":"波波波波波波波波波波波波波波波…3-03-01) [1080p]"}
+  ],
+  "invalid": [
+    "", "literal", "{path}", "{title} {author|site}", "{author||||site}", "{author||}",
+    "{||site}", "{author || site}", "{title} {uploader||path}", "{title} {path||uploader}",
+    "{title", "{title}}", "{{title}}", "{title}{? - literal}", "{title}{?}",
+    "{title}{? ({date})", "{title}{? ({?{date}})}", "{? {title} } {", "{title}{? ({path})}"
+  ]
+}

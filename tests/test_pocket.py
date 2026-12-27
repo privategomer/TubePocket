@@ -15,10 +15,11 @@ import threading
 import unittest
 from unittest.mock import patch, Mock
 import pocket as app
+from discovery import HOSTS
 
 def pairing_fixture(root,key):
     root.mkdir()
-    for name in ('pocket.py','hls.py','pocket.template.js','VERSION'):
+    for name in ('pocket.py','hls.py','discovery.py','firefox_session.py','library_index.py','pocket.template.js','VERSION'):
         shutil.copyfile(app.ROOT/name,root/name)
     shutil.copytree(app.ROOT/'art',root/'art')
     private=root/'private'
@@ -34,7 +35,7 @@ def prepare_cli(root):
 
 def row(key='a',height=720):
     return dict(info=dict(title='Same: title',id=key,views=0,secret='private'),
-                best=dict(height=height,ext='mp4',url='https://media.sb-cd.com/v.mp4?secret=abc'))
+                best=dict(height=height,ext='mp4',url=f'https://media.{HOSTS["sb_cdn"]}/v.mp4?secret=abc'))
 
 
 def batch(*keys, **overrides):
@@ -266,7 +267,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(two['info']['tags'],[])
         self.assertEqual(three['info']['tags'],['travel','trip=old'])
         self.assertNotIn(b'secret=abc',checkpoint)
-        self.assertEqual(set(json.loads(checkpoint)['choices'][0]),{'id','height','title','lastSave','editedTags'})
+        self.assertEqual(set(json.loads(checkpoint)['choices'][0]),{'id','height','title','lastSave','editedTags','fixedQuality'})
         with patch.object(app,'save_json',side_effect=OSError):
             with self.assertRaisesRegex(app.Problem,'Could not save tag edits'):
                 q.action(dict(edit,edit=dict(mode='replace',tags=['changed'])))
@@ -469,10 +470,10 @@ class Checks(unittest.TestCase):
         q.fetch.assert_not_called()
 
     def test_host_scope(self):
-        for host in ['localhost','spankbang.com.other','sb-cd.com@127.0.0.1','evil-sb-cd.com','sb-cd.com:90']:
+        for host in ['localhost',f'{HOSTS["sb"]}.other',f'{HOSTS["sb_cdn"]}@127.0.0.1',f'evil-{HOSTS["sb_cdn"]}',f'{HOSTS["sb_cdn"]}:90']:
             with self.assertRaises(app.Problem):
                 app.media_url('https://'+host+'/video.mp4')
-        self.assertEqual(app.media_url(row()['best']['url']).hostname,'media.sb-cd.com')
+        self.assertEqual(app.media_url(row()['best']['url']).hostname,f'media.{HOSTS["sb_cdn"]}')
 
     def test_reviewed_public_files(self):
         q=app.Queue(self.lib,Mock())
@@ -611,7 +612,7 @@ class Checks(unittest.TestCase):
             q.run(job)
             self.assertIn('filename',job,job['state'])
             self.assertEqual([c.args[0] for c in connect.call_args_list],
-                             ['media.sb-cd.com']+['files.example.org']*3)
+                             [f'media.{HOSTS["sb_cdn"]}']+['files.example.org']*3)
             self.assertEqual(client.close.call_count,4)
             self.assertEqual([c.args[1] for c in client.request.call_args_list],
                              ['/v.mp4?secret=abc','/one//a?private=1&name=A%20B%20C+D','/one//b?new=2','/file.mp4'])
@@ -893,8 +894,8 @@ class Checks(unittest.TestCase):
         header,separator,body=script.partition(end)
         self.assertEqual(header+separator,template.partition(end)[0].replace('__VERSION__',version)+end)
         self.assertEqual(re.findall(r'^// @grant\s+(\S+)$',header,re.M),[
-            'GM_xmlhttpRequest','GM_registerMenuCommand','GM_saveTab','GM_getTabs','GM_getValue',
-            'GM_setValue','GM_addValueChangeListener','window.close'])
+            'GM_xmlhttpRequest','GM_registerMenuCommand','GM_info','GM_saveTab','GM_getTabs','GM_getValue',
+            'GM_setValue','GM_addValueChangeListener','window.close','window.focus'])
         self.assertEqual(re.findall(r'^// @match\s+(\S+)$',header,re.M),['https://*/*'])
         self.assertIn(f'const key = "{key}";',body)
         self.assertIn(comment,body.splitlines())
@@ -902,7 +903,10 @@ class Checks(unittest.TestCase):
         self.assertIsNotNone(packed)
         panel=gzip.decompress(base64.b64decode(packed[1])).decode()
         self.assertIn(f'>v{version}</small>',panel)
-        for slot in ('__VERSION__','__LOCAL_KEY__','__PACKED_PANEL__','__ART_ICONS__','__PANEL__','__END_PANEL__'):
+        providers=re.search(r'^const providers=(\{.*\});$',body,re.M)
+        self.assertIsNotNone(providers)
+        self.assertEqual(json.loads(providers[1]),{k:HOSTS[k] for k in ('ph','sb','xh','xv')})
+        for slot in ('__VERSION__','__LOCAL_KEY__','__PROVIDERS__','__PACKED_PANEL__','__ART_ICONS__','__PANEL__','__END_PANEL__'):
             self.assertNotIn(slot,script)
             self.assertNotIn(slot,panel)
         icons=re.search(r'^const icons=(\{.*\});$',body,re.M)
@@ -925,6 +929,7 @@ class Checks(unittest.TestCase):
             (template.replace(b'/*__END_PANEL__*/',b''),'Incomplete panel'),
             (template.replace(b'// ==/UserScript==',b''),'Incomplete userscript header'),
             (template.replace(b'/*__ART_ICONS__*/',b''),'Incomplete artwork placeholder'),
+            (template.replace(b'__PROVIDERS__',b'{}'),'Unexpected userscript placeholders'),
             (template + b'\nconst extra = "__LOCAL_KEY__";','Unexpected userscript placeholders'),
             (template+b'\xff','Invalid UTF-8 in pocket.template.js'),
             (None,'Cannot read pocket.template.js'),
@@ -2019,9 +2024,9 @@ pocket.main('activated')
         q=app.Queue(self.lib,prefs=prefs)
         pattern='{author||site} - {title}'
         q.action(dict(op='settings',pattern=pattern))
-        for bad in ('{author|site}', '{author|||site}', '{author||site||title}', '{author||}',
+        for bad in ('{author|site}', '{author|||site}', '{author||site||title||}', '{author||}',
                     '{||site}', '{author || site}', '{{author||site}}', '{author||site',
-                    '{author||path}', '{path||site}', '{title} {author||site||title}'):
+                    '{author||path}', '{path||site}', '{title} {author||site||path}'):
             with self.subTest(pattern=bad), self.assertRaisesRegex(app.Problem,'Filename pattern received'):
                 q.action(dict(op='settings',pattern=bad))
         self.assertEqual(app.Queue(self.lib,prefs=prefs).config['pattern'],pattern)
@@ -2158,8 +2163,9 @@ pocket.main('activated')
             r.getheader.side_effect=headers.get
             r.status=200
             r.read.side_effect=read
-            with self.assertRaises(TimeoutError):
+            with self.assertRaises(app.Problem) as interrupted:
                 app.transfer(job,path,app.Pacer())
+            self.assertEqual(interrupted.exception.issue,dict(reason='request_timeout',stage='transfer'))
             self.assertEqual(path.read_bytes(),b'abc')
             self.assertEqual(job['received'],3)
             r.status=206
@@ -2486,7 +2492,7 @@ pocket.main('activated')
                 app.verify(path,0,ext='m4v')
                 q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(path,d))
                 item=row()
-                item['best'].update(ext='webm',url='https://media.sb-cd.com/video.webm')
+                item['best'].update(ext='webm',url=f'https://media.{HOSTS["sb_cdn"]}/video.webm')
                 with patch.object(q,'pump'):
                     q.action(batch(rows=[item]))
                     job=q.waiting.popleft()
@@ -2542,7 +2548,7 @@ pocket.main('activated')
         path=self.base/'history.json'
         self.assertEqual(path.stat().st_mode & 0o077,0)
         stored=json.loads(path.read_text())
-        self.assertEqual(stored['a']['url'],'https://spankbang.com/a/video/')
+        self.assertEqual(stored['a']['url'],f'https://{HOSTS["sb"]}/a/video/')
         self.assertEqual([slot['savedAt'] for slot in stored['a']['details']],[100000.,190002.])
         self.assertNotIn('secret',path.read_text())
         self.assertEqual(stored['a']['details'][0]['title'],row('a')['info']['title'])
@@ -2599,6 +2605,23 @@ pocket.main('activated')
         with self.assertRaisesRegex(app.Problem,'permission'):
             q.action(batch('a',version=3,rights=True))
         q.fetch.assert_not_called()
+
+    def test_user_edits_are_authoritative_in_both_mp4_keyword_fields(self):
+        source=self.base/'tagged-input.mp4'
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-f','lavfi','-i','color=s=1280x720:r=4',
+                        '-t','1','-c:v','mpeg4','-movflags','use_metadata_tags',
+                        '-metadata','keywords=stale','-metadata',app.QUICKTIME_KEYWORDS+'=old',source],check=True)
+        for index,tags in enumerate((['Lake','Travel','new'],[])):
+            q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d))
+            q.action(dict(op='settings',rights=True,metadata=False))
+            item=dict(row('check'+str(index)),editedTags=tags)
+            done=self.complete(q,batch(version=3,destination=str(self.lib),rows=[item],metadata=False))
+            self.assertIn('tags embedded',done['state'])
+            fields=['keywords',app.QUICKTIME_KEYWORDS,app.STRUCTURED_TAG]
+            saved=app.container_tags(self.lib/done['filename'],fields)
+            self.assertEqual(json.loads(saved[app.STRUCTURED_TAG]).get('tags',[]),tags)
+            for field in fields[:2]:
+                self.assertEqual(saved.get(field,''),', '.join(tags))
 
     def test_embed_keywords_preserves_streams(self):
         for ext in ('mp4','m4v','webm'):

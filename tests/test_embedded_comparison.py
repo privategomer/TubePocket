@@ -150,7 +150,7 @@ class EmbeddedComparison(unittest.TestCase):
             self.assertEqual(probe.call_count,1)
             self.q.action(dict(op='settings',scanEntries=3))
             self.assertEqual(self.compare()['embedded'],[dict(root=0,quality=720)])
-            self.assertEqual(probe.call_count,2)
+            self.assertEqual(probe.call_count,1)
 
     def test_live_probe_owns_slot(self):
         self.edit(option='embedded',enabled=True)
@@ -180,16 +180,19 @@ class EmbeddedComparison(unittest.TestCase):
             self.assertEqual(self.compare()['embedded'],[dict(root=0,quality=720)])
             self.assertEqual(probe.call_count,2)
 
-    def test_batch_and_open_budget(self):
+    def test_full_pass_opens_every_eligible_file_safely(self):
         self.edit(option='embedded',enabled=True)
         for i in range(128):
             (self.root/f'{i}.mp4').write_bytes(b'x')
         with patch.object(pocket,'probe_embedded',return_value=set()) as probe, \
              patch.object(pocket.os,'open',wraps=os.open) as opened:
-            self.assertEqual(self.compare()['states'],['incomplete'])
-            self.assertEqual(probe.call_count,128)
+            report = self.compare()
+            while not report['progress'][0]['complete']:
+                report = self.compare()
+            self.assertEqual(report['states'],['checked'])
+            self.assertEqual(probe.call_count,129)
             media_opens = [call for call in opened.call_args_list if not call.args[1] & os.O_DIRECTORY]
-            self.assertEqual(len(media_opens),128)
+            self.assertEqual(len(media_opens),129)
             self.assertTrue(all(call.kwargs.get('dir_fd') is not None and call.args[1] & os.O_NOFOLLOW
                                 for call in media_opens))
             self.assertEqual(self.compare()['states'],['checked'])
@@ -227,12 +230,14 @@ class EmbeddedComparison(unittest.TestCase):
                 finally:
                     finished.set()
             return pocket.embedded_keys(document())
-        with patch.object(pocket,'probe_embedded',side_effect=stall),patch.object(pocket,'EMBEDDED_SECONDS',.3):
+        with patch.object(pocket,'probe_embedded',side_effect=stall),patch.object(pocket,'INDEX_RESPONSE_SECONDS',.12):
             try:
                 report=self.compare()
-                self.assertEqual(report['states'],['timeout','checked'])
+                self.assertEqual(report['states'],['indexing','checked'])
                 self.assertEqual(report['embedded'],[dict(root=1,quality=720)])
-                self.assertEqual(self.compare()['states'],['timeout','checked'])
+                healthy=self.q.folder_runs['embedded',str(other)]
+                self.assertEqual(self.compare()['states'],['indexing','checked'])
+                self.assertIs(self.q.folder_runs['embedded',str(other)],healthy)
             finally:
                 release.set()
                 self.assertTrue(finished.wait(2))

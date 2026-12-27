@@ -34,6 +34,11 @@ import time
 import unicodedata
 from urllib.parse import urlsplit
 import hls
+import discovery
+from discovery import HOSTS
+import firefox_session
+import random
+from library_index import FolderPass, InspectionStore, approved_device, nfs_mount, registered_nfs
 from hls import Problem, Denied, ReservationError
 
 ROOT = Path(__file__).resolve().parent
@@ -52,9 +57,9 @@ if not re.fullmatch(r'[0-9]+[.][0-9]+[.][0-9]+',VERSION):
     sys.exit(f'VERSION received {VERSION[:40]!r}. Use three numbers such as 1.0.0.')
 
 
-TOKENS = ('title','id','author','published','date','quality','height','playlist','site',
-          'headline','duration','tags','genre','language','views','likes','comments','categories')
-TOKEN = re.compile(r'\{([a-z]+)(?:\|\|([a-z]+))?\}')
+TOKENS = ('title','id','author','uploader','published','date','uploaddate','quality','height',
+          'playlist','site','headline','duration','tags','genre','language','views','likes','comments','categories')
+PATTERN_PARTS = re.compile(r'(\{\?|\{[a-z]+(?:\|\|[a-z]+)*\}|[{}])')
 
 
 ARTWORK = ('professional', 'oohlala', 'lololol')
@@ -70,14 +75,48 @@ def artwork(name, poster=False):
         raise Problem(f'Cannot load {name} artwork from the art folder') from None
 
 
+def parse_pattern(value):
+    if not isinstance(value,str) or not 1 <= len(value) <= 180:
+        raise ValueError('Enter 1 to 180 characters')
+    if re.search(r'[\ud800-\udfff]',value):
+        raise ValueError('Use complete Unicode characters')
+    parts = current = []
+    for part in filter(None,PATTERN_PARTS.split(value)):
+        if part == '{?':
+            if current is not parts:
+                raise ValueError('Optional groups cannot be nested')
+            current = []
+        elif part == '}':
+            if current is parts:
+                raise ValueError('Unexpected closing brace')
+            if not any(isinstance(item,tuple) for item in current):
+                raise ValueError('An optional group needs at least one field')
+            parts.append(current)
+            current = parts
+        elif part == '{':
+            raise ValueError('Use a field like {title} or {author||site}')
+        elif part.startswith('{'):
+            keys = tuple(part[1:-1].split('||'))
+            for key in keys:
+                if key not in TOKENS:
+                    raise ValueError(f'Unknown field {key}')
+            current.append(keys)
+        else:
+            current.append(part)
+    if current is not parts:
+        raise ValueError('Close the optional group with a brace')
+    if all(isinstance(item,str) for item in parts):
+        raise ValueError('Include at least one field, such as {title}')
+    return parts
+
+
 def validate_pattern(value):
-    if isinstance(value, str) and 1 <= len(value) <= 180:
-        tokens = TOKEN.findall(value)
-        if (tokens and all(key in TOKENS for token in tokens for key in token if key)
-                and not re.search(r'[{}]', TOKEN.sub('', value))):
-            return value
-    raise Problem(f'Filename pattern received {str(value)[:180]!r}. Use 1 to 180 characters with '
-                  '{field} or {field||field}. Available fields are ' + ', '.join(TOKENS))
+    try:
+        parse_pattern(value)
+    except ValueError as exc:
+        raise Problem(f'Filename pattern received {str(value)[:180]!r}. {exc}. '
+                      'Available fields are ' + ', '.join('{'+key+'}' for key in TOKENS)) from exc
+    return value
 
 
 def stem_for(job, measured, limit=None):
@@ -85,27 +124,37 @@ def stem_for(job, measured, limit=None):
     height = measured['height']
     quality = job['height'] if job.get('hls') and job['height'] else height
     fields = dict(info, height=height, quality=f'{quality}p',
-                  date=str(info.get('published') or '')[:10])
+                  date=str(info.get('published') or '')[:10],
+                  uploaddate=str(info.get('uploaded') or '')[:10])
+
     def formatted(key):
         value = fields.get(key)
-        if isinstance(value, list):
-            value = ', '.join(str(part) for part in value)
+        if isinstance(value,list):
+            return ', '.join(text for part in value if (text:=str(part)).strip())
         return '' if value is None else str(value)
-    def replace(match):
-        first = formatted(match[1])
-        if match[2] is None:
-            return first or 'Unknown'
-        for text in (first, formatted(match[2])):
-            if text.strip():
-                return text
-        return 'Unknown'
-    return safe_title(TOKEN.sub(replace, job['pattern']), limit)
+
+    def render(parts, optional=False):
+        output = []
+        for part in parts:
+            if isinstance(part,str):
+                output.append(part)
+            elif isinstance(part,list):
+                output.append(render(part,optional=True))
+            else:
+                text = next((text for key in part if (text:=formatted(key)).strip()),None)
+                if text is None and optional:
+                    return ''
+                output.append('Unknown' if text is None else text)
+        return ''.join(output)
+
+    return safe_title(render(parse_pattern(job['pattern'])),limit)
 
 
 SCAN_BOUNDS = {'scanDepth': (0, 24, 128), 'scanEntries': (1, 20000, 100000)}
 COMPARISON_SCOPE = ('compareFolders', 'compareOptions', *SCAN_BOUNDS)
 COMPARE_LIMIT = 8
 COMPARE_SECONDS = 60
+INDEX_FRESH_SECONDS = 300
 CANDIDATES_PER_ROW = 8
 CANDIDATE_RESPONSE_BYTES = 256 * 1024
 CANDIDATE_TOKENS = 4096
@@ -204,11 +253,16 @@ def checked_roots(roots):
         raise Problem(f'compareFolders received {str(roots)[:80]!r}. Use a list of up to {COMPARE_LIMIT} folders')
     paths = set()
     for root in roots:
-        if (not isinstance(root,dict) or set(root)!={'path','dev','ino'}
+        if (not isinstance(root,dict) or set(root)-{'path','dev','ino','nfs'} or not {'path','dev','ino'}<=set(root)
                 or not isinstance(root['path'],str) or not root['path'].startswith('/')
                 or '\x00' in root['path'] or '..' in Path(root['path']).parts or root['path'] in paths
                 or any(type(root[k]) is not int or root[k]<0 for k in ('dev','ino'))):
             raise Problem(f'compareFolders received {str(root)[:80]!r}. Use distinct absolute paths with device and inode')
+        mount = root.get('nfs')
+        if 'nfs' in root and (not isinstance(mount,dict) or set(mount)!={'source','root'}
+                or any(not isinstance(value,str) or not value or len(value)>4096 for value in mount.values())
+                or not mount['root'].startswith('/')):
+            raise Problem('compareFolders has an invalid NFS source or mount-relative root. Reapprove this folder.')
         paths.add(root['path'])
     return roots
 
@@ -221,7 +275,16 @@ def comparison_root(path,deadline):
                 with os.scandir(folder):
                     info = folder.stat(follow_symlinks=False)
                     if stat.S_ISDIR(info.st_mode) and os.access(folder,os.R_OK|os.X_OK):
-                        return dict(path=str(folder),dev=info.st_dev,ino=info.st_ino)
+                        fd = open_directory_chain(folder,lambda:None)
+                        try:
+                            if os.path.samestat(os.fstat(fd),info):
+                                root = dict(path=str(folder),dev=info.st_dev,ino=info.st_ino)
+                                mount = nfs_mount(fd,folder)
+                                if mount:
+                                    root['nfs'] = mount
+                                return root
+                        finally:
+                            os.close(fd)
         except (ValueError,RuntimeError):
             pass
     raise Problem(f'compareFolders received {str(path)[:120]!r}. Choose a readable folder starting with / or ~/ without links or ..')
@@ -229,6 +292,31 @@ def comparison_root(path,deadline):
 
 def name_key(stem):
     return unicodedata.normalize('NFC',stem).casefold()
+
+
+def filename_words(text):
+    return re.sub(r'[\W_]+',' ',name_key(text)).strip()
+
+
+def title_filename_keys(info):
+    # Keep filename hints separate from verified identities and quality.
+    title = filename_words(info.get('title',''))
+    if title.count(' ')<2:
+        return
+    author = filename_words(info.get('author',''))
+    prefixes = (author+' ','') if author else ('',)
+    for prefix in prefixes:
+        yield ('words',prefix+title)
+    # Older names may end mid-word. Require six complete title words, at
+    # least 40 characters and two thirds of the title. Never cut a number
+    # (part 1 vs part 12) or discard a whole suffix (a sequel or edition).
+    minimum = max(40,(2*len(title)+2)//3)
+    for end in range(len(title)-1,minimum-1,-1):
+        if title.count(' ',0,end)<6:
+            break
+        if title[end-1].isalpha() and title[end].isalpha():
+            for prefix in prefixes:
+                yield ('words',prefix+title[:end])
 
 
 def detail_keys(info):
@@ -275,8 +363,7 @@ def sidecar_keys(fd,name,size,check):
 
 # Descriptor protocol keeps the demuxer on the already opened local file.
 EMBEDDED_PROBES = threading.BoundedSemaphore(2)
-EMBEDDED_BATCH = 128
-EMBEDDED_SECONDS = 10
+INDEX_RESPONSE_SECONDS = .12
 PROBE_OUTPUT = 256 * 1024
 
 
@@ -370,57 +457,63 @@ def file_stamp(info):
 
 
 class EmbeddedCache:
-    def __init__(self):
+    def __init__(self,path):
+        self.store = InspectionStore(path)
+        self.failures = {}
         self.lock = threading.Lock()
-        self.entries = {}
 
-    def inspect(self,root,fd,name,directory,check,expected,budget):
+    def inspect(self,root,fd,name,directory,check,expected):
         check()
         if not stat.S_ISREG(expected.st_mode) or expected.st_dev!=root['dev'] or not expected.st_size:
-            return 'incomplete',()
+            return 'partial-mount',(),False
         stamp = file_stamp(expected)
-        key = (root['path'],root['dev'],root['ino'],stamp)
-        with self.lock:
-            entry = self.entries.get(key)
-            cached = entry[1] if entry and time.monotonic()<entry[0] else None
-            if cached is None:
-                if not budget[0]:
-                    return 'incomplete',()
-                budget[0]-=1
-        check()
+        relative = (directory/name).relative_to(root['path'])
+        address = self.store.address(root,relative,stamp)
         file = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
         try:
-            if file_stamp(os.fstat(file))!=stamp:
-                return 'changed',()
             def current():
                 check()
                 root_now = os.stat(root['path'],follow_symlinks=False)
                 return ((root_now.st_dev,root_now.st_ino)==(root['dev'],root['ino'])
                         and os.path.samestat(os.stat(directory,follow_symlinks=False),os.fstat(fd))
+                        and file_stamp(os.fstat(file))==stamp
                         and file_stamp(os.stat(name,dir_fd=fd,follow_symlinks=False))==stamp)
-
             if not current():
-                return 'changed',()
+                return 'changed',(),False
+            with self.lock:
+                failed = self.failures.get(address)
+                if failed and time.monotonic()<failed[0]:
+                    return failed[1],(),False
+                self.failures.pop(address,None)
+            cached = self.store.read(address)
             if cached is not None:
-                return cached
+                return ('checked',cached,True) if current() else ('changed',(),False)
             while not EMBEDDED_PROBES.acquire(timeout=.05):
                 check()
             try:
                 if not current():
-                    return 'changed',()
+                    return 'changed',(),False
                 try:
-                    result = 'checked',probe_embedded(file,check)
-                except (ValueError,OSError,RecursionError,subprocess.TimeoutExpired):
-                    result = 'incomplete',()
+                    keys = probe_embedded(file,check)
+                    state = 'checked'
+                except (TimeoutError,subprocess.TimeoutExpired):
+                    state = 'partial-timeout'
+                except (ValueError,RecursionError):
+                    state = 'incomplete'
+                except OSError as exc:
+                    state = 'partial-'+folder_issue(exc)
             finally:
                 EMBEDDED_PROBES.release()
-            if not current() or file_stamp(os.fstat(file))!=stamp:
-                return 'changed',()
-            with self.lock:
-                if len(self.entries)>=1024:
-                    self.entries.pop(next(iter(self.entries)))
-                self.entries[key] = (time.monotonic()+(COMPARE_SECONDS if result[0]=='checked' else 2),result)
-            return result
+            if not current():
+                return 'changed',(),False
+            if state!='checked':
+                with self.lock:
+                    if len(self.failures)>=1024:
+                        self.failures.pop(next(iter(self.failures)))
+                    self.failures[address] = (time.monotonic()+2,state)
+                return state,(),False
+            self.store.write(address,keys,check)
+            return 'checked',keys,False
         finally:
             os.close(file)
 
@@ -450,6 +543,14 @@ class ComparisonFile:
     sidecar: tuple | None = None
 
 
+@dataclass(slots=True)
+class CandidateReview:
+    index: int
+    hit: ComparisonFile
+    expires: float
+    measured: tuple | None = None
+
+
 def open_directory_chain(path,check,identities=()):
     # Opening every component relative to its parent also rejects links above the approved root.
     parts = path.parts
@@ -472,35 +573,25 @@ def open_directory_chain(path,check,identities=()):
 
 
 def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
-    names,visited = {},set()
+    run = revoked if isinstance(revoked,FolderPass) else FolderPass(revoked,None)
+    run.reset()
+    visited = set()
     limits = set()
     state = 'checked'
     max_depth,remaining = bounds
-    # Leave time to return accumulated embedded matches at a cooperative deadline.
-    stop_at = deadline-.05 if inspect else deadline
 
     def check():
-        if revoked.is_set() or time.monotonic()>=stop_at:
+        if revoked.is_set() or time.monotonic()>=deadline:
             raise TimeoutError
 
     def record(key,hit):
-        first = names.setdefault(key,hit)
-        if first is hit:
-            return
-        if not isinstance(first,list):
-            names[key] = [first,hit]
-        elif len(first)<CANDIDATES_PER_ROW:
-            first.append(hit)
-        elif len(first)==CANDIDATES_PER_ROW:
-            first.append(None)
+        run.record(key,hit,CANDIDATES_PER_ROW)
 
     def walk(fd,depth,path,parent):
         nonlocal remaining,state
         info = os.fstat(fd)
-        if not depth and (info.st_dev,info.st_ino)!=(root['dev'],root['ino']):
-            state = 'changed'
-            return
         if info.st_dev!=root['dev']:
+            run.failure('mount')
             state = 'partial-mount'
             return
         if info.st_ino in visited:
@@ -519,6 +610,8 @@ def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
                     limits.add('scanEntries')
                     break
                 remaining -= 1
+                run.entries += 1
+                run.activity = time.monotonic()
                 if entry.name.startswith('.'):
                     continue
                 try:
@@ -541,19 +634,33 @@ def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
                     media = entry.stat(follow_symlinks=False)
                     if not stat.S_ISREG(media.st_mode) or not media.st_size:
                         continue
+                    if media.st_dev!=root['dev']:
+                        state = 'partial-mount'
+                        run.failure('mount')
+                        continue
+                    run.eligible += 1
                     hit = ComparisonFile(directory,entry.name,file_stamp(media))
                     if inspect:
-                        status,keys = inspect(root,fd,entry.name,path,check,media)
+                        run.paths.add(os.fsencode((path/entry.name).relative_to(root['path'])))
+                        try:
+                            status,keys,cached = inspect(root,fd,entry.name,path,check,media)
+                        except OSError as exc:
+                            status,keys,cached = 'partial-'+folder_issue(exc),(),False
+                        run.inspected_file(status,cached)
                         for key in keys:
                             record(key,hit)
                         if status!='checked':
                             state = status
                         continue
+                    run.inspected += 1
                     key = name_key(stem)
                     record(key,hit)
                     numbered = re.sub(r' \([0-9]+\)$','',key)
                     if numbered!=key:
                         record(numbered,hit)
+                    # Index once so each review looks up possible spellings
+                    # without comparing every title with every library file.
+                    record(('words',filename_words(numbered)),hit)
                     if options.get('metadata'):
                         # Two containers sharing a stem make ownership of one JSON ambiguous.
                         videos[stem] = None if stem in videos else hit
@@ -561,6 +668,7 @@ def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
                     raise
                 except OSError as exc:
                     state = 'partial-'+folder_issue(exc)
+                    run.failure(folder_issue(exc))
         for stem in sidecars.intersection(videos):
             check()
             if videos[stem] is None:
@@ -576,6 +684,7 @@ def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
                 raise
             except OSError as exc:
                 state = 'partial-'+folder_issue(exc)
+                run.failure(folder_issue(exc))
 
     check()
     path = Path(root['path'])
@@ -585,17 +694,21 @@ def scan_names(root,options,bounds,revoked,deadline,*,inspect=None):
     finally:
         os.close(root_fd)
     try:
-        try:
-            walk(fd,0,path,None)
-        except TimeoutError:
-            if not inspect or revoked.is_set():
-                raise
-            state = 'partial-timeout'
+        live = os.fstat(fd)
+        mount = nfs_mount(fd,path)
+        if mount and 'nfs' not in root and run.remember and live.st_ino==root['ino']:
+            run.remember(root,mount,live.st_dev)
+        if not approved_device(root,live,mount):
+            return 'changed',{},[]
+        root = dict(root,dev=live.st_dev)
+        if mount:
+            root['nfs'] = mount
+        walk(fd,0,path,None)
         if not os.path.samestat(os.fstat(fd),os.stat(root['path'],follow_symlinks=False)):
             return 'changed',{},[]
     finally:
         os.close(fd)
-    return ('incomplete' if limits and state=='checked' else state),names,sorted(limits)
+    return ('incomplete' if limits and state=='checked' else state),run.snapshot(),sorted(limits)
 
 
 def candidate_evidence(lookups):
@@ -631,19 +744,35 @@ def candidate_evidence(lookups):
     return files,overflow
 
 
-def verified_candidate_parent(root,hit,deadline):
+def verified_candidate_parent(root,hit,deadline,*,read_media=False):
     path,identities = hit.directory.location()
     def check():
         if time.monotonic()>=deadline:
             raise TimeoutError
-    if (not path.is_relative_to(root['path']) or identities[0]!=f"{root['dev']}:{root['ino']}"):
+    if not path.is_relative_to(root['path']):
         raise NotADirectoryError(errno.ENOTDIR,'Comparison folder changed')
+    root_fd = open_directory_chain(Path(root['path']),check)
+    try:
+        info = os.fstat(root_fd)
+        if (not approved_device(root,info,nfs_mount(root_fd,root['path']))
+                or identities[0]!=folder_identity(info)):
+            raise NotADirectoryError(errno.ENOTDIR,'Comparison folder changed')
+    finally:
+        os.close(root_fd)
     fd = open_directory_chain(path,check,identities)
     try:
         check()
         info = os.stat(hit.name,dir_fd=fd,follow_symlinks=False)
         if not stat.S_ISREG(info.st_mode) or file_stamp(info)!=hit.stamp:
             raise FileNotFoundError(errno.ENOENT,'Candidate changed')
+        if read_media:
+            # A server can revoke read access without changing the cached file's metadata.
+            file = os.open(hit.name,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW,dir_fd=fd)
+            try:
+                if file_stamp(os.fstat(file))!=hit.stamp:
+                    raise FileNotFoundError(errno.ENOENT,'Candidate changed')
+            finally:
+                os.close(file)
         if hit.sidecar:
             sidecar = Path(hit.name).with_suffix('.json').name
             if file_stamp(os.stat(sidecar,dir_fd=fd,follow_symlinks=False))!=hit.sidecar:
@@ -658,7 +787,10 @@ def verified_candidate_parent(root,hit,deadline):
 def settings(data):
     if not isinstance(data, dict):
         raise Problem('Expected an object of download limits')
-    limits = {}
+    maximum=data.get('maxReview',250)
+    if type(maximum) is not int or not 1<=maximum<=2**53-1:
+        raise Problem(f'maxReview received {str(maximum)[:30]!r}. Use a positive whole number up to {2**53-1}')
+    limits = dict(maxReview=maximum)
     integers = {'minimum': (1, None, 8640), 'parallel': (1, None, 6), 'kib': (0, None, 1048576),
                 'hlsParallel': (1, 2, 10), **SCAN_BOUNDS}
     for key,(low,default,high) in integers.items():
@@ -668,8 +800,8 @@ def settings(data):
         limits[key] = value
     if type(data.get('metadata')) is not bool:
         raise Problem('metadata must be true or false')
-    for field in ('diagnostics','embedTags','rights','wide','preallocate','exportSource'):
-        value = data.get(field, False)
+    for field in ('diagnostics','embedTags','rights','wide','preallocate','exportSource','showThumbnails','removeOlderCopies'):
+        value = data.get(field, field=='removeOlderCopies')
         if type(value) is not bool:
             raise Problem(f'{field} received {str(value)[:30]}. Use true or false')
         limits[field] = value
@@ -890,6 +1022,21 @@ def source_address(value):
         path = url.path
     except ValueError:
         return None
+    # Only the public provider ID may qualify a retained player URL.
+    if url.scheme=='https' and discovery.provider(url.hostname)==HOSTS['ph'] and url.path=='/view_video.php':
+        return url if re.fullmatch('viewkey=[a-zA-Z0-9]{4,32}',url.query) else None
+    if (url.scheme=='https' and discovery.provider(url.hostname)==HOSTS['xh']
+            and '?' not in value and re.fullmatch(
+                r'/videos/(?:[a-zA-Z0-9]{1,24}-){3,}(?:xh[a-zA-Z0-9]{4,16}|[0-9]{4,16})/?',path)
+            and not re.search(r'/(?:token|auth|session|signed|signature|password|bearer|apikey|secret)-',path,re.I)):
+        return url
+    # Only a recognizable public title after the numeric or dotted ID may
+    # exceed the opaque path limit. Keep the ordinary query and secret checks.
+    if (url.scheme=='https' and discovery.provider(url.hostname)==HOSTS['xv']
+            and '?' not in value and re.fullmatch(
+                r'/video(?:\.[A-Za-z0-9]{1,32}|[0-9]{1,16})/(?:[A-Za-z0-9]{1,24}[_-]{1,3}){3,}[A-Za-z0-9]{1,24}/?',path)
+            and not re.search(r'/(?:token|auth|session|signed|signature|password|bearer|apikey|secret)[_-]',path,re.I)):
+        return url
     # Literal plus is valid in video slugs and must survive source retention.
     if (not re.fullmatch(r'[A-Za-z0-9/_~.+-]+',path)
             or any(part in ('.','..') for part in path.split('/'))
@@ -913,7 +1060,7 @@ def source_address(value):
 
 
 def legacy_source_id(url):
-    if url.hostname=='spankbang.com' or url.hostname.endswith('.spankbang.com'):
+    if discovery.provider(url.hostname)==HOSTS['sb']:
         match = (re.match(r'^/([a-z0-9]+)/(?:video|play|embed)(?:/|$)',url.path,re.I)
                  or re.match(r'^/[a-z0-9]+-([a-z0-9]+)/playlist/',url.path,re.I))
         if match:
@@ -996,6 +1143,13 @@ def job_source(job):
            for k in ('originalPage','sourcePage')):
         return dict(sourceWithheld=True,multiple=True)
     return source_fields(info,job.get('id',info.get('id')),suffixes)
+
+
+def provider_key(info):
+    page=info.get('sourcePage')
+    if not page or info.get('multiple') or not page.startswith('https://'):
+        return None
+    return discovery.identity(page)
 
 
 def metadata_text(value,limit):
@@ -1099,7 +1253,7 @@ def page_metadata(info):
     ident = info.get('id')
     if isinstance(ident,str) and re.fullmatch('[a-zA-Z0-9]{1,64}',ident):
         result['id'] = ident
-    for key,limit in (('title',500),('headline',500),('description',4000),('author',500),
+    for key,limit in (('title',500),('headline',500),('description',4000),('author',500),('uploader',500),
                       ('genre',320),('language',64),('playlist',320),('duration',64),('license',320)):
         value = metadata_text(info.get(key),limit)
         if value:
@@ -1116,11 +1270,13 @@ def page_metadata(info):
     site = info.get('site')
     if isinstance(site,str) and len(site)<=253 and re.fullmatch(r'[A-Za-z0-9.-]+',site):
         result['site'] = site
-    published = info.get('published')
-    if isinstance(published,str) and re.fullmatch(r'\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d{1,6})?)?(?:Z|[+-]\d\d:\d\d)?)?',published):
+    for key in ('published','uploaded'):
+        value=info.get(key)
+        if not isinstance(value,str) or not re.fullmatch(r'\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d{1,6})?)?(?:Z|[+-]\d\d:\d\d)?)?',value):
+            continue
         try:
-            datetime.datetime.fromisoformat(published.replace('Z','+00:00'))
-            result['published'] = published
+            datetime.datetime.fromisoformat(value.replace('Z','+00:00'))
+            result[key] = value
         except ValueError:
             pass
     for key,limit in (('tags',MAX_TAGS),('categories',20)):
@@ -1143,9 +1299,24 @@ def media_url(value, *, direct=False):
         return hls.public_url(value)
     url = hls.address(value)
     if url.scheme != 'https' or not re.fullmatch(
-            r'(?:[a-z0-9-]+\.)*(?:spankbang\.com|sb-cd\.com)', url.netloc):
+            rf'(?:[a-z0-9-]+\.)*(?:{re.escape(HOSTS["sb"])}|{re.escape(HOSTS["sb_cdn"])})', url.netloc):
         raise Problem('Unapproved media host or protocol')
     return url
+
+
+def playlist_context(value):
+    if not isinstance(value,dict) or set(value)!={'title','tags'} or not isinstance(value['title'],str):
+        raise Problem('playlistMeta requires a title and a list of tags')
+    validate_tags(value['tags'],'Playlist tags')
+    safe=page_metadata(dict(playlist=value['title'],tags=value['tags']))
+    return dict(title=safe.get('playlist',''),tags=safe.get('tags',[]))
+
+
+def retry_page(job):
+    source=job_source(job)
+    page=source.get('sourcePage','')
+    if page.startswith('https://') and not source.get('multiple'):
+        return page
 
 
 def validate(item, config, *, reviewed=False, resolve_choice=None):
@@ -1182,7 +1353,18 @@ def validate(item, config, *, reviewed=False, resolve_choice=None):
         raise Problem('Unknown media choice')
     else:
         media_url(best.get('url'),direct=reviewed)
+    fixed=item.get('fixedQuality',False)
+    if type(fixed) is not bool or (fixed and (not reviewed or height is None)):
+        raise Problem('fixedQuality requires a reviewed height and true or false')
+    # Older scripts used the resolution picker to approve a particular HLS track.
+    audio=item.get('fixedAudio',bool(fixed and choice))
+    if type(audio) is not bool or (audio and not choice):
+        raise Problem('fixedAudio requires true for a reviewed HLS track or false for automatic audio')
     edited = {}
+    if 'playlistMeta' in item:
+        if not reviewed:
+            raise Problem('Playlist context requires a reviewed submission')
+        edited['playlistMeta']=playlist_context(item['playlistMeta'])
     if 'editedTags' in item:
         if not reviewed:
             raise Problem('Tag edits require a reviewed submission')
@@ -1195,7 +1377,7 @@ def validate(item, config, *, reviewed=False, resolve_choice=None):
     info = dict(page_metadata(info),**source)
     # A malformed title must not prevent saving an otherwise reviewed file.
     info.setdefault('title','Video')
-    if edited:
+    if 'editedTags' in edited:
         info['tags'] = edited['editedTags']
     return dict(tab=tab, id=info['id'], title=info['title'], height=height, ext=best['ext'],
                 url=best.get('url'), hls=choice, info=info, minimum=minimum, allowRedirects=reviewed,
@@ -1203,6 +1385,8 @@ def validate(item, config, *, reviewed=False, resolve_choice=None):
                 pattern=config['pattern'], nameLimit=config['nameLimit'],
                 exportSource=config.get('exportSource') is True,
                 privateSourceId=source.get('sourceId') if 'sourcePage' not in source else None,
+                fixedQuality=fixed, fixedAudio=(choice.variant.audio,choice.variant.language) if audio else None,
+                reviewMinimum=config['minimum'],
                 ticket=secrets.token_hex(8), **edited,
                 state='Queued', received=0, total=None, cancel=threading.Event(),
                 meter=Meter())
@@ -1296,7 +1480,7 @@ def verify(path, minimum, keywords=None, *, ext=None, expected_tags=None):
         data = json.loads(output)
         expected = 'mp4' if ext=='m4v' else ext
         if expected and expected not in data['format']['format_name'].split(','):
-            raise Problem(f"Media container does not match .{ext}. Review the file choice again")
+            raise Problem(f"Media container does not match .{ext}. Review the file choice again",reason='verification_failed')
         if keywords is not None:
             tags = {k.lower():v for k,v in data['format'].get('tags', {}).items()}
             mp4 = 'mp4' in data['format']['format_name'].split(',')
@@ -1304,7 +1488,8 @@ def verify(path, minimum, keywords=None, *, ext=None, expected_tags=None):
                 raise Problem('Embedded keywords did not verify')
         if expected_tags:
             tags = {k.lower():v for k,v in data['format'].get('tags', {}).items()}
-            if any(tags.get(k)!=v for k,v in expected_tags.items()):
+            # An empty FFmpeg metadata assignment removes the field.
+            if any(tags.get(k,'')!=v for k,v in expected_tags.items()):
                 raise Problem('Embedded metadata did not verify')
         stream = data['streams'][0]
         duration = float(data['format']['duration'])
@@ -1316,7 +1501,7 @@ def verify(path, minimum, keywords=None, *, ext=None, expected_tags=None):
         return dict(stream, durationSeconds=duration, bytes=path.stat().st_size,
                     container=data['format']['format_name'])
     except (OSError, subprocess.SubprocessError, KeyError, IndexError, ValueError):
-        raise Problem('FFprobe could not verify this file') from None
+        raise Problem('FFprobe could not verify this file',reason='verification_failed') from None
 
 
 def embedding_tags(job, measured, mode, export):
@@ -1325,9 +1510,9 @@ def embedding_tags(job, measured, mode, export):
     tags = {}
     if mode == 'off':
         return tags
-    if page.get('tags'):
-        tags['keywords'] = ', '.join(page['tags'])
-        if job['ext']!='webm':
+    if page.get('tags') or 'editedTags' in job:
+        tags['keywords'] = ', '.join(page.get('tags',[]))
+        if job['ext'] not in ('webm','mkv'):
             tags[QUICKTIME_KEYWORDS] = tags['keywords']
     if mode == 'keywords':
         return tags
@@ -1376,6 +1561,12 @@ def embed_tags(stage, job, tags, measured):
                    if field in tags and job['ext']!='webm'}
         keys = conventional + list(aliases.values())
         existing = container_tags(stage,keys) if keys else {}
+        if 'upgradeCopies' in job:
+            existing.clear()
+        if 'editedTags' in job:
+            # Reviewed edits also own the fields read by players such as VLC.
+            existing.pop('keywords',None)
+            existing.pop(QUICKTIME_KEYWORDS,None)
         tags = {k: (existing.get(k) or v) if k!=STRUCTURED_TAG
                 else v for k,v in tags.items()}
         for field,alias in aliases.items():
@@ -1393,6 +1584,267 @@ def embed_tags(stage, job, tags, measured):
             or stream_layout(stage)!=stream_layout(target)):
         raise Problem('Embedding changed verified media')
     return target, result
+
+
+def media_headers(fd):
+    os.lseek(fd,0,os.SEEK_SET)
+    raw = subprocess.check_output([
+        '/usr/bin/ffprobe','-v','error','-protocol_whitelist','fd','-format_whitelist','mov,matroska,webm,avi',
+        '-show_entries','stream=codec_type,codec_name,width,height,sample_rate,channels,extradata_hash:'
+        'stream_disposition:stream_tags:chapter:format=duration,format_name:format_tags',
+        '-show_data_hash','sha256','-of','json','fd:'],stdin=fd,stderr=subprocess.DEVNULL,timeout=40)
+    return json.loads(raw,object_pairs_hook=unique_fields)
+
+
+def media_tags(fields):
+    # These fields are regenerated by the muxer.
+    return unique_fields([(k.casefold(),v) for k,v in fields.items()
+                          if k.casefold() not in ('encoder','duration','major_brand','minor_version','compatible_brands')])
+
+
+def candidate_media(fd,ext):
+    doc = media_headers(fd)
+    streams = doc['streams']
+    videos = [s for s in streams if s['codec_type']=='video']
+    duration = float(doc['format']['duration'])
+    fmt = {'mkv':'matroska','m4v':'mp4'}.get(ext,ext)
+    if (fmt not in doc['format']['format_name'].split(',') or not math.isfinite(duration) or duration<=0
+            or doc.get('chapters') or len(videos)!=1 or videos[0]['disposition']['attached_pic']
+            or any(s['codec_type'] not in ('video','audio') for s in streams)):
+        raise Problem('Tagging needs a matching container with one video, optional audio and no chapters or attachments.')
+    video = videos[0]
+    if not (1<=video['height']<=8640 and 1<=video['width']<=99999):
+        raise Problem('Could not measure this video.')
+    for stream in streams:
+        stream['tags'] = media_tags(stream.get('tags',{}))
+    return streams,duration,media_tags(doc['format'].get('tags',{})),video
+
+
+def inspect_media(fd,ext,info):
+    doc = media_headers(fd)
+    streams = doc['streams']
+    videos = [s for s in streams if s['codec_type']=='video' and not s['disposition']['attached_pic']]
+    audio = [s for s in streams if s['codec_type']=='audio']
+    duration = float(doc['format']['duration'])
+    if not videos or not math.isfinite(duration) or duration<=0:
+        raise Problem('No measurable video or duration.')
+    video = videos[0]
+    if not (1<=video['height']<=8640 and 1<=video['width']<=99999):
+        raise Problem('Could not measure this video.')
+    tags = media_tags(doc['format'].get('tags',{}))
+    container = {'mkv':'matroska','m4v':'mp4'}.get(ext,ext)
+    exact = False
+    conflict = False
+    quality = video['height']
+    if STRUCTURED_TAG in tags:
+        matches = [key for key in embedded_keys(dict(doc,streams=videos))
+                   if key[0]=='embedded-exact' and key[1:3]==(info.get('id'),info.get('sourceId'))]
+        if matches:
+            exact = True
+            quality = matches[0][3]
+        else:
+            conflict = True
+    unsupported = (len(videos)!=1 or len(streams)!=1+len(audio) or bool(doc.get('chapters')))
+    mismatch = container not in doc['format']['format_name'].split(',')
+    reason = ('Different or incomplete embedded identity' if conflict else
+              'Multiple video tracks' if len(videos)!=1 else
+              'Container and extension disagree' if mismatch else '')
+    tag_issue = reason or ('Source already linked' if exact else
+                           'Unsupported tagging format' if ext not in ('mp4','m4v','webm','mkv') else
+                           'Extra tracks or chapters' if unsupported else '')
+    return dict(quality=quality,height=video['height'],width=video['width'],durationSeconds=duration,
+                tracks=[s['codec_type']+' '+s.get('codec_name','unknown') for s in streams],
+                chapters=len(doc.get('chapters',[])),container=container if not mismatch else doc['format']['format_name'],
+                exact=exact,blocked=reason,tagIssue=tag_issue),streams,tags
+
+
+@contextmanager
+def candidate_reader(root,hit):
+    verified_candidate_parent(root,hit,time.monotonic()+FOLDER_SECONDS,read_media=True)
+    path,identities = hit.directory.location()
+    parent = open_directory_chain(path,lambda:None,identities)
+    try:
+        with os.fdopen(os.open(hit.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent),'rb') as source:
+            if file_stamp(os.fstat(source.fileno()))!=hit.stamp:
+                raise Problem('Candidate changed. Refresh the folder check.')
+            yield source.fileno()
+            if file_stamp(os.fstat(source.fileno()))!=hit.stamp:
+                raise Problem('Candidate changed. Refresh the folder check.')
+    finally:
+        os.close(parent)
+
+
+@dataclass(frozen=True)
+class UpgradeCopy:
+    root: dict
+    hit: ComparisonFile
+    quality: int
+
+    @property
+    def path(self):
+        return str(self.hit.directory.location()[0]/self.hit.name)
+
+
+def read_copy(root,hit,info):
+    with candidate_reader(root,hit) as fd:
+        return inspect_media(fd,Path(hit.name).suffix.lower()[1:],info)
+
+
+def upgrade_tags(job,tags):
+    # Preserve compatible descriptions without letting local keywords redirect
+    # the approved download or change its filename.
+    preserved = {}
+    keywords = []
+    for original in job['upgradeCopies']:
+        try:
+            data,_,existing = read_copy(original.root,original.hit,job['info'])
+            if data['blocked'] or data['quality']!=original.quality:
+                continue
+            for key,value in existing.items():
+                if key in ('keywords',QUICKTIME_KEYWORDS):
+                    keywords.extend(t for raw in value.split(',') if (t:=metadata_text(raw,MAX_TAG_LENGTH)))
+                elif key=='creation_time' and re.fullmatch(
+                        r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.000000Z',value):
+                    preserved.setdefault(key,value)
+                elif key in DESCRIPTION_TAGS and metadata_text(value,4000)==value:
+                    preserved.setdefault(key,value)
+            if STRUCTURED_TAG in existing:
+                old = json.loads(existing[STRUCTURED_TAG])
+                keywords.extend(page_metadata(old).get('tags',[]))
+        except MEDIA_ERRORS:
+            # A vanished original cannot veto a verified download.
+            continue
+    try:
+        merged = resolve_tags(keywords,tag_edit(dict(mode='merge',tags=job['info'].get('tags',[]))))
+    except Problem:
+        merged = job['info'].get('tags',[])
+    if merged:
+        details = json.loads(tags[STRUCTURED_TAG])
+        details['tags'] = merged
+        tags[STRUCTURED_TAG] = json.dumps(details,ensure_ascii=False,separators=(',',':'))
+        tags['keywords'] = ', '.join(merged)
+        if job['ext']!='webm':
+            tags[QUICKTIME_KEYWORDS] = tags['keywords']
+    return tags | preserved
+
+
+DESCRIPTION_TAGS = {'title','artist','album','album_artist','comment','description','date','genre',
+                    'language','copyright','composer','synopsis','track','disc','grouping','publisher',
+                    'com.apple.quicktime.artist','com.apple.quicktime.description',
+                    'com.apple.quicktime.creationdate','com.apple.quicktime.genre'}
+MEDIA_ERRORS = (Problem,OSError,ValueError,KeyError,TypeError,IndexError,OverflowError,
+                RecursionError,subprocess.SubprocessError)
+
+
+def upgrade_track_tags(stream):
+    """Keep descriptive and unknown tags. Rendition statistics describe only the old stream."""
+    tags = media_tags(stream.get('tags',{}))
+    default = 'VideoHandler' if stream['codec_type']=='video' else 'SoundHandler'
+    for key,value in [('language','und'),('vendor_id','[0][0][0][0]'),('handler_name',default)]:
+        if tags.get(key)==value:
+            del tags[key]
+    if re.fullmatch('[0-9]{1,12}',tags.get('variant_bitrate','')):
+        del tags['variant_bitrate']
+    # Require the complete generated block. Never let a file declare arbitrary
+    # keys disposable via its own _STATISTICS_TAGS list.
+    counts = ('bps','number_of_frames','number_of_bytes')
+    if (tags.get('_statistics_tags')=='BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES'
+            and tags.get('_statistics_writing_app','').startswith(('mkvmerge v','mkvpropedit v'))
+            and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}',
+                             tags.get('_statistics_writing_date_utc',''))
+            and all(re.fullmatch('[0-9]{1,20}',tags.get(k,'')) for k in counts)):
+        for key in (*counts,'_statistics_tags','_statistics_writing_app','_statistics_writing_date_utc'):
+            del tags[key]
+    return tags
+
+
+def retention_reason(old,new):
+    data,streams,tags = old
+    saved,tracks,written = new
+    if data['blocked'] or not saved['exact'] or data['quality']>=saved['quality']:
+        return data['blocked'] or 'Identity or higher quality could not be verified'
+    if abs(data['durationSeconds']-saved['durationSeconds'])>.25:
+        return 'Duration differs by more than 250 ms'
+    if saved['width']<data['width'] or saved['height']<data['height']:
+        return 'Video dimensions are smaller'
+    if data['chapters'] or any(s['codec_type'] not in ('video','audio') for s in streams):
+        return 'Chapters, subtitles, attachments or other tracks'
+    if len(streams)>2 or any(s['disposition']['attached_pic'] for s in streams):
+        return 'Additional audio or video tracks'
+    for stream in streams:
+        kind = stream['codec_type']
+        matches = [s for s in tracks if s['codec_type']==kind and not s['disposition']['attached_pic']]
+        if len(matches)!=1 or (kind=='audio' and (stream['channels']>matches[0]['channels']
+                or int(stream['sample_rate'])>int(matches[0]['sample_rate']))):
+            return 'Track layout differs'
+        target = matches[0]
+        if any(v and k!='default' and not target['disposition'].get(k) for k,v in stream['disposition'].items()):
+            return 'Track flags differ'
+        written_track = media_tags(target.get('tags',{}))
+        for key,value in upgrade_track_tags(stream).items():
+            if written_track.get(key)!=value:
+                field = ' · '+key if key in ('title','language','variant_bitrate','handler_name','vendor_id') else ''
+                return kind.capitalize()+' track metadata differs'+field
+    for key,value in tags.items():
+        if key==STRUCTURED_TAG:
+            before,after = json.loads(value),json.loads(written[key])
+            regenerated = {'selectedHeight','measuredWidth','measuredHeight','verifiedQuality',
+                           'heights','views','comments','likes','tags'}
+            for field in before.keys()-regenerated:
+                if before[field]!=after.get(field):
+                    return 'Embedded description differs'
+            if not isinstance(before.get('tags',[]),list) or not set(before.get('tags',[]))<=set(after.get('tags',[])):
+                return 'Embedded tags differ'
+        elif key in ('keywords',QUICKTIME_KEYWORDS):
+            if not {part.strip() for part in value.split(',')}<=set(written.get('keywords','').split(', ')):
+                return 'Keywords could not be preserved'
+        elif written.get(key)!=value:
+            return 'Descriptive metadata could not be preserved'
+    return ''
+
+
+def candidate_streams(fd,target=None,ext=None,tags=None):
+    # Restrict reads to the pinned file. Hash every encoded stream during
+    # copying and again from disk, without decoding or re-encoding media.
+    os.lseek(fd,0,os.SEEK_SET)
+    args = ['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror','-protocol_whitelist','fd',
+            '-format_whitelist','mov,matroska,webm','-i','fd:']
+    if target is not None:
+        fmt = {'mkv':'matroska','m4v':'mp4'}.get(ext,ext)
+        args += ['-map','0','-c','copy','-map_metadata','0']
+        args += [arg for k,v in tags.items() for arg in ('-metadata',k+'='+v)]
+        if fmt=='mp4':
+            args += ['-movflags','use_metadata_tags']
+        args += ['-f',fmt,'-y',f'/proc/self/fd/{target}']
+    args += ['-map','0','-c','copy','-f','streamhash','-hash','sha256','pipe:1']
+    return subprocess.check_output(args,stdin=fd,pass_fds=(() if target is None else (target,)),
+                                   stderr=subprocess.DEVNULL,timeout=600)
+
+
+def tag_copy(source,target,ext,info,export):
+    streams,duration,existing,video = candidate_media(source,ext)
+    quality = video['height']
+    expected = ('embedded-exact',info['id'],info['sourceId'],quality)
+    def indexed(fd):
+        os.lseek(fd,0,os.SEEK_SET)
+        return expected in probe_embedded(fd,lambda:None)
+    if STRUCTURED_TAG in existing:
+        if indexed(source):
+            return quality,False
+        raise Problem('This file already has different or incomplete TubePocket metadata.')
+    job = dict(id=info['id'],info=info,height=quality,ext=ext)
+    tags = embedding_tags(job,video,'detailed',export)
+    # Never overwrite conventional descriptions or keywords already in the file.
+    additions = {k:v for k,v in tags.items() if k not in existing}
+    hashes = candidate_streams(source,target,ext,additions)
+    after,seconds,written,_ = candidate_media(target,ext)
+    if (streams!=after or abs(seconds-duration)>.1 or len(hashes.splitlines())!=len(streams)
+            or hashes!=candidate_streams(target)
+            or any(written.get(k)!=v for k,v in (existing|additions).items())):
+        raise Problem('Media or tags did not verify. Original kept.')
+    if not indexed(target):
+        raise Problem('The embedded check could not verify the source and resolution. Original kept.')
+    return quality,True
 
 
 def wait_for_transfer(job):
@@ -1520,6 +1972,9 @@ def direct_response(job, *, review=None, probe=False):
             job['redirects'] = len(visited)
             if media_url(value,direct=True).hostname!=url.hostname:
                 job['redirectHostChanged'] = True
+        except (ConnectionError,TimeoutError,socket.gaierror,ssl.SSLError,http.client.HTTPException) as exc:
+            reason='request_timeout' if isinstance(exc,TimeoutError) else 'request_failed'
+            raise Problem('Direct connection interrupted',reason=reason,stage='media' if review else 'transfer') from None
         finally:
             client.close()
 
@@ -1564,6 +2019,48 @@ def review_direct(client,value):
             return dict(available=True)
 
 
+def session_video(value):
+    if not discovery.single(value):
+        return False
+    url=urlsplit(value)
+    if discovery.MEDIA.search(url.path):
+        return not url.query and source_address(value.rsplit('.',1)[0]) is not None
+    # The browser drops this public playlist context before discovery and storage.
+    if (discovery.provider(url.hostname)==HOSTS['ph'] and url.path=='/view_video.php'
+            and re.fullmatch(r'viewkey=[a-zA-Z0-9]{4,32}&pkey=[0-9]{1,16}',url.query) and '#' not in value):
+        value=value.partition('&')[0]
+    return source_address(value) is not None
+
+
+def probe_resolution(client,value):
+    # FFprobe receives bounded bytes on stdin, never a remote URL or external references.
+    client.check()
+    url=media_url(value,direct=True)
+    connection=client.connection(url.hostname,timeout=client.timeout(8))
+    try:
+        connection.request('GET',url.path+('?'+url.query if url.query else ''),headers={
+            'User-Agent':f'TubePocket/{VERSION}','Range':'bytes=0-1048575','Accept-Encoding':'identity'})
+        response=connection.getresponse()
+        if response.status in (401,403,429):
+            raise Denied('Resolution request denied',status=response.status,reason='denied')
+        if response.status not in (200,206):
+            return None
+        data=response.read(1048576)
+        client.check()
+        output=subprocess.run(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','pipe',
+            '-format_whitelist','mov,matroska,webm,mpegts','-select_streams','V:0',
+            '-show_entries','stream=height','-of','json','pipe:0'],input=data,stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,timeout=client.timeout(5))
+        height=json.loads(output.stdout)['streams'][0]['height']
+        if type(height) is int and 1<=height<=8640:
+            return height
+    except (OSError,http.client.HTTPException,ValueError,IndexError,KeyError,subprocess.SubprocessError):
+        return None
+    finally:
+        connection.close()
+
+
+
 def transfer(job, path, pacer):
     offset = job['received']
     if offset and (not path.is_file() or path.stat().st_size!=offset or not job.get('etag')):
@@ -1573,12 +2070,12 @@ def transfer(job, path, pacer):
         if response.status in (401, 403, 429):
             raise Denied(f'HTTP {response.status}. Stopped the queue')
         if response.status==410:
-            raise Problem('HTTP 410 · Direct file link is gone')
+            raise Problem('HTTP 410 · Direct file link is gone',status=410)
         if response.status == 416 and offset:
             job.pop('etag', None)
             raise Problem('Range rejected. Retry from the beginning')
         if response.status != 200 and not (resume and response.status == 206):
-            raise Problem(f'HTTP {response.status} · Direct file request failed')
+            raise Problem(f'HTTP {response.status} · Direct file request failed',status=response.status)
         length = direct_length(response)
         tag = response.getheader('ETag') or ''
         if response.status == 206:
@@ -1620,7 +2117,7 @@ def transfer(job, path, pacer):
                     wait_for_transfer(job)
                     part = response.read(size)
                     if not part:
-                        raise Problem('Transfer ended early')
+                        raise Problem('Transfer ended early',reason='request_failed')
                     if dest.write(part)!=len(part):
                         raise Problem('Incomplete disk write')
                     job['received'] += len(part)
@@ -1668,9 +2165,12 @@ def verified_quality(job,measured):
     return height
 
 
+SAVE_PAGE_FIELDS=('id','title','description','author','uploader','published','uploaded')
+
+
 def save_details(job,measured):
     page = page_metadata(job['info'])
-    details = {key:page[key] for key in ('id','title','description','author','published') if key in page}
+    details = {key:page[key] for key in SAVE_PAGE_FIELDS if key in page}
     details.update(job_source(job))
     details.update(save_measurements(dict(job,selectedHeight=job.get('height'),measuredWidth=measured.get('width'),
                                           measuredHeight=measured.get('height'),bytes=measured.get('bytes'),
@@ -1690,7 +2190,7 @@ def restored_details(item,video_id,stamp):
             or not isinstance(item.get('occurrence'),str) or not re.fullmatch('[0-9a-f]{16}',item['occurrence'])):
         return None
     page = page_metadata(item)
-    result = {key:page[key] for key in ('id','title','description','author','published') if key in page}
+    result = {key:page[key] for key in SAVE_PAGE_FIELDS if key in page}
     result.update(save_measurements(item),**stored_source(item,video_id))
     result.update(savedAt=stamp,occurrence=item['occurrence'])
     return result
@@ -1745,7 +2245,7 @@ def save_history(path, records, details=None):
             entry['details'] = slots
         if not WEB_ID.fullmatch(key) and not any(slot and
                 (slot.get('sourceId') or slot.get('sourceWithheld')) for slot in slots):
-            entry['url'] = f'https://spankbang.com/{key}/video/'
+            entry['url'] = f'https://{HOSTS["sb"]}/{key}/video/'
     save_json(path, data)
 
 
@@ -1753,19 +2253,20 @@ def file_identity(info):
     return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns
 
 
-def remove_publication(publication, commit):
+def remove_publication(publication, commit, *, before_move=None):
     # Work inside the original directory. Move the exact files aside before
     # committing history so a racing replacement is never blindly unlinked.
     library,folder,files = publication
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    parent = os.open(library,flags)
+    parent = open_directory_chain(library,lambda:None) if before_move else os.open(library,flags)
     temp = '.tube-delete-'+secrets.token_hex(12)
     def check(directory,name):
         info = os.stat(name,dir_fd=directory,follow_symlinks=False)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or file_identity(info)!=files[name]:
             raise Problem('A saved file changed. Check the video and metadata in the download folder.')
     try:
-        if file_identity(os.fstat(parent))[:2]!=folder:
+        identity = folder_identity(os.fstat(parent)) if before_move else file_identity(os.fstat(parent))[:2]
+        if identity!=folder:
             raise Problem('The original download folder changed. Files kept.')
         for name in files:
             check(parent,name)
@@ -1773,11 +2274,18 @@ def remove_publication(publication, commit):
         staged = os.open(temp,flags,dir_fd=parent)
         moved = []
         try:
+            if before_move:
+                before_move(parent)
             for name in files:
                 os.rename(name,name,src_dir_fd=parent,dst_dir_fd=staged)
                 moved.append(name)
                 check(staged,name)
             commit()
+            if before_move:
+                # A single upgrade copy can still be restored if unlink fails.
+                check(staged,moved[0])
+                os.unlink(moved[0],dir_fd=staged)
+                moved.clear()
         except (OSError,Problem):
             # Never overwrite a new file that arrived during rollback.
             for name in moved:
@@ -1835,7 +2343,8 @@ LOG_CHOICES = {
                 'requested','stayed_open','no_receipt','check_failed','skipped'),
     'trigger': ('automatic','button','menu','playback','quality'),
     'result': ('failed','ready','qualities','queued','skipped','saved'),
-    'stage': (*hls.REQUEST_STAGES,'queue','preparation','recheck','media','assembly','verification','publication','direct_file'),
+    'stage': (*hls.REQUEST_STAGES,'queue','preparation','recheck','media','assembly','verification','publication',
+              'direct_file','page','source_list','transfer'),
     'track': ('video','audio'),
     'videoFormat': ('mov','mpegts'),
     'audioFormat': ('mov','mpegts'),
@@ -1874,14 +2383,14 @@ LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
                  for key in ('deltaMs','aacPeakMs','aacEndMs','aac48PeakMs')}}
 
 
-def log_entry(data, now):
+def log_entry(data, now, limit=250):
     # Never serialize a request, a playlist line or exception text. Validate
     # again here because the paired client is outside the helper process.
     def height(value):
         return type(value) is int and 1<=value<=8640
     def direct(choice):
         return (isinstance(choice,dict) and set(choice)=={'row','via','height','codec','selected'} and
-                type(choice['row']) is int and 1<=choice['row']<=250 and
+                type(choice['row']) is int and 1<=choice['row']<=limit and
                 choice['via'] in ('Player','Link','Player list','Page script','JSON-LD','Open Graph') and
                 (choice['height'] is None or height(choice['height'])) and
                 choice['codec'] in (None,'av1','hevc','h264','vp9') and type(choice['selected']) is bool)
@@ -1895,6 +2404,8 @@ def log_entry(data, now):
             valid = isinstance(value,str) and value in LOG_CHOICES[key]
         elif key in LOG_RANGES:
             low,high = LOG_RANGES[key]
+            if high==250:
+                high=max(high,limit)
             valid = type(value) is int and low<=value<=high
         elif key in ('decoded','direct','height','measuredHeight'):
             valid = value is None or height(value)
@@ -1955,11 +2466,19 @@ def session_row(item, completed=False):
     title = re.sub(r'https?://\S+', '', item.get('title',''), flags=re.I)
     row = dict(id=key,height=height,title=(metadata_text(title,500) or '')[:320])
     row.update(stored_source(item.get('info',item),key))
-    if not completed and 'editedTags' in item:
+    if not completed:
         try:
-            row['editedTags'] = checked_edited_tags(item['editedTags'])
+            if 'editedTags' in item:
+                row['editedTags'] = checked_edited_tags(item['editedTags'])
+            if 'playlistMeta' in item:
+                row['playlistMeta']=playlist_context(item['playlistMeta'])
         except Problem as exc:
-            raise ValueError('Invalid saved tags') from exc
+            raise ValueError('Invalid saved tag or playlist context') from exc
+        if 'fixedQuality' in item:
+            fixed=item['fixedQuality']
+            if type(fixed) is not bool or (fixed and height is None):
+                raise ValueError('Invalid saved resolution preference')
+            row['fixedQuality']=fixed
     if completed:
         occurrence = item.get('occurrence')
         if isinstance(occurrence,str) and re.fullmatch('[0-9a-f]{16}',occurrence):
@@ -2020,6 +2539,10 @@ def capture_session():
     print(f"Session saved · Queue {len(data['choices'])} · Completed {len(data['completed'])}")
 
 
+class NoReplacement(Problem):
+    """The public page was checked, but all candidates failed review."""
+
+
 class Queue:
     def __init__(self, library=None, fetch=transfer, prefs=None, clock=time.time, browser=firefox_running,
                  on_demand=False, debug_path=None, monotonic=time.monotonic):
@@ -2028,11 +2551,16 @@ class Queue:
         self.scan_revoked = threading.Event()
         self.scan_checks = FolderChecks()
         self.embedded_checks = FolderChecks()
-        self.embedded_cache = EmbeddedCache()
+        self.embedded_cache = EmbeddedCache(prefs.with_name('comparison-index.sqlite3') if prefs else None)
+        self.folder_runs = {}
+        self.next_index = 0
         self.delivery_checks = FolderChecks()
         self.name_cache = None
+        self.candidate_reviews = {}
+        self.legacy_panel = False
         self.candidate_opens = {}
         self.candidate_tokens = {}
+        self.tagging = threading.Lock()
         self.folder_version = secrets.token_hex(8)
         self.route_version = secrets.token_hex(8)
         self.on_demand = on_demand
@@ -2081,6 +2609,8 @@ class Queue:
         self.clock = clock
         self.choices = {}
         self.reviewing = 0
+        # Slow artwork must never occupy either of the two media review slots.
+        self.thumbnail_slots = threading.BoundedSemaphore(3)
         self.permission_epoch = 0
         self.records_path = prefs.with_name('history.json') if prefs else None
         self.records = {}
@@ -2115,12 +2645,14 @@ class Queue:
         if prefs and prefs.exists():
             self.config = settings(json.loads(prefs.read_text()))
             self.pacer.set_rate(self.config['kib'])
+        self.embedded_cache.store.retain_roots(self.config['compareOptions'])
         self.session_path = prefs.with_name('session.json') if prefs else None
         self.session_error = False
         self.last_session = None
         self.pending_titles = {}
         self.pending_sources = {}
         self.pending_tags = {}
+        self.pending_preferences = {}
         if self.session_path and self.session_path.exists():
             try:
                 self.restore_session(json.loads(self.session_path.read_text()))
@@ -2172,6 +2704,10 @@ class Queue:
                 for key in keys:
                     result[key]['ambiguous'] = True
                     result[key]['revision'] = hashlib.sha256((result[key]['revision']+membership).encode()).hexdigest()
+        self.saved_providers = {}
+        for key,entry in result.items():
+            if identity:=provider_key(entry):
+                self.saved_providers.setdefault(identity,key)
         self.quality_snapshot = result
         self.quality_version = self.seen_version
         return result
@@ -2214,6 +2750,7 @@ class Queue:
         titles = {}
         sources = {}
         tags = {}
+        preferences = {}
         for item in data['choices']:
             row = session_row(item)
             key = row['id']
@@ -2227,6 +2764,9 @@ class Queue:
                     sources[key] = source
                 if 'editedTags' in row:
                     tags[key] = row['editedTags']
+                preference={field:row[field] for field in ('fixedQuality','playlistMeta') if field in row}
+                if preference:
+                    preferences[key]=preference
             if row['title']:
                 titles[key] = row['title']
         history = deque(maxlen=100)
@@ -2248,6 +2788,7 @@ class Queue:
         self.pending_titles = titles
         self.pending_sources = sources
         self.pending_tags = tags
+        self.pending_preferences = preferences
         self.paused = data['paused'] and bool(self.pending)
 
     def checkpoint(self):
@@ -2257,7 +2798,8 @@ class Queue:
         pending = []
         for item in self.review_list():
             key = item['id']
-            row = dict(item,title=self.pending_titles.get(key,''),**self.pending_sources.get(key,{}))
+            row = dict(item,title=self.pending_titles.get(key,''),**self.pending_sources.get(key,{}),
+                       **self.pending_preferences.get(key,{}))
             if key in self.pending_tags:
                 row['editedTags'] = self.pending_tags[key]
             pending.append(row)
@@ -2418,12 +2960,300 @@ class Queue:
             process = self.start_folder_opener(path)
         return self.folder_opened(process,'candidate folder')
 
+    def inspection_target(self,data):
+        token = data.get('token')
+        review = self.candidate_reviews.get(token) if isinstance(token,str) else None
+        if self.stopping or not self.config['rights']:
+            raise Problem('Connect to the helper and confirm permission.')
+        if data.get('folderVersion')!=self.folder_version:
+            raise Problem('Helper or comparison folders changed. Review the current folder matches.')
+        if not review or self.monotonic()>=review.expires:
+            raise Problem('File review expired. Refresh matches and confirm the file again.',reason='file_review_expired')
+        return self.config['compareFolders'][review.index],review.hit,self.permission_epoch
+
+    def inspect_candidate(self,data):
+        info = data.get('info')
+        if (set(data)!={'op','token','info','version','folderVersion'} or data['version']!=3
+                or not isinstance(info,dict)):
+            raise Problem('Choose a candidate with the updated script.')
+        ident = page_metadata(info).get('id')
+        source = source_fields(info,ident)
+        with self.guard:
+            target = self.inspection_target(data)
+            self.reviewing += 1
+        try:
+            result,_,_ = read_copy(*target[:2],dict(source,id=ident))
+            with self.guard:
+                if target!=self.inspection_target(data):
+                    raise Problem('Candidate changed. Refresh the folder check.')
+                if not source.get('sourcePage') or not ident or source.get('multiple'):
+                    result['blocked'] = 'Review a single video with a public source page'
+                if not result['blocked']:
+                    review = self.candidate_reviews[data['token']]
+                    review.measured = (ident,source['sourceId'],target[2],result['quality'])
+                    review.expires = self.monotonic()+hls.REVIEW_SECONDS
+            return result
+        except Problem:
+            raise
+        except MEDIA_ERRORS as exc:
+            raise Problem('Cannot measure this candidate. Check file access and refresh the folder check.') from exc
+        finally:
+            with self.guard:
+                self.reviewing -= 1
+
+    def approve_upgrade(self,job,request):
+        approval = request.get('upgrade')
+        info = job['info']
+        tokens = approval.get('tokens') if isinstance(approval,dict) else None
+        if (not isinstance(tokens,list) or not 1<=len(tokens)<=2*CANDIDATES_PER_ROW
+                or any(not isinstance(token,str) for token in tokens) or len(set(tokens))!=len(tokens)
+                or set(approval)!={'approved','id','sourceId','height','tokens','remove'}
+                or approval['approved'] is not True or type(approval['remove']) is not bool
+                or not job['fixedQuality'] or job['override'] or type(approval['height']) is not int
+                or approval['height']!=job['height'] or approval['id']!=job['id']
+                or not info.get('sourcePage') or info.get('multiple') or approval['sourceId']!=info['sourceId']
+                or not os.access('/usr/bin/ffmpeg',os.X_OK)):
+            raise Problem('Confirm the exact upgrade, source and copies with the updated script and FFmpeg.')
+        copies = []
+        for token in tokens:
+            root,hit,epoch = self.inspection_target(dict(token=token,folderVersion=request.get('folderVersion')))
+            measured = self.candidate_reviews[token].measured
+            if (not measured or measured[:3]!=(job['id'],info['sourceId'],epoch)
+                    or measured[3]>=job['height']):
+                raise Problem('Check each lower-quality copy for this video again.')
+            copies.append(UpgradeCopy(root,hit,measured[3]))
+        if len({copy.path for copy in copies})!=len(copies):
+            raise Problem('Choose each upgrade copy only once.')
+        job.update(upgradeCopies=copies,removeCopies=approval['remove'],upgradeVersion=self.folder_version,
+                   upgradeSource=info['sourceId'],upgradeHeight=job['height'])
+
+    def check_upgrade(self,job):
+        self.authorized(job)
+        if (job['upgradeVersion']!=self.folder_version or job['height']!=job['upgradeHeight']
+                or job_source(job).get('sourceId')!=job['upgradeSource'] or job['info'].get('multiple')):
+            raise Problem('Approved folders or video changed')
+
+    def verify_publication(self,job):
+        library,folder,files = job['publication']
+        parent = open_directory_chain(library,lambda:None)
+        try:
+            if file_identity(os.fstat(parent))[:2]!=folder:
+                raise Problem('Publication folder changed')
+            for name,identity in files.items():
+                current = os.stat(name,dir_fd=parent,follow_symlinks=False)
+                if file_identity(current)!=identity or not stat.S_ISREG(current.st_mode):
+                    raise Problem('Published file changed')
+                if name==job['filename'] and file_stamp(current)!=job['publishedStamp']:
+                    raise Problem('Published video changed')
+        finally:
+            os.close(parent)
+
+    def published_media(self,job):
+        library,folder,files = job['publication']
+        self.verify_publication(job)
+        directory = os.open(library,DIRECTORY_FLAGS)
+        try:
+            if file_identity(os.fstat(directory))[:2]!=folder:
+                raise Problem('Publication folder changed')
+            for name,identity in files.items():
+                fd = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory)
+                try:
+                    if file_identity(os.fstat(fd))!=identity:
+                        raise Problem('Published file changed')
+                    os.fsync(fd)
+                    if name==job['filename']:
+                        result = inspect_media(fd,job['ext'],job['info'])
+                        if not result[0]['exact'] or result[0]['quality']!=job['upgradeHeight']:
+                            raise Problem('Published identity or quality did not verify')
+                finally:
+                    os.close(fd)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        self.verify_publication(job)
+        return result
+
+    def remove_older(self,job,original,published):
+        root,hit = original.root,original.hit
+        path,_ = hit.directory.location()
+        with self.guard:
+            self.check_upgrade(job)
+        with candidate_reader(root,hit) as fd:
+            old = inspect_media(fd,Path(hit.name).suffix.lower()[1:],job['info'])
+            if old[0]['quality']!=original.quality:
+                raise Problem('Measured quality changed')
+            reason = retention_reason(old,published)
+            if reason:
+                raise Problem(reason)
+            if os.listxattr(fd):
+                raise Problem('Extended file attributes may contain additional metadata')
+        def check_before_move(parent):
+            verified_candidate_parent(root,hit,time.monotonic()+FOLDER_SECONDS,read_media=True)
+            self.check_upgrade(job)
+            self.verify_publication(job)
+            if not os.access(hit.name,os.R_OK|os.W_OK,dir_fd=parent,follow_symlinks=False):
+                raise Problem('File permission changed')
+            try:
+                os.stat(Path(hit.name).with_suffix('.json'),dir_fd=parent,follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise Problem('Adjacent JSON may contain additional metadata')
+            current = os.stat(hit.name,dir_fd=parent,follow_symlinks=False)
+            if file_stamp(current)!=hit.stamp or current.st_mode & 0o7000:
+                raise Problem('File changed or uses special permissions')
+        def commit():
+            self.check_upgrade(job)
+            self.verify_publication(job)
+        with self.guard:
+            publication = path,hit.directory.identity,{hit.name:hit.stamp[:4]}
+            remove_publication(publication,commit,before_move=check_before_move)
+            self.clear_candidate_scan()
+            for kind in ('names','embedded'):
+                self.folder_runs.pop((kind,root['path']),None)
+            self.next_index = 0
+
+    def finish_upgrade(self,job,verified):
+        job['state'] = 'Checking older copies'
+        reason = ''
+        if not job['removeCopies']:
+            reason = 'Removal disabled'
+        elif not verified:
+            reason = 'Metadata or publication could not be verified'
+        else:
+            try:
+                published = self.published_media(job)
+            except MEDIA_ERRORS:
+                reason = 'Published file could not be verified'
+        outcomes = []
+        for original in job['upgradeCopies']:
+            message = 'Kept · '+reason
+            if not reason:
+                try:
+                    self.remove_older(job,original,published)
+                    message = 'Removed after verified upgrade'
+                except Problem as exc:
+                    message = 'Kept · '+str(exc)
+                except MEDIA_ERRORS:
+                    message = 'Kept · File changed, inaccessible or could not be verified'
+            outcomes.append(dict(path=original.path,result=message))
+        with self.guard:
+            job['cleanup'] = outcomes
+            for outcome in outcomes:
+                self.event(job,outcome['result'])
+
+    def tag_candidate(self,data):
+        info = data.get('info')
+        token = data.get('token')
+        if (set(data)!={'op','token','info','approved','version','folderVersion','exportSource'}
+                or data.get('approved') is not True or data.get('version')!=3
+                or not isinstance(token,str) or not isinstance(info,dict)):
+            raise Problem('Confirm one file and its source page before tagging.')
+        page = page_metadata(info)
+        source = source_fields(info,page.get('id'))
+        if (not page.get('id') or not page.get('title') or not source.get('sourcePage')
+                or source.get('multiple') or info.get('sourceWithheld')):
+            raise Problem('Tagging requires a single video with a validated source page.')
+        page.update(source)
+        with self.guard:
+            scan = self.name_cache
+            evidence = self.candidate_opens.get(token)
+            if not scan or not evidence or self.monotonic()>=scan[0]:
+                raise Problem('Candidate expired. Refresh the folder check.')
+            _,index,hit = evidence
+            root = self.config['compareFolders'][index]
+            epoch = self.permission_epoch,self.source_export_epoch
+            export = data['exportSource']
+            def check():
+                if (self.stopping or not self.config['rights'] or self.folder_version!=data['folderVersion']
+                        or export is not self.config['exportSource']
+                        or epoch!=(self.permission_epoch,self.source_export_epoch)):
+                    raise Problem('Permission or settings changed. Review the file again.')
+            check()
+            if not self.tagging.acquire(blocking=False):
+                raise Problem('Another file is being tagged. Wait for it to finish.')
+            self.reviewing += 1
+        try:
+            return self.write_candidate(root,hit,page,export,check)
+        except (OSError,ValueError,KeyError,IndexError,subprocess.SubprocessError) as exc:
+            raise Problem('Could not safely tag the file. Check access, space and the folder scan.') from exc
+        finally:
+            with self.guard:
+                self.reviewing -= 1
+                self.tagging.release()
+
+    def write_candidate(self,root,hit,page,export,check):
+        ext = Path(hit.name).suffix.lower()[1:]
+        if ext not in ('mkv','mp4','m4v','webm'):
+            raise Problem('Choose an MKV, MP4, M4V or WebM file.')
+        def verify_location():
+            verified_candidate_parent(root,hit,time.monotonic()+FOLDER_SECONDS,read_media=True)
+        verify_location()
+        path,identities = hit.directory.location()
+        parent = open_directory_chain(path,lambda:None,identities)
+        temp = '.tubepocket-'+secrets.token_hex(16)+'.tmp'
+        try:
+            def unchanged():
+                if file_stamp(os.stat(hit.name,dir_fd=parent,follow_symlinks=False))!=hit.stamp:
+                    raise Problem('Candidate changed. Refresh the folder check.')
+                try:
+                    os.stat(Path(hit.name).with_suffix('.json'),dir_fd=parent,follow_symlinks=False)
+                except FileNotFoundError:
+                    return
+                raise Problem('This file has an adjacent JSON file that would become stale.')
+            unchanged()
+            # Require write access to the file itself as well as its directory.
+            with os.fdopen(os.open(hit.name,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent),'r+b') as original:
+                src = original.fileno()
+                before = os.fstat(src)
+                if file_stamp(before)!=hit.stamp or before.st_nlink!=1 or before.st_mode & 0o7000:
+                    raise Problem('File changed, has hard links or uses special permissions.')
+                fd = os.open(temp,os.O_CREAT|os.O_EXCL|os.O_RDWR|os.O_NOFOLLOW,0o600,dir_fd=parent)
+                try:
+                    quality,changed = tag_copy(src,fd,ext,page,export)
+                    if changed:
+                        staged = os.fstat(fd)
+                        if (staged.st_uid,staged.st_gid)!=(before.st_uid,before.st_gid):
+                            os.fchown(fd,before.st_uid,before.st_gid)
+                        for key in os.listxattr(src):
+                            os.setxattr(fd,key,os.getxattr(src,key))
+                        os.fchmod(fd,stat.S_IMODE(before.st_mode))
+                        os.fsync(fd)
+                        verified = file_stamp(os.fstat(fd))
+                    verify_location()
+                    with self.guard:
+                        check()
+                        unchanged()
+                        if changed:
+                            if file_stamp(os.stat(temp,dir_fd=parent,follow_symlinks=False))!=verified:
+                                raise Problem('Temporary output changed. Original kept.')
+                            os.replace(temp,hit.name,src_dir_fd=parent,dst_dir_fd=parent)
+                            temp = None
+                            self.clear_candidate_scan()
+                            for kind in ('names','embedded'):
+                                self.folder_runs.pop((kind,root['path']),None)
+                            self.next_index = 0
+                    return dict(quality=quality,changed=changed)
+                finally:
+                    # A replaced pathname belongs to someone else. Only
+                    # clean up the temporary inode created by this request.
+                    try:
+                        if temp and os.path.samestat(os.fstat(fd),os.stat(temp,dir_fd=parent,follow_symlinks=False)):
+                            os.unlink(temp,dir_fd=parent)
+                    finally:
+                        os.close(fd)
+        finally:
+            os.close(parent)
+
     def present_candidates(self,rows,scan):
-        # Give each row a chance to show its first path before spending the remaining budget.
+        now = self.monotonic()
+        measured = {(review.index,review.hit):token for token,review in self.candidate_reviews.items()
+                    if review.measured and review.expires>now}
         candidates = [list(files.items()) for files,_ in rows]
         output = [[] for _ in rows]
         overflow = [flag for _,flag in rows]
         remaining = CANDIDATE_RESPONSE_BYTES
+        # Give each row a chance to show its first path before spending the remaining budget.
         for position in range(CANDIDATES_PER_ROW):
             for i,entries in enumerate(candidates):
                 if position>=len(entries):
@@ -2432,6 +3262,11 @@ class Queue:
                 identity = (path,hit.stamp)
                 token = self.candidate_tokens.get(identity) or secrets.token_hex(16)
                 candidate = dict(path=path,evidence=evidence,token=token)
+                # Progress polls can cross the scan deadline. Preserve a measurement
+                # only for an identical file, without extending folder or tag access.
+                reviewed = measured.get((index,hit))
+                if reviewed and reviewed!=token:
+                    candidate['reviewToken'] = reviewed
                 if quality is not None:
                     candidate['quality'] = quality
                 size = len(json.dumps(candidate))+2
@@ -2444,16 +3279,24 @@ class Queue:
                 if prior is None:
                     if len(self.candidate_opens)>=CANDIDATE_TOKENS:
                         expired,_,_ = self.candidate_opens.pop(next(iter(self.candidate_opens)))
-                        del self.candidate_tokens[expired]
+                        self.candidate_tokens.pop(expired)
                     self.candidate_tokens[identity] = token
                 # The passes share a token only for the same checked file. Keep its
                 # sidecar check when the embedded pass adds evidence for that file.
                 if prior is None or (hit.sidecar and not prior[2].sidecar):
                     self.candidate_opens[token] = (identity,index,hit)
+                if token not in self.candidate_reviews:
+                    if len(self.candidate_reviews)>=CANDIDATE_TOKENS:
+                        self.candidate_reviews.pop(next(iter(self.candidate_reviews)))
+                    self.candidate_reviews[token] = CandidateReview(index,hit,now+hls.REVIEW_SECONDS)
+                elif hit.sidecar and not self.candidate_reviews[token].hit.sidecar:
+                    self.candidate_reviews[token].hit = hit
         return dict(candidates=output,candidateOverflow=overflow,candidateScan=scan[3])
 
-    def clear_candidate_scan(self):
+    def clear_candidate_scan(self,*,keep_reviews=False):
         self.name_cache = None
+        if not keep_reviews:
+            self.candidate_reviews.clear()
         self.candidate_opens.clear()
         self.candidate_tokens.clear()
 
@@ -2469,6 +3312,8 @@ class Queue:
         if config['rights']!=self.config['rights']:
             self.permission_epoch += 1
             self.choices.clear()
+            self.clear_candidate_scan()
+            self.folder_version = secrets.token_hex(8)
         if self.config['folder']!=config['folder']:
             self.observed_folder = self.folder_error = None
         if any(self.config[key]!=config[key] for key in ('tagRoutes','folder')):
@@ -2476,8 +3321,10 @@ class Queue:
         if self.config['exportSource'] and not config['exportSource']:
             self.source_export_epoch += 1
         if any(config[key]!=self.config[key] for key in COMPARISON_SCOPE):
-            self.embedded_cache = EmbeddedCache()
+            self.folder_runs.clear()
+            self.next_index = 0
             self.scan_revoked.set()
+            self.embedded_cache.store.retain_roots(config['compareOptions'])
             self.scan_revoked = threading.Event()
             self.clear_candidate_scan()
             self.folder_version = secrets.token_hex(8)
@@ -2578,7 +3425,7 @@ class Queue:
     def clear_partials(self, data):
         tickets = data.get('tickets')
         if (data.get('approved') is not True or set(data)!={'op','tickets','approved'}
-                or not isinstance(tickets,list) or len(tickets)>1000 or not all(
+                or not isinstance(tickets,list) or len(tickets)>max(1000,len(self.failed)+len(self.waiting)) or not all(
                     isinstance(t,str) and re.fullmatch('[a-f0-9]{16}',t) for t in tickets)):
             raise Problem('Clearing partial downloads requires confirmation and the displayed tickets')
         selected = set(tickets)
@@ -2629,6 +3476,7 @@ class Queue:
             self.pending_sources = {k:v for k,v in self.pending_sources.items() if k in items}
             self.pending_titles = {k:v for k,v in self.pending_titles.items() if k in items}
             self.pending_tags = {k:v for k,v in self.pending_tags.items() if k in items}
+            self.pending_preferences = {k:v for k,v in self.pending_preferences.items() if k in items}
         self.pending_error = False
 
     def tick(self, now=None):
@@ -2648,7 +3496,9 @@ class Queue:
             # but never lose a manual pause before the user submits work.
             keep_session = not self.serial and (not self.on_demand or self.paused)
             self.expire_choices()
-            if running or self.reviewing or ((unfinished or keep_session or self.choices) and self.browser() is not False):
+            reviewing_copy = any(r.measured and r.expires>now for r in self.candidate_reviews.values())
+            needs_browser = unfinished or keep_session or self.choices or reviewing_copy
+            if self.schedule_index(now) or running or self.reviewing or (needs_browser and self.browser() is not False):
                 self.idle_since = None
                 return
             if self.idle_since is None:
@@ -2727,6 +3577,11 @@ class Queue:
         if prior:
             self.discard_partial(prior)
         self.waiting.append(job)
+        source=job['info'].get('sourceId')
+        if source and not job['info'].get('multiple') and job.get('folderRepeat')!=self.folder_version:
+            for (kind,_),run in self.folder_runs.items():
+                if kind=='embedded' and not run.task[0].done():
+                    run.watching[job['ticket']]=(source,job['location']['path'])
         if job.get('decision'):
             self.event(job,'Reviewed quality upgrade' if job['decision']['mode']=='upgrade' else 'Individual repeat')
         self.event(job, 'Queued with individual height override' if job['override'] else 'Queued')
@@ -2743,6 +3598,84 @@ class Queue:
             if self.clock()<until:
                 return choice
         raise Problem('Missing, mismatched or expired choice. Review HLS again',reason='expired')
+
+    def discover(self,client,page,*,fallback=False):
+        if not source_address(page) or not page.startswith('https://'):
+            raise Problem('No safe public source page for this video',stage='page')
+        read=partial(discovery.read,client)
+        try:
+            source=read(page)
+        except Problem as exc:
+            exc.issue.update(sourcePageFailed=True,stage='page')
+            raise
+        result=discovery.extract(page,source,read)
+        # Apply the same metadata safety checks before displaying or routing a public result.
+        clean=page_metadata(result)
+        for key in ('title','author','uploader','headline','description','duration','published','uploaded','tags','categories'):
+            if key in result:
+                result[key]=clean.get(key,[] if key in ('tags','categories') else '')
+        with self.guard:
+            history=self.quality_history()
+            previous=self.saved_providers.get(discovery.identity(result['page']))
+            if previous and not history[previous]['ambiguous']:
+                # Keep the original locator and history key across language/slug aliases.
+                result['page']=history[previous]['sourcePage']
+        if fallback or not (result['streams'] or any(
+                not f['height'] or f['height']>=self.config['minimum'] for f in result['files'])):
+            result['fallback']=True
+            result=discovery.fallback(client,page,source,result)
+        return result
+
+    def thumbnail(self,data):
+        with self.guard:
+            epoch=self.permission_epoch
+        deadline=self.monotonic()+5
+        def check():
+            with self.guard:
+                if (self.stopping or not self.config['rights'] or not self.config['showThumbnails']
+                        or self.permission_epoch!=epoch or data.get('approved') is not True or data.get('version')!=3):
+                    raise Problem('Enable video thumbnails and confirm permission first')
+            if self.monotonic()>=deadline:
+                raise Problem('Thumbnail request timed out')
+        check()
+        address=data.get('url')
+        url=hls.public_url(address)
+        if discovery.artwork(address,address)!=address:
+            raise Problem('Invalid video artwork')
+        if not self.thumbnail_slots.acquire(blocking=False):
+            raise Problem('Too many thumbnail requests')
+        try:
+            conn=DirectConnection(url.hostname,timeout=5)
+            try:
+                check()
+                target=(url.path or '/')+('?'+url.query if url.query else '')
+                conn.request('GET',target,headers={'User-Agent':'TubePocket/'+VERSION,
+                    'Accept-Encoding':'identity','Accept':'image/jpeg, image/png, image/webp'})
+                response=conn.getresponse()
+                mime=response.getheader('Content-Type','').partition(';')[0].strip().lower()
+                if response.status!=200 or mime not in ('image/jpeg','image/png','image/webp'):
+                    raise Problem('Video artwork unavailable')
+                raw=bytearray()
+                maximum=1024*1024
+                while len(raw)<=maximum:
+                    check()
+                    block=response.read1(min(65536,maximum+1-len(raw)))
+                    if not block:
+                        break
+                    raw.extend(block)
+                check()
+                if len(raw)>maximum or not (
+                        mime=='image/jpeg' and raw.startswith(b'\xff\xd8\xff') or
+                        mime=='image/png' and raw.startswith(b'\x89PNG\r\n\x1a\n') or
+                        mime=='image/webp' and raw.startswith(b'RIFF') and raw[8:12]==b'WEBP'):
+                    raise Problem('Invalid or oversized video artwork')
+                return dict(image='data:'+mime+';base64,'+base64.b64encode(raw).decode('ascii'))
+            finally:
+                conn.close()
+        except (OSError,http.client.HTTPException):
+            raise Problem('Video artwork unavailable') from None
+        finally:
+            self.thumbnail_slots.release()
 
     def review_media(self, data):
         video_id = data.get('id')
@@ -2778,13 +3711,37 @@ class Queue:
                     raise Problem('Media review cancelled',reason='cancelled')
 
         client = None
+        stage='page' if data['op'] in ('discover','playlist') else 'media'
         try:
-            client = hls.Client(DirectConnection,VERSION,gate=check,seconds=budget/1000,origin=data.get('pageOrigin'),
+            seconds=180 if data['op']=='playlist' else budget/1000
+            client = hls.Client(DirectConnection,VERSION,gate=check,seconds=seconds,origin=data.get('pageOrigin'),
                                 retry_origin=data.get('retryOrigin'),retry410=data.get('retry410',False))
+            if data['op']=='discover':
+                result=self.discover(client,data.get('url'),fallback=data.get('fallback') is True)
+                check()
+                return result
+            if data['op']=='playlist':
+                page=data.get('url')
+                if not source_address(page) or not page.startswith('https://'):
+                    raise Problem('Playlist address excluded by privacy checks')
+                read=discovery.playlist_reader(client,page)
+                result=discovery.playlist(page,read(page),read,self.config['maxReview'])
+                result['tags']=page_metadata(result).get('tags',[])
+                check()
+                return result
             if direct:
-                return review_direct(client,data.get('url'))
+                result=review_direct(client,data.get('url'))
+                if data.get('measure') is True:
+                    result['height']=probe_resolution(client,data['url'])
+                return result
             options = ([client.confirm(choice)] if choice else
                        client.review(video_id,data.get('url'),data.get('height'),master_id=data.get('masterId')))
+            if (data.get('measure') is True and len(options)==1 and options[0].segments
+                    and not options[0].variant.height and client.reviewed_tracks):
+                track=client.reviewed_tracks[0]
+                height=probe_resolution(client,track.init or track.segments[0])
+                if height:
+                    options=[replace(options[0],variant=replace(options[0].variant,height=height))]
             with self.guard:
                 gone = {j['goneMedia'] for j in self.failed.values() if 'goneMedia' in j}
                 # A repeated 410 on the first segment also failed anonymously.
@@ -2803,7 +3760,7 @@ class Queue:
                     if 'budgetMs' in data or (choice and choice.bound):
                         option = replace(option,bound=True)
                     # A long batch of masters must not evict the already confirmed rows.
-                    if len(self.choices)>=512:
+                    if len(self.choices)>=max(512,4*self.config['maxReview']):
                         pending = next((k for k,(_,v) in self.choices.items() if not v.segments),None)
                         self.choices.pop(pending or next(iter(self.choices)))
                     token = secrets.token_hex(16)
@@ -2813,15 +3770,222 @@ class Queue:
                         display[-1]['gone'] = True
                 return dict(options=display,retries412=client.retries)
         except Problem as exc:
+            exc.issue.setdefault('stage',stage)
             if client and client.retries:
                 exc.issue.update(retries412=client.retries)
             raise
         except (OSError,http.client.HTTPException,ValueError):
-            raise Problem('Media request failed',reason='request_failed',
+            raise Problem('Media request failed',reason='request_failed',stage=stage,
                           retries412=client.retries if client else 0) from None
         finally:
             with self.guard:
                 self.reviewing -= 1
+
+    def remember_mount(self,root,mount,device=None):
+        if device is not None and device!=root['dev'] and not registered_nfs(root['path'],mount,self.prefs):
+            return
+        with self.guard:
+            if root not in self.config['compareFolders'] or 'nfs' in root:
+                return
+            roots = [dict(item,nfs=mount) if item==root else item for item in self.config['compareFolders']]
+            updated = dict(self.config,compareFolders=roots)
+            if self.prefs:
+                save_json(self.prefs,updated)
+            # In-flight submissions share these approved entries with their validated settings.
+            # Enrich their identity together so a background check cannot revoke an unchanged review.
+            for item in self.config['compareFolders']:
+                if item==root:
+                    item['nfs'] = mount
+                    break
+
+    def late_matches(self,run):
+        # Follow a ticket into Completed. A late result is advisory and never
+        # changes approval, stops a transfer or matches its own output.
+        with self.guard:
+            if run.is_set() or not run.watching:
+                return
+            for item in (*self.waiting,*self.active.values(),*self.history):
+                if item['ticket'] not in run.watching:
+                    continue
+                source,folder=run.watching[item['ticket']]
+                for quality,hit in run.quality_hits(item['id'],source):
+                    if quality<max(item.get('height') or 0,item.get('lateMatch',0)):
+                        break
+                    if hit.name==item.get('filename') and hit.directory.location()[0]==Path(folder):
+                        continue
+                    item['lateMatch']=quality
+                    break
+            run.watching.clear()
+
+    def folder_pass(self,kind,root,flags,bounds,scope,request):
+        path = root['path']
+        with self.guard:
+            key = kind,path
+            run = self.folder_runs.get(key)
+            if scope.is_set():
+                raise Problem('Comparison folders changed. Refresh the check.')
+            if run and (request=='reuse' or not run.task[0].done() or
+                        (request=='legacy' and not run.reported) or
+                        (request=='review' and self.index_fresh(run))):
+                return run
+            previous=run
+            run = FolderPass(scope,self.remember_mount)
+            run.previous=previous if kind=='embedded' else None
+            if previous:
+                previous.previous=None
+            checks = self.embedded_checks if kind=='embedded' else self.scan_checks
+            probe = partial(scan_names,inspect=self.embedded_cache.inspect) if kind=='embedded' else scan_names
+            def scan(deadline):
+                result = probe(root,flags,bounds,run,deadline)
+                if kind=='embedded' and result[0]=='checked' and not scope.is_set():
+                    self.embedded_cache.store.prune(path,run.paths,scope)
+                if kind=='embedded':
+                    self.late_matches(run)
+                return result
+            run.task = checks.start(key,scan,scope=scope,seconds=math.inf,share=False)
+            if run.task:
+                run.task[0].add_done_callback(lambda future: run.finish(self.monotonic(),self.clock()))
+                self.folder_runs[key] = run
+            return run
+
+    def index_fresh(self,run):
+        return run.finished is None or self.monotonic()-run.finished<INDEX_FRESH_SECONDS
+
+    def index_progress(self):
+        # Status only reads existing runs. A status poll cannot start work or consume a result.
+        progress = []
+        for i,root in enumerate(self.config['compareFolders']):
+            for kind in ('names','embedded'):
+                run = self.folder_runs.get((kind,root['path']))
+                if run is None:
+                    continue
+                future = run.task[0]
+                state,limits = 'indexing',[]
+                if future.done():
+                    run.finish(self.monotonic(),self.clock())
+                    try:
+                        state,_,limits = future.result()
+                    except OSError as exc:
+                        state = folder_issue(exc)
+                    except Exception:
+                        state = 'unavailable'
+                record = dict(run.progress(i,state),kind=kind,limits=limits)
+                if kind=='embedded' and self.embedded_cache.store.error:
+                    record['cacheError'] = True
+                progress.append(record)
+        return progress
+
+    def schedule_index(self,now):
+        # Start missing phases once after startup or a scope change. Subsequent
+        # walks are driven by new reviews and explicit refreshes.
+        if now>=self.next_index and self.idle_since is None:
+            self.next_index = now+COMPARE_SECONDS
+            bounds = tuple(self.config[key] for key in SCAN_BOUNDS)
+            for root in self.config['compareFolders']:
+                flags = self.config['compareOptions'].get(root['path'],{})
+                for kind in ('names','embedded') if flags.get('embedded') else ('names',):
+                    if (kind,root['path']) not in self.folder_runs:
+                        self.folder_pass(kind,root,flags,bounds,self.scan_revoked,'reuse')
+        return any(not run.task[0].done() and time.monotonic()-run.activity<IDLE_SECONDS
+                   for run in self.folder_runs.values())
+
+    def folder_result(self,kind,run,response_deadline):
+        checks = self.embedded_checks if kind=='embedded' else self.scan_checks
+        if not run.task:
+            return 'indexing',{},[]
+        try:
+            result = checks.result((run.task[0],response_deadline,run.task[2]))
+        except TimeoutError:
+            if not run.task[0].done():
+                return 'indexing',run.snapshot(),[]
+            # Re-read a finished future. It may have completed just after the response time slice.
+            try:
+                result = run.task[0].result()
+            except OSError as exc:
+                result = folder_issue(exc),{},[]
+        except OSError as exc:
+            result = folder_issue(exc),{},[]
+        run.finish(self.monotonic(),self.clock())
+        run.reported = True
+        return result
+
+    def index_quality(self,job):
+        info = job.get('info',{})
+        ident,source = job.get('id'),info.get('sourceId')
+        if info.get('multiple') or not ident or not source:
+            return None
+        with self.guard:
+            scope = self.scan_revoked
+            roots = list(self.config['compareFolders'])
+            flags = self.config['compareOptions']
+            bounds = tuple(self.config[key] for key in SCAN_BOUNDS)
+        best = None
+        for root in roots:
+            options = flags.get(root['path'],{})
+            if not options.get('embedded') or scope.is_set():
+                continue
+            run = self.folder_pass('embedded',root,options,bounds,scope,'reuse')
+            if not run.task:
+                continue
+            hits = run.quality_hits(ident,source)
+            if not hits and not run.task[0].done():
+                try:
+                    run.task[0].result(timeout=INDEX_RESPONSE_SECONDS)
+                except (OSError,FutureTimeout):
+                    pass
+                hits = run.quality_hits(ident,source)
+            if run.previous and not run.task[0].done():
+                hits.extend(run.previous.quality_hits(ident,source))
+                hits.sort(key=lambda pair:pair[0],reverse=True)
+            if not hits or hits[0][0]<=(best or 0):
+                continue
+            # The review limits visible paths. Recovery still verifies all exact candidates
+            # in descending quality when a previously listed copy disappears.
+            def highest(root,hits,deadline):
+                for quality,hit in hits:
+                    if scope.is_set() or time.monotonic()>=deadline:
+                        break
+                    try:
+                        verified_candidate_parent(root,hit,deadline,read_media=True)
+                    except OSError:
+                        continue
+                    return quality
+            task = self.scan_checks.start(('verify',root['path'],ident,source),highest,root,hits,scope=scope)
+            try:
+                quality = self.scan_checks.result(task)
+            except OSError:
+                continue
+            if quality and quality>(best or 0):
+                best = quality
+        return None if scope.is_set() else best
+
+    def checked_review_hits(self,root,run,pairs):
+        pairs = frozenset(pairs)
+        def verify(deadline):
+            verified,failures = {},{}
+            for ident,source in pairs:
+                for quality,hit in run.quality_hits(ident,source):
+                    if run.is_set() or time.monotonic()>=deadline-.05:
+                        failures['timeout'] = 1
+                        return verified,failures
+                    key = ('embedded-exact',ident,source,quality)
+                    hits = verified.get(key,[])
+                    if len(hits)>CANDIDATES_PER_ROW:
+                        continue
+                    try:
+                        verified_candidate_parent(root,hit,deadline,read_media=True)
+                    except OSError as exc:
+                        reason = folder_issue(exc)
+                        if reason!='missing':
+                            failures[reason] = failures.get(reason,0)+1
+                        continue
+                    verified.setdefault(key,[]).append(hit if len(hits)<CANDIDATES_PER_ROW else None)
+            return verified,failures
+        task = self.scan_checks.start(('review hits',root['path'],id(run),pairs),verify,scope=run.revoked)
+        try:
+            return self.scan_checks.result(task)
+        except OSError as exc:
+            return {},{folder_issue(exc):1}
 
     def compare_embedded(self,data,names,details):
         candidates = data['embedded']
@@ -2837,34 +4001,55 @@ class Queue:
             roots = self.config['compareFolders']
             options = self.config['compareOptions']
             bounds = tuple(self.config[key] for key in SCAN_BOUNDS)
-            scope,cache = self.scan_revoked,self.embedded_cache
+            scope = self.scan_revoked
             scan = None
             if data.get('includeCandidates') is True:
                 scan = self.name_cache
                 if not scan or data.get('candidateScan')!=scan[3] or self.monotonic()>=scan[0]:
                     raise Problem('Comparison check changed. Refresh the check.')
-        budget = [EMBEDDED_BATCH]
-        inspect = partial(cache.inspect,budget=budget)
         tasks = {}
-        for i,root in enumerate(roots):
-            flags = options.get(root['path'],{})
-            if any(any(row) for row in names) and flags.get('embedded'):
-                tasks[i] = self.embedded_checks.start(root['path'],partial(scan_names,inspect=inspect),
-                    root,{'subfolders':flags.get('subfolders')},bounds,scope,scope=scope,
-                    seconds=EMBEDDED_SECONDS,share=False)
+        # Poll a single pass across roots. A fast folder must not start over
+        # on each progress request while an NFS walk is still in flight.
+        with self.guard:
+            pending=any(kind=='embedded' and (not run.reported or not run.task[0].done())
+                        for (kind,_),run in self.folder_runs.items())
+            mode = data.get('indexMode')
+            request = 'reuse' if pending else 'legacy'
+            if mode:
+                request = 'refresh' if data.get('refresh') else 'reuse' if mode=='poll' else 'review'
+            if any(any(row) for row in names) or (mode and (data.get('refresh') or mode=='poll')):
+                for i,root in enumerate(roots):
+                    flags = options.get(root['path'],{})
+                    if flags.get('embedded'):
+                        tasks[i] = self.folder_pass('embedded',root,flags,bounds,scope,request)
         matches = [None]*len(names)
         states = []
         limits = []
         lookups = [[] for _ in names] if scan else None
-        for i,task in tasks.items():
-            try:
-                state,keys,reached = self.embedded_checks.result(task)
-            except OSError as exc:
-                state,keys,reached = folder_issue(exc),{},[]
+        progress = []
+        verify_cached = bool(mode) or pending
+        review_pairs = {(info.get('id'),candidate.get('sourceId')) for info,candidate,row in zip(details,candidates,names)
+                        if verify_cached and row and not candidate.get('multiple') and info.get('id') and candidate.get('sourceId')}
+        response_deadline = time.monotonic()+INDEX_RESPONSE_SECONDS
+        for i,run in tasks.items():
+            state,keys,reached = self.folder_result('embedded',run,response_deadline)
+            coverage = run.progress(i,state)
+            if self.embedded_cache.store.error:
+                coverage['cacheError'] = True
+            progress.append(coverage)
             states.append(state)
             limits.append(reached)
             exact = {}
-            for key in keys:
+            exact_evidence = keys
+            if verify_cached:
+                pairs = {pair for pair in review_pairs if run.has_quality_hits(*pair)}
+                exact_evidence,failures = self.checked_review_hits(roots[i],run,pairs) if pairs else ({},{})
+                if failures:
+                    coverage['verificationFailures'] = failures
+                    if state=='checked':
+                        states[-1] = coverage['state'] = 'partial-'+next(iter(failures))
+
+            for key in exact_evidence:
                 if key[0]=='embedded-exact':
                     pair = key[1:3]
                     exact.setdefault(pair,[]).append(key)
@@ -2880,7 +4065,7 @@ class Queue:
                 weak_keys.extend(('embedded-title',*k[1:]) for k in detail_keys(info) if k[0]=='title')
                 weak = any(key in keys for key in weak_keys)
                 if lookups is not None:
-                    lookups[j].extend((i,keys,key[0],key,key[3]) for key in exact_keys)
+                    lookups[j].extend((i,exact_evidence,key[0],key,key[3]) for key in exact_keys)
                     lookups[j].extend((i,keys,key[0],key,None) for key in weak_keys)
                 old = matches[j]
                 if quality and quality>(old or {}).get('quality',0):
@@ -2888,7 +4073,7 @@ class Queue:
                 elif weak and old is None:
                     matches[j] = dict(root=i)
         rows = [candidate_evidence(row) for row in lookups] if lookups is not None else None
-        result = dict(folderVersion=version,embedded=matches,states=states,limits=limits)
+        result = dict(folderVersion=version,embedded=matches,states=states,limits=limits,progress=progress)
         with self.guard:
             if scope.is_set():
                 raise Problem('Comparison folders changed. Refresh the check.')
@@ -2900,10 +4085,15 @@ class Queue:
 
     def compare_names(self, data):
         names = data.get('names')
-        if (not isinstance(names,list) or len(names)>251 or type(data.get('refresh',False)) is not bool
+        mode = data.get('indexMode')
+        if 'indexMode' in data and mode not in ('review','poll'):
+            raise Problem(f"indexMode received {str(mode)[:60]!r}. Use review or poll")
+        # The panel can show an HLS alternative beside the admitted review rows.
+        limit = self.config['maxReview']+1
+        if (not isinstance(names,list) or len(names)>limit or type(data.get('refresh',False)) is not bool
                 or any(not isinstance(row,list) or len(row)>2 or
                        any(not isinstance(s,str) or len(s)>1024 for s in row) for row in names)):
-            raise Problem('Invalid names. Compare up to 251 pairs of filename stems')
+            raise Problem(f'Invalid names. Compare up to {limit} pairs of filename stems at the current Maximum videos per review.')
         details = data.get('details',[{}]*len(names))
         if (not isinstance(details,list) or len(details)!=len(names) or
                 any(not isinstance(row,dict) or any(k not in DETAIL_LIMITS or not isinstance(v,str)
@@ -2924,29 +4114,38 @@ class Queue:
                 scope = self.scan_revoked
                 version = self.folder_version
                 cached = self.name_cache
-            if (data.get('refresh') and cached is before) or not cached or self.monotonic()>=cached[0]:
+                stale = mode=='review' and any(
+                    (run:=self.folder_runs.get(('names',root['path']))) is None or not self.index_fresh(run)
+                    for root in roots)
+            force = data.get('refresh') and cached is before
+            again = force or not cached or self.monotonic()>=cached[0] or stale
+            if again or any(state=='indexing' for state,_,_ in cached[1]):
                 with self.guard:
                     if scope.is_set():
                         raise Problem('Comparison folders changed. Refresh the check.')
-                    self.clear_candidate_scan()
-                # Start every root before waiting. A stalled mount must not consume the
-                # time available to a healthy root, or be retried by every open tab.
-                tasks = [self.scan_checks.start(('scan',r['path']),scan_names,r,options.get(r['path'],{}),bounds,
-                                                scope,scope=scope)
-                         for r in roots]
-                scans = []
-                for task in tasks:
-                    try:
-                        scans.append(self.scan_checks.result(task))
-                    except OSError as exc:
-                        scans.append((folder_issue(exc),{},[]))
-                cached = (self.monotonic()+COMPARE_SECONDS,scans,self.clock(),secrets.token_hex(8))
-            _,scans,checked,_ = cached
+                    if again:
+                        # Other tabs can roll the filename cache while a user is
+                        # reviewing copies. Only an explicit refresh revokes those reviews.
+                        self.clear_candidate_scan(keep_reviews=not force)
+                request = 'legacy' if again else 'reuse'
+                if mode:
+                    request = 'refresh' if force else 'reuse' if mode=='poll' else 'review'
+                runs = [self.folder_pass('names',root,options.get(root['path'],{}),bounds,scope,request)
+                        for root in roots]
+                response_deadline = time.monotonic()+MOUNT_RETRY_SECONDS+INDEX_RESPONSE_SECONDS
+                scans = [self.folder_result('names',run,response_deadline) for run in runs]
+                progress = [run.progress(i,state) for i,(run,(state,_,_)) in enumerate(zip(runs,scans))]
+                token = secrets.token_hex(8) if again else cached[3]
+                expires = self.monotonic()+COMPARE_SECONDS if again or not mode else cached[0]
+                checked = max((p['checkedAt'] for p in progress if p['checkedAt'] is not None), default=self.clock())
+                cached = (expires,scans,checked,token,progress)
+            _,scans,checked,_,progress = cached
             matches,reasons = [],[]
             rows = [] if data.get('includeCandidates') is True else None
             for row,info in zip(names,details):
                 keys = [(key[0],key) for key in detail_keys(info)]
                 keys.extend(('name',name_key(stem)) for stem in row)
+                keys.extend(('name',key) for key in title_filename_keys(info))
                 index,reason = next(((i,reason) for reason,key in keys
                                      for i,(_,files,_) in enumerate(scans) if key in files),(None,None))
                 matches.append(index)
@@ -2955,7 +4154,7 @@ class Queue:
                     rows.append(candidate_evidence((i,files,reason,key,None) for reason,key in keys
                                                    for i,(_,files,_) in enumerate(scans)))
             result = dict(folderVersion=version,checkedAt=checked,matches=matches,reasons=reasons,
-                          states=[state for state,_,_ in scans],limits=[reached for _,_,reached in scans])
+                          states=[state for state,_,_ in scans],limits=[reached for _,_,reached in scans],progress=progress)
             with self.guard:
                 if version!=self.folder_version:
                     raise Problem('Comparison folders changed. Refresh the check.')
@@ -2969,10 +4168,10 @@ class Queue:
     def edit_waiting_tags(self, data):
         # action holds guard, shared with pump and start_job.
         tickets = data.get('tickets')
-        if (not isinstance(tickets,list) or not 1<=len(tickets)<=500 or any(
+        if (not isinstance(tickets,list) or not 1<=len(tickets)<=max(500,len(self.waiting)) or any(
                 not isinstance(ticket,str) or not re.fullmatch('[0-9a-f]{16}',ticket) for ticket in tickets)
                 or len(set(tickets))!=len(tickets)):
-            raise Problem('Select 1 to 500 distinct waiting tickets')
+            raise Problem('Select distinct waiting tickets')
         edit = tag_edit(data.get('edit'))
         waiting = {job['ticket']:job for job in self.waiting}
         if any(ticket not in waiting for ticket in tickets):
@@ -3005,13 +4204,25 @@ class Queue:
         if op=='previewTags':
             edit = tag_edit(data.get('edit'))
             rows = data.get('tags')
-            if not isinstance(rows,list) or not 1<=len(rows)<=500:
-                raise Problem('Expected tags for 1 to 500 review items')
+            if not isinstance(rows,list) or not 1<=len(rows)<=max(self.config['maxReview']+1,len(self.waiting)):
+                raise Problem('Expected tags within the current review or queue size')
             for tags in rows:
                 validate_tags(tags,'Detected tags')
             return dict(tags=[resolve_tags(tags,edit) for tags in rows])
         if op=='compareNames':
             return self.compare_names(data)
+        if op=='inspectCandidate':
+            return self.inspect_candidate(data)
+        upgrade = op=='upgrade'
+        if upgrade:
+            if (data.get('version')!=3 or not isinstance(data.get('rows'),list) or len(data['rows'])!=1):
+                raise Problem('Confirm one upgrade at a time.')
+            op = 'submit'
+            data = dict(data,op=op)
+        elif op=='submit' and 'upgrade' in data:
+            raise Problem('Upgrades require separate confirmation.')
+        if op=='tagCandidate':
+            return self.tag_candidate(data)
         if op=='comparisonFolder':
             if data.get('approved') is not True or not isinstance(data.get('path'),str):
                 raise Problem('Confirm the comparison folder change')
@@ -3032,19 +4243,31 @@ class Queue:
         if op in ('troubleshoot','clearTroubleshooting'):
             if not self.debug_path or data.get('approved') is not True:
                 raise Problem('Troubleshooting requires explicit approval')
-            entry = log_entry(data,self.clock()) if op=='troubleshoot' else None
+            entry = log_entry(data,self.clock(),self.config['maxReview']) if op=='troubleshoot' else None
             with self.log_guard:
                 write_report(self.debug_path,entry)
             return dict(ok=True)
-        if op in ('reviewHls','reviewDirect'):
+        if op=='collectTabs':
+            with self.guard:
+                if not self.config['rights'] or data.get('approved') is not True or self.stopping:
+                    raise Problem('Confirm permission before collecting tabs')
+                epoch=self.permission_epoch
+            result=firefox_session.collect(Path.home(),session_video)
+            with self.guard:
+                if epoch!=self.permission_epoch or self.stopping:
+                    raise Problem('Tab collection cancelled')
+                return result
+        if op in ('reviewHls','reviewDirect','discover','playlist'):
             return self.review_media(data)
         if op=='expiredReviews':
             with self.guard:
                 self.expire_choices()
                 tokens = data.get('choices')
-                if not isinstance(tokens,list) or len(tokens)>250 or any(not isinstance(k,str) for k in tokens):
-                    raise Problem('Expected up to 250 choice tokens')
+                if not isinstance(tokens,list) or len(tokens)>self.config['maxReview'] or any(not isinstance(k,str) for k in tokens):
+                    raise Problem('Expected choice tokens within Maximum videos per review')
                 return dict(expired=[key for key in tokens if key not in self.choices])
+        if op=='thumbnail':
+            return self.thumbnail(data)
         if op == 'poster':
             return dict(png=artwork(data.get('name'),poster=True))
         if op == 'openFolder':
@@ -3082,7 +4305,7 @@ class Queue:
                 self.route_folder(prepared,rule['folder'],checked)
             if op=='previewRoutes' or (op=='submit' and cfg['tagRoutes']):
                 rows = data.get('rows')
-                limit = 500 if op=='previewRoutes' else 250
+                limit = cfg['maxReview']+1 if op=='previewRoutes' else cfg['maxReview']
                 if not isinstance(rows,list) or not 1<=len(rows)<=limit:
                     raise Problem(f'Expected 1 to {limit} items for destination review')
                 routes = self.route_reviews(rows,cfg,prepared,version)
@@ -3103,6 +4326,21 @@ class Queue:
                     if data[key]!=self.config[key]:
                         raise Problem(f'{key} changed. Edit one folder in Settings')
                     data = {k:v for k,v in data.items() if k!=key}
+            if op=='status' and 'reviewing' in data:
+                self.legacy_panel = data.get('candidateProtocol')!=1
+            if op=='status' and 'reviewChoices' in data:
+                tokens=data['reviewChoices']
+                if (not isinstance(tokens,list) or len(tokens)>self.config['maxReview'] or
+                        any(not isinstance(k,str) or not re.fullmatch('[a-f0-9]{32}',k) for k in tokens)):
+                    raise Problem(f"reviewChoices must contain up to {self.config['maxReview']} review tokens")
+                # Keep a live group's exact approvals while the user edits it. Never
+                # resurrect expired choices or turn a master into an approved stream.
+                if self.config['rights'] and not self.stopping:
+                    now=self.clock()
+                    for token in tokens:
+                        until,choice=self.choices.get(token,(0,None))
+                        if choice and until>now and choice.bound and choice.segments:
+                            self.choices[token]=(now+hls.REVIEW_SECONDS,choice)
             if op=='settings' or (op=='status' and data.get('reviewing') is True):
                 self.idle_since = None
             signals = {}
@@ -3130,8 +4368,10 @@ class Queue:
                 return dict(dock=self.config['dock'],wide=self.config['wide'])
             if op == 'submit':
                 rows = data.get('rows')
-                if not isinstance(rows, list) or not 1 <= len(rows) <= 250:
-                    raise Problem('Select 1 to 250 videos')
+                if not isinstance(rows,list) or not rows:
+                    raise Problem('Select at least one video')
+                if len(rows)>cfg['maxReview']:
+                    raise Problem(f"{len(rows)} videos exceed {cfg['maxReview']}. Change Settings → Maximum videos per review")
                 location = prepared
                 if data.get('version') == 3 and (location['path'] != data.get('destination')
                         or data.get('folderId',location['folderId'])!=location['folderId']):
@@ -3140,6 +4380,8 @@ class Queue:
                     self.observe_folder(location)
                 jobs = [dict(validate(row,cfg,reviewed=data.get('version')==3,
                                       resolve_choice=self.resolve_choice),location=location) for row in rows]
+                if upgrade:
+                    self.approve_upgrade(jobs[0],data)
                 if routes is not None:
                     for job,row,review in zip(jobs,rows,routes):
                         if 'error' in review:
@@ -3152,6 +4394,8 @@ class Queue:
                 elif any('route' in row for row in rows):
                     raise Problem('Tag routes changed. Review the current destinations again.')
                 seen = set(self.active) | {j['id'] for j in self.waiting}
+                self.quality_history()
+                provider_keys={provider_key(j['info']) for j in itertools.chain(self.active.values(),self.waiting)}
                 fresh = []
                 for job, row in zip(jobs, rows):
                     key = job['id']
@@ -3170,15 +4414,26 @@ class Queue:
                         job['repeat'] = repeat
                     if key in seen or (prior and (type(repeat) not in (int,float) or repeat != max(prior))):
                         continue
+                    identity=provider_key(job['info'])
+                    if identity:
+                        if identity in provider_keys or self.saved_providers.get(identity,key)!=key:
+                            continue
+                        provider_keys.add(identity)
+                    if prior and 'decision' not in row:
+                        job['repeat']=repeat
+                    if row.get('folderRepeat') is True and data.get('folderVersion')==self.folder_version:
+                        job['folderRepeat']=self.folder_version
                     fresh.append(job)
                     seen.add(key)
-                if len(self.waiting) + len(fresh) > 500:
+                if len(self.waiting) + len(fresh) > 2*cfg['maxReview']:
                     raise Problem('Queue full. Wait for existing jobs to finish')
                 self.update(cfg)
                 accepted = {job['id'] for job in fresh}
                 if accepted.intersection(self.pending):
                     self.replace_pending({k:h for k,h in self.pending.items() if k not in accepted})
                 for job in fresh:
+                    if data.get('version')==3:
+                        job.update(epoch=self.permission_epoch)
                     if job['hls']:
                         job.update(expires=self.clock()+hls.REVIEW_SECONDS,epoch=self.permission_epoch)
                     self.enqueue(job)
@@ -3207,6 +4462,13 @@ class Queue:
                     else:
                         options.pop(path,None)
                 elif data['add']:
+                    prior = next((item for item in old if item['path']==root['path']),None)
+                    if prior and prior['ino']==root['ino'] and root.get('nfs'):
+                        if prior.get('nfs')==root['nfs']:
+                            root = prior
+                        elif 'nfs' not in prior and prior['dev']==root['dev']:
+                            self.remember_mount(prior,root['nfs'])
+                            old = self.config['compareFolders']
                     if expected!=self.folder_version and root not in old:
                         raise Problem('Comparison folders changed. Review the folder and try again.')
                     if any(item['path']==root['path'] and item!=root for item in old):
@@ -3299,30 +4561,48 @@ class Queue:
                 prior = self.failed.get(data.get('id'))
                 if not prior or prior['ticket'] != data.get('ticket'):
                     note = 'This attempt was already handled'
-                elif self.stopping or len(self.waiting) >= 500:
+                elif self.stopping or len(self.waiting) >= 2*self.config['maxReview']:
                     raise Problem('Queue is unavailable or full')
                 else:
                     best = prior
                     if (prior.get('override') or prior.get('hls')) and (
                             data.get('version')!=3 or not self.config['rights']):
                         raise Problem('Confirm permission in the updated script before retrying')
+                    refresh=False
                     if prior.get('hls'):
-                        if (not self.config['rights'] or ('partial' not in prior and self.clock()>=prior['expires'])
-                                or self.permission_epoch!=prior['epoch']):
-                            raise Problem('Review HLS again before retrying')
+                        if self.permission_epoch!=prior['epoch']:
+                            raise Problem('Permission changed. Review HLS on the source page before retrying')
+                        if 'partial' not in prior:
+                            expired=self.clock()>=prior['expires']
+                            complete=prior.get('segmentsDone')==prior['hls'].segments
+                            gone=prior.get('hlsFailure',{}).get('status') in (404,410)
+                            refresh=(expired or complete or gone) and bool(retry_page(prior))
+                            if expired and not refresh:
+                                raise Problem('No single public source saved. Review HLS on the original page')
                         best = dict(kind='hls',choice=None,height=prior['height'],ext='mp4',
                                     rendition=prior['hls'].rendition() if prior['hls'].bound else None)
+                    if prior['override'] and self.config['minimum']!=prior['reviewMinimum']:
+                        raise Problem('Minimum changed. Review the individual quality override again')
                     request = dict(info=prior['info'],best=best,override=prior['override'])
-                    if 'editedTags' in prior:
-                        request['editedTags'] = prior['editedTags']
+                    for key in ('editedTags','playlistMeta'):
+                        if key in prior:
+                            request[key]=prior[key]
+                    request['fixedQuality']=prior.get('fixedQuality',False)
+                    request['fixedAudio']=prior.get('fixedAudio') is not None
                     job = validate(request,self.config,
                                    reviewed=True,resolve_choice=lambda token,key:prior['hls'])
+                    if 'epoch' in prior:
+                        job.update(epoch=self.permission_epoch)
                     if prior.get('hls'):
-                        job.update(expires=prior['expires'],epoch=prior['epoch'])
+                        job.update(expires=prior['expires'],epoch=prior['epoch'],refreshOnRetry=refresh)
                     if 'decision' in prior:
                         self.check_decision(job,prior['decision'],prior['repeat'])
                         job.update(decision=prior['decision'],repeat=prior['repeat'])
+                    elif 'repeat' in prior:
+                        job['repeat']=prior['repeat']
                     job['exportSource'] = prior.get('exportSource') is True and job['exportSource']
+                    if 'folderRepeat' in prior:
+                        job['folderRepeat']=prior['folderRepeat']
                     job['location'] = prior['location']
                     job['allowRedirects'] = prior.get('allowRedirects',False) and data.get('version')==3
                     if prior.get('tab') and data.get('closeSaved') is True:
@@ -3340,7 +4620,8 @@ class Queue:
                             job.update(total=prior['total'],etag=prior['etag'],resumeUrl=prior.get('resumeUrl',prior['url']))
                     self.enqueue(job)
                     added.append(job['ticket'])
-                    note = 'Resume queued' if job['received'] else 'Retry queued from the beginning'
+                    note = ('Retry queued · checking the source page' if refresh else
+                            'Resume queued' if job['received'] else 'Retry queued from the beginning')
             elif op == 'cancel':
                 for job in list(self.waiting) + list(self.active.values()):
                     if job['id'] == data.get('id') and data.get('ticket',job['ticket']) == job['ticket']:
@@ -3437,16 +4718,19 @@ class Queue:
                     location = dict(error=str(exc))
             pending = list(self.active.values()) + list(self.waiting)
             unchanged = op=='status' and data.get('seenVersion')==self.seen_version
-            return dict(settings=self.config, scanBounds=SCAN_BOUNDS, embeddedComparison=True,
-                        folderVersion=self.folder_version, helperVersion=VERSION,destination=location,
+            return dict(settings=self.config, discovery=True, scanBounds=SCAN_BOUNDS, embeddedComparison=True,
+                        indexProgress=self.index_progress(),folderVersion=self.folder_version, helperVersion=VERSION,destination=location,
                         onDemand=self.on_demand, note=note, events=list(self.events), watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
                         pendingTitles=self.pending_titles, pendingSources=self.pending_sources, pendingTags=self.pending_tags,
-                        tagEditing=True, routeVersion=self.route_version,
+                        pendingPreferences=self.pending_preferences,
+                        tagEditing=True, candidateInspection=True, updateUserscript=self.legacy_panel,
+                        candidateUpgrade=os.access('/usr/bin/ffmpeg',os.X_OK),
+                        candidateTagging=os.access('/usr/bin/ffmpeg',os.X_OK), routeVersion=self.route_version,
                         canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
                         sessionRetry=self.session_error and self.session_path is not None,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
-                        canClearInactive=True, canClearPartials=True, playbackMaster=True, reviewSeconds=hls.REVIEW_SECONDS,
+                        canClearInactive=True, canClearPartials=True, playbackMaster=True, reviewSeconds=hls.REVIEW_SECONDS, retainGroupReviews=True,
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
                         troubleshooting=self.debug_path is not None, hlsRetry=True, hlsRetry410=True,
                         hlsOutcomes=True, tabDiagnostics=True, reviewDiagnostics=True,
@@ -3461,11 +4745,13 @@ class Queue:
     @staticmethod
     def pausable(job):
         return ('ready' in job and not job['cancel'].is_set() and job['state'] in (
-            'Connecting','Preparing','Downloading','Resuming','Restarting · server sent the full file'))
+            'Refreshing expired link','Checking another quality','Checking available qualities','Connecting','Preparing','Downloading','Resuming','Restarting · server sent the full file'))
 
     @staticmethod
     def summary(job):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
+        if job.get('retry') and (page:=retry_page(job)):
+            data['sourcePage']=page
         if 'location' in job and not job.get('filename'):
             data['destination'] = job['location']['path']
         if job['state']=='Queued':
@@ -3488,10 +4774,21 @@ class Queue:
                 data['hlsCodec'] = job['hlsCodec']
             if job.get('sample') and not job.get('filename'):
                 data['sample'] = job['sample']
+        elif job.get('directFailure'):
+            data['directFailure']=job['directFailure']
         elif job.get('retry') and job.get('httpStatus',0)>=300:
             status = job['httpStatus']
             reason = 'denied' if status in (401,403,429) else 'redirect' if status<400 else 'http_error'
             data['directFailure'] = dict(status=status,stage='direct_file',reason=reason)
+        if job.get('recovery'):
+            data['recovery']=job['recovery']
+        if 'cleanup' in job:
+            data['cleanup'] = job['cleanup']
+        elif 'upgradeCopies' in job:
+            data['upgradeCount'] = len(job['upgradeCopies'])
+            data['removeCopies'] = job['removeCopies']
+        if job.get('lateMatch'):
+            data['lateMatch']=job['lateMatch']
         if job.get('spaceError'):
             data['spaceError'] = job['spaceError']
         speed, idle = job['meter'].read(data['received'])
@@ -3513,6 +4810,12 @@ class Queue:
                      'Checking':'verification','Publishing':'publication'}.get(job['state'],'preparation')
             issue.setdefault('stage',stage)
             issue.setdefault('reason','cancelled' if job['cancel'].is_set() else 'transfer_failed')
+        if 'upgradeCopies' in job:
+            if 'cleanup' not in job:
+                job['cleanup'] = [dict(path=c.path,result='Kept · Upgrade did not complete')
+                                  for c in job['upgradeCopies']]
+            # A retry creates a new job and never inherits removal authority.
+            del job['upgradeCopies']
         job['state'] = state
         self.event(job, state + f" · {job['received']} bytes")
         if job.get('discard') or job['cancel'].is_set() or job.get('filename'):
@@ -3542,7 +4845,7 @@ class Queue:
         else:
             job['retry'] = True
             self.failed[job['id']] = job
-            if len(self.failed)>500:
+            if len(self.failed)>max(500,2*self.config['maxReview']):
                 self.discard_partial(self.failed.pop(next(iter(self.failed))))
 
     def start_job(self, job, immediate=False):
@@ -3596,6 +4899,20 @@ class Queue:
             os.close(fd)
 
     def publish_in(self,job,stage,measured,library,fd,folder):
+        if 'epoch' in job:
+            self.authorized(job)
+            actual=verified_quality(job,measured)
+            self.quality_history()
+            owner=self.saved_providers.get(provider_key(job['info']))
+            if owner is not None and owner!=job['id']:
+                raise Problem('Skipped · another address for this video is already saved')
+            if (not job['override'] or job['reviewMinimum']!=self.config['minimum']) and (
+                    not actual or actual<self.config['minimum']):
+                raise Problem('Skipped · verified quality below current minimum')
+            if job.get('fixedQuality') and actual!=job['height']:
+                raise Problem('Explicit quality unavailable after verification')
+            if job.get('recovery'):
+                self.refresh_eligible(job,actual,job['publicationEvidence'])
         if 'decision' in job:
             self.check_decision(job,job['decision'],job['repeat'],actual=verified_quality(job,measured))
         maximum = os.fpathconf(fd,'PC_NAME_MAX')
@@ -3644,6 +4961,344 @@ class Queue:
             return 'Saved'
         raise Problem('Too many matching filenames')
 
+    def authorized(self,job):
+        if 'epoch' in job and (self.permission_epoch!=job['epoch'] or not self.config['rights']):
+            raise Problem('Permission changed. Review this video again',reason='cancelled')
+        if self.stopping or job['cancel'].is_set():
+            raise Problem('Cancelled',reason='cancelled')
+
+    def refresh_eligible(self,job,height,evidence):
+        self.authorized(job)
+        self.check_replacement_minimum(job,height)
+        decision=job.get('decision')
+        if decision:
+            self.check_decision(job,decision,job['repeat'],actual=height)
+            if decision['mode']=='repeat':
+                return
+        elif self.last_save(job['id']) is not None and self.last_save(job['id'])!=job.get('repeat'):
+            raise Problem('Skipped · duplicate history changed')
+        version,known=evidence
+        if version!=self.folder_version:
+            raise Problem('Comparison folders changed. Review again')
+        if job.get('folderRepeat')!=self.folder_version and (known or 0)>=height:
+            raise Problem('Skipped · equal or better copy in comparison folders')
+
+    def override_applies(self,job,height):
+        return job['override'] and job['reviewMinimum']==self.config['minimum'] and height==job['height']
+
+    def check_replacement_minimum(self,job,height):
+        if not height or (height<self.config['minimum'] and not self.override_applies(job,height)):
+            raise Problem(f"Skipped · replacement below current minimum of {self.config['minimum']}p",reason='below_minimum')
+
+    @staticmethod
+    def track_identity(choice):
+        # Master aliases can describe the same tracks. Renewed track contents or a
+        # different approved request policy can make the same playlist URL usable.
+        tracks=tuple(ref for ref in choice.manifests if ref[0] in choice.variant.urls)
+        return tracks,choice.origin,choice.retry_origin,choice.shared_hosts,choice.segment_origin
+
+    def replacement(self,job,client,failure,failed_tracks,*,checked=None,rejected=None):
+        page=job_source(job).get('sourcePage')
+        if not page or not page.startswith('https://') or job['info'].get('multiple'):
+            raise Problem('Expired link · no recoverable public source page')
+        original=discovery.identity(page)
+        if original and original[0]==HOSTS['sb'] and '/playlist/' in urlsplit(page).path:
+            raise Problem('Playlist entry lacks a verified single-video identity. Review again')
+        fallback=checked is not None
+        if checked is None:
+            checked=set()
+        result=self.discover(client,page,fallback=True) if fallback else self.discover(client,page)
+        if result.get('page',page)!=page or result.get('identified') is False:
+            raise Problem('Source video identity changed',reason='identity')
+        job['state']='Checking available qualities'
+        language=job['info'].get('language','').lower().split('-')[0]
+        options=[]
+        reviewed={}
+        def fresh(source):
+            # The optional parser also returns the built-in candidates.
+            nonlocal rejected
+            candidate=source['url'],source['height']
+            if candidate in checked:
+                return False
+            checked.add(candidate)
+            if discovery.expired(source['url'],self.clock()):
+                if not rejected:
+                    rejected=Problem('Signed link already expired',reason='expired')
+                return False
+            return True
+
+        timing=failure and failure.issue.get('reason')=='duration_mismatch'
+        def add(height,choice=None,file=None):
+            # Signed URLs can rotate without changing the failing encoding.
+            if timing and height==job['height'] and (not job['fixedQuality'] or
+                    (choice and choice.variant.urls==job['hls'].variant.urls)):
+                return
+            if not height or (job['fixedQuality'] and height!=job['height']):
+                return
+            variant=choice.variant if choice else None
+            if job['fixedAudio'] and (not choice or job['fixedAudio']!=(variant.audio,variant.language)):
+                return
+            audio=0 if not choice or variant.default else (3 if not variant.automatic else
+                1 if language and variant.language.lower().split('-')[0]==language else 2)
+            options.append(((-height,bool(choice),audio),choice,file))
+        for file in result['files']:
+            if fresh(file) and not (failure and file['url']==job.get('url')):
+                add(file['height'] or probe_resolution(client,file['url']),file=file)
+        if os.access('/usr/bin/ffmpeg',os.X_OK):
+            for source in result['streams']:
+                client.check()
+                if not fresh(source):
+                    continue
+                try:
+                    for choice in client.review(job['id'],source['url'],source['height']):
+                        if not choice.variant.height and choice.segments:
+                            track=client.reviewed_tracks[0]
+                            height=probe_resolution(client,track.init or track.segments[0])
+                            choice=replace(choice,variant=replace(choice.variant,height=height))
+                        if choice.segments:
+                            reviewed[choice]=client.reviewed_tracks
+                        add(choice.variant.height,choice=choice)
+                except Denied:
+                    raise
+                except Problem as exc:
+                    if exc.issue.get('reason')=='cancelled':
+                        raise
+                    client.check()
+                    rejected=exc
+        for key,choice,file in discovery.ranked(options):
+            client.check()
+            retried=False
+            try:
+                self.check_replacement_minimum(job,-key[0])
+                if choice:
+                    if any(discovery.expired(value,self.clock()) for value in choice.variant.urls):
+                        raise Problem('Signed link already expired',reason='expired')
+                    if not choice.segments:
+                        choice=client.confirm(choice)
+                        tracks=client.reviewed_tracks
+                    else:
+                        tracks=reviewed[choice]
+                    if self.track_identity(choice) in failed_tracks:
+                        rejected=rejected or failure
+                        continue
+                    if failure and failure.issue.get('status') in (404,410):
+                        # A fresh manifest can still point at the missing segment.
+                        # Check just its headers before committing to that rendition.
+                        stage=failure.issue.get('stage','')
+                        index=int(stage.startswith('audio_'))
+                        if stage.endswith(('_segment','_init')) and index<len(tracks):
+                            track=tracks[index]
+                            part=failure.issue.get('segment',1)-1
+                            address=(track.init if stage.endswith('_init') else
+                                     track.segments[min(part,len(track.segments)-1)])
+                            if address:
+                                client.restore(choice)
+                                def probe():
+                                    client.get(address,consume=lambda response,size:None,stage=stage,
+                                               parent=choice.variant.urls[index],
+                                               segment=part+1 if stage.endswith('_segment') else None)
+                                try:
+                                    probe()
+                                except Problem as exc:
+                                    if not client.retry_first_segment(exc,address,choice.segment_origin):
+                                        raise
+                                    retried=True
+                                    probe()
+                if file:
+                    review_direct(client,file['url'])
+            except Denied:
+                raise
+            except Problem as exc:
+                if exc.issue.get('reason')=='cancelled':
+                    raise
+                client.check()
+                exc.issue.setdefault('stage','media')
+                rejected=exc
+                continue
+            height=-key[0]
+            evidence=self.folder_version,self.index_quality(job)
+            with self.guard:
+                override=self.override_applies(job,height)
+                proposed=dict(job,height=height,override=override)
+                if 'decision' in job:
+                    proposed['decision']=dict(job['decision'],height=height)
+                self.refresh_eligible(proposed,height,evidence)
+                update={'decision':proposed['decision']} if 'decision' in proposed else {}
+                if retried:
+                    update['retried410']=True
+                return dict(**update,height=height,url=file['url'] if file else None,hls=choice,
+                            ext=file['ext'] if file else 'mp4',minimum=min(height,self.config['minimum']),override=override)
+        if original and result.get('identified') and not fallback and not result.get('fallback'):
+            return self.replacement(job,client,failure,failed_tracks,checked=checked,rejected=rejected)
+        if job['fixedQuality'] or job['fixedAudio']:
+            raise Problem('Explicit quality or audio unavailable. Choose another option on the source page')
+        if timing:
+            failure.issue['stage']='verification'
+            detail=str(rejected) if rejected else 'No other usable quality'
+            failure.args=(str(failure)+' · '+detail,)
+            raise failure
+        if rejected:
+            # Keep the request stage and HTTP status without exposing signed addresses.
+            status=rejected.issue.get('status')
+            if rejected.issue.get('reason')=='expired':
+                raise Problem(str(rejected),reason='expired',status=410)
+            detail='HTTP '+str(status) if status and status>=300 else str(rejected)
+            raise NoReplacement('No usable replacement · '+detail,**rejected.issue)
+        detail='no measurable quality' if result['streams'] or result['files'] else 'no streams listed'
+        raise NoReplacement('No usable replacement · '+detail)
+
+    def download(self,job,library,stage,failed_tracks,*,verification=None):
+        def gate():
+            wait_for_transfer(job)
+            self.authorized(job)
+
+        def attempt():
+            gate()
+            if job.get('hls'):
+                connect=partial(DirectConnection,context=tls_context())
+                client=hls.Client(connect,VERSION,gate=gate,seconds=86400,
+                                  origin=job['hls'].origin,retry_origin=job['hls'].retry_origin)
+                client.expired=lambda url: discovery.expired(url,self.clock())
+                try:
+                    return hls.transfer(client,job,stage,self.pacer,
+                                        reserve=reserve_video if job['preallocate'] else None)
+                except Problem:
+                    failed_tracks.add(self.track_identity(job['hls']))
+                    raise
+            self.fetch(job,stage,self.pacer)
+
+        def stale():
+            urls=[ref[0] for ref in job['hls'].manifests] if job.get('hls') else [job['url']]
+            return any(discovery.expired(value,self.clock()) for value in urls)
+
+        gate()
+        failure=verification
+        # Restart can outlive the reviewed manifest. Discover in the worker,
+        # outside the queue lock, before any request for old media.
+        refresh=job.pop('refreshOnRetry',False)
+        if not verification and not refresh and ('epoch' not in job or not stale()):
+            try:
+                return stage,attempt()
+            except (Denied,ReservationError):
+                raise
+            except Problem as exc:
+                status=exc.issue.get('status',job.get('httpStatus'))
+                if not self.recoverable_transfer(exc,status):
+                    raise
+                failure=exc
+        page=retry_page(job)
+        if 'epoch' not in job or not page:
+            reason=str(failure) if failure else 'Expired link'
+            if failure:
+                failure.args=(reason+' · No recoverable public source page',)
+                raise failure
+            raise Problem(reason+' · No recoverable public source page')
+        # Start anonymous even if another stream received headers. Only the
+        # conditional retry approved for this exact public site may carry over.
+        policy=job['hls'].refresh_policy if job.get('hls') else ()
+        site,retry410=policy if policy and policy[0]=='https://'+urlsplit(page).netloc else (None,False)
+        deadline=self.monotonic()+90
+        action=('Checking available qualities' if refresh else
+                'Checking another quality' if failure and failure.issue.get('status') not in (404,410) else 'Refreshing expired link')
+        with self.guard:
+            self.event(job,'Restart requested · refreshing the source page' if refresh else
+                       str(failure) if failure else 'Signed link expired before transfer')
+        for number in range(1 if verification else 2):
+            gate()
+            job['state']=action
+            delay=random.uniform(0,.5*2**number)
+            with self.guard:
+                self.event(job,f"{action} · attempt {number+1} after {delay:.2f}s")
+            job['cancel'].wait(delay)
+            gate()
+            if self.monotonic()>=deadline:
+                break
+            client=hls.Client(DirectConnection,VERSION,gate=gate,seconds=min(40,deadline-self.monotonic()),
+                              retry_origin=site,retry410=retry410)
+            try:
+                replacement=self.replacement(job,client,failure,failed_tracks)
+                gate()
+                # A new signed address cannot authenticate an old partial byte range.
+                # Keep a checked prefix only on the identical manifest or strong ETag path.
+                same=(replacement['hls']==job.get('hls') and replacement['url']==job.get('url'))
+                if not same or not (any(job.get('checkpoints',{}).values()) or job.get('etag')):
+                    self.discard_partial(job)
+                    job['partial']=staging_folder(library)
+                    stage=Path(job['partial'].name)/'video'
+                    for key in ('etag','resumeUrl','retried410','sample','segmentsDone','hlsFailure','goneMedia',
+                                'aacFrames48','segmentFailed'):
+                        job.pop(key,None)
+                    job.update(received=0,total=None,resuming=False)
+                with self.guard:
+                    self.authorized(job)
+                    job.update(replacement)
+                    job.pop('httpStatus',None)
+                    job.update(hlsParallel=self.config['hlsParallel'],expires=self.clock()+hls.REVIEW_SECONDS)
+                    cause=('Video duration mismatch' if verification and verification.issue.get('reason')=='duration_mismatch'
+                           else 'Verification failed' if verification else 'Link refreshed')
+                    job['recovery']=f"{cause} · {job['height']}p selected"
+                    self.event(job,job['recovery'])
+                if stale():
+                    continue
+                return stage,attempt()
+            except (Denied,ReservationError):
+                raise
+            except Problem as exc:
+                status=exc.issue.get('status')
+                if verification or isinstance(exc,NoReplacement) or (
+                        not self.recoverable_transfer(exc,status)):
+                    raise
+                failure=exc
+        raise Problem('Link refresh exhausted · '+(str(failure) if failure else 'source still expired'),
+                      **(failure.issue if failure else {}))
+
+    @staticmethod
+    def recoverable_transfer(failure,status):
+        return (status in (404,410,500,502,503,504) or
+                failure.issue.get('reason') in ('playlist_changed','request_failed','request_timeout','incomplete_segment'))
+
+    def verify_download(self,job,stage,duration):
+        job['meter'].end(job['received'])
+        job['state'] = 'Checking'
+        with self.guard:
+            self.event(job, 'Verifying file')
+        measured = verify(stage, job['minimum'], ext=job['ext'])
+        if job['fixedQuality'] and not job['hls'] and measured['height']!=job['height']:
+            raise Problem('Explicit quality unavailable after verification',reason='height_mismatch')
+        if job.get('hls'):
+            # Keep the requested height null for metadata and restart. A
+            # remux must preserve even a resolution learned after download.
+            expected = job['height'] if job['height'] is not None else measured['height']
+            variant = job['hls'].variant
+            tail_ms = hls.verify(stage,expected,duration,variant.codec,variant.width,
+                                 aac_frames_48=job.get('aacFrames48'))
+            if tail_ms:
+                with self.guard:
+                    self.event(job,f'Accepted {tail_ms} ms quiet AAC tail after continuous video')
+            job['measuredWidth'] = measured['width']
+            job['hlsCodec'] = measured['codec_name']
+        return measured
+
+    @staticmethod
+    def record_failure(job,error):
+        if job.get('hls'):
+            job['hlsFailure']=error.issue
+            if hasattr(error,'media'):
+                job['goneMedia']=error.media
+            return
+        phase={'Checking':'verification','Publishing':'publication','Checking available qualities':'media',
+               'Refreshing expired link':'page','Checking another quality':'page'}
+        stage=error.issue.get('stage',phase.get(job['state'],'direct_file'))
+        status=error.issue.get('status')
+        if status is None and stage in ('direct_file','transfer'):
+            status=job.get('httpStatus')
+        reason=('denied' if isinstance(error,Denied) else 'http_error' if status and status>=300
+                else 'verification_failed' if stage=='verification' else 'transfer_failed')
+        issue=dict(stage=stage,reason=error.issue.get('reason',reason))
+        if status and status>=300:
+            issue['status']=status
+        job['directFailure']=issue
+
     def run(self, job):
         job['started'] = self.monotonic()
         job['resuming'] = bool(job['received'])
@@ -3671,37 +5326,35 @@ class Queue:
                     job['hlsParallel'] = self.config['hlsParallel']
                     self.event(job,f"HLS limit · {job['hlsParallel']} segments at a time")
                 self.event(job, 'Connecting')
-            wait_for_transfer(job)
-            if job.get('hls'):
-                # Share loaded trust roots only within this transfer. Each
-                # request still checks DNS answers and authenticates its host.
-                connect = partial(DirectConnection,context=tls_context())
-                client = hls.Client(connect,VERSION,gate=lambda:wait_for_transfer(job),
-                                    seconds=86400,origin=job['hls'].origin,retry_origin=job['hls'].retry_origin)
-                duration = hls.transfer(client,job,stage,self.pacer,
-                                        reserve=reserve_video if job['preallocate'] else None)
-            else:
-                self.fetch(job, stage, self.pacer)
-            job['meter'].end(job['received'])
-            job['state'] = 'Checking'
-            with self.guard:
-                self.event(job, 'Verifying file')
-            measured = verify(stage, job['minimum'], ext=job['ext'])
-            if job.get('hls'):
-                # Keep the requested height null for metadata and restart. A
-                # remux must preserve even a resolution learned after download.
-                expected = job['height'] if job['height'] is not None else measured['height']
-                variant = job['hls'].variant
-                hls.verify(stage,expected,duration,variant.codec,variant.width,aac_frames_48=job.get('aacFrames48'))
-                job['measuredWidth'] = measured['width']
-                job['hlsCodec'] = measured['codec_name']
+            failed_tracks=set()
+            stage,duration=self.download(job,library,stage,failed_tracks)
+            try:
+                measured=self.verify_download(job,stage,duration)
+            except Problem as exc:
+                # One independently reviewed alternative must pass the same final checks.
+                direct_failure=not job['hls'] and exc.issue.get('reason') in (
+                    'verification_failed','height_mismatch','below_minimum')
+                timing=(job['hls'] and exc.issue.get('reason')=='duration_mismatch' and
+                        exc.issue.get('track')=='video' and job['height'] and not (job['fixedQuality'] and job['fixedAudio']))
+                if (not (direct_failure or timing)
+                        or 'epoch' not in job or job['info'].get('multiple')
+                        or not job_source(job).get('sourcePage','').startswith('https://')):
+                    raise
+                stage,duration=self.download(job,library,stage,failed_tracks,verification=exc)
+                measured=self.verify_download(job,stage,duration)
             tag_note = ''
             with self.guard:
-                mode = self.config['embeddingMode']
+                mode = 'detailed' if 'upgradeCopies' in job else self.config['embeddingMode']
                 export = job.get('exportSource') is True and self.config['exportSource']
                 export_epoch = self.source_export_epoch
                 self.event(job, f'Embedding mode · {mode}')
             tags = embedding_tags(job,measured,mode,export)
+            if 'upgradeCopies' in job:
+                with self.guard:
+                    self.authorized(job)
+                    approved = job['upgradeVersion']==self.folder_version
+                if approved:
+                    tags = upgrade_tags(job,tags)
             original, original_measured = stage, measured
             exports_url = export and any(k in job_source(job) for k in ('sourcePage','originalPage')) and mode=='detailed'
             if tags and not job['cancel'].is_set():
@@ -3718,6 +5371,9 @@ class Queue:
                 except (Problem, OSError, subprocess.SubprocessError, ValueError, KeyError):
                     # Retain the already verified original if the container cannot be remuxed.
                     tag_note = ' · tag embedding failed, original kept'
+            if job.get('recovery'):
+                # A network mount may be slow. Keep queue controls available while verifying a hit.
+                job['publicationEvidence']=self.folder_version,self.index_quality(job)
             with self.guard:
                 if job['cancel'].is_set():
                     raise Problem('Cancelled')
@@ -3731,18 +5387,28 @@ class Queue:
                         tag_note = ' · source export revoked, original kept'
                 job['state'] = 'Publishing'
                 self.event(job, 'Publishing verified file')
-                state = self.publish(job, stage, measured) + tag_note
+                published = self.publish(job, stage, measured)
+                state = published + tag_note
+                if job.get('recovery'):
+                    state += ' · '+job['recovery']
                 if job.get('aacFrames48'):
                     state += ' · corrected AAC rate to 48 kHz'
                 if self.history_error:
                     state += ' · history not saved'
+            if 'upgradeCopies' in job:
+                verified = published=='Saved' and stage!=original and not self.history_error
+                if verified:
+                    try:
+                        job['publishedStamp'] = file_stamp(stage.stat())
+                    except OSError:
+                        verified = False
+                self.finish_upgrade(job,verified)
         except ReservationError as exc:
             state = str(exc)
             reservation_failed = True
         except Denied as exc:
             job.pop('etag', None)
-            if job.get('hls'):
-                job['hlsFailure'] = exc.issue
+            self.record_failure(job,exc)
             state = str(exc)+('. Stopped the queue' if job.get('hls') else '')
             with self.guard:
                 while self.waiting:
@@ -3751,10 +5417,7 @@ class Queue:
                     other['cancel'].set()
         except Problem as exc:
             state = str(exc)
-            if job.get('hls'):
-                job['hlsFailure'] = exc.issue
-                if hasattr(exc,'media'):
-                    job['goneMedia'] = exc.media
+            self.record_failure(job,exc)
         except TimeoutError:
             state = 'Network timeout'
         except (OSError, http.client.HTTPException, ValueError) as exc:
@@ -3836,7 +5499,7 @@ class LocalHandler(BaseHTTPRequestHandler):
             self.send_json(400,dict(error='Invalid request'))
 
 
-SCRIPT_SLOTS = ('__LOCAL_KEY__','__PACKED_PANEL__','__ART_ICONS__')
+SCRIPT_SLOTS = ('__LOCAL_KEY__','__PROVIDERS__','__PACKED_PANEL__','__ART_ICONS__')
 SCRIPT_SLOT = re.compile('|'.join(SCRIPT_SLOTS))
 
 
@@ -3883,7 +5546,8 @@ def fill_script(header,body,markup,key):
         compressed.write(markup.encode())
     packed = base64.b64encode(panel.getvalue()).decode()
     icons = {name:artwork(name) for name in ARTWORK}
-    values = dict(__LOCAL_KEY__=key,__PACKED_PANEL__=json.dumps(packed),__ART_ICONS__=json.dumps(icons))
+    values = dict(__LOCAL_KEY__=key,__PROVIDERS__=json.dumps(discovery.PROVIDERS),
+                  __PACKED_PANEL__=json.dumps(packed),__ART_ICONS__=json.dumps(icons))
     return header.replace('__VERSION__',VERSION) + SCRIPT_SLOT.sub(lambda m:values[m[0]],body)
 
 
@@ -4025,6 +5689,7 @@ def main(cmd):
     key = pairing_key() if cmd in ('status','stop') and (PRIVATE/'key').exists() else prepare()
     if cmd == 'prepare':
         print(f'TubePocket {VERSION} ready in private/TubePocket.user.js')
+        print('Replace the Tampermonkey script and reload open tabs to enable quality checks and upgrades.')
         return
     try:
         reply = client(key,'stop' if cmd=='stop' else 'status')
@@ -4061,6 +5726,10 @@ def main(cmd):
               f"· {active} active · {held} held · {waiting} waiting · {failed} failed",
               f"· {len(reply['pending'])} awaiting review · {len(reply['completed'])} completed")
         print('When Firefox closes ·',policy[reply['settings']['closePolicy']])
+        if not reply.get('candidateInspection'):
+            print('For quality checks, restart the updated helper when idle and install private/TubePocket.user.js.')
+        elif reply.get('updateUserscript'):
+            print('An older panel connected. Replace the Tampermonkey script with private/TubePocket.user.js and reload tabs.')
         if reply.get('sessionError'):
             print('Session not saved. Check private/session.json before restarting.')
 

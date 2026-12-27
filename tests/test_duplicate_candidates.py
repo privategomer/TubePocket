@@ -56,6 +56,44 @@ class DuplicateCandidates(unittest.TestCase):
         with self.assertRaisesRegex(pocket.Problem,'changed or expired'):
             self.queue.action(data)
 
+    def test_older_filename_with_author_and_truncated_title_is_only_a_hint(self):
+        self.edit(option='metadata',enabled=False)
+        author='Fixture Writer'
+        title='A long walk through the northern mountains, just before the first snowfall'
+        short='A long walk through the northern mountains just bef'
+        path=self.parent/(author+' '+short+'.mkv')
+        path.write_bytes(b'media')
+        query=dict(names=[[author+'-'+title+' 2024-03-02 [1080p]',title]],
+                   details=[dict(title=title,author=author)])
+        report=self.report(**query)
+        self.assertEqual((report['matches'],report['reasons']),([0],['name']))
+        candidate,=report['candidates'][0]
+        self.assertEqual((candidate['path'],candidate['evidence']),(str(path),['name']))
+        self.assertNotIn('quality',candidate)
+        self.assertFalse(self.queue.records)
+        self.queue.action(self.command(report,path))
+        self.opener.assert_called_once_with(str(self.parent))
+        with patch.object(pocket.os,'scandir',side_effect=AssertionError):
+            self.assertEqual(self.report(**query)['candidates'],report['candidates'])
+            for change in [dict(author='Another Writer'),dict(title=title.replace('northern','southern')),
+                           dict(title=title.replace('before','beside')),dict(title=title+' and many more adventures')]:
+                other=dict(query['details'][0],**change)
+                self.assertEqual(self.report(names=[[other['title']]],details=[other])['matches'],[None])
+
+    def test_filename_hints_preserve_words_numbers_and_exact_match_priority(self):
+        prefix='A long walk through the northern mountains in winter'
+        title=prefix+' part 12'
+        for stem in [prefix+' part 1',prefix+' part 2','A long walk','A walk long through the northern mountains',
+                     'A long walk through the northern mountain trail']:
+            (self.root/(stem+'.mkv')).write_bytes(b'media')
+        similar=self.root/(prefix.replace(' ','_')+'-part.12.mkv')
+        exact=self.other/(title+'.mp4')
+        for path in [similar,exact]:
+            path.write_bytes(b'media')
+        result=self.report(names=[[title]],details=[dict(title=title)])
+        self.assertEqual(result['matches'],[1])
+        self.assertEqual([hit['path'] for hit in result['candidates'][0]],[str(exact),str(similar)])
+
     def test_actual_paths_evidence_and_open_preexisting_hard_link(self):
         os.link(self.renamed,self.base/'Additional directory entry.mp4')
         prior = self.queue.action(self.query)

@@ -458,6 +458,19 @@ class Reviews(unittest.TestCase):
         item = dict(info=dict(title='Example',id='example',tags=['test']),best=best,tab='a'*32,**kwargs)
         return dict(op='submit',rows=[item],destination=str(self.library),**self.approval)
 
+    def test_portrait_quality_needs_a_matching_single_resolution_label(self):
+        for size,label,expected in [
+                ('500x1080',1080,1080),('608x1080',1080,1080),('332x720',720,720),
+                ('500x1080',None,500),('500x1080',720,500),('1080x500',1080,500),
+                ('1080x1920',1080,1080),('720x1280',None,720)]:
+            with self.subTest(size=size,label=label):
+                self.net.files[ROOT]=f'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION={size}\nmid.m3u8\n'.encode()
+                self.source['height']=label
+                self.assertEqual(self.select(0)['height'],expected)
+        self.net.files[ROOT]=MASTER.replace(b'1920x1080',b'500x1080').replace(b'1280x720',b'332x720')
+        self.source['height']=1080
+        self.assertEqual([v['height'] for v in self.queue.action(self.source)['options']],[500,360,332,332])
+
     def test_bound_review_requires_exact_rendition_and_item(self):
         self.net.files[ROOT]=MASTER.replace(b'1280x720',b'720x1280,FRAME-RATE=59.94,AVERAGE-BANDWIDTH=1234')
         self.net.files[self.mid.replace('mid','fr')]=TRACK
@@ -734,7 +747,7 @@ class Reviews(unittest.TestCase):
             self.net.files[ROOT]=TRACK.replace(b'#EXTINF',tag+b':private=1\n#EXTINF')
             with self.assertRaisesRegex(pocket.Problem,'line 4') as failure:
                 self.queue.action(self.source)
-            self.assertEqual(failure.exception.issue,dict(reason='unsupported_tag',tag=expected,line=4))
+            self.assertEqual(failure.exception.issue,dict(reason='unsupported_tag',tag=expected,line=4,stage='media'))
             self.assertIn(expected,str(failure.exception))
             self.assertNotIn('private',str(failure.exception))
             self.assertNotIn('SECRET',str(failure.exception))
@@ -760,7 +773,7 @@ class Reviews(unittest.TestCase):
                 with self.assertRaises(pocket.Problem) as failure:
                     self.queue.action(self.source)
                 error=failure.exception
-                self.assertEqual(error.issue,dict(reason=reason,tag=tag,line=line,attribute=attribute))
+                self.assertEqual(error.issue,dict(reason=reason,tag=tag,line=line,attribute=attribute,stage='media'))
                 record=pocket.log_entry(dict(event='check_source',preload=True,**error.issue),0)
                 for token in (reason.split('_')[0].capitalize(),tag,'line '+str(line),attribute):
                     self.assertIn(token,str(error))
@@ -790,7 +803,7 @@ class Reviews(unittest.TestCase):
         self.net.files[ROOT]=lambda:response
         with self.assertRaisesRegex(pocket.Problem,'HTTP 412.*[Pp]recondition') as failure:
             self.queue.action(self.source)
-        self.assertEqual(failure.exception.issue,dict(status=412,reason='http_error'))
+        self.assertEqual(failure.exception.issue,dict(status=412,reason='http_error',stage='media'))
         self.assertNotIn('private',str(failure.exception))
         self.assertEqual(self.net.requests,[ROOT])
         self.assertEqual(response.tell(),0)
@@ -865,6 +878,33 @@ class Reviews(unittest.TestCase):
             with self.assertRaises(pocket.Problem):
                 self.select()
         self.assertEqual(self.net.requests,[ROOT,self.mid]*3)
+
+    def test_active_group_keeps_only_live_confirmed_renditions(self):
+        master=self.queue.action(dict(self.source,budgetMs=40000))['options'][1]
+        confirmed=self.queue.action(dict(op='reviewHls',id='example',choice=master['choice'],
+            rendition=master['rendition'],budgetMs=40000,**self.approval))['options'][0]
+        other=self.select()
+        choices=[item['choice'] for item in (master,confirmed,other)]
+        request=dict(op='status',reviewChoices=choices)
+        self.now=hls.REVIEW_SECONDS//2
+        before=list(self.net.requests)
+        for invalid in ('not-a-list', [choices[1],None], [choices[1]]*(self.queue.config['maxReview']+1)):
+            with self.assertRaisesRegex(pocket.Problem,'reviewChoices'):
+                self.queue.action(dict(request,reviewChoices=invalid))
+        self.assertEqual(self.queue.choices[choices[1]][0],hls.REVIEW_SECONDS)
+        self.queue.action(request)
+        self.assertEqual(self.net.requests,before)
+        self.now=hls.REVIEW_SECONDS+1
+        expired=self.queue.action(dict(op='expiredReviews',choices=choices))['expired']
+        self.assertEqual(expired,[master['choice'],other['choice']])
+        submit=self.submit(confirmed)
+        submit['rows'][0]['best']['rendition']=confirmed['rendition']
+        self.assertEqual(len(self.queue.action(submit)['added']),1)
+        self.assertEqual(self.queue.action(submit)['added'],[])
+        self.assertEqual(self.net.requests,before)
+        self.now+=hls.REVIEW_SECONDS
+        self.queue.action(request)
+        self.assertEqual(self.queue.action(dict(op='expiredReviews',choices=choices))['expired'],choices)
 
     def test_binding_expiry_and_permission(self):
         option = self.select()
@@ -1821,6 +1861,18 @@ class Reviews(unittest.TestCase):
                            '-f','lavfi','-i','sine=duration=1:sample_rate=48000',
                            '-c:v','libx264','-threads:v','2','-preset','ultrafast','-g','25','-bf','0',
                            '-c:a','aac','-output_ts_offset','1','-f','mpegts','-')
+
+    def test_portrait_labeled_by_pixel_height_passes_minimum_and_saves(self):
+        segment,=self.segment_fixture(1)
+        self.net.files[segment]=self.video_segment('500x1080')
+        self.net.files[ROOT]=b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=500x1080\nmid.m3u8\n'
+        self.source.update(url=ROOT,height=1080)
+        option=self.select(0)
+        self.assertEqual(option['height'],1080)
+        self.queue.action(self.submit(option))
+        job=self.run_next()
+        self.assertEqual((job['height'],job['measuredWidth'],job['measuredHeight']),(1080,500,1080))
+        self.assertEqual(self.queue.quality_history()[job['id']]['highest'],1080)
 
     def test_portrait_quality_preserves_dimensions_and_tags(self):
         self.queue.action(dict(op='settings',embeddingMode='detailed',pattern='{quality}-{height}'))

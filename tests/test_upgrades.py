@@ -1,0 +1,423 @@
+"""Only disposable, locally generated files may be removed in these tests."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import pocket
+from test_candidate_tagging import page_info, sample
+
+
+class VerifiedUpgrade(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.low = Path(temp.name)/'low.mkv'
+        cls.high = Path(temp.name)/'high.mp4'
+        sample(cls.low)
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-i',cls.low,'-vf','scale=1920:1080',
+                        '-threads','1','-map_metadata','-1','-c:a','copy',cls.high],check=True)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.output = self.base/'Downloads'
+        self.archive = self.base/'Archive'
+        self.archive.mkdir()
+        self.path = self.archive/'Example.mkv'
+        shutil.copyfile(self.low,self.path)
+        self.q = q = pocket.Queue(self.output,prefs=self.base/'limits.json',fetch=self.fetch)
+        q.paused = True
+        q.action(dict(op='settings',rights=True,pattern='{title} [{quality}]'))
+        q.action(dict(op='comparisonFolder',path=str(self.archive),approved=True,add=True))
+        self.info = page_info()
+        self.row = dict(info=self.info,best=dict(height=1080,ext='mp4',url='https://media.example.org/file.mp4'),
+                        fixedQuality=True,editedTags=['Reviewed'])
+
+    def fetch(self,job,path,pacer):
+        shutil.copyfile(self.high,path)
+        job['total'] = job['received'] = path.stat().st_size
+
+    def request(self,remove=True):
+        q = self.q
+        hits = q.action(dict(op='compareNames',names=[['Example']],refresh=True,includeCandidates=True))['candidates'][0]
+        tokens = []
+        for hit in sorted(hits,key=lambda h:len(h['path'])):
+            tokens.append(hit['token'])
+            result = q.action(dict(op='inspectCandidate',info=self.info,version=3,token=hit['token'],
+                                   folderVersion=q.folder_version))
+            self.assertEqual(result['quality'],720)
+            self.assertEqual(result['container'],'matroska')
+            self.assertIn('audio aac',result['tracks'])
+            self.assertAlmostEqual(result['durationSeconds'],1,delta=.1)
+        self.assertTrue(tokens)
+        return dict(op='upgrade',version=3,rows=[self.row],folderVersion=q.folder_version,approved=True,
+                    destination=str(self.output),upgrade=dict(id=self.info['id'],sourceId=self.info['sourceId'],
+                    height=1080,tokens=tokens,remove=remove,approved=True))
+
+    def execute(self):
+        job = self.q.waiting.popleft()
+        job['ready'] = threading.Event()
+        job['ready'].set()
+        self.q.active[job['id']] = job
+        self.q.run(job)
+        return job
+
+    def test_approved_route_collision_selection_tags_and_export(self):
+        routed = self.output/'Music'
+        routed.mkdir(parents=True)
+        existing = routed/'Example [1080p].mp4'
+        existing.write_bytes(b'existing')
+        other = self.archive/'Example (2).mkv'
+        shutil.copyfile(self.low,other)
+        q = self.q
+        q.action(dict(op='settings',routeVersion=q.route_version,tagRoutes=[dict(tag='Reviewed',folder='Music')],embeddingMode='off'))
+        req = self.request()
+        self.assertEqual(len(req['upgrade']['tokens']),2)
+        req['upgrade']['tokens'].pop()
+        req['routeVersion'] = q.route_version
+        self.row['route'] = q.action(dict(op='previewRoutes',rows=req['rows'],
+                                    routeVersion=q.route_version))['routes'][0]['options'][0]['choice']
+        reply = q.action(req)
+        self.assertEqual(reply['jobs'][0]['upgradeCount'],1)
+        self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+        self.assertFalse(q.records)
+        job = self.execute()
+        self.assertIn('filename',job,job['state'])
+        self.assertEqual(job['filename'],'Example [1080p] (2).mp4')
+        self.assertEqual(existing.read_bytes(),b'existing')
+        self.assertFalse(self.path.exists(),job['cleanup'])
+        self.assertEqual(list(self.archive.iterdir()),[other])
+        self.assertIn('Removed',q.history[0]['cleanup'][0]['result'])
+        tags = pocket.container_tags(routed/job['filename'],['title','album','keywords',pocket.STRUCTURED_TAG])
+        self.assertEqual((tags['title'],tags['album'],tags['keywords']),('Original','Preserved','Reviewed'))
+        data = json.loads(tags[pocket.STRUCTURED_TAG])
+        self.assertEqual((data['sourceId'],data['verifiedQuality']),(self.info['sourceId'],1080))
+        self.assertNotIn('sourcePage',data)
+
+    def test_scope_and_restart(self):
+        req = self.request()
+        q = self.q
+        for changes in [dict(id='Other'),dict(height=720),dict(approved=False),dict(remove=1),
+                        dict(sourceId='wrong'),dict(path=str(self.path)),dict(tokens=[str(self.path)]),
+                        dict(tokens=req['upgrade']['tokens']*2)]:
+            with self.subTest(changes=changes),self.assertRaises(pocket.Problem):
+                q.action(dict(req,upgrade=dict(req['upgrade'],**changes)))
+        for changes in [dict(op='submit'),dict(rows=[dict(self.row,fixedQuality=False)]),
+                        dict(folderVersion='old'),dict(version=2)]:
+            with self.assertRaises(pocket.Problem):
+                q.action(dict(req,**changes))
+        q.action(req)
+        raw = (self.base/'session.json').read_text()
+        self.assertNotIn(str(self.path),raw)
+        self.assertNotIn(req['upgrade']['tokens'][0],raw)
+        restored = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        self.assertTrue(restored.pending)
+        self.assertFalse(restored.waiting)
+        with self.assertRaises(pocket.Problem):
+            restored.action(req)
+        job = q.waiting[0]
+        q.action(dict(op='cancel',id=job['id'],ticket=job['ticket']))
+        self.assertNotIn('upgradeCopies',job)
+        self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+
+    def test_disabled_and_ordinary(self):
+        self.assertTrue(self.q.config['removeOlderCopies'])
+        with self.assertRaisesRegex(pocket.Problem,'removeOlderCopies received 1'):
+            self.q.action(dict(op='settings',removeOlderCopies=1))
+        self.q.action(dict(op='settings',removeOlderCopies=False,exportSource=True))
+        self.assertFalse(pocket.Queue(self.output,prefs=self.base/'limits.json').config['removeOlderCopies'])
+        self.q.action(self.request(False))
+        job = self.execute()
+        self.assertIn('disabled',job['cleanup'][0]['result'])
+        self.assertTrue(self.path.exists())
+        data = pocket.container_tags(self.output/job['filename'],[pocket.STRUCTURED_TAG])
+        self.assertEqual(json.loads(data[pocket.STRUCTURED_TAG])['sourcePage'],self.info['sourcePage'])
+        req = self.request()
+        del req['upgrade']
+        self.row['repeat'] = self.q.last_save(self.info['id'])
+        self.q.action(dict(req,op='submit'))
+        self.assertNotIn('cleanup',self.execute())
+        self.assertTrue(self.path.exists())
+
+    def test_hls_zero_bitrate_placeholder_on_both_tracks(self):
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-y','-i',self.low,'-map','0','-c','copy',
+                        '-metadata:s:v','VARIANT_BITRATE=0','-metadata:s:a','VARIANT_BITRATE=0',self.path],check=True)
+        with self.path.open('rb') as source:
+            tracks=pocket.inspect_media(source.fileno(),'mkv',self.info)[1]
+        self.assertEqual([pocket.media_tags(s['tags'])['variant_bitrate'] for s in tracks],['0','0'])
+        self.q.action(self.request())
+        job=self.execute()
+        self.assertIn('filename',job,job['state'])
+        self.assertEqual(job['cleanup'],[dict(path=str(self.path),result='Removed after verified upgrade')])
+        self.assertFalse(self.path.exists())
+        self.assertTrue((self.output/job['filename']).is_file())
+
+    def test_generated_statistics_and_creation_date(self):
+        created='2020-01-05T14:33:55.000000Z'
+        fields=['BPS=8048','NUMBER_OF_FRAMES=4','NUMBER_OF_BYTES=1006',
+                '_STATISTICS_TAGS=BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES',
+                '_STATISTICS_WRITING_APP=mkvmerge v97.0 64-bit',
+                '_STATISTICS_WRITING_DATE_UTC=2020-01-05 14:33:55']
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-y','-i',self.low,'-map','0','-c','copy',
+                        '-metadata','creation_time='+created,'-metadata:s:a','VARIANT_BITRATE=123456',
+                        *(arg for field in fields for arg in ('-metadata:s:v',field)),self.path],check=True)
+        with self.path.open('rb') as source:
+            _,tracks,tags=pocket.inspect_media(source.fileno(),'mkv',self.info)
+        self.assertEqual(tags['creation_time'],created)
+        self.assertIn('_statistics_tags',pocket.media_tags(tracks[0]['tags']))
+        for key,value in [('BPS','unknown'),('_STATISTICS_TAGS','BPS TITLE'),('CUSTOM','private'),
+                          ('_STATISTICS_WRITING_APP','custom'),('_STATISTICS_WRITING_DATE_UTC','unknown')]:
+            with self.subTest(key=key):
+                edited=dict(tracks[0],tags=dict(tracks[0]['tags'],**{key:value}))
+                self.assertEqual(pocket.upgrade_track_tags(edited).get(key.lower()),value)
+        self.q.action(self.request())
+        job=self.execute()
+        self.assertFalse(self.path.exists(),job['cleanup'])
+        self.assertEqual(pocket.container_tags(self.output/job['filename'],['creation_time'])['creation_time'],created)
+
+    def test_additional_audio(self):
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-y','-i',self.low,'-map','0','-map','0:a',
+                        '-c','copy',self.path],check=True)
+        self.q.action(self.request())
+        job = self.execute()
+        self.assertIn('Additional audio',job['cleanup'][0]['result'])
+        self.assertTrue(self.path.exists())
+
+    def test_change_and_revocation_at_cleanup(self):
+        other = self.archive/'Example (2).mkv'
+        shutil.copyfile(self.low,other)
+        self.q.action(self.request())
+        original = self.q.remove_older
+        def race(job,copy,published):
+            if copy.path==str(self.path):
+                self.path.write_bytes(b'changed')
+            else:
+                self.q.action(dict(op='settings',rights=False))
+                self.q.action(dict(op='settings',rights=True))
+            original(job,copy,published)
+        with patch.object(self.q,'remove_older',side_effect=race):
+            job = self.execute()
+        self.assertIn('filename',job)
+        self.assertEqual(self.path.read_bytes(),b'changed')
+        self.assertTrue(other.exists())
+        self.assertIn('Permission changed',job['cleanup'][1]['result'])
+
+    def test_lost_folder_approval(self):
+        self.q.action(self.request())
+        self.q.action(dict(op='comparisonFolder',path=str(self.archive),approved=True,add=False))
+        job = self.execute()
+        self.assertIn('folders',job['cleanup'][0]['result'])
+        self.assertTrue(self.path.exists())
+
+    def test_unverified_metadata(self):
+        self.q.action(self.request())
+        with patch.object(pocket,'embed_tags',side_effect=pocket.Problem('bad metadata')):
+            job = self.execute()
+        self.assertIn('filename',job)
+        self.assertTrue(self.path.exists())
+        self.assertIn('Kept',job['cleanup'][0]['result'])
+
+    def test_failed_height_verification(self):
+        self.q.action(self.request())
+        with patch.object(self.q,'replacement',side_effect=pocket.Problem('unavailable')), \
+             patch.object(pocket,'verify',return_value=dict(height=720)):
+            job = self.execute()
+        self.assertNotIn('filename',job)
+        self.assertTrue(self.path.exists())
+        self.assertNotIn('upgradeCopies',job)
+
+    def test_read_only_gate_and_exact_identity(self):
+        q = self.q
+        old = pocket.file_stamp(self.path.stat())
+        req = self.request()
+        token = req['upgrade']['tokens'][0]
+        inspection = dict(op='inspectCandidate',version=3,token=token,info=self.info,folderVersion=q.folder_version)
+        self.assertFalse(q.action(inspection)['exact'])
+        self.assertEqual(pocket.file_stamp(self.path.stat()),old)
+        self.assertFalse(q.history or q.records)
+        for changes in [dict(version=1),dict(token='unknown'),dict(path=str(self.path))]:
+            with self.assertRaises(pocket.Problem):
+                q.action(dict(inspection,**changes))
+        with self.assertRaises(pocket.Problem):
+            q.action(dict(req,rows=[dict(self.row,best=dict(self.row['best'],height=720))],
+                          upgrade=dict(req['upgrade'],height=720)))
+        with patch.object(q,'monotonic',return_value=q.candidate_reviews[token].expires),self.assertRaisesRegex(
+                pocket.Problem,'File review expired'):
+            q.action(req)
+        q.action(dict(op='settings',rights=False))
+        with self.assertRaises(pocket.Problem):
+            q.action(inspection)
+        q.action(dict(op='settings',rights=True))
+        with self.assertRaises(pocket.Problem):
+            q.action(req)
+        self.assertEqual(pocket.file_stamp(self.path.stat()),old)
+
+    def test_passive_scan_rollover_keeps_review_but_not_folder_access(self):
+        q = self.q
+        req = self.request()
+        token, = req['upgrade']['tokens']
+        with patch.object(q,'monotonic',return_value=q.name_cache[0]+1):
+            hit, = q.action(dict(op='compareNames',names=[['Example']],indexMode='poll',
+                                 includeCandidates=True))['candidates'][0]
+            self.assertNotEqual(hit['token'],token)
+            self.assertEqual(hit['reviewToken'],token)
+            with self.assertRaises(pocket.Problem):
+                q.action(dict(op='openCandidateFolder',token=token))
+            q.action(dict(op='inspectCandidate',version=3,token=hit['token'],info=self.info,
+                          folderVersion=q.folder_version))
+            with self.assertRaisesRegex(pocket.Problem,'only once'):
+                q.action(dict(req,upgrade=dict(req['upgrade'],tokens=[token,hit['token']])))
+            self.assertEqual(len(q.action(req)['added']),1)
+            self.assertEqual(q.action(req)['added'],[])
+            job, = q.waiting
+            self.assertEqual(job['upgradeCopies'][0].hit.stamp,pocket.file_stamp(self.path.stat()))
+
+    def test_review_does_not_follow_replacement_or_hold_helper_forever(self):
+        q = self.q
+        q.on_demand = True
+        q.paused = False
+        q.browser = lambda:True
+        q.monotonic = lambda:0
+        self.request()
+        self.path.write_bytes(b'changed')
+        with patch.object(q,'schedule_index',return_value=False):
+            q.tick(pocket.COMPARE_SECONDS+1)
+            self.assertIsNone(q.idle_since)
+            q.monotonic = lambda:pocket.INDEX_FRESH_SECONDS+1
+            hit, = q.action(dict(op='compareNames',names=[['Example']],indexMode='review',
+                                 includeCandidates=True))['candidates'][0]
+            self.assertNotIn('reviewToken',hit)
+            q.tick(pocket.hls.REVIEW_SECONDS)
+            self.assertIsNotNone(q.idle_since)
+
+    def test_user_refresh_revokes_review(self):
+        q = self.q
+        req = self.request()
+        q.action(dict(op='compareNames',names=[['Example']],refresh=True,includeCandidates=True))
+        with self.assertRaisesRegex(pocket.Problem,'File review expired'):
+            q.action(req)
+        self.assertFalse(q.waiting)
+
+    def test_conflicting_embedded_identity(self):
+        q = self.q
+        req = self.request()
+        other = page_info('https://example.org/another')
+        q.action(dict(op='tagCandidate',info=other,token=req['upgrade']['tokens'][0],version=3,
+                      folderVersion=q.folder_version,approved=True,exportSource=False))
+        req = self.request()
+        with self.assertRaises(pocket.Problem):
+            q.action(req)
+        self.assertTrue(self.path.exists())
+
+    def test_tagged_source_and_keywords(self):
+        q = self.q
+        req = self.request()
+        q.action(dict(op='tagCandidate',info=self.info,token=req['upgrade']['tokens'][0],version=3,
+                      folderVersion=q.folder_version,approved=True,exportSource=False))
+        q.action(self.request())
+        job = self.execute()
+        tags = pocket.container_tags(self.output/job['filename'],['keywords',pocket.QUICKTIME_KEYWORDS])
+        self.assertEqual(tags,{'keywords':'One, Two, Reviewed',pocket.QUICKTIME_KEYWORDS:'One, Two, Reviewed'})
+        self.assertFalse(self.path.exists(),job['cleanup'])
+
+    def test_publication_replaced(self):
+        self.q.action(self.request())
+        remove = self.q.remove_older
+        def replace(job,original,published):
+            path = self.output/job['filename']
+            path.unlink()
+            path.write_bytes(b'replacement')
+            remove(job,original,published)
+        with patch.object(self.q,'remove_older',side_effect=replace), \
+             patch.object(os,'rename',wraps=os.rename) as move:
+            job = self.execute()
+        # Even a rolled-back move can disrupt a player or an active index.
+        move.assert_not_called()
+        self.assertIn('Published file changed',job['cleanup'][0]['result'])
+        self.assertTrue(self.path.exists())
+
+    def test_duration_and_metadata_retention(self):
+        self.q.action(self.request(False))
+        job = self.execute()
+        with self.path.open('rb') as original,(self.output/job['filename']).open('rb') as saved:
+            old = pocket.inspect_media(original.fileno(),'mkv',self.info)
+            new = pocket.inspect_media(saved.fileno(),'mp4',self.info)
+        self.assertFalse(pocket.retention_reason(old,new))
+        for index,stream in enumerate(old[1]):
+            for key,value in [('title','Commentary'),('language','eng'),('x-custom','0'),
+                              ('handler_name','Director commentary'),('vendor_id','custom'),('BPS','1'),
+                              ('_STATISTICS_TAGS','TITLE'),('VARIANT_BITRATE','unknown')]:
+                with self.subTest(stream=stream['codec_type'],key=key,value=value):
+                    tracks=old[1].copy()
+                    tags=dict(stream.get('tags',{}),VARIANT_BITRATE='0')
+                    tags[key]=value
+                    tracks[index]=dict(stream,tags=tags)
+                    reason=pocket.retention_reason((old[0],tracks,old[2]),new)
+                    self.assertIn(stream['codec_type'].capitalize()+' track metadata differs',reason)
+                    if key=='language':
+                        self.assertIn('language',reason)
+            default='VideoHandler' if stream['codec_type']=='video' else 'SoundHandler'
+            tracks=old[1].copy()
+            tracks[index]=dict(stream,tags=dict(handler_name=default))
+            target=[dict(s,tags={}) for s in new[1]]
+            self.assertFalse(pocket.retention_reason((old[0],tracks,old[2]),(new[0],target,new[2])))
+        self.assertTrue(pocket.retention_reason((*old[:2],dict(old[2],variant_bitrate='0')),new))
+        for seconds in (-.251,.251):
+            changed = dict(old[0],durationSeconds=new[0]['durationSeconds']+seconds)
+            self.assertIn('Duration',pocket.retention_reason((changed,*old[1:]),new))
+        self.assertIn('metadata',pocket.retention_reason((*old[:2],dict(old[2],album='Different')),new))
+        self.assertIn('Chapters',pocket.retention_reason((dict(old[0],chapters=1),*old[1:]),new))
+        for kind in ('attachment','subtitle','data'):
+            self.assertTrue(pocket.retention_reason((old[0],old[1]+[dict(codec_type=kind)],old[2]),new))
+        self.assertTrue(pocket.retention_reason(old,(dict(new[0],exact=False),*new[1:])))
+        self.assertTrue(pocket.retention_reason(old,(dict(new[0],quality=720),*new[1:])))
+
+    def test_final_stamp_after_inspection(self):
+        self.q.action(self.request())
+        remove = pocket.remove_publication
+        def change(*args,**kwargs):
+            self.path.chmod(0o400)
+            return remove(*args,**kwargs)
+        with patch.object(pocket,'remove_publication',side_effect=change):
+            job = self.execute()
+        self.assertIn('Kept',job['cleanup'][0]['result'])
+        self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+
+    def test_cancellation_during_transfer(self):
+        self.q.action(self.request())
+        def stop(job,path,pacer):
+            self.fetch(job,path,pacer)
+            job['cancel'].set()
+        self.q.fetch = stop
+        with patch.object(self.q,'publish',wraps=self.q.publish) as publish:
+            job = self.execute()
+        publish.assert_not_called()
+        self.assertNotIn('filename',job)
+        self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+        self.assertIn('Kept',job['cleanup'][0]['result'])
+
+    def test_old_client_notice(self):
+        self.assertTrue(self.q.action(dict(op='status',reviewing=False))['updateUserscript'])
+        self.assertFalse(self.q.action(dict(op='status',reviewing=False,candidateProtocol=1))['updateUserscript'])
+
+    def test_cancellation_during_transfer_verification(self):
+        self.q.action(self.request())
+        embed = pocket.embed_tags
+        def stop(stage,job,tags,measured):
+            tagged = embed(stage,job,tags,measured)
+            job['cancel'].set()
+            return tagged
+        with patch.object(pocket,'embed_tags',side_effect=stop), \
+             patch.object(self.q,'publish',wraps=self.q.publish) as publish:
+            job = self.execute()
+        publish.assert_not_called()
+        self.assertNotIn('filename',job)
+        self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
