@@ -1703,6 +1703,9 @@ def upgrade_tags(job,tags):
             for key,value in existing.items():
                 if key in ('keywords',QUICKTIME_KEYWORDS):
                     keywords.extend(t for raw in value.split(',') if (t:=metadata_text(raw,MAX_TAG_LENGTH)))
+                elif key=='creation_time' and re.fullmatch(
+                        r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.000000Z',value):
+                    preserved.setdefault(key,value)
                 elif key in DESCRIPTION_TAGS and metadata_text(value,4000)==value:
                     preserved.setdefault(key,value)
             if STRUCTURED_TAG in existing:
@@ -1733,6 +1736,28 @@ MEDIA_ERRORS = (Problem,OSError,ValueError,KeyError,TypeError,IndexError,Overflo
                 RecursionError,subprocess.SubprocessError)
 
 
+def upgrade_track_tags(stream):
+    """Keep descriptive and unknown tags. Rendition statistics describe only the old stream."""
+    tags = media_tags(stream.get('tags',{}))
+    default = 'VideoHandler' if stream['codec_type']=='video' else 'SoundHandler'
+    for key,value in [('language','und'),('vendor_id','[0][0][0][0]'),('handler_name',default)]:
+        if tags.get(key)==value:
+            del tags[key]
+    if re.fullmatch('[0-9]{1,12}',tags.get('variant_bitrate','')):
+        del tags['variant_bitrate']
+    # Require the complete generated block. Never let a file declare arbitrary
+    # keys disposable via its own _STATISTICS_TAGS list.
+    counts = ('bps','number_of_frames','number_of_bytes')
+    if (tags.get('_statistics_tags')=='BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES'
+            and tags.get('_statistics_writing_app','').startswith(('mkvmerge v','mkvpropedit v'))
+            and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}',
+                             tags.get('_statistics_writing_date_utc',''))
+            and all(re.fullmatch('[0-9]{1,20}',tags.get(k,'')) for k in counts)):
+        for key in (*counts,'_statistics_tags','_statistics_writing_app','_statistics_writing_date_utc'):
+            del tags[key]
+    return tags
+
+
 def retention_reason(old,new):
     data,streams,tags = old
     saved,tracks,written = new
@@ -1755,11 +1780,11 @@ def retention_reason(old,new):
         target = matches[0]
         if any(v and k!='default' and not target['disposition'].get(k) for k,v in stream['disposition'].items()):
             return 'Track flags differ'
-        for key,value in media_tags(stream.get('tags',{})).items():
-            if (key=='language' and value=='und') or (key=='vendor_id' and value=='[0][0][0][0]'):
-                continue
-            if media_tags(target.get('tags',{})).get(key)!=value:
-                return 'Track metadata differs'
+        written_track = media_tags(target.get('tags',{}))
+        for key,value in upgrade_track_tags(stream).items():
+            if written_track.get(key)!=value:
+                field = ' · '+key if key in ('title','language','variant_bitrate','handler_name','vendor_id') else ''
+                return kind.capitalize()+' track metadata differs'+field
     for key,value in tags.items():
         if key==STRUCTURED_TAG:
             before,after = json.loads(value),json.loads(written[key])

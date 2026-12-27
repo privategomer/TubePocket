@@ -45,7 +45,7 @@ Folder matches appear as cards arrive during a playlist or group review. TubePoc
 | **Check metadata** / **Check embedded tags** | Find renamed videos using adjacent TubePocket JSON or tags inside the media. Keep paired names together, such as `Echoes.mp4` and `Echoes.json`. A partial check can still find matches |
 | **Folder candidates** | Inspect full paths and match reasons. **Copy path** copies a filename with its path. **Open containing folder** requires a recent check and unchanged file and folder |
 | **Ignore folder matches for this item** | Exempt one row from folder matches in this review. Its quality and history still apply. **Uncheck matches** skips matching rows in bulk |
-| **Downloaded before** | Private history tracks the highest verified save. A higher choice meeting your minimum can be selected automatically. The helper verifies the improvement before saving. Select a repeat individually |
+| **Downloaded before** | Private history tracks the highest verified save. A higher choice meeting your minimum can be selected automatically. The helper verifies the improvement before saving. **Dismiss notice** hides only the reminder for this review. Check the video to download again, or use **Folder candidates** to replace a selected copy |
 
 **Settings** shows progress for each approved folder, including eligible files, completed inspections, cache hits and failures. The helper checks files in the background and reuses unchanged inspections across restarts. A verified equal or better copy starts unchecked. A verified upgrade can stay selected. Treat a similar title or filename as a hint.
 
@@ -55,7 +55,7 @@ Folder matches appear as cards arrive during a playlist or group review. TubePoc
 
 1. Expand **Folder candidates** and click **Check quality** beside each path. This reads dimensions, duration, container and tracks without editing the file or adding it to history
 2. If a name is similar, check that the file belongs to the page. **Confirm for review** applies the measured quality to this review only. Choose **Undo confirmation** to withdraw it. A verified embedded match already has an identity
-3. Choose a higher available resolution. For **720p on disk · 1080p available**, choose **Upgrade to 1080p**. The first path starts checked. Select additional confirmed lower-quality copies individually. Check the source page, expected filename, destination and removal checkbox before choosing **Queue upgrade**
+3. Choose a higher available resolution. For **720p on disk · 1080p available**, choose **Upgrade to 1080p**. Only the initiating path starts checked. Check another measured lower-quality copy to confirm it is the same video and include it in this upgrade. Verify the removal count, source page, filename and destination before choosing **Queue upgrade**
 4. Wait for the confirmation to close and check **Queue**. **Queue upgrade** submits the selected copies directly, even when the ordinary **Download** button is disabled. If the helper declines, the confirmation shows the reason
 5. Check **Queue → Upgrade results** or the **Completed** entry for each selected path. Results are available during the current helper session. A failed transfer or a cancelled download leaves originals alone. A retry or helper restart drops permission to remove files. Start a new upgrade to grant it again
 
@@ -64,6 +64,8 @@ Folder matches appear as cards arrive during a playlist or group review. TubePoc
 The upgrade uses your normal format, filename pattern, reviewed tags, route and collision numbering. It requires FFmpeg. An explicit upgrade embeds detailed identity and measured quality even if ordinary embedding is off. It preserves compatible descriptions and merges existing keywords with reviewed tags in the video. **Include source page URLs** still controls URL export. Local keywords do not change the selected route or filename.
 
 TubePocket checks the published file at the approved higher quality and rechecks each original before removal. It keeps copies with an uncertain identity, a duration difference above 250 ms, changed permissions or file stamps, unapproved locations, extra tracks, subtitles, attachments, chapters, adjacent JSON or metadata it cannot preserve. If a copy fails those checks, a successful new download stays saved.
+
+**Queue → Upgrade results** shows the outcome even when folded. Expand it for each path. **Kept · Audio track metadata differs · language** means the original has a language tag that the replacement lacks or changes. The same check applies to video tracks. Numeric HLS variant bitrates, default track handler names and recognized MKVToolNix statistics describe the old encoding and do not prevent removal.
 
 ### Add source tags to an existing video
 

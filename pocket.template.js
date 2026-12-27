@@ -951,7 +951,7 @@ nav button[aria-pressed=true]{background:#283948}
 #permission{border:1px solid #42536b;border-radius:var(--card-radius);padding:10px}
 #permission input{margin-top:2px}
 .saved .prior{color:var(--fill);font-weight:600}
-.prior button{margin-left:10px;font-size:var(--secondary);padding:3px 7px}
+.prior button,.removeFromReview{margin-left:10px;font-size:var(--secondary);padding:3px 7px}
 .preview{margin:7px 0 4px 25px;padding:var(--compact)}
 .preview summary{display:flex;align-items:baseline;gap:var(--space);font-size:var(--secondary);color:var(--accent)}
 .preview summary::before{content:"▸"}.preview[open] summary::before{content:"▾"}
@@ -3261,15 +3261,16 @@ async function confirmUpgrade(row,hit,version){
   const height=chosenFile(row).height;
   const copies=[hit,...row.folderCandidates.filter(other=>{
     const state=candidateReview(row,other);
-    return reviewToken(other)!==reviewToken(hit) && (other.quality || state.confirmed || state.data?.exact) &&
-      (state.data?.quality??other.quality)<height && !state.data?.blocked;
+    const quality=state.data?.quality??other.quality;
+    return other.token && reviewToken(other)!==reviewToken(hit) &&
+      quality>0 && quality<height && !state.data?.blocked;
   })];
   const dialog=el("dialog");
   dialog.className="upgradeDialog";
   dialog.setAttribute("aria-label","Confirm upgrade");
   const target=routing()?row.route.selected:snapshot.destination;
   dialog.append(el("strong","Upgrade to "+height+"p"),el("small",displayCandidatePath(row.info.title)),
-    el("small",sourcePage),el("p","Confirm each selected file is this video."));
+    el("small",sourcePage),el("p","Check each copy you confirm is this video. Unchecked files stay where they are."));
   const choices=copies.map(copy=>{
     const label=el("label"),input=el("input");
     label.className="item upgradeCopies";
@@ -3294,6 +3295,16 @@ async function confirmUpgrade(row,hit,version){
   remove.type="checkbox";
   remove.checked=$("removeOlderCopies").checked;
   label.append(remove,"Remove older copies after a verified upgrade");
+  const scope=el("small");
+  scope.className="upgradeScope";
+  scope.setAttribute("aria-live","polite");
+  function showScope(){
+    const count=choices.filter(({input})=>input.checked).length;
+    scope.textContent=remove.checked?"Selected for removal after verification · "+count+" of "+copies.length:
+      "All originals will be kept.";
+  }
+  dialog.addEventListener("change",showScope);
+  showScope();
   const actions=el("div"),approve=el("button","Queue upgrade"),cancel=el("button","Cancel"),message=el("small");
   actions.className="actionRow";
   message.setAttribute("role","alert");
@@ -3301,7 +3312,7 @@ async function confirmUpgrade(row,hit,version){
   approve.id="queueUpgrade";
   cancel.autofocus=true;
   actions.append(cancel,approve);
-  dialog.append(label,el("small","No backup is kept. If verification is uncertain the original stays."),message,actions);
+  dialog.append(label,scope,el("small","No backup is kept. If verification is uncertain the original stays."),message,actions);
   shadow.append(dialog);
   dialog.onclose=()=>dialog.remove();
   click(cancel,()=>dialog.close());
@@ -4560,17 +4571,30 @@ function videoCard(row){
   line.append(check,name);
   const picker=row.deferred?null:qualityControl(row);
   card.append(line,videoActions(card,row,picker));
-  if(row.saved!=null){
+  const priorKey=row.saved!=null?JSON.stringify([row.saved,priorFor(row.info)?.revision]):null;
+  if(priorKey && row.dismissedPrior!==priorKey){
     card.classList.add("saved");
     const prior=el("span",priorText(row.saved,!check.disabled,row.upgrade && priorFor(row.info).highest));
     prior.className="prior";
-    const dismiss=el("button","Dismiss");
+    const dismiss=el("button","Dismiss notice");
     click(dismiss,()=>{
-      if(mode==="page" && singleId) submitted=current;
-      if(mode==="tabs") dismissedTabs.add(row.info.id);
-      rows=rows.filter(r=>r!==row);draw();
+      // Keep the saved timestamp for repeat approval and leave folder checks mounted.
+      row.dismissedPrior=priorKey;
+      prior.remove();
+      card.classList.remove("saved");
+      status.hidden=!status.textContent;
+      check.focus({preventScroll:true});
     });
     prior.append(dismiss);status.append(prior);
+  }
+  if(mode==="tabs" && row.saved!=null){
+    const remove=el("button","Remove from review");
+    remove.className="removeFromReview";
+    click(remove,()=>{
+      dismissedTabs.add(row.info.id);
+      rows=rows.filter(r=>r!==row);draw();
+    });
+    status.append(remove);
   }
   status.hidden=!status.textContent;
   card.append(status);
@@ -4927,7 +4951,10 @@ function renderQueue(){
     outcomes.dataset.revision=revision;
     outcomes.replaceChildren(...upgrades.map(item=>{
       const fold=el("details");
-      fold.append(el("summary","#"+item.number+" · Upgrade results"),...cleanupResults(item));
+      const removed=item.cleanup.filter(copy=>copy.result==="Removed after verified upgrade").length;
+      const outcome=item.cleanup.length===1?item.cleanup[0].result:
+        removed+" removed · "+(item.cleanup.length-removed)+" kept";
+      fold.append(el("summary","#"+item.number+" · Upgrade results · "+outcome),...cleanupResults(item));
       return fold;
     }));
   }
@@ -6171,7 +6198,8 @@ async function collectTabs(refresh){
       if(!fresh) continue;
       list.delete(list.has(key)?key:old.info.id);
       const {checked,quality,fileChoice,saved,queued,expanded,showName,showTags,override,comparison,explicitRepeat,upgrade}=old;
-      rows.push({...fresh,checked,quality,fileChoice,saved,queued,expanded,showName,showTags,override,comparison,explicitRepeat,upgrade});
+      rows.push({...fresh,checked,quality,fileChoice,saved,queued,expanded,showName,showTags,override,comparison,explicitRepeat,upgrade,
+        dismissedPrior:old.dismissedPrior});
     }
     for(const fresh of list.values()){
       if(!dismissedTabs.has(fresh.info.id)) rows.push({...fresh,checked:false});
@@ -7006,7 +7034,7 @@ async function review(list,group=null){
         const supported=!row.issue && row.best?.height>0 && row.best.height<=8640;
         const linked=!group?.recovered && row.info.id===cached?.info.id;
         if(kept && kept.info.id===row.info.id && kept.info.sourceId===row.info.sourceId){
-          for(const key of ["quality","expanded","showName","showTags","override","explicitRepeat","comparison","saved","queued"])
+          for(const key of ["quality","expanded","showName","showTags","override","explicitRepeat","comparison","saved","queued","dismissedPrior"])
             row[key]=kept[key];
         }
         if(group?.tabs && dismissedTabs.has(row.info.id)) return publish(null);

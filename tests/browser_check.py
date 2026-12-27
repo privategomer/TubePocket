@@ -1275,6 +1275,7 @@ def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
         assert q.history and not path.exists() and other.exists(), (q.history,q.failed.keys())
         click('pause')
         until(lambda:js("return $('upgradeOutcomes').querySelectorAll('.cleanupResult').length===1"))
+        assert js("return $('upgradeOutcomes').querySelector('summary').textContent.includes('Removed after verified upgrade')")
         clickNode('#upgradeOutcomes summary')
         assert js("return $('upgradeOutcomes').innerText.includes('Removed after verified upgrade')")
         click('done')
@@ -4282,6 +4283,12 @@ unified-mid.m3u8
             until(lambda:js("""return !$('pasteGroup').disabled && $('results').querySelectorAll('article').length===2
                 && !!$('results').querySelector('article:first-of-type details[open] .checkQuality')"""))
             print('PASS · first folder match visible and retained while a later video is still being reviewed')
+        # Deleting a previous download outside TubePocket leaves the 1080p history intact.
+        digest=hashlib.sha256((page.split('&')[0]+'\n').encode()).hexdigest()[:61]
+        ident='web'+digest
+        q.records[ident]=[1]
+        q.details[ident]=[dict(verifiedQuality=1080,sourceId='src'+digest)]
+        q.seen_version='prior-save'
         occupied={'discover','reviewHls'}
         review=q.review_media
         def competing_review(data):
@@ -4299,7 +4306,8 @@ unified-mid.m3u8
             visit(page,players=True)
             try:
                 until(lambda:js("""return $('results').querySelectorAll('.checkQuality').length===2 &&
-                    !$('save').disabled && $('save').textContent==='Download 1080p'"""),5)
+                    $('results').querySelector('.prior')?.textContent.includes('Downloaded before') &&
+                    $('results').querySelector('.quality select')?.selectedOptions[0].textContent.includes('1080p')"""),5)
                 assert read.call_count==1 and not occupied
                 assert all(call.args[0]['op']!='reviewDirect' for call in calls.call_args_list)
                 clickNode('#results .folderCandidates')
@@ -4309,9 +4317,16 @@ unified-mid.m3u8
                 assert js("""return [...$('results').querySelectorAll('.measurement')].map(n=>n.textContent)""")==[
                     '720p on disk · 1080p available']*2
                 print('PASS · automatic 1080p and two upgrade choices despite multiple players and busy review slots')
+                clickNode('#results .prior button')
+                assert js("""return !$('results').querySelector('.prior') && $('save').disabled &&
+                    $('results').querySelectorAll('details[open] .upgradeCandidate:enabled').length===2 &&
+                    !$('results').querySelector('article .item input').checked""")
+                assert q.records[ident]==[1]
                 clickNode('#results .folderCandidates')
                 click('redetect')
                 until(lambda:read.call_count==2,3)
+                assert js("return !$('results').querySelector('.prior')")
+                clickNode('#results article .item input')
                 until(lambda:js("return !$('save').disabled && $('save').textContent==='Download 1080p'"))
                 clickNode('#results article .item input')
                 assert js("return $('save').disabled && $('count').textContent.startsWith('0 selected')")
@@ -4323,7 +4338,13 @@ unified-mid.m3u8
                 until(lambda:js("return !!$('results').querySelector('.checkQuality') && !root.querySelector('.candidateEntry [role=status] button')"))
                 clickNode('#results .checkQuality')
                 until(lambda:js("return !!$('results').querySelector('.upgradeCandidate:enabled')"))
+                clickNode('#results .candidateEntry:nth-child(2) .checkQuality')
+                until(lambda:js("return $('results').querySelectorAll('.upgradeCandidate:enabled').length===2"))
                 clickNode('#results .upgradeCandidate')
+                assert js("return [...root.querySelectorAll('.upgradeCopies input')].map(n=>n.checked)")==[True,False]
+                assert js("return root.querySelector('.upgradeScope').textContent.includes('1 of 2')")
+                clickNode('.upgradeDialog .upgradeCopies:nth-of-type(2) input')
+                assert js("return root.querySelector('.upgradeScope').textContent.includes('2 of 2')")
                 now[0]+=pocket.COMPARE_SECONDS+1
                 def rejected(reason):
                     click('queueUpgrade')
@@ -4348,7 +4369,9 @@ unified-mid.m3u8
             except AssertionError:
                 raise AssertionError(js("return [$('note').textContent,root.querySelector('.upgradeDialog')?.textContent,$('results').textContent.slice(-1400)]"))
             job,=q.waiting
-            assert job['height']==1080 and job['hls'] and job['upgradeCopies'][0].path==str(local)
+            assert job['height']==1080 and job['hls'] and job['removeCopies']
+            assert job['decision']['mode']=='repeat' and job['repeat']==1 and q.records[ident]==[1]
+            assert [copy.path for copy in job['upgradeCopies']]==[str(local),str(second)]
             assert job['location']['path']==str(output/'Trips')
             print('PASS · rejected and skipped upgrades preserve measurements, routed HLS queues once after scan expiry')
     finally:
@@ -6219,6 +6242,9 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return $('cleanup').hidden")
             clickNode('.saved input')
             clickNode('.prior button')
+            click('refreshTabs')
+            assert js("return $('results').children.length===2 && !$('results').querySelector('.prior')")
+            clickNode('.removeFromReview')
             click('refreshTabs')
             assert js("return $('results').children.length===1 && $('results').textContent.includes('Fresh')")
             click('backToPage')

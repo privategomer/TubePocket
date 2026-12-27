@@ -147,6 +147,42 @@ class VerifiedUpgrade(unittest.TestCase):
         self.assertNotIn('cleanup',self.execute())
         self.assertTrue(self.path.exists())
 
+    def test_hls_zero_bitrate_placeholder_on_both_tracks(self):
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-y','-i',self.low,'-map','0','-c','copy',
+                        '-metadata:s:v','VARIANT_BITRATE=0','-metadata:s:a','VARIANT_BITRATE=0',self.path],check=True)
+        with self.path.open('rb') as source:
+            tracks=pocket.inspect_media(source.fileno(),'mkv',self.info)[1]
+        self.assertEqual([pocket.media_tags(s['tags'])['variant_bitrate'] for s in tracks],['0','0'])
+        self.q.action(self.request())
+        job=self.execute()
+        self.assertIn('filename',job,job['state'])
+        self.assertEqual(job['cleanup'],[dict(path=str(self.path),result='Removed after verified upgrade')])
+        self.assertFalse(self.path.exists())
+        self.assertTrue((self.output/job['filename']).is_file())
+
+    def test_generated_statistics_and_creation_date(self):
+        created='2020-01-05T14:33:55.000000Z'
+        fields=['BPS=8048','NUMBER_OF_FRAMES=4','NUMBER_OF_BYTES=1006',
+                '_STATISTICS_TAGS=BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES',
+                '_STATISTICS_WRITING_APP=mkvmerge v97.0 64-bit',
+                '_STATISTICS_WRITING_DATE_UTC=2020-01-05 14:33:55']
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-y','-i',self.low,'-map','0','-c','copy',
+                        '-metadata','creation_time='+created,'-metadata:s:a','VARIANT_BITRATE=123456',
+                        *(arg for field in fields for arg in ('-metadata:s:v',field)),self.path],check=True)
+        with self.path.open('rb') as source:
+            _,tracks,tags=pocket.inspect_media(source.fileno(),'mkv',self.info)
+        self.assertEqual(tags['creation_time'],created)
+        self.assertIn('_statistics_tags',pocket.media_tags(tracks[0]['tags']))
+        for key,value in [('BPS','unknown'),('_STATISTICS_TAGS','BPS TITLE'),('CUSTOM','private'),
+                          ('_STATISTICS_WRITING_APP','custom'),('_STATISTICS_WRITING_DATE_UTC','unknown')]:
+            with self.subTest(key=key):
+                edited=dict(tracks[0],tags=dict(tracks[0]['tags'],**{key:value}))
+                self.assertEqual(pocket.upgrade_track_tags(edited).get(key.lower()),value)
+        self.q.action(self.request())
+        job=self.execute()
+        self.assertFalse(self.path.exists(),job['cleanup'])
+        self.assertEqual(pocket.container_tags(self.output/job['filename'],['creation_time'])['creation_time'],created)
+
     def test_additional_audio(self):
         subprocess.run(['/usr/bin/ffmpeg','-v','error','-y','-i',self.low,'-map','0','-map','0:a',
                         '-c','copy',self.path],check=True)
@@ -315,6 +351,25 @@ class VerifiedUpgrade(unittest.TestCase):
             old = pocket.inspect_media(original.fileno(),'mkv',self.info)
             new = pocket.inspect_media(saved.fileno(),'mp4',self.info)
         self.assertFalse(pocket.retention_reason(old,new))
+        for index,stream in enumerate(old[1]):
+            for key,value in [('title','Commentary'),('language','eng'),('x-custom','0'),
+                              ('handler_name','Director commentary'),('vendor_id','custom'),('BPS','1'),
+                              ('_STATISTICS_TAGS','TITLE'),('VARIANT_BITRATE','unknown')]:
+                with self.subTest(stream=stream['codec_type'],key=key,value=value):
+                    tracks=old[1].copy()
+                    tags=dict(stream.get('tags',{}),VARIANT_BITRATE='0')
+                    tags[key]=value
+                    tracks[index]=dict(stream,tags=tags)
+                    reason=pocket.retention_reason((old[0],tracks,old[2]),new)
+                    self.assertIn(stream['codec_type'].capitalize()+' track metadata differs',reason)
+                    if key=='language':
+                        self.assertIn('language',reason)
+            default='VideoHandler' if stream['codec_type']=='video' else 'SoundHandler'
+            tracks=old[1].copy()
+            tracks[index]=dict(stream,tags=dict(handler_name=default))
+            target=[dict(s,tags={}) for s in new[1]]
+            self.assertFalse(pocket.retention_reason((old[0],tracks,old[2]),(new[0],target,new[2])))
+        self.assertTrue(pocket.retention_reason((*old[:2],dict(old[2],variant_bitrate='0')),new))
         for seconds in (-.251,.251):
             changed = dict(old[0],durationSeconds=new[0]['durationSeconds']+seconds)
             self.assertIn('Duration',pocket.retention_reason((changed,*old[1:]),new))
