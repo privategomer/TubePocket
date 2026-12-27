@@ -10,7 +10,7 @@ jobs:
   test:
     name: ${{ github.ref == 'refs/heads/main' && 'Refresh media cache' || 'test' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       # PR caches are private to that PR. A main push seeds the next PRs.
       - name: Resolve media packages
@@ -72,5 +72,7 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends ffmpeg
           node --check pocket.template.js
+          node tests/filename_contract.cjs
+          node tests/review_contract.cjs
           /usr/bin/python3 -B -m unittest discover -s tests
           /usr/bin/python3 -B tests/browser_check.py

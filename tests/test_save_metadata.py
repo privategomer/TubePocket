@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 import pocket
+from discovery import HOSTS
 
 
 class SaveMetadata(unittest.TestCase):
@@ -114,18 +115,18 @@ class SaveMetadata(unittest.TestCase):
         self.assertIsNone(pocket.restored_details(details,item['info']['id'],101))
 
     def test_reviewed_same_origin_legacy_redirect(self):
-        page = 'https://spankbang.com/a/video/example'
+        page = f'https://{HOSTS["sb"]}/a/video/example'
         item = self.item(page)
         info = item['info']
-        info.update(id='a',originalPage='https://spankbang.com/a/video/')
+        info.update(id='a',originalPage=f'https://{HOSTS["sb"]}/a/video/')
         details = pocket.save_details(self.submit(item),dict(height=720))
         self.assertEqual(details['originalPage'],info['originalPage'])
         tags=pocket.embedding_tags(self.submit(item,True),dict(height=720),'detailed',True)
         embedded=json.loads(tags[pocket.STRUCTURED_TAG])
         self.assertEqual(embedded['sourcePage'],page)
         self.assertEqual(embedded['originalPage'],info['originalPage'])
-        for original in ('https://spankbang.com/b/video/','https://other.example/a/video/',
-                         'https://spankbang.com/a/video/?token=bad'):
+        for original in (f'https://{HOSTS["sb"]}/b/video/','https://other.example/a/video/',
+                         f'https://{HOSTS["sb"]}/a/video/?token=bad'):
             info['originalPage'] = original
             doc = json.loads(pocket.sidecar(self.submit(item,True),dict(height=720)))
             self.assertNotIn('originalPage',doc)

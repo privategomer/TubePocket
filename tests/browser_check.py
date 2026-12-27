@@ -18,14 +18,20 @@ import zipfile
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import pocket
+from discovery import HOSTS
 from test_pocket import clip, pairing_fixture, prepare_cli, row
 from test_hls import FakeHTTPS, MASTER, TRACK, Response
 
 LONG_VIDEO='/videos/a-long-synthetic-title-with-several-words-and-a-video-id-xhA1234'
 
 def fixture(path):
+    if path.startswith('/web/provider-'):
+        count='<script>var itemsCount=398 || 0;</script>' if path=='/web/provider-playlist' else ''
+        return ('<title>Provider</title>'+count+'<script defer src="/paired-setup.js"></script>'
+                '<script defer src="/exact-provider.js"></script>')
     if path=='/tagtest/playlist':
-        return ('<title>Tag playlist</title><div class="playlist-videos">'
+        return ('<title>Tag playlist</title><div class="playlist-tags"><a rel="tag">Echoes</a></div>'
+                '<div class="playlist-videos">'
                 '<a href="/taglist1/video/test">First</a><a href="/taglist2/video/test">Second</a></div>'
                 '<script defer src="/bridge.js"></script>')
     if path.startswith(('/tag','/web/tag')) and '/video/' in path:
@@ -44,11 +50,16 @@ def fixture(path):
         case=path.removeprefix('/fallback').split('/',1)[0]
         author={'present':'Nora','blank':' \t\u0085\u2003',
                 'spaced':'Nora\u0085Lane','zero':'Nora'}.get(case)
+        metadata={'@type':'VideoObject','interactionStatistic':
+                  dict(interactionType='WatchAction',userInteractionCount=0)}
+        if case in ('dated','undated'):
+            metadata['uploadDate']='2009-11-02'
+        if case=='dated':
+            metadata['datePublished']='1973-03-01'
         return ('<title>Trail</title>'
                 + (f'<meta name="author" content="{author}">' if author is not None else '')
                 + ('<meta name="keywords" content="\u0085, \u0085\u0085">' if case=='tags' else '')
-                + '<script type="application/ld+json">{"@type":"VideoObject","interactionStatistic":'
-                  '{"interactionType":"WatchAction","userInteractionCount":0}}</script>'
+                + '<script type="application/ld+json">'+json.dumps(metadata)+'</script>'
                   '<a download href="https://media.example.org/trail-720p.mp4">720p</a>'
                   '<script defer src="/paired-setup.js"></script><script defer src="/exact.js"></script>')
     if path in ('/web/paired-native','/web/paired-selection'):
@@ -72,7 +83,9 @@ def fixture(path):
     if path in ('/videos/dc-one','/videos/dc-two','/videos/dc-three'):
         ident = path.rsplit('-',1)[-1]
         title = 'Candidate '+ident
-        heights = (1440,1080) if ident=='one' else (720,)
+        if ident=='three':
+            title+=' walks across the northern mountains, just before the first snowfall'
+        heights = (1440,1080) if ident=='one' else (1080,720) if ident=='three' else (720,)
         links = ''.join(f'<a download href="https://media.example.org/{ident}-{height}p.mp4">{height}p</a>'
                         for height in heights)
         return f'<title>{title}</title><meta name="author" content="Fixture Writer">'+links
@@ -169,36 +182,36 @@ def fixture(path):
     if path=='/missing/video/':
         return fixture('/p-a/playlist/one')
     if path.startswith('/p-a/'):
-        return """<title>First / title</title>
+        return f"""<title>First / title</title>
         <meta name="keywords" content="demo, test">
-        <a download href="https://video.sb-cd.com/480p.mp4">480p</a>
-        <a download href="https://video.sb-cd.com/720p.mp4">720p</a>"""
+        <a download href="https://video.{HOSTS['sb_cdn']}/480p.mp4">480p</a>
+        <a download href="https://video.{HOSTS['sb_cdn']}/720p.mp4">720p</a>"""
     if path.startswith('/p-b/'):
         return """<title>Second</title><base href="https://files.example.org/dir/">
         <video><source label="480p" src="one.mp4"></video>"""
     if path.startswith('/p-c/'):
-        return """<title>Third</title>
-        <a download href="https://video.sb-cd.com/alt.mp4">720p</a>
-        <a download href="https://video.sb-cd.com/low.mp4">480p</a>
-        <script>stream_url_1080p="https://video.sb-cd.com/file.mp4"</script>"""
+        return f"""<title>Third</title>
+        <a download href="https://video.{HOSTS['sb_cdn']}/alt.mp4">720p</a>
+        <a download href="https://video.{HOSTS['sb_cdn']}/low.mp4">480p</a>
+        <script>stream_url_1080p="https://video.{HOSTS['sb_cdn']}/file.mp4"</script>"""
     if path in ('/z/video/unloaded','/z/video/sample+video+title'):
-        return '<title>Unloaded video</title><a download href="https://video.sb-cd.com/1080p.mp4">1080p</a>'
+        return f'<title>Unloaded video</title><a download href="https://video.{HOSTS["sb_cdn"]}/1080p.mp4">1080p</a>'
     if path=='/streamonly/video/test':
         return '<video src="https://media.example.org/mid.m3u8"></video><script defer src="/bridge.js"></script>'
     if path=='/multiple/video/test':
         return '<video src="https://media.example.org/a-720p.mp4"></video><video src="https://media.example.org/b-720p.mp4"></video>'
     if path.startswith('/p-g/'):
-        return '<title>Fresh</title><a download href="https://video.sb-cd.com/1080p.mp4">1080p</a>'
+        return f'<title>Fresh</title><a download href="https://video.{HOSTS["sb_cdn"]}/1080p.mp4">1080p</a>'
     if path.startswith('/p-d/'):
-        return """<title>Unknown</title><a download href="https://video.sb-cd.com/m.mp4">File</a>"""
+        return f"""<title>Unknown</title><a download href="https://video.{HOSTS['sb_cdn']}/m.mp4">File</a>"""
     if path in ('/low/video/title','/unknown/video/title'):
         quality='480p' if path.startswith('/low/') else 'File'
         return f'''<title>Review example</title>
-        <a download href="https://video.sb-cd.com/low.mp4">{quality}</a>
+        <a download href="https://video.{HOSTS["sb_cdn"]}/low.mp4">{quality}</a>
         <script defer src="/bridge.js"></script>'''
     if path in ('/other/video/title','/live/video/title','/leave/video/title','/hold/video/title','/a/video/title','/e/video/title','/f/video/title'):
-        return """<title>Single title</title>
-        <script type="application/ld+json">{"@type":"VideoObject","height":1080,"contentUrl":"https://video.sb-cd.com/new.mp4"}</script>
+        return f"""<title>Single title</title>
+        <script type="application/ld+json">{{"@type":"VideoObject","height":1080,"contentUrl":"https://video.{HOSTS['sb_cdn']}/new.mp4"}}</script>
         <script defer src="/bridge.js"></script>"""
     return ''
 
@@ -245,6 +258,8 @@ class Fixture(pocket.LocalHandler):
             self.wfile.write(raw)
             return
         content = fixture(self.path)
+        if self.path=='/tag005/video/test' and getattr(self.server,'spaced_tags',False):
+            content=content.replace('trip=old','trip = old')
         if getattr(self.server,'fresh_tag_detection',False):
             content = content.replace('travel, trip=old','outdoors, trip=fresh')
         if self.path in ('/template.js','/bridge.js','/paired-setup.js'):
@@ -252,9 +267,9 @@ class Fixture(pocket.LocalHandler):
             script = ((pocket.ROOT/'pocket.template.js').read_text() if self.path=='/template.js'
                       else '' if exact else pocket.render_script(self.server.key))
             # Only the synthetic provider paths simulate the original host.
-            script=script.replace('.test(location.hostname)', '''.test(location.pathname.startsWith('/web/') ||
-                location.pathname.startsWith('/taglist') || location.pathname==='/tagtest/playlist'?
-                location.hostname:'spankbang.com')''')
+            script=script.replace('matchesHost(location.hostname,providers.sb)', '''matchesHost(
+                location.pathname.startsWith('/web/') || location.pathname.startsWith('/taglist') ||
+                location.pathname==='/tagtest/playlist'?location.hostname:providers.sb,providers.sb)''')
             script=script.replace('async function readHtml(response)',
                 'window.testHtml=readHtml; window.testMembers=members; async function readHtml(response)')
             # Share the mock userscript storage across two synthetic hostnames.
@@ -285,6 +300,9 @@ class Fixture(pocket.LocalHandler):
               if(name==="div") window.divsBuilt++;
               return makeElement(name,...rest);
             };
+            const GM_info=location.pathname==='/web/provider-session'?{isIncognito:true,container:{id:'3'}}:
+              location.hash==='#container'?{isIncognito:true,container:{id:'4'}}:
+              {isIncognito:location.hash==='#private-window'};
             let tabData;
             function GM_saveTab(tab){
                 if(document.hidden && tabData?.tubePocket && !tab.tubePocket)
@@ -295,7 +313,7 @@ class Fixture(pocket.LocalHandler):
             }
             function GM_getTabs(cb){
               if(location.pathname==='/streamonly/video/test') return cb({one:tabData,...window.batchTabs});
-              if(location.pathname.startsWith('/web/')) return cb({one:tabData,two:tabData});
+              if(location.pathname.startsWith('/web/')) return cb({one:tabData,two:tabData,...window.batchTabs});
               if(window.testTabIds){
                 cb(Object.fromEntries(window.testTabIds.map(id=>[id,GM_getValue('mockTab-'+id,{})])));
                 return;
@@ -321,6 +339,7 @@ class Fixture(pocket.LocalHandler):
             }
             function GM_xmlhttpRequest(opts) {
                 window.helperCalls++;
+                if(location.hash==='#offline-panel') return opts.onerror();
                 const {op,budgetMs}=JSON.parse(opts.data);
                 if(op==='submit') window.submits++;
                 if(budgetMs) window.budgets.push(budgetMs);
@@ -348,7 +367,7 @@ class Fixture(pocket.LocalHandler):
                         return;
                     }
                     if(op==='submit' && window.loseReceipt) return opts.onerror();
-                    if(op==='submit' && window.deferSubmit){
+                    if((op==='submit' || op==='upgrade') && window.deferSubmit){
                         window.finishSubmit=()=>opts.onload(reply);
                         return;
                     }
@@ -387,7 +406,11 @@ class Fixture(pocket.LocalHandler):
                 """
             else:
                 content += script.replace('mode:"closed"','mode:"open"').replace('window.close();','window.closeCalls++;')
-        if self.path=='/exact.js':
+        if self.path=='/exact-provider.js':
+            # Supply the page URL lexically. The paired script and loopback transport are unchanged.
+            raw=(b'(function(location){\n'+self.server.exact_script+
+                 b'\n})(new URL(decodeURIComponent(window.location.hash.slice(1))));')
+        elif self.path=='/exact.js':
             raw=self.server.exact_script
         elif self.path=='/native.webm':
             raw=self.server.native_media
@@ -409,7 +432,7 @@ class Fixture(pocket.LocalHandler):
               'video/webm' if self.path=='/native.webm' else 'text/html; charset=utf-8')
         self.send_header('Content-Type',kind)
         media='blob:' if self.path=='/web/paired-native' else "'none'"
-        policy=f"default-src 'self'; style-src 'unsafe-inline'; media-src {media}"
+        policy=f"default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; media-src {media}"
         if hasattr(self.server,'other_origin'):
             policy+="; connect-src 'self' "+self.server.other_origin
         self.send_header('Content-Security-Policy',policy)
@@ -429,10 +452,11 @@ def check_extension_reader(js,request,url,tmp):
     # Page scripts and Firefox content scripts receive different fetch wrappers.
     # Use the generated reader and detector in an isolated extension on loopback.
     script=pocket.render_script('a'*64)
-    detector=script[script.index('const legacyHost'):script.index('const box =')]
+    detector=script[script.index('const providers='):script.index('const box =')]
     detector=detector.replace('const legacyHost =','let legacyHost =')
     reader=script[script.index('async function readHtml('):script.index('function autoReview(')]
     probe="""
+    const snapshot={discovery:true};
     (async()=>{
         const url=location.origin+'/z/video/unloaded';
         const row=await readOne({url,id:await pageId(url)},AbortSignal.timeout(10000));
@@ -509,9 +533,9 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     summary=js("return $('note').textContent")
     assert '42 of 42' in summary and 'individually' not in summary,summary
     assert web.requests[start:]==['/recovered/video/','/recovered/video/canonical']
-    assert js("""return !$('qualityPicker').checked && !$('results').querySelector('select') &&
+    assert js("""return !$('qualityPicker').checked && $('results').querySelectorAll('.quality select').length===42 &&
         $('exceptions').hidden && $('tabHelp').hidden && $('allLabel').textContent==='Select ready (42)' &&
-        [...$('results').children].every(a=>a.textContent.includes('1080p'))""")
+        [...$('results').children].every(a=>a.querySelector('.quality select').value==='720')""")
     click('settings')
     click('qualityPicker')
     click('videos')
@@ -522,8 +546,8 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     click('settings')
     click('qualityPicker')
     click('videos')
-    assert js("""return !$('results').querySelector('select') && $('results').firstChild.textContent.includes('file.mp4') &&
-        $('results').lastChild.textContent.includes('main.mp4')""")
+    assert js("""return [...$('results').children].every(a=>a.querySelector('.quality select').value==='720') &&
+        $('results').lastChild.textContent.includes('alternate.mp4')""")
     assert len(q.pending)==42 and not q.waiting and not q.active
     with pocket.ThreadingHTTPServer(('127.0.0.1',0),Fixture) as other:
         other.requests=[]
@@ -576,7 +600,7 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     click('save')
     until(lambda:len(q.waiting)==41)
     assert q.pending=={'moved':720} and not q.active
-    assert all(job['height']==1080 and job['url'].endswith('/main.mp4') and not job['tab'] for job in q.waiting)
+    assert all(job['height']==720 and job['url'].endswith('/alternate.mp4') and not job['tab'] for job in q.waiting)
     unknown='web'+'f'*61
     with q.guard:
         q.replace_pending({'moved':720,unknown:1080})
@@ -591,7 +615,7 @@ def check_saved_redirects(js,click,web,request,url,tmp):
         cards[1].textContent.includes('Original title and page were not retained') &&
         cards[1].textContent.includes('Saved reference web') && !cards[1].querySelector('a') &&
         [...cards].every(c=>c.textContent.includes('Forget item'))""")
-    target=js("return $('results').lastChild.querySelector('button')")
+    target=js("return $('results').lastChild.querySelector('.forgetItem')")
     request('/element/'+next(iter(target.values()))+'/click',{})
     request('/alert/dismiss',{})
     assert q.pending=={'moved':720,unknown:1080}
@@ -621,7 +645,7 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     until(lambda:js("return $('reviewPending').textContent.includes('(2)')"))
     click('reviewPending')
     until(lambda:js("return $('note').textContent.startsWith('Reviewed 2 of 2')"))
-    assert js("""return [...$('results').querySelectorAll('button')].every(b=>!b.hidden && b.disabled) &&
+    assert js("""return [...$('results').querySelectorAll('.forgetItem')].every(b=>!b.hidden && b.disabled) &&
         $('results').textContent.includes('Restart the updated helper when idle')""")
     with q.guard:
         q.replace_pending({unknown:1080})
@@ -629,21 +653,21 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     until(lambda:js("return $('reviewPending').textContent.includes('(1)') && $('pendingItems').textContent.includes('1080p')"))
     click('reviewPending')
     until(lambda:js("return $('note').textContent.startsWith('Reviewed 1 of 1')"))
-    assert js("""const button=$('results').querySelector('button');
+    assert js("""const button=$('results').querySelector('.forgetItem');
         return button.textContent==='Forget item' && !button.hidden && !button.disabled""")
-    target=js("return $('results').querySelector('button')")
+    target=js("return $('results').querySelector('.forgetItem')")
     request('/element/'+next(iter(target.values()))+'/click',{})
     request('/alert/accept',{})
     until(lambda:js("return $('note').textContent.includes('Saved list changed')"))
     assert q.pending=={unknown:1080,'moved':720} and len(q.waiting)==41
-    assert js("return $('results').querySelector('button').disabled")
+    assert js("return $('results').querySelector('.forgetItem').disabled")
     with q.guard:
         q.replace_pending({unknown:1080})
     click('work')
     until(lambda:js("return $('reviewPending').textContent.includes('(1)')"))
     click('reviewPending')
     until(lambda:js("return $('note').textContent.startsWith('Reviewed 1 of 1')"))
-    target=js("return $('results').querySelector('button')")
+    target=js("return $('results').querySelector('.forgetItem')")
     request('/element/'+next(iter(target.values()))+'/click',{})
     request('/alert/accept',{})
     until(lambda:not q.pending)
@@ -705,6 +729,16 @@ def check_group_review(js,click,web,request,url,tmp):
     def manual():
         return js("return $('manualUrls').value").splitlines()
     assert manual()==[url+p for p in paths[:2]]
+    owner=request('/window',method='GET')
+    link=js("return [...$('results').querySelectorAll('a.reviewSource')].find(a=>a.href==="+json.dumps(url+paths[1])+")")
+    request('/element/'+next(iter(link.values()))+'/click',{})
+    until(lambda:len(request('/window/handles',method='GET'))==2)
+    child,=set(request('/window/handles',method='GET'))-{owner}
+    request('/window',{'handle':child})
+    until(lambda:request('/url',method='GET')==url+paths[1])
+    assert js("return !window.opener && !document.referrer")
+    request('/window',method='DELETE')
+    request('/window',{'handle':owner})
     js("""Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text}}});
         $('manualLinks').open=true""")
     click('copyUrls')
@@ -719,12 +753,12 @@ def check_group_review(js,click,web,request,url,tmp):
     assert js("return $('save').disabled && $('results').lastChild.contains(pastedCheck) && root.activeElement===pastedCheck")
     request('/element/'+next(iter(target.values()))+'/click',{})
     assert js("return $('save').textContent==='Download 1' && $('results').firstChild.contains(pastedCheck) && root.activeElement===pastedCheck")
-    click('collect')
+    click('backToPage')
     assert not manual() and js("return $('manualLinks').hidden")
     click('collect')
     until(lambda:js("return $('note').textContent.includes('1 HLS')"))
     assert manual()==[url+paths[0]]
-    assert js("let data; GM_getTabs(t=>data=t.one);return Object.keys(data).sort()")==['page','streamOnly']
+    assert js("let data; GM_getTabs(t=>data=t.one);return Object.keys(data).sort()")==['page','streamOnly','token']
     js("""
         window.batchTabs={};
         for(let i=0;i<69;i++){
@@ -874,6 +908,51 @@ def check_presentation(js,click,clickNode,web,request,url,tmp):
     web.queue=original
     print('PASS · live Queue and Completed artwork after long lists, proportional 332px pinned and floating fit, authenticated folder opening and stale capability')
 
+def check_index_progress(js,click,web,request,url,tmp):
+    archive=tmp/'Progress fixture'
+    archive.mkdir()
+    (archive/'Example.mp4').write_bytes(b'fixture')
+    original=web.queue
+    web.queue=q=pocket.Queue(tmp/'progress-output')
+    q.action(dict(op='settings',rights=True))
+    folder=dict(op='comparisonFolder',path=str(archive),approved=True)
+    q.action(dict(folder,add=True))
+    q.action(dict(folder,option='embedded',enabled=True,folderVersion=q.folder_version))
+    release=threading.Event()
+    def slow(file,check):
+        if not release.wait(15):
+            raise AssertionError('No progress polls')
+        return set()
+    try:
+        with patch.object(pocket,'probe_embedded',side_effect=slow) as probe:
+            request('/url',{'url':url+'/web/links#idle'})
+            click('toggle')
+            until(lambda:js("return $('compareNote').textContent.includes('Indexing in background')"))
+            click('settings')
+            begin=js("""$('settingsDuplicates').open=true;window.control=$('comparisonList').querySelector('input');
+                control.focus();window.monitor=[];
+                new MutationObserver(()=>monitor.push($('compareNote').textContent))
+                  .observe($('compareNote'),{childList:true,subtree:true});
+                return window.scans""")
+            until(lambda:js('return window.scans')>=begin+4)
+            assert js("return control.isConnected && root.activeElement===control && !monitor.length")
+            release.set()
+            until(lambda:js("return $('compareNote').textContent==='Embedded check complete'"))
+            assert js("""return control.isConnected && root.activeElement===control &&
+                $('comparisonList').textContent.includes('1 inspected') &&
+                $('folderState').textContent.startsWith('Last check')""")
+            assert probe.call_count==1
+            done=js("return window.scans")
+            js("window.pollNow()")
+            click('videos')
+            assert js("return window.scans")==done
+            print('PASS · slow index preserves Settings focus and reports steady progress through completion')
+    finally:
+        release.set()
+        web.queue=original
+        request('/url',{'url':url+'/finished'})
+
+
 def check_scan_limits(js,click,web,request,url,tmp):
     archive=tmp/'Scan archive'
     at24=archive.joinpath(*['x']*24)
@@ -900,6 +979,7 @@ def check_scan_limits(js,click,web,request,url,tmp):
         def matches():
             return js("return [...$('results').querySelectorAll('.match')].map(n=>!n.hidden)")
         def enter_limit(name,value):
+            js("$('scanBounds').open=true")
             field=js(f"return $({json.dumps(name)})")
             target='/element/'+next(iter(field.values()))
             request(target+'/clear',{})
@@ -937,7 +1017,7 @@ def check_scan_limits(js,click,web,request,url,tmp):
         until(lambda:js("return $('note').textContent.includes('Comparison settings changed')") or len(q.waiting)>0)
         assert not q.waiting
         # The next fixture opens the same page and needs a fresh document.
-        request('/url',{'url':'about:blank'})
+        request('/url',{'url':url+'/finished'})
         print('PASS · Settings scan bounds, retained matches, late evidence and stale approval')
     finally:
         web.queue=previous
@@ -952,7 +1032,7 @@ def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
     named=archive/'Candidate one (2).mkv'
     embedded=archive/'Header only.mp4'
     second=archive/'Candidate two.mp4'
-    third=archive/'Candidate three.mp4'
+    third=archive/'Fixture Writer Candidate three walks across the northern mountains just b.mkv'
     for path in (renamed,named,embedded,second,third):
         path.write_bytes(b'media')
     meta=dict(title='Candidate one',author='Fixture Writer',id='Synthetic')
@@ -967,8 +1047,7 @@ def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
     q.action(dict(op='pause',paused=True))
     folder=dict(op='comparisonFolder',path=str(archive),approved=True)
     q.action(dict(folder,add=True))
-    for option in ('subfolders','metadata','embedded'):
-        q.action(dict(folder,option=option,enabled=True,folderVersion=q.folder_version))
+    q.action(dict(folder,option='subfolders',enabled=True,folderVersion=q.folder_version))
     def card(title,body):
         return js("const card=[...$('results').querySelectorAll('article')].find(el=>"
                   "el.querySelector('label.item').textContent.startsWith("+json.dumps(title)+"));"+body)
@@ -1017,6 +1096,13 @@ def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
             click('pasteGroup')
             request('/alert/text',{'text':' '.join((first,url+'/videos/dc-two',url+'/videos/dc-three'))})
             request('/alert/accept',{})
+            until(lambda:paths(three)==[str(third)])
+            assert card(three,"return card.querySelector('.match').textContent.includes('Similar filename') && card.querySelector('input').checked")
+            for option in ('metadata','embedded'):
+                q.action(dict(folder,option=option,enabled=True,folderVersion=q.folder_version))
+            click('settings')
+            click('refreshFolders')
+            click('videos')
             try:
                 until(lambda:set(paths(one))=={str(renamed),str(named),str(embedded)} and paths(two)==[str(second)])
             except AssertionError:
@@ -1034,6 +1120,22 @@ def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
                   n.clientWidth>0 && n.scrollWidth<=n.clientWidth && n.children.length===0)""")
             assert card(one,"return [...card.querySelectorAll('.candidatePath')].map(n=>n.previousSibling.textContent)") == [
                 'Sidecar · same title and author','Similar filename · Embedded source identity','Embedded title and author']
+            previous_rect=request('/window/rect',method='GET')
+            request('/window/rect',dict(width=1200,height=1150))
+            for side in ('float','right'):
+                for width in (560,431,332):
+                    js(f"""const key='panelPixels',value={{dock:'{side}',pinned:{width},floating:{width},height:950}};
+                       GM_setValue(key,value);
+                       dispatchEvent(new StorageEvent('storage',{{key,newValue:JSON.stringify(value)}}));""")
+                    until(lambda:js(f"return root.querySelector('section').offsetWidth==={width}"))
+                    assert card(one,"""return [...card.querySelectorAll('.candidateEntry,.candidatePath,.actionRow')]
+                        .every(n=>n.clientWidth>0 && n.scrollWidth<=n.clientWidth+1) &&
+                        [...card.querySelectorAll('.candidateEntry')].every(n=>n.querySelector('button').textContent==='Check quality') &&
+                        $('videoList').scrollWidth<=$('videoList').clientWidth+1 &&
+                        getComputedStyle(root.querySelector('header strong')).fontSize==='16px' &&
+                        getComputedStyle($('save')).fontSize==='14px' &&
+                        getComputedStyle(card.querySelector('button.checkQuality')).fontSize==='12px'"""),(side,width)
+            request('/window/rect',previous_rect)
             press(one,'.candidateActions button:first-child')
             until(lambda:js("return window.pathCopied")==str(renamed))
             js("navigator.clipboard.writeText=async()=>{throw new Error('Unavailable')}")
@@ -1067,7 +1169,7 @@ def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
             assert match(two) and not match(one)
 
             click('settings')
-            field=js("return $('scanDepth')")
+            field=js("$('settingsDuplicates').open=$('scanBounds').open=true;return $('scanDepth')")
             field='/element/'+next(iter(field.values()))
             request(field+'/clear',{})
             request(field+'/value',{'text':'0'})
@@ -1080,8 +1182,108 @@ def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
             job=next(job for job in q.waiting if job['id']==identity)
             assert job['url']=='https://media.example.org/one-1080p.mp4' and job['decision']['mode']=='upgrade'
             assert q.quality_history()[identity]['highest']==720
+        # Real media and embedded checks, without the candidate probe mock.
+        from test_candidate_tagging import sample
+        request('/url',{'url':url+'/finished'})
+        web.queue=q=pocket.Queue(tmp/'tagged-output')
+        q.action(dict(op='settings',rights=True))
+        library=tmp/'tagged-library'
+        library.mkdir()
+        path=library/third.name
+        sample(path)
+        untouched=path.read_bytes()
+        folder=dict(op='comparisonFolder',path=str(library),approved=True)
+        q.action(dict(folder,add=True))
+        q.action(dict(folder,option='embedded',enabled=True,folderVersion=q.folder_version))
+        request('/url',{'url':url+'/web/empty#idle'})
+        click('toggle')
+        until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+        click('pasteGroup')
+        request('/alert/text',{'text':url+'/videos/dc-three'})
+        request('/alert/accept',{})
+        until(lambda:paths(three)==[str(path)])
+        press(three,'.folderCandidates')
+        assert card(three,"return card.querySelector('.upgradeCandidate').disabled && card.textContent.includes('Check quality before upgrading')")
+        press(three,'.checkQuality')
+        until(lambda:card(three,"return card.textContent.includes('720p on disk · 1080p available')"))
+        assert card(three,"return card.textContent.includes('audio aac') && card.querySelector('input').checked")
+        press(three,'.candidateEntry .confirmCopy')
+        assert card(three,"return card.textContent.includes('Confirmed for this review')")
+        click('settings')
+        click('removeOlderCopies')
+        until(lambda:not q.config['removeOlderCopies'])
+        click('videos')
+        press(three,'.upgradeCandidate')
+        assert js("return [...root.querySelectorAll('.upgradeDialog input')].map(n=>n.checked)")==[True,False]
+        clickNode('.upgradeDialog .actionRow button:first-child')
+        click('settings')
+        click('removeOlderCopies')
+        until(lambda:q.config['removeOlderCopies'])
+        click('videos')
+        assert not q.waiting and path.read_bytes()==untouched
+        js("window.confirm=message=>{window.tagQuestion=message;return false}")
+        press(three,'.addSourceTags')
+        question=js("return window.tagQuestion")
+        assert str(path) in question and url+'/videos/dc-three' in question
+        assert path.read_bytes()==untouched and card(three,"return card.querySelector('input').checked")
+        js("window.confirm=()=>true")
+        press(three,'.addSourceTags')
+        until(lambda:card(three,"return card.querySelector('.match').textContent.includes('1080p upgrade available')"))
+        assert card(three,"return card.querySelector('input').checked && card.querySelector('.match').textContent.includes('720p')")
+        request(target(three,'select option[value="720"]')+'/click',{})
+        until(lambda:card(three,"return card.querySelector('select').value==='720' && !card.querySelector('input').checked"))
+        assert card(three,"return !card.querySelector('input').checked && card.querySelector('.addSourceTags').disabled")
+        assert list(library.iterdir())==[path] and not q.history and not q.waiting
+        q.action(dict(op='pause',paused=True))
+        other=library/third.with_stem(third.stem+' (2)').name
+        sample(other)
+        click('settings')
+        click('refreshFolders')
+        click('videos')
+        request(target(three,'select option[value="1080"]')+'/click',{})
+        until(lambda:len(paths(three))==2)
+        order=paths(three)
+        secondary='.candidateEntry:nth-child('+str(order.index(str(other))+1)+') '
+        primary='.candidateEntry:nth-child('+str(order.index(str(path))+1)+') '
+        press(three,secondary+'.checkQuality')
+        until(lambda:card(three,"return card.textContent.includes('Confirm for review')"))
+        press(three,secondary+'.confirmCopy')
+        press(three,primary+'.upgradeCandidate')
+        until(lambda:js("return !!root.querySelector('.upgradeDialog[open]')"))
+        assert js("return [...root.querySelectorAll('.upgradeDialog input')].map(n=>n.checked)")==[True,False,True]
+        assert js("return root.querySelector('.upgradeDialog').textContent.includes('tagged-output')")
+        clickNode('.upgradeDialog .upgradeCopies:nth-of-type(2) input')
+        assert js("return [...root.querySelectorAll('.upgradeDialog input')].map(n=>n.checked)")==[True,True,True]
+        clickNode('.upgradeDialog .upgradeCopies:nth-of-type(2) input')
+        click('queueUpgrade')
+        try:
+            until(lambda:len(q.waiting)==1)
+        except AssertionError:
+            raise AssertionError(js("return [$('note').textContent,root.querySelector('.upgradeDialog')?.textContent]"))
+        job=q.waiting[0]
+        assert job['fixedQuality'] and job['removeCopies'] and job['height']==1080
+        assert [copy.path for copy in job['upgradeCopies']]==[str(path)]
+        assert path.exists() and other.exists()
+        def transfer(job,stage,pacer):
+            subprocess.run(['/usr/bin/ffmpeg','-v','error','-i',other,'-vf','scale=1920:1080',
+                            '-threads','1','-map_metadata','-1','-c:a','copy','-f','mp4',stage],check=True)
+            job['total']=job['received']=stage.stat().st_size
+        q.fetch=transfer
+        click('work')
+        click('pause')
+        until(lambda:q.history or q.failed)
+        assert q.history and not path.exists() and other.exists(), (q.history,q.failed.keys())
+        click('pause')
+        until(lambda:js("return $('upgradeOutcomes').querySelectorAll('.cleanupResult').length===1"))
+        clickNode('#upgradeOutcomes summary')
+        assert js("return $('upgradeOutcomes').innerText.includes('Removed after verified upgrade')")
+        click('done')
+        assert js("return $('entries').innerText.includes('Removed after verified upgrade')")
+        assert js("return $('entries').innerText.includes('1080p')")
+        print('PASS · two independent checks, temporary confirmation, upgrade cancellation and selection')
+        print('PASS · confirming one local file embeds measured quality and refreshes the duplicate decision')
     finally:
-        request('/url',{'url':'about:blank'})
+        request('/url',{'url':url+'/finished'})
         web.queue=previous
     print('PASS · exact duplicate candidates, keyboard and clipboard at 332px, mocked folder opening, row override and verified quality')
 
@@ -1099,7 +1301,7 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     def older_helper(data):
         assert 'embedded' not in data and data.get('option')!='embedded'
         reply=current_action(data)
-        for key in ('embeddedComparison','candidates','candidateOverflow','candidateScan'):
+        for key in ('embeddedComparison','candidates','candidateOverflow','candidateScan','candidateInspection','candidateUpgrade'):
             reply.pop(key,None)
         return reply
     q.action=older_helper
@@ -1115,7 +1317,18 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     js("""const doc=new DOMParser().parseFromString('<div class="playlist-videos">'+
           '<a href="/a/video/title"></a><a href="/a/video/two"></a><a href="/a/video/title#again"></a></div>','text/html');
         window.members=testMembers(doc,location.origin+'/p/playlist/list')""")
+    assert js("return !$('upgradeSupport').hidden && $('removeOlderCopies').disabled && $('upgradeSupport').textContent.includes('Update')")
     assert js("return window.members.map(m=>m.url)")==[url+'/a/video/title',url+'/a/video/two']
+    for host,path in [(HOSTS['xh'],'/videos/example-xh99999'),(f'www.{HOSTS["xv"]}','/video.abc123/clip')]:
+        origin='https://'+host
+        links=js("const [origin,path]="+json.dumps([origin,path])+";"+"""
+            const doc=new DOMParser().parseFromString('<div class="playlist-videos">'+
+                '<a href="'+path+'">First</a><a href="'+path+'#again">Copy</a>'+
+                '<a href="/playlists/other">Other list</a><a href="'+path+'?token=private">Private</a>'+
+                '<a href="https://elsewhere.example/videos/unrelated">Remote</a></div>'+
+                '<a href="/videos/related">Related</a>','text/html');
+            return testMembers(doc,origin+'/playlists/123')?.map(m=>m.url)""")
+        assert links==[origin+path],links
     assert js("return $('batchSize').textContent")=='Est. 1.5 MiB + 1 unknown'
     assert js("return root.querySelector('section').offsetWidth===332")
     for font in ('system-ui','DejaVu Sans'):
@@ -1215,7 +1428,8 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     until(lambda:len(q.waiting)==2)
     click('work')
     until(lambda:js("return !$('jumpRecent').hidden"))
-    one_line(['pause','clear','jumpRecent'])
+    one_line(['pause','jumpRecent'])
+    assert js("return $('queueMaintenance').contains($('clear')) && !$('queueMaintenance').open")
     web.queue=pocket.Queue(directory/'library',prefs=prefs)
     assert web.queue.config['compareOptions']=={str(archive):dict(subfolders=True)}
     js("window.pollNow()")
@@ -1296,6 +1510,8 @@ def check_quality_history(js,click,clickNode,web,request,url,tmp):
     web.queue=pocket.Queue(tmp/'tag-review')
     web.queue.action(dict(op='settings',rights=True))
     open_first()
+    # Discovery replaces the provisional card. Wait for the reviewed choice before unchecking it.
+    until(lambda:js("return !$('save').disabled && $('results').querySelector('input')?.checked"))
     clickNode('#results input')
     click('settings')
     js("$('comparePath').value="+json.dumps(str(archive)))
@@ -1414,8 +1630,8 @@ def check_native_linked_close(js,click,web,request,url,tmp):
             request('/window',{'handle':owner})
             js("window.testTabIds="+json.dumps([vid])+";localStorage.removeItem('nativeCloseCalls')")
             click('videos')
-            if js("return $('collect').textContent==='Back to page'"):
-                click('collect')
+            if js("return !$('backToPage').hidden"):
+                click('backToPage')
             click('collect')
             until(lambda:js("return $('note').textContent.startsWith('Found 1 unique video') && !$('save').disabled"))
             click('save')
@@ -1569,9 +1785,9 @@ def check_video_queue(js,click,clickNode,web,request,url,tmp,capture):
     q.action(dict(op='submit',approved=True,rows=[row('prior'+str(i)) for i in range(16)]))
     open_page('one')
     assert js("return $('results').children.length===1"), 'One player split into a second metadata row'
-    assert js("return root.querySelector('#results .item small').textContent.includes('1.5 MiB')")
+    assert js("return root.querySelector('#results .videoStatus').textContent.includes('1.5 MiB')")
     clickNode('.quality option[value="480"]')
-    assert js("return root.querySelector('#results .item small').textContent.includes('2.0 MiB')")
+    assert js("return root.querySelector('#results .videoStatus').textContent.includes('2.0 MiB')")
     clickNode('.quality option:first-child')
     click('save')
     until(lambda:len(q.waiting)==17)
@@ -1626,9 +1842,10 @@ def check_video_queue(js,click,clickNode,web,request,url,tmp,capture):
     click('redetect')
     until(lambda:js("return $('results').textContent.includes('replacement.mp4')"))
     assert js("return !$('save').disabled && !root.querySelector('.saved')")
-    assert js("return !root.querySelector('#results .item small').textContent.includes('Listed size')")
+    assert js("return !root.querySelector('#results .videoStatus').textContent.includes('Listed size')")
     open_page('four')
-    assert js("return !root.querySelector('.saved') && !$('save').disabled")
+    # The first card can render before the asynchronous history lookup finishes.
+    until(lambda:js("return !root.querySelector('.saved') && !$('save').disabled"))
     open_page('three')
     js("""document.querySelector('script[type="application/ld+json"]').textContent=
         '{"@type":"VideoObject","contentUrl":"https://different.example.org/three/low.mp4","contentSize":"3 MiB"}'""")
@@ -1640,7 +1857,7 @@ def check_video_queue(js,click,clickNode,web,request,url,tmp,capture):
         '{"@type":"VideoObject","contentUrl":"https://media.example.org/three/low.mp4","contentSize":"12 bananas"}'""")
     click('redetect')
     until(lambda:js("""return $('results').children.length===3 &&
-        [...root.querySelectorAll('#results .item small')].every(n=>!n.textContent.includes('MiB'))"""))
+        [...root.querySelectorAll('#results .videoStatus')].every(n=>!n.textContent.includes('MiB'))"""))
     js("localStorage.removeItem('qualityPicker')")
     request('/url',{'url':url+'/blank'})
     js("sessionStorage.removeItem('registered')")
@@ -1768,7 +1985,7 @@ def check_queued_hls(js,click,clickNode,queue,net,request,url,capture):
     assert js("return !$('originControl').hidden && $('selectHls').disabled && window.timingReads===1")
     assert net.requests[start:]==[playlist,*alternatives,playlist,part,playlist,part]
     clickNode('#hlsSource option[value="1"]')
-    until(lambda:js("return $('selectHls').checked && $('save').textContent==='Download 720p HLS'"))
+    until(lambda:js("return $('selectHls').checked && !$('save').disabled && $('save').textContent==='Download 720p HLS'"))
     assert net.requests[start+8:]==[alternate] and not queue.waiting
     click('save')
     until(lambda:entries()[-1]['event']=='submit_hls')
@@ -1922,7 +2139,7 @@ def check_gone_links(js,click,clickNode,web,net,request,url,tmp):
     click('retryHls')
     request('/url',{'url':url+'/web/streams'})
     click('toggle')
-    until(lambda:js("return $('selectHls').checked && $('save').textContent==='Download 720p HLS'"))
+    until(lambda:js("return $('selectHls').checked && !$('save').disabled && $('save').textContent==='Download 720p HLS'"))
     clickNode('#hlsSource option[value="0"]')
     until(lambda:js("return !$('selectHls').disabled && $('hlsInfo').textContent.includes('410')"))
     click('selectHls')
@@ -2447,14 +2664,17 @@ best.m3u8
     reads=paste([active,mp4,webm,master,bare,site+'other.m4v',mp4+'?token=private',
                  base+'clip-720p.mp4','https://127.0.0.1/clip-720p.mp4',site+'bad-720p.mpd','/web/unloaded'])
     assert reads==['/web/unloaded'],reads
-    assert net.probes[probes:]==[('HEAD',u) for u in (active,mp4,webm)],net.probes[probes:]
+    assert net.probes[probes:]==[('HEAD',active),('HEAD',mp4),('HEAD',webm),
+        ('GET',site+'start.mp4'),('HEAD',site+'other.m4v'),('GET',site+'other.m4v'),
+        ('HEAD',base+'clip-720p.mp4')],net.probes[probes:]
     assert net.requests[before:]==[master,site+'high.m3u8',bare]
-    assert js("return $('save').textContent==='Download 4' && $('note').textContent.includes('4 ignored')"),js("return $('note').textContent")
-    print('Media paste ready in',round(time.monotonic()-began,2),'seconds, 3 HEAD, 3 playlists, 1 HTML')
+    assert js("return $('save').textContent==='Download 5' && $('note').textContent.includes('3 ignored')"),js("return $('note').textContent")
+    print('Media paste ready in',round(time.monotonic()-began,2),'seconds, 5 HEAD, 2 bounded probes, 3 playlists, 1 HTML')
     click('save')
-    until(lambda:len(q.waiting)==4)
-    assert [(j['url'],j['height']) for j in q.waiting if not j.get('hls')]==[(active,720),(mp4,720),(webm,1080)]
-    assert q.waiting[-1]['hls'].variant.urls==(site+'high.m3u8',)
+    until(lambda:len(q.waiting)==5)
+    assert [(j['url'],j['height']) for j in q.waiting if not j.get('hls')]==[
+        (active,720),(mp4,720),(webm,1080),(base+'clip-720p.mp4',720)]
+    assert q.waiting[3]['hls'].variant.urls==(site+'high.m3u8',)
     assert all('sourcePage' not in j['info'] and site not in json.dumps(j['info']) for j in q.waiting)
     assert all(site not in path.read_text() for path in root.rglob('*.json'))
     q.action(dict(op='clearQueue',tickets=[j['ticket'] for j in q.waiting]))
@@ -2467,7 +2687,7 @@ best.m3u8
         })""")
     probes=len(net.probes)
     assert paste([active])==[]
-    assert not net.probes[probes:] and js("return $('save').disabled")
+    assert net.probes[probes:]==[('HEAD',active),('GET',active)] and js("return $('save').disabled")
     # Reuse active evidence for the exact page, including a source absent from its HTML.
     visit(['later.m3u8'])
     paths=['/web/discovery','/web/choice','/videos/second','/web/unloaded']
@@ -2920,7 +3140,7 @@ def check_hls(js,click,clickNode,queue,net):
     until(lambda:js("return !$('hls').hidden && !$('reviewHls').disabled"))
     assert js("return $('player').hidden && $('save').disabled && $('hlsSource').options.length===1")
     click('redetect')
-    assert not net.requests
+    assert not net.requests,net.requests
     assert js("return $('hlsSource').textContent.includes('media.example.org')")
     js("window.deferHls=true")
     click('reviewHls')
@@ -2981,21 +3201,25 @@ def check_streams(js,click,clickNode,queue,net):
     assert labels==['1080p','720p','480p','Unknown quality'],labels
     assert js("return getComputedStyle($('hlsSource')).color===getComputedStyle(root.querySelector('section')).color")
     assert js("return $('reviewHls').textContent==='Check 1080p' && $('save').disabled && $('save').textContent==='Download selected'")
-    assert js("return !$('directHeading') && $('results').firstElementChild===$('hls') && $('results').children.length===2 && $('results').textContent.includes('Direct resolutions')")
+    assert js("return !$('directHeading') && $('results').firstElementChild===$('hls') && $('results').children.length===2 && $('results').textContent.includes('Available resolutions')")
     assert js("return !$('detection').open && !$('options').open && $('player').hidden")
     click('sizing')
-    assert js("return [...root.querySelectorAll('details')].every(d=>d.open) && !$('player').hidden")
+    assert js("""return $('reviewTags').open && !$('reviewTags').hidden && !$('player').hidden &&
+        $('manualLinks').hidden && !$('manualLinks').open &&
+        [...$('reviewPanel').querySelectorAll('details')].every(d=>d.open || d.closest('[hidden]'))""")
     assert js("""const list=$('videoList'), files=$('results'), stream=$('hls');
         if(!list || !list.contains(stream) || !list.contains(files)) return false;
-        list.scrollTop=list.scrollHeight;
-        const bounds=list.getBoundingClientRect(), bottom=files.querySelector('article:not(#hls) .metadata dd:last-child').getBoundingClientRect();
+        const source=[...files.querySelectorAll('article:not(#hls) .metadata dd')].at(-1);
+        source.scrollIntoView({block:'end'});
+        const bounds=list.getBoundingClientRect(), bottom=source.getBoundingClientRect();
         return files.lastChild.textContent.includes('An extended description') &&
-          list.clientHeight>=$('reviewPanel').clientHeight-70 && list.scrollTop>0 &&
+          list.clientHeight>=$('reviewPanel').clientHeight-$('pasteGroup').parentElement.offsetHeight-81 &&
+          $('collect').getBoundingClientRect().bottom<=bounds.top && list.scrollTop>0 &&
           stream.getBoundingClientRect().bottom<bounds.top && bottom.top>=bounds.top && bottom.bottom<=bounds.bottom+1 &&
           files.scrollHeight<=files.clientHeight+1 && list.scrollWidth<=list.clientWidth+1"""),'Metadata needs the full list'
     js("$('videoList').scrollTop=0")
     click('sizing')
-    assert js("return [...root.querySelectorAll('details')].every(d=>!d.open) && $('player').hidden")
+    assert js("return [...$('reviewPanel').querySelectorAll('details')].every(d=>!d.open) && $('player').hidden")
     start=len(net.requests)
     click('reviewHls')
     until(lambda:js("return $('hlsInfo').textContent.includes('Encrypted')"))
@@ -3509,7 +3733,7 @@ def check_mixed_sources(js, click):
     click('redetect')
     until(lambda:js("return $('report').textContent.includes('1080p decoded')"))
     summary,report=js("return [$('player').innerText,$('report').textContent]")
-    assert js("return $('results').textContent.includes('360p · MP4 · below minimum') && $('save').disabled")
+    assert js("return $('results').textContent.includes('360p') && $('results').textContent.includes('Below your '+$('minimum').value+'p minimum') && $('save').disabled")
     js("""const tabs=window.GM_getTabs;
         window.GM_getTabs=cb=>tabs(({one})=>cb({
             idle:{tubePocket:{...one.tubePocket,playerMax:0,token:'d'.repeat(32)}},one
@@ -3522,17 +3746,17 @@ def check_mixed_sources(js, click):
     assert not any(s in report.lower() for s in ['example','clip','private','field study']),report
     assert js("let row;GM_getTabs(t=>row=t.one.tubePocket);return row.info.heights")==[360]
     assert js("return $('save').disabled && !root.querySelector('.quality select')")
-    click('collect')
+    click('backToPage')
     until(lambda:js("return !$('player').hidden && $('results').children.length===2 && !$('hls').hidden"))
     # The same page is eligible for low-quality cleanup only below the minimum.
     for height in (720,480):
         js(f"window.heightNow={height};document.querySelectorAll('video')[1].dispatchEvent(new Event('resize'))")
         until(lambda:js(f"return $('player').textContent.includes('{height}p decoded')"))
-        assert js("return $('results').textContent.includes('360p · MP4') && $('save').disabled")
+        assert js("return $('results').textContent.includes('360p') && $('save').disabled")
         click('collect')
         assert js("return $('cleanup').hidden")==(height==720)
         if height==720:
-            click('collect')
+            click('backToPage')
             until(lambda:js("return $('results').children.length===2 && !$('hls').hidden"))
     # Playback improves after collection. The receiving tab must check again.
     js("""window.confirm=()=>true;
@@ -3563,7 +3787,7 @@ def check_redetect(js, click, clickNode):
     click('toggle')
     until(lambda:js("return $('online').textContent.startsWith('Connected') && $('results').children.length===2 && !$('hls').hidden"))
     assert js("return $('player').textContent.includes('1440p, 1080p, 720p, 480p, 360p')"),'deferred player labels'
-    assert js("return $('save').disabled && $('results').textContent.includes('480p · MP4 · below minimum')")
+    assert js("return $('save').disabled && $('results').textContent.includes('480p') && $('results').textContent.includes('Below your '+$('minimum').value+'p minimum')")
     click('redetect')
     until(lambda:js("return $('note').textContent.includes('No change')"))
     assert js("return !$('detection').open")
@@ -3608,7 +3832,7 @@ def check_redetect(js, click, clickNode):
     click('collect')
     assert js("return $('redetect').hidden && $('detection').hidden && !$('refreshTabs').hidden")
     assert js("return $('results').children.length===1 && $('results').textContent.includes('current.mp4')")
-    assert js("return $('results').textContent.includes('1440p · MP4')")
+    assert js("return $('results').textContent.includes('1440p')")
     print('PASS · pre-playback discovery, passive redetection, labels and fresh tab data')
 
 def check_player_qualities(js, click, clickNode):
@@ -3631,16 +3855,16 @@ def check_player_qualities(js, click, clickNode):
     js("""const v=document.querySelector('video');
         v.src='https://cdn.example.org/360p.mp4';
         v.textContent='Fallback 1080p'""")
-    until(lambda:js("return $('results').textContent.includes('360p · MP4 · below minimum')"))
+    until(lambda:js("return $('results').textContent.includes('360p') && $('results').textContent.includes('Below your '+$('minimum').value+'p minimum')"))
     click('collect')
     assert js("return $('results').children.length===1 && $('cleanup').hidden")
-    click('collect')
+    click('backToPage')
     until(lambda:js("return $('player').hidden && $('results').children.length===2 && !$('hls').hidden"))
     # The decoded frame height is stronger evidence than the filename.
     js("""const v=document.querySelector('video');
         Object.defineProperties(v,{videoHeight:{value:720},currentSrc:{value:v.src}});
         v.dispatchEvent(new Event('loadedmetadata'))""")
-    until(lambda:js("return $('results').textContent.includes('720p · MP4') && !$('save').disabled"))
+    until(lambda:js("return $('results').textContent.includes('720p') && !$('save').disabled"))
     js("""const tag=document.createElement('script');
         tag.type='application/json';
         tag.textContent=JSON.stringify({sources:[
@@ -3660,7 +3884,7 @@ def check_player_qualities(js, click, clickNode):
     clickNode('.quality option[value="480"]')
     assert js("return $('save').disabled && !root.querySelector('#results article:not(#hls) input').disabled")
     clickNode('.quality option[value="720"]')
-    assert js("return $('results').textContent.includes('Player · ') && $('results').textContent.includes('720p · MP4')")
+    assert js("return $('results').textContent.includes('Player · ') && $('results').textContent.includes('720p')")
     js("document.querySelector('button[data-quality=\"240\"]').dataset.quality='144'")
     until(lambda:js("return $('player').textContent.includes('144p') && !$('player').textContent.includes('240p')"))
     js("""document.body.insertAdjacentHTML('beforeend','<ul class="quality-options"><li>540p</li></ul>')""")
@@ -3671,22 +3895,22 @@ def check_player_qualities(js, click, clickNode):
     print('PASS · playback labels, preview exclusion and direct player sources')
 
 def check_tab_refresh(js, click, clickNode):
-    js("""
+    js(f"""
       window.testTabIds=['one','two','skip'];
-      for (const [key,id] of [['one','a'],['two','b'],['skip','d'],['three','c'],['copy','c']]) {
-        const best={height:1080,ext:'mp4',url:'https://video.sb-cd.com/high.mp4'};
-        const alternates=id==='a'?[{...best,height:720,url:'https://video.sb-cd.com/alt.mp4'},
-            {...best,height:480,url:'https://video.sb-cd.com/low.mp4'}]:[];
-        GM_setValue('mockTab-'+key,{tubePocket:{
+      for (const [key,id] of [['one','a'],['two','b'],['skip','d'],['three','c'],['copy','c']]) {{
+        const best={{height:1080,ext:'mp4',url:'https://video.{HOSTS['sb_cdn']}/high.mp4'}};
+        const alternates=id==='a'?[{{...best,height:720,url:'https://video.{HOSTS['sb_cdn']}/alt.mp4'}},
+            {{...best,height:480,url:'https://video.{HOSTS['sb_cdn']}/low.mp4'}}]:[];
+        GM_setValue('mockTab-'+key,{{tubePocket:{{
           token:(key==='copy'?'f':id).repeat(32),page:location.origin+'/'+id+'/video/title',
-          info:{id,title:id},best,alternates
-        }});
-      }
+          info:{{id,title:id}},best,alternates
+        }}}});
+      }}
     """)
     def cards():
         return js("""return Array.from($('results').children, card=>[
           card.querySelector('label span').firstChild.data,card.querySelector('input').checked,
-          card.querySelector('select')?.value || ''
+          card.querySelector('.quality select')?.value || ''
         ])""")
     click('collect')
     clickNode('.quality option[value="720"]')
@@ -3701,7 +3925,7 @@ def check_tab_refresh(js, click, clickNode):
     assert js("return root.activeElement===window.firstCheck && firstCheck.isConnected")
     clickNode('.quality option[value="480"]')
     assert cards()==[['b',True,''],['a',False,'480'],['d',False,'']],cards()
-    assert js("return root.activeElement===$('results').children[1].querySelector('select') && getComputedStyle($('results').children[1].querySelector('.exclusion')).color==='rgb(255, 218, 83)'")
+    assert js("return root.activeElement===$('results').children[1].querySelector('.quality select') && getComputedStyle($('results').children[1].querySelector('.exclusion')).color==='rgb(255, 218, 83)'")
     clickNode('#results article:nth-child(2) input')
     assert cards()==[['a',True,'480'],['b',True,''],['d',False,'']],cards()
     clickNode('.quality option[value="720"]')
@@ -3721,9 +3945,9 @@ def check_tab_refresh(js, click, clickNode):
     assert js("return $('save').disabled && $('results').textContent.includes('Quality unavailable')")
     clickNode('.quality option[value=""]')
     assert js("return $('save').textContent==='Download 1'")
-    js("""
+    js(f"""
       const tab=GM_getValue('mockTab-one');
-      Object.assign(tab.tubePocket,{versions:true,alternates:[{...tab.tubePocket.best,url:'https://video.sb-cd.com/other.mp4'}]});
+      Object.assign(tab.tubePocket,{{versions:true,alternates:[{{...tab.tubePocket.best,url:'https://video.{HOSTS['sb_cdn']}/other.mp4'}}]}});
       tab.tubePocket.info.heights=[1080];
       GM_setValue('mockTab-one',tab);
     """)
@@ -3740,7 +3964,7 @@ def check_tab_refresh(js, click, clickNode):
     js("window.testTabIds=[]")
     click('refreshTabs')
     assert not cards() and js("return $('save').disabled")
-    click('collect')
+    click('backToPage')
     assert js("return $('refreshTabs').hidden")
     js("delete window.testTabIds")
 
@@ -3785,6 +4009,7 @@ def check_filename_fallback(js,click,clickNode,web,request,url,tmp):
         return js("return root.querySelector('.preview:not([hidden]) summary code')?.textContent")
 
     example='{author||site} - {title}'
+    optional='{title}{? ({date})}'
     try:
         for case,pattern,expected in (
             ('present',example,'Nora - Trail.mp4'),
@@ -3795,6 +4020,8 @@ def check_filename_fallback(js,click,clickNode,web,request,url,tmp):
             ('zero','{views||author} - {title}','0 - Trail.mp4'),
             ('unknown','{author||genre} - {title}','Unknown - Trail.mp4'),
             ('legacy','{author} - {title}','Unknown - Trail.mp4'),
+            ('dated',optional,'Trail (1973-03-01).mp4'),
+            ('undated',optional,'Trail.mp4'),
         ):
             output=library/case
             output.mkdir()
@@ -3810,20 +4037,42 @@ def check_filename_fallback(js,click,clickNode,web,request,url,tmp):
                 click('videos')
             if not js("return $('options').open"):
                 clickNode('#options summary')
-            edit(pattern)
+            if case=='dated':
+                edit('{title} ({date})')
+                js("const input=$('pattern');input.setSelectionRange(7,input.value.length,'backward');")
+                click('makeOptional')
+                assert js("""return [$('pattern').value,$('pattern').selectionStart,
+                    $('pattern').selectionEnd,$('pattern').selectionDirection,
+                    root.activeElement===$('pattern')]""")==[optional,9,18,'backward',True]
+                assert js("return $('patternPreview').querySelector('code').textContent")==expected
+                until(lambda:q.config['pattern']==optional and js("return $('saved').textContent==='Saved'"))
+                clickNode('#options summary')
+                clickNode('#options summary')
+                assert js("return $('pattern').value")==optional
+            elif case=='undated':
+                assert js("return $('pattern').value")==optional
+                assert js("return root.querySelector('.preview small').textContent")=='Optional fields omitted · {date}'
+            else:
+                edit(pattern)
             assert preview()==expected,(case,preview(),expected)
             until(lambda:q.config['pattern']==pattern and js("return $('saved').textContent==='Saved'"))
             if case in ('unknown','legacy'):
-                unavailable='author, genre' if case=='unknown' else 'author'
+                unavailable='{author}, {genre}' if case=='unknown' else '{author}'
                 assert js("return root.querySelector('.preview small').textContent")=='Unavailable · '+unavailable
             if case=='present':
-                for bad in ('{title} {author|site}', '{title} {author||}', '{title} {author||site||id}',
-                            '{title} {author||path}', '{title} {path||site}'):
+                for bad in ('{title} {author|site}', '{title} {author||}', '{title} {author||site||}',
+                            '{title} {author||path}', '{title} {path||site}', '{title}{? {?{date}}}'):
                     edit(bad)
                     assert preview()=='Check the filename pattern',(bad,preview())
                     until(lambda:js("return $('saved').textContent==='Unsaved' && "
-                                    "$('note').textContent.includes('Filename pattern received')"))
+                                    "!$('patternError').hidden && $('pattern').getAttribute('aria-invalid')==='true' && "
+                                    "$('save').disabled"))
                     assert q.config['pattern']==example
+                assert not any(data.get('pattern')==bad for data in calls[started:])
+                js("$('nameLimit').value='64';$('nameLimit').dispatchEvent(new Event('input'));")
+                until(lambda:q.config['nameLimit']==64)
+                assert q.config['pattern']==example
+                assert js("return $('pattern').value")==bad
                 edit(pattern)
                 until(lambda:js("return $('saved').textContent==='Saved'"))
                 assert preview()==expected
@@ -3844,10 +4093,576 @@ def check_filename_fallback(js,click,clickNode,web,request,url,tmp):
                 assert item['info'].get('author','')==('\u0085' if case=='blank' else '')
             if case=='tags':
                 assert item['info']['tags']==['\u0085','\u0085\u0085']
-        assert len(q.history)==8
-        print('PASS · Firefox pattern edits and validation, local preview and eight verified helper filenames')
+        assert len(q.history)==10
+        print('PASS · Firefox pattern actions and validation, local previews and ten verified helper filenames')
     finally:
         web.queue=before
+
+
+def check_unified(js,click,clickNode,web,net,request,url,tmp,capture):
+    from urllib.parse import quote
+    prior=web.queue
+    before=len(net.requests),len(net.probes),len(net.sent)
+    web.queue=q=pocket.Queue(tmp/'unified')
+    q.action(dict(op='settings',rights=True))
+    page=f'https://{HOSTS["xh"]}/videos/fixture-xhA1234'
+    digest=hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
+    # Earlier stream-only tabs used a separate HLS identity for the same page.
+    ident='web'+hashlib.sha256((page+'\nhls').encode()).hexdigest()[:61]
+    base='https://media.example.org/unified-'
+    master=base+'master.m3u8'
+    net.files[master]=b'''#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=1920x1080
+unified-high.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=50,RESOLUTION=1280x720
+unified-mid.m3u8
+'''
+    net.files[base+'high.m3u8']=net.files[base+'mid.m3u8']=TRACK
+    album=dict(title='Album',tags=['Music'])
+    q.restore_session(dict(version=1,paused=True,completed=[],choices=[
+        dict(id=ident,sourcePage=page,sourceId='src'+digest,height=720,title='Old name',
+             fixedQuality=True,playlistMeta=album,editedTags=['Edited'])]))
+    info={'@type':'VideoObject','url':page,'author':'Artist','uploader':'Channel',
+          'datePublished':'1973-03-01','uploadDate':'2020-01-05','keywords':['Song'],
+          'thumbnailUrl':base+'cover.jpg'}
+    html=(f'<link rel="canonical" href="{page}"><title>Time</title><script type="application/ld+json">'+
+          json.dumps(info)+'</script><script>window.initials='+json.dumps(dict(
+          videoModel=dict(idHashSlug='xhA1234',sources={'1080p':base+'1080.mp4','hls':master})))+'</script>')
+    def visit(href):
+        request('/url',{'url':url+'/web/provider-unified'+('single' if href==page else 'home')+'#'+quote(href,safe='')})
+        js("return window.openPocket()")
+        until(lambda:js("return root && $('rights').checked"))
+    try:
+        with patch.object(pocket.discovery,'read',return_value=html) as read:
+            visit('https://example.org/home')
+            click('work')
+            click('reviewPending')
+            until(lambda:js("return !$('pasteGroup').disabled && $('note').textContent.startsWith('Reviewed')"))
+            assert read.call_count==1,js("return $('results').textContent")
+            assert js("""const card=$('results').querySelector('article');
+                const select=card.querySelector('.quality select');
+                return [select.value,[...select.options].map(o=>o.value),card.querySelector('.item input').checked,
+                   [...card.querySelectorAll('.tagText')].map(t=>t.textContent),submits]""")==[
+                   '720',['','1080','720'],False,['Edited'],0]
+            clickNode('#results .item input')
+            assert js("return $('save').textContent")== 'Download 720p'
+            click('save')
+            until(lambda:len(q.waiting)==1)
+            job,=q.waiting
+            assert job['id']==ident and job['height']==720 and job['fixedQuality'] and job['fixedAudio'] is None
+            assert job['hls'].variant.urls==(base+'mid.m3u8',)
+            assert job['info']['tags']==['Edited'] and job['info']['playlist']=='Album'
+            assert job['info']['published']=='1973-03-01' and job['info']['uploaded']=='2020-01-05'
+            with q.guard:
+                q.waiting.remove(job)
+                job.update(expires=q.clock(),segmentsDone=job['hls'].segments)
+                q.finish(job,'Explicit quality or audio unavailable')
+            visit('https://example.org/home')
+            click('work')
+            until(lambda:js("return !!$('entries').querySelector('a.viewVideo')"))
+            assert js("""const link=$('entries').querySelector('a.viewVideo');
+                return [link.href,link.target,link.rel,!!$('entries').querySelector('.meter'),
+                    $('entries').querySelector('.queueActions button:last-child').textContent]""")==[
+                        page,'_blank','noopener noreferrer',False,'Restart']
+            clickNode('#entries .queueActions button:last-child')
+            until(lambda:len(q.waiting)==1)
+            job,=q.waiting
+            assert not q.failed and job['refreshOnRetry'] and job['height']==720 and job['fixedQuality']
+            assert job['info']['tags']==['Edited'] and job['info']['playlist']=='Album'
+            print('PASS · closed source tab, failed row link and one-click HLS restart after review expiry')
+            q.action(dict(op='clearQueue',tickets=[job['ticket']]))
+            visit(page)
+            until(lambda:js("return !$('save').disabled && !!$('results').querySelector('.quality select')"))
+            assert js("return $('results').querySelectorAll('article:not([hidden])').length")==1
+            assert js("return $('save').textContent")=='Download 1080p'
+            net.direct[base+'1080.mp4']=410
+            clickNode('#results .quality option[value="1080"]')
+            until(lambda:js("return !$('save').disabled && $('results').querySelector('.quality select').value==='1080'"))
+            click('save')
+            until(lambda:len(q.waiting)==1)
+            job,=q.waiting
+            assert job['hls'].variant.urls==(base+'high.m3u8',) and job['fixedQuality'] and not job['fixedAudio']
+            q.action(dict(op='clearQueue',tickets=[job['ticket']]))
+            visit('https://example.org/home')
+            visit(page)
+            until(lambda:js("return !$('save').disabled && !!$('results').querySelector('.quality select')"))
+            clickNode('#results .quality option[value="1080"]')
+            until(lambda:js("return !$('save').disabled && $('results').querySelector('.quality select').value==='1080'"))
+            assert q.choices and js("return $('results').querySelector('.mediaSource').textContent.includes('HLS')")
+            with q.guard:
+                q.choices.clear()
+            net.direct.pop(base+'1080.mp4')
+            click('save')
+            until(lambda:len(q.waiting)==1)
+            job,=q.waiting
+            assert job['url']==base+'1080.mp4' and job['fixedQuality'] and not job.get('hls')
+            assert js("return submits")==1
+            print('PASS · closed-tab saved selection, independent dates, playlist edits and one-click same-quality fallback both ways')
+        # A refreshed URL can win without being in the original source menu.
+        # Enabling logging after that check replays its result in the start event.
+        q.debug_path=tmp/'fallback.log'
+        visit('https://example.org/home')
+        page=page.replace('xhA1234','xhB1234')
+        def player(name):
+            model=dict(idHashSlug='xhB1234',sources={'hls':base+name+'.m3u8'})
+            return '<script>window.initials='+json.dumps(dict(videoModel=model))+'</script>'
+        net.files[base+'low.m3u8']=b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=854x480\nunified-mid.m3u8\n'
+        with patch.object(pocket.discovery,'read',side_effect=[player('low'),player('master'),player('master')]), patch.object(
+                pocket.discovery,'fallback',side_effect=lambda client,page,source,result:result):
+            visit(page)
+            until(lambda:js("return !$('save').disabled && $('save').textContent.includes('1080p')"))
+            click('settings')
+            click('debug')
+            until(lambda:js("return $('debugStatus').textContent.length>0"))
+            assert js("return $('debug').checked"),js("return $('debugStatus').textContent")
+            record=json.loads(q.debug_path.read_text().splitlines()[0])
+            assert record['event']=='start' and record['height']==1080 and record['result']=='ready'
+            assert 'source' not in record and 'example.org' not in q.debug_path.read_text()
+            click('videos')
+            click('redetect')
+            def confirmed():
+                return [entry for line in q.debug_path.read_text().splitlines()
+                        if (entry:=json.loads(line))['event']=='check_quality' and entry['result']=='ready']
+            until(confirmed)
+            assert confirmed()[-1]['source']==1 and js("return $('debug').checked")
+            click('debugActive')
+            print('PASS · page logging after checking a refreshed source outside the original menu')
+        from test_candidate_tagging import sample
+        archive=tmp/'stream-archive'
+        archive.mkdir()
+        local=archive/'Night train through the mountains.mkv'
+        sample(local)
+        output=tmp/'stream-output'
+        (output/'Trips').mkdir(parents=True)
+        now=[0]
+        web.queue=q=pocket.Queue(output,on_demand=True,monotonic=lambda:now[0])
+        q.action(dict(op='settings',rights=True,routeVersion=q.route_version,
+                      tagRoutes=[dict(tag='travel',folder='Trips')]))
+        q.action(dict(op='pause',paused=True))
+        folder=dict(op='comparisonFolder',approved=True,path=str(archive))
+        q.action(dict(folder,add=True))
+        q.action(dict(folder,option='embedded',enabled=True,folderVersion=q.folder_version))
+        visit('https://example.org/home')
+        page=f'https://www.{HOSTS["ph"]}/view_video.php?viewkey=abc123&pkey=123'
+        data={'@type':'VideoObject','keywords':['travel']}
+        html=('<title>Night train through the mountains</title><script type="application/ld+json">'+
+              json.dumps(data)+'</script><script>var flashvars_1='+json.dumps(dict(
+              mediaDefinitions=[dict(format='hls',videoUrl=master)]))+'</script>')
+        with patch.object(pocket.discovery,'read',return_value=html):
+            visit(page)
+            try:
+                until(lambda:js("return !!$('results').querySelector('.checkQuality') && !$('save').disabled"))
+                clickNode('#results article .item input')
+                assert js("return $('save').disabled && $('count').textContent.startsWith('0 selected')")
+                clickNode('#results .folderCandidates')
+                now[0]+=pocket.hls.REVIEW_SECONDS
+                clickNode('#results .checkQuality')
+                until(lambda:js("return !!$('results').querySelector('.candidateEntry [role=status] button')"))
+                clickNode('#results .candidateEntry [role=status] button')
+                until(lambda:js("return !!$('results').querySelector('.checkQuality') && !root.querySelector('.candidateEntry [role=status] button')"))
+                clickNode('#results .checkQuality')
+                until(lambda:js("return !!$('results').querySelector('.upgradeCandidate:enabled')"))
+                clickNode('#results .upgradeCandidate')
+                now[0]+=pocket.COMPARE_SECONDS+1
+                def rejected(reason):
+                    click('queueUpgrade')
+                    until(lambda:js("return root.querySelector('.upgradeDialog[open] [role=alert]')?.textContent.includes("
+                                    +json.dumps(reason)+")"),5)
+                    assert not q.waiting
+                    assert js("""return !$('queueUpgrade').disabled && $('results').querySelector('.measurement')
+                        .textContent.includes('720p on disk · 1080p available')""")
+                with patch.object(q,'approve_upgrade',side_effect=pocket.Problem('Queue full')):
+                    rejected('Queue full')
+                with patch.dict(q.saved_providers,{pocket.discovery.identity(page):'olderId'}):
+                    rejected('No upgrade added')
+                js('window.deferSubmit=true')
+                click('queueUpgrade')
+                until(lambda:len(q.waiting)==1,5)
+                until(lambda:js("return !!window.finishSubmit"))
+                assert js("return !!root.querySelector('.upgradeDialog[open]') && $('queueUpgrade').disabled")
+                js('window.finishSubmit()')
+                until(lambda:js("return !root.querySelector('.upgradeDialog[open]')"))
+                click('work')
+                until(lambda:js("return $('entries').innerText.includes('Night train')"))
+            except AssertionError:
+                raise AssertionError(js("return [$('note').textContent,root.querySelector('.upgradeDialog')?.textContent,$('results').textContent.slice(-1400)]"))
+            job,=q.waiting
+            assert job['height']==1080 and job['hls'] and job['upgradeCopies'][0].path==str(local)
+            assert job['location']['path']==str(output/'Trips')
+            print('PASS · rejected and skipped upgrades preserve measurements, routed HLS queues once after scan expiry')
+    finally:
+        net.direct.pop(base+'1080.mp4',None)
+        del net.requests[before[0]:]
+        del net.probes[before[1]:]
+        del net.sent[before[2]:]
+        for key in list(net.files):
+            if key.startswith(base):
+                del net.files[key]
+        web.queue=prior
+
+
+def check_providers(js,click,clickNode,web,net,request,url,tmp,capture):
+    from urllib.parse import quote
+    old=web.queue
+    before=len(net.requests),len(net.probes)
+    files=net.files.copy()
+    web.queue=q=pocket.Queue(tmp/'provider-output')
+    q.action(dict(op='settings',rights=True))
+    q.action(dict(op='pause',paused=True))
+    ph=f'https://www.{HOSTS["ph"]}/view_video.php?viewkey=abc123'
+    sb=f'https://{HOSTS["sb"]}/abc/video/example'
+    xh=f'https://{HOSTS["xh"]}/videos/fixture-xhA1234'
+    playlist=f'https://www.{HOSTS["ph"]}/playlist/123'
+    gone=f'https://{HOSTS["xh"]}/videos/'+'a-long-synthetic-title-'*7+'with-a-legacy-id-12345678'
+    slow=f'https://www.{HOSTS["ph"]}/view_video.php?viewkey=timeout1'
+    limited=f'https://www.{HOSTS["ph"]}/view_video.php?viewkey=limited1'
+    held=f'https://{HOSTS["ph"]}/view_video.php?viewkey=held1'
+    retry_page=f'https://www.{HOSTS["ph"]}/view_video.php?viewkey=retry1'
+    other_page='https://other.example.org/watch/123'
+    direct='https://media.example.org/'
+    master=direct+'r'*120+'-retry-master.m3u8?signature=hidden'
+    child=direct+'retry-best.m3u8'
+    reads=[]
+    session=dict(urls=[sb,playlist],status='ready',revision='1')
+    aged=[ph.replace('abc123',f'aged{i:03}') for i in range(62)]
+    album=[ph.replace('abc123',suffix) for suffix in ('time123','money123')]
+    # Keep the first page open until Firefox starts the second lookup.
+    # A serial implementation hits the guard timeout and fails the overlap check.
+    allow_list=threading.Event()
+    allow_members=threading.Event()
+    second_started=threading.Event()
+    overlap=[]
+    def fetch(client,page,**kwargs):
+        reads.append(page)
+        if page==playlist:
+            assert allow_list.wait(12)
+            return ('var itemsCount=398;<div id="js-aboutPlaylistTabView"><div id="tagSection">'
+                    '<a class="isTag">Pink Floyd</a><a class="isTag">1973</a></div></div>'
+                    f'<ul id="videoPlaylist"><li><a href="{album[0]}">Time</a></li>'
+                    f'<li><a href="{album[1]}">Money</a></li></ul>')
+        if page in album:
+            if page==album[0] and not overlap:
+                overlap.append(second_started.wait(8))
+                assert allow_members.wait(12)
+            if page==album[1]:
+                second_started.set()
+            title=('Time','Money')[album.index(page)]
+            entry=(dict(format='hls',quality='1080',videoUrl=direct+'portrait.m3u8') if page==album[1] else
+                   dict(quality='720',videoUrl=direct+'time.mp4'))
+            data={'@type':'VideoObject','author':{'name':'Pink Floyd'},'keywords':[title,'1973'],
+                  'datePublished':'2020-01-05','duration':'PT5M'}
+            return (f'<title>{title}</title><script type="application/ld+json">'+json.dumps(data)+
+                    '</script><script>var flashvars_1='+json.dumps(dict(mediaDefinitions=[entry]))+'</script>')
+        if page==gone:
+            raise pocket.Problem('Gone',status=410)
+        if page==slow:
+            raise pocket.Problem('Deadline reached',reason='request_timeout')
+        if page==limited:
+            raise pocket.Denied('Rate limited',status=429)
+        if page in aged:
+            entry=(dict(format='hls',videoUrl=direct+'provider.m3u8') if page==aged[-1] else
+                   dict(quality='720',videoUrl=direct+page[-7:]+'.mp4'))
+            return '<script>var flashvars_1='+json.dumps(dict(mediaDefinitions=[entry]))+'</script>'
+        if page==other_page:
+            return f'<title>Other page</title><meta name="author" content="Nick Mason"><video src="{master}"></video>'
+        if page==retry_page:
+            return ('<title>Night train through the mountains</title><script>var flashvars_2='+
+                    json.dumps(dict(mediaDefinitions=[dict(format='hls',videoUrl=master)]))+'</script>')
+        assert page in (ph,sb,xh),page
+        data=('var stream_data={"720p":["'+direct+'sb.mp4"]};' if page==sb else
+              'var flashvars_1={"mediaDefinitions":[{"quality":"720","videoUrl":"'+direct+'ph.mp4"}]};')
+        header=f'<link rel="canonical" href="{page}">'
+        if page==xh:
+            model=dict(videoModel=dict(id=51,idHashSlug='xhA1234'),videoTagsComponent=dict(
+                videoId=51,tags=[dict(isTag=True,name='Lake'),dict(isCategory=True,name='Travel')]))
+            return header+f'<link rel="preload" href="{direct}provider.m3u8"><script>window.initials={json.dumps(model)}</script>'
+        return header+'<script>'+data+'</script>'
+    net.files[direct+'provider.m3u8']=b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=1920x1080\nprovider-best.m3u8\n'
+    net.files[direct+'portrait.m3u8']=net.files[direct+'provider.m3u8'].replace(b'1920x1080',b'500x1080')
+    net.files[direct+'provider-best.m3u8']=TRACK
+    def visit(name,href):
+        request('/url',{'url':url+'/web/provider-'+name+'#'+quote(href,safe='')})
+        until(lambda:js("return location.pathname==='/web/provider-"+name+"' && typeof window.openPocket==='function'"))
+        if name=='aged':
+            js("""const schedule=window.setInterval;
+                window.setInterval=(fn,ms,...args)=>{
+                    if(ms===1000 && !window.tickPanel){window.tickPanel=fn;return 0}
+                    return schedule(fn,ms,...args)
+                };
+                window.testAge=0;
+                const now=performance.now.bind(performance);
+                performance.now=()=>now()+testAge""")
+        js("return window.openPocket()")
+        until(lambda:js("return root && $('rights').checked"))
+    try:
+        with patch.object(pocket.discovery,'read',side_effect=fetch), patch.object(
+                pocket.firefox_session,'collect',side_effect=lambda *a:dict(session)):
+            visit('single',xh)
+            until(lambda:js("return !$('save').disabled && $('save').textContent.includes('1080p')"))
+            js("$('reviewTags').open=true;$('reviewTagForm').querySelector('textarea').value='new'")
+            clickNode('#reviewTagForm button')
+            until(lambda:js("""return [...$('results').querySelectorAll('.effectiveTags .tagText')]
+                .map(tag=>tag.textContent)""")==['Lake','Travel','new'])
+            assert js("""const box=$('results').querySelector('details.effectiveTags');
+                return !box.open && box.querySelector('summary').textContent==='Tags & metadata · 3'""")
+            clickNode('#results .effectiveTags summary')
+            assert js("return $('results').querySelector('.effectiveTags').open")
+            js("""root.querySelector('section').style.width='332px';
+                $('results').querySelector('.effectiveTags').scrollIntoView({block:'center'})""")
+            capture('hls-tags')
+            clickNode('#results .effectiveTags button[aria-label="Remove Travel from this video"]')
+            assert js("""const tags=$('results').querySelector('.effectiveTags');
+                return tags.open && tags.scrollWidth<=tags.clientWidth+1 &&
+                    tags.querySelector('summary').textContent==='Tags & metadata · 2'""")
+            click('sizing')
+            assert js("return $('results').querySelector('.effectiveTags').open")
+            click('sizing')
+            assert js("return !$('results').querySelector('.effectiveTags').open")
+            click('sizing')
+            assert js("return $('results').querySelector('.effectiveTags').open")
+            click('sizing')
+            click('save')
+            until(lambda:len(q.waiting)==1)
+            assert q.waiting[0]['info']['sourcePage']==xh and not q.waiting[0]['fixedQuality']
+            assert q.waiting[0]['info']['tags']==['Lake','new']
+            visit('paste','https://example.org/home')
+            js('window.prompt=()=>'+json.dumps(' '.join([ph+'&pkey=123',sb,playlist,ph+'&pkey=bad'])))
+            click('pasteGroup')
+            until(lambda:js("return $('count').textContent.includes('2 selected')"))
+            assert reads==[xh,ph,sb],reads
+            visit('session','https://example.org/tabs')
+            assert js("return !$('collect').hidden && !$('collect').disabled && $('collectHelp').hidden")
+            click('collect')
+            until(lambda:js("return $('count').textContent.includes('1 selected')"))
+            session.update(urls=[sb,ph,playlist],revision='2')
+            until(lambda:js("return $('results').querySelectorAll('article:not([hidden])').length===2"))
+            assert reads==[xh,ph,sb,sb,ph],reads
+            click('backToPage')
+            until(lambda:js("return !$('collect').hidden && !$('collect').disabled"))
+            visit('playlist',playlist)
+            until(lambda:js("return $('note').textContent.startsWith('0/398 reviewed · Reading playlist pages')"))
+            until(lambda:reads[-1]==playlist)
+            allow_list.set()
+            until(lambda:js("return $('note').textContent.includes('398 videos exceed the limit of 250')"))
+            assert reads[-1]==playlist and reads.count(ph)==2
+            click('settings')
+            js("$('maxReview').value='398'; $('maxReview').dispatchEvent(new Event('input'))")
+            until(lambda:js("return $('note').textContent.startsWith('0/2 reviewed · Reading page')"))
+            until(lambda:js("return $('note').textContent.startsWith('1/2 reviewed')"))
+            assert overlap==[True] and not js("return $('results').querySelector('article')!==null")
+            allow_members.set()
+            until(lambda:js("return $('note').textContent.includes('2 retrieved · 398 reported')"))
+            assert reads[-3:]==[playlist,*album] and q.config['maxReview']==398
+            def metadata():
+                return js("""return [...root.querySelectorAll('#results article .metadata,#hlsDetails .metadata')]
+                  .map(box=>Object.fromEntries([...box.querySelectorAll('dt button')].map(button=>
+                  [button.textContent,button.parentElement.nextElementSibling.textContent])))
+                  .map(m=>[m['{author}'],m['{quality}'],m['{date}']])""")
+            expected=[['Pink Floyd',quality,'2020-01-05'] for quality in ('720p','1080p')]
+            assert metadata()==expected,metadata()
+            chips=js("""return [...$('results').querySelectorAll('article')].map(card=>
+                [...card.querySelectorAll('.tagText')].map(el=>el.textContent))""")
+            assert chips==[['Time','1973','Pink Floyd'],['Money','1973','Pink Floyd']],chips
+            clickNode('#results article:last-child .itemTagEditor summary')
+            clickNode('#results article:last-child button[aria-label="Remove 1973 from this video"]')
+            click('save')
+            until(lambda:len(q.waiting)==3)
+            members=list(q.waiting)[1:]
+            assert [bool(j['hls']) for j in members]==[False,True]
+            assert [j['info']['tags'] for j in members]==[chips[0],['Money','Pink Floyd']]
+            assert all(j['info']['author']=='Pink Floyd' and j['info']['duration']=='PT5M' and
+                       j['info']['published']=='2020-01-05' for j in members)
+            # Use a clean queue so an already queued item does not suppress automatic checks.
+            web.queue=pocket.Queue(tmp/'author-comparison')
+            web.queue.action(dict(op='settings',rights=True))
+            web.queue.action(dict(op='pause',paused=True))
+            visit('author',album[1]+'&pkey=123')
+            until(lambda:metadata()==expected[1:])
+            session.update(urls=[album[1]+'&pkey=123'],revision='author')
+            visit('compare','https://example.org/home')
+            click('collect')
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 1 of 1')"))
+            assert metadata()==expected[1:],metadata()
+            click('backToPage')
+            js('window.prompt=()=>'+json.dumps(album[1]+'&pkey=123'))
+            click('pasteGroup')
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 1 of 1')"))
+            assert metadata()==expected[1:],metadata()
+            assert 'Pink Floyd' not in js("return [...$('results').querySelectorAll('.tagText')].map(t=>t.textContent)")
+            print('PASS · overlapping playlist lookups and matching metadata across four entry points')
+            # Respect a refusal even with a second review slot available.
+            click('backToPage')
+            start=len(reads)
+            js('window.prompt=()=>'+json.dumps(' '.join([limited,held,ph])))
+            click('pasteGroup')
+            until(lambda:js("return $('note').textContent.includes('Stopped at 1 of 3 (HTTP 429)')"))
+            assert reads[start:]==[limited]
+            visit('gone','https://example.org/home')
+            js('window.prompt=()=>'+json.dumps(' '.join([playlist,gone,gone,sb])))
+            click('pasteGroup')
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 2 of 2')"))
+            assert reads[-2:]==[gone,sb],reads
+            assert js(f"""return $('results').textContent.includes('Link 2 · {HOSTS['xh']} · 12345678') &&
+                $('results').textContent.includes('Public page gone · HTTP 410') &&
+                !$('collect').hidden && !$('collect').disabled && !$('backToPage').hidden""")
+            def sources():
+                return js("""return [...$('results').querySelectorAll('a.reviewSource')].map(a=>
+                    [a.href,a.target,a.rel,a.textContent.includes(a.href),a.textContent==='View video'])""")
+            assert sources()==[[gone,'_blank','noopener noreferrer',False,True]]
+            # Reproduce a stall at the first provider change with 90 loaded tabs
+            # and four unloaded pages. No fixture needs a real external request.
+            loaded=[f'https://{HOSTS["xh"]}/videos/fixture-{10000+i}' for i in range(90)]
+            tabs={}
+            for i,page in enumerate(loaded):
+                ident='web'+hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
+                tabs[i]=dict(tubePocket=dict(page=page,info=dict(id=ident,title='Loaded'),
+                    best=dict(height=720,ext='mp4',url=direct+'ph.mp4')))
+            js("window.batchTabs="+json.dumps(tabs))
+            session.update(urls=[*loaded[:20],slow,limited,held,sb,*loaded[20:]],revision='3')
+            click('collect')
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 94 of 94')"),45)
+            assert reads[-3:]==[slow,limited,sb] and held not in reads,reads
+            assert js("""return $('results').textContent.includes('Public page timed out') &&
+                $('results').textContent.includes('HTTP 429') && $('results').textContent.includes('Skipped') &&
+                $('count').textContent.includes('91 selected') && $('note').textContent.includes('1 skipped')""")
+            assert {s[0] for s in sources()}=={slow,limited,held}
+            assert set(js("return $('manualUrls').value").splitlines())=={slow,limited,held}
+
+            # The collecting tab is on another site. Never disclose its origin.
+            visit('mixed',f'https://{HOSTS["xh"]}/')
+            start=len(net.sent)
+            origin=f'https://www.{HOSTS["ph"]}'
+            net.files[master]=lambda:Response(b'',412) if not net.sent[-1][1] else Response(
+                b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=1920x1080\nretry-best.m3u8\n')
+            net.files[child]=TRACK
+            net.origin=lambda address:origin if address in (master,child) and len(net.sent)>start else None
+            session.update(urls=[retry_page,sb,gone],revision='4')
+            click('collect')
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 3 of 3')"))
+            assert net.sent[start:]==[(master,None),(master,origin),(child,origin)],net.sent[start:]
+            capture('mixed-review')
+            js("root.querySelector('section').style.width='332px'")
+            def check_width():
+                sizes=js("""return [root.querySelector('section'),$('videoList'),...$('results').children]
+                    .filter(node=>node.scrollWidth>node.clientWidth+1)
+                    .map(node=>[node.id||node.tagName,node.clientWidth,node.scrollWidth])""")
+                assert not sizes,sizes
+            check_width()
+            layout=js("""const [a,b]=$('results').querySelectorAll('article');
+                const info=$('results').querySelector('.metadata .mediaSource');
+                const style=id=>getComputedStyle($(id).querySelector('summary'));
+                return {selected:$('count').textContent.includes('2 selected'),
+                    source:info.textContent.endsWith('retry-master.m3u8'),compact:!info.closest('details').open,
+                labelled:[a,b].every(card=>card.querySelector('input[type=checkbox]').labels[0].innerText.trim()),
+                hidden:!$('results').innerText.includes('retry-master.m3u8'),
+                    gap:a.getBoundingClientRect().bottom+5<=b.getBoundingClientRect().top,
+                    border:getComputedStyle(a).borderTopWidth!=='0px',
+                    weight:style('options').fontWeight===style('reviewTags').fontWeight,
+                    aligned:$('options').querySelector('summary').getBoundingClientRect().left===
+                    $('reviewTags').querySelector('summary').getBoundingClientRect().left,
+                    fits:$('videoList').scrollWidth<=$('videoList').clientWidth+1}""")
+            assert all(layout.values()),layout
+            js("$('results').scrollIntoView({block:'start'})")
+            capture('mixed-narrow')
+            until(lambda:js("return $('videoArt').contains($('posterImage')) && !$('posterImage').hidden"))
+            js("$('videoList').scrollTop=$('videoList').scrollHeight")
+            assert js("""const p=$('posterImage').getBoundingClientRect(), v=$('videoList').getBoundingClientRect();
+                return p.top>=$('results').getBoundingClientRect().bottom && p.top>=v.top-1 &&
+                    p.bottom<=v.bottom+1 && p.bottom<=$('save').getBoundingClientRect().top &&
+                    p.width>150 && Math.abs(p.width/p.height-560/512)<.015""")
+            capture('video-art')
+            click('sizing')
+            assert js("return $('results').querySelector('.mediaSource').closest('details').open")
+            check_width()
+            click('sizing')
+            assert js("return !$('results').querySelector('.mediaSource').closest('details').open")
+            # The playlist host can itself be the collecting tab. The provider still owns the video.
+            visit('media-host',direct)
+            start=len(net.sent)
+            js('window.prompt=()=>'+json.dumps(retry_page))
+            click('pasteGroup')
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 1 of 1')"))
+            assert net.sent[start:]==[(master,None),(master,origin),(child,origin)],net.sent[start:]
+            # A third-party page referencing the collecting host cannot opt it in to a retry.
+            click('backToPage')
+            net.origin=lambda address:direct.rstrip('/') if len(net.sent)>start else None
+            start=len(net.sent)
+            js('window.prompt=()=>'+json.dumps(other_page))
+            click('pasteGroup')
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 1 of 1')"))
+            assert net.sent[start:]==[(master,None)],net.sent[start:]
+            assert js("return $('results').textContent.includes('HTTP 412')")
+            assert metadata()==[['Nick Mason',None,None]],metadata()
+            # A standalone playlist on this same host still qualifies.
+            click('backToPage')
+            standalone=direct+'standalone.m3u8'
+            net.files[standalone]=net.files[master]
+            start=len(net.sent)
+            js('window.prompt=()=>'+json.dumps(standalone))
+            click('pasteGroup')
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 1 of 1')"))
+            site=direct.rstrip('/')
+            assert net.sent[start:]==[(standalone,None),(standalone,site),(child,site)],net.sent[start:]
+            click('settings')
+            click('retryHls')
+            click('videos')
+            net.origin=None
+            start=len(net.sent)
+            click('backToPage')
+            js('window.prompt=()=>'+json.dumps(retry_page))
+            click('pasteGroup')
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 1 of 1')"))
+            assert net.sent[start:]==[(master,None)] and js("return $('results').textContent.includes('HTTP 412')")
+
+            # Age both clocks while the panel stays open. Any second source lookup would time out.
+            now=[1700000000]
+            web.queue=group=pocket.Queue(tmp/'aged-group',clock=lambda:now[0])
+            group.action(dict(op='settings',rights=True))
+            group.action(dict(op='pause',paused=True))
+            session.update(urls=aged,revision='5')
+            visit('aged','https://example.org/tabs')
+            click('collect')
+            until(lambda:js("return !$('save').disabled && $('save').textContent==='Download 62'"),75)
+            assert len([choice for _,choice in group.choices.values() if choice.segments])==1
+            clickNode('#reviewTags summary')
+            js("$('reviewTagForm').querySelector('textarea').value='beta'")
+            clickNode('#reviewTagForm button')
+            until(lambda:js("return $('reviewTagForm').textContent.includes('Review tags applied')"))
+            calls=[]
+            action=group.action
+            def record(data):
+                if data['op'] in ('reviewDirect','reviewHls','discover'):
+                    calls.append(data['op'])
+                    raise pocket.Problem('Timed out. Try again.',reason='request_timeout')
+                reply=action(data)
+                calls.append(data['op'])
+                return reply
+            group.action=record
+            now[0]+=301
+            js("testAge+=301000; tickPanel()")
+            until(lambda:'status' in calls)
+            now[0]+=301
+            js('testAge+=301000')
+            click('save')
+            until(lambda:len(group.waiting)==62 or js("return $('note').textContent.includes('Timed out')"))
+            assert len(group.waiting)==62,(len(group.waiting),calls)
+            assert calls.count('submit')==1 and not {'reviewDirect','reviewHls','discover'}.intersection(calls)
+            assert len({job['id'] for job in group.waiting})==62
+            assert all(job['info']['tags']==['beta'] for job in group.waiting)
+            assert sum(bool(job['hls']) for job in group.waiting)==1
+            print('PASS · one click queues 62 aged selections without repeating provider requests')
+    except Exception:
+        print('Provider fixture',reads,js("return root && [$('count').textContent,$('note').textContent,$('save').textContent]"))
+        raise
+    finally:
+        net.origin=None
+        web.queue=old
+        request('/url',{'url':url+'/empty'})
+        js('localStorage.clear()')
+        del net.requests[before[0]:]
+        del net.probes[before[1]:]
+        net.files=files
+    print('PASS · paired providers, expandable tags, source links, delayed session, limits and mixed 94-tab review')
 
 
 def check_paired(js,click,web,net,request,url,tmp):
@@ -3926,13 +4741,17 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
     def edit(form, mode, tags):
         # Apply is a real trusted click. Set text directly to exercise multiline
         # input without WebDriver interpreting newline as a form submission.
-        js(f"$('{form}').querySelector('select').value={json.dumps(mode)};"
-           f"$('{form}').querySelector('textarea').value={json.dumps(tags)}")
-        clickNode(f'#{form} button')
-        until(lambda:js(f"return !!$('{form}').querySelector('[role=status]').textContent"))
+        selector=json.dumps(form)
+        until(lambda:js(f"return !!root.querySelector({selector}).querySelector('textarea')"))
+        js(f"const form=root.querySelector({selector});"
+           f"form.querySelector('select').value={json.dumps(mode)};"
+           f"form.querySelector('textarea').value={json.dumps(tags)}")
+        clickNode(f'{form} .tagActions button:first-of-type')
+        until(lambda:js(f"return !!root.querySelector({selector}).querySelector('[role=status]').textContent"))
 
     def effective():
-        return js("return [...$('results').querySelectorAll('.effectiveTags:not([hidden])')].map(el=>el.textContent)")
+        return js("""return [...$('results').querySelectorAll('details.effectiveTags:not([hidden]) fieldset')]
+            .map(el=>'Effective tags · '+([...el.querySelectorAll('.tagText')].map(t=>t.textContent).join(', ')||'none'))""")
 
     def queue_tags(q):
         return {job['id']:job['info'].get('tags',[]) for job in q.waiting}
@@ -3947,27 +4766,49 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
         paths=[f'/tag{i:03}/video/test' for i in range(100)]
         paste(paths,seconds=145)
         assert js("return $('save').textContent")== 'Download 100'
+        clickNode('#results article:last-child label.item input')
+        assert js("return $('save').textContent")=='Download 99'
         clickNode('#reviewTags summary')
-        edit('reviewTagForm','merge','city\ntrip=first\ntrip=new')
+        edit('#reviewTagForm','merge','city\ntrip=first\ntrip=new')
         merged='Effective tags · travel, city, trip=new'
         assert effective()==[merged,'Effective tags · travel, forest, city, trip=new']+[merged]*98
-        clickNode('#results article:first-child .editItemTags')
-        edit('reviewTagForm','replace','solo\ntrip=row')
+        clickNode('#results article:last-child label.item input')
+        first_form='#results article:first-child .itemTagEditor'
+        second_form='#results article:nth-child(2) .itemTagEditor'
+        clickNode(first_form+' summary')
+        edit(first_form,'replace','solo\ntrip=row')
         assert effective()[:2]==['Effective tags · solo, trip=row','Effective tags · travel, forest, city, trip=new']
         assert js("return $('results').querySelector('.preview code').textContent")=='solo, trip=row.mp4'
-        clickNode('#results article:nth-child(2) .editItemTags')
-        edit('reviewTagForm','replace','bad=')
-        assert js("return $('reviewTagForm').querySelector('[role=status]').textContent")=='Tag 1 needs both a key and a value'
+        clickNode(second_form+' summary')
+        edit(second_form,'replace','bad=')
+        assert js(f"return root.querySelector('{second_form} [role=status]').textContent")=='Tag 1 needs both a key and a value'
         assert effective()[1]=='Effective tags · travel, forest, city, trip=new'
+        edit(second_form,'merge','local\ntrip=item')
+        assert effective()[1]=='Effective tags · travel, forest, city, local, trip=item'
+        edit('#reviewTagForm','replace','new\ntrip=batch')
+        assert effective()[:3]==['Effective tags · solo, trip=row',
+                                 'Effective tags · new, local, trip=item',
+                                 'Effective tags · new, trip=batch']
+        previous=effective()
+        edit('#reviewTagForm','replace','\n'.join(f'tag{index}' for index in range(100)))
+        assert 'Effective tags must be a list of up to 100' in js(
+            "return $('reviewTagForm').querySelector('[role=status]').textContent")
+        assert effective()==previous
+        click('resetTags')
+        until(lambda:effective()==['Effective tags · solo, trip=row','Effective tags · travel, forest, local, trip=item']+
+              ['Effective tags · travel, trip=old']*98)
+        edit('#reviewTagForm','merge','city\ntrip=new')
+        assert effective()[1]=='Effective tags · travel, forest, city, local, trip=item'
         click('save')
         until(lambda:len(q.waiting)==100)
         expected={f'tag{i:03}':['travel','city','trip=new'] for i in range(100)}
         expected['tag000']=['solo','trip=row']
-        expected['tag001']=['travel','forest','city','trip=new']
+        expected['tag001']=['travel','forest','city','local','trip=item']
         assert queue_tags(q)==expected
         click('videos')
         paste(['/tag000/video/test','/tagother/video/test'])
-        assert effective()==[]
+        current=effective()
+        assert current and set(current)=={'Effective tags · travel, trip=old'},current
         click('save')
         until(lambda:len(q.waiting)==101)
         assert queue_tags(q)==dict(expected,tagother=['travel','trip=old'])
@@ -3976,7 +4817,8 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
         visit('/tagtest/playlist')
         until(lambda:js("return $('note').textContent.startsWith('Reviewed 2 of 2 loaded links')"))
         clickNode('#reviewTags summary')
-        edit('reviewTagForm','replace','playlist\ntrip=first\ntrip=list')
+        assert effective()==['Effective tags · travel, trip=old, Echoes','Effective tags · travel, trip=old, forest, Echoes']
+        edit('#reviewTagForm','replace','playlist\ntrip=first\ntrip=list')
         assert effective()==['Effective tags · playlist, trip=list']*2
         click('save')
         until(lambda:len(q.waiting)==2)
@@ -3987,8 +4829,14 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
         a,b,c=map(page_id,(first,second,single))
         visit(single)
         until(lambda:js("return !$('save').disabled"))
+        detected='#results article .itemTagEditor'
+        clickNode(detected+' summary')
+        clickNode(detected+' button[aria-label="Remove travel from this video"]')
+        until(lambda:effective()==['Effective tags · trip=old'])
+        clickNode(detected+' .tagActions button:last-child')
+        until(lambda:effective()==['Effective tags · travel, trip=old'])
         clickNode('#reviewTags summary')
-        edit('reviewTagForm','merge','single')
+        edit('#reviewTagForm','merge','single')
         assert effective()==['Effective tags · travel, single, trip=old']
         click('save')
         until(lambda:len(q.waiting)==3)
@@ -4000,7 +4848,7 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
         for i in (1,3):
             clickNode(f'#entries .item:nth-child({i}) .waitingTagPick')
         for _ in range(2):
-            edit('waitingTagForm','merge','ready\ntrip=first\ntrip=queue')
+            edit('#waitingTagForm','merge','ready\ntrip=first\ntrip=queue')
             assert js("return $('waitingTagForm').querySelector('[role=status]').textContent")=='Tags saved for 2 waiting jobs'
         expected={a:['playlist','ready','trip=queue'],b:['playlist','trip=list'],
                   c:['travel','single','ready','trip=queue']}
@@ -4008,7 +4856,7 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
         assert js("return $('entries').querySelectorAll('.waitingTagPick:checked').length")==2
 
         def restart(queue):
-            request('/url',{'url':'about:blank'})
+            request('/url',{'url':url+'/finished'})
             web.queue=pocket.Queue(queue.library,lambda j,d,p:shutil.copyfile(tmp/'test.mp4',d),prefs=queue.prefs)
             assert web.queue.paused and not web.queue.waiting
             return web.queue
@@ -4019,17 +4867,36 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
         web.fresh_tag_detection=True
         visit('/web/tagforeign/video/test')
         until(lambda:js("return !$('save').disabled"))
-        assert effective()==[]
+        assert effective()==['Effective tags · outdoors, trip=fresh'],effective()
         visit(single)
         until(lambda:js("return !$('save').disabled && !!root.querySelector('.effectiveTags:not([hidden])')"))
         assert effective()==['Effective tags · '+', '.join(expected[c])]
-        clickNode('#results article .editItemTags')
-        edit('reviewTagForm','replace','')
+        single_form='#results article .itemTagEditor'
+        clickNode(single_form+' summary')
+        edit(single_form,'replace','road trip, west\ntrip=summer')
+        tags=single_form
+        assert js(f"""return [...root.querySelectorAll('{tags} .tagText')].map(el=>el.textContent)""")==[
+            'road trip, west','trip=summer']
+        clickNode(tags+' button[aria-label="Remove road trip, west from this video"]')
+        assert effective()==['Effective tags · trip=summer']
+        assert js(f"return root.querySelector('{single_form} textarea').value")==''
+        clickNode(tags+' fieldset button')
         assert effective()==['Effective tags · none']
-        edit('reviewTagForm','merge','trip=override')
+        assert js(f"return root.activeElement===root.querySelector('{tags} textarea')")
+        edit(single_form,'replace','')
+        assert effective()==['Effective tags · none']
+        edit(single_form,'merge','new')
+        edit(single_form,'merge','trip=override')
+        assert effective()==['Effective tags · new, trip=override']
+        clickNode(single_form+' .tagActions button:last-child')
+        until(lambda:effective()==['Effective tags · '+', '.join(expected[c])])
+        edit(single_form,'merge','trip=override')
         assert effective()==['Effective tags · travel, single, ready, trip=override']
-        click('resetTags')
-        assert effective()==['Effective tags · '+', '.join(expected[c])]
+        clickNode(tags+' button[aria-label="Remove trip=override from this video"]')
+        edit(single_form,'merge','extra')
+        assert effective()==['Effective tags · travel, single, ready, extra']
+        clickNode(single_form+' .tagActions button:last-child')
+        until(lambda:effective()==['Effective tags · '+', '.join(expected[c])])
         click('save')
         until(lambda:len(q.waiting)==1)
         assert queue_tags(q)=={c:expected[c]} and c not in q.pending_tags
@@ -4074,7 +4941,7 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
             visit(stream)
             ready_stream()
             clickNode('#reviewTags summary')
-            edit('reviewTagForm','replace','stream\ntrip=old')
+            edit('#reviewTagForm','replace','stream\ntrip=old')
             click('save')
             until(lambda:len(q.waiting)==1)
             job,=q.waiting
@@ -4088,7 +4955,7 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
             web.fresh_tag_detection=True
             visit('/web/tagstreamother/video/test')
             ready_stream()
-            assert effective()==[]
+            assert effective()==['Effective tags · outdoors, trip=fresh'],effective()
             visit(stream)
             ready_stream()
             assert effective()==['Effective tags · stream, trip=kept'],effective()
@@ -4130,11 +4997,14 @@ def check_tag_routing(js,click,clickNode,web,request,url,tmp):
     queue.action(dict(op='settings',rights=True,metadata=True,embeddingMode='off'))
     queue.action(dict(op='pause',paused=True))
 
-    def edit(form,tags):
-        js(f"$('{form}').querySelector('select').value='replace';"
-           f"$('{form}').querySelector('textarea').value={json.dumps(tags)}")
-        clickNode(f'#{form} button')
-        until(lambda:js(f"return !!$('{form}').querySelector('[role=status]').textContent"))
+    def edit(form,tags,mode="replace"):
+        selector=json.dumps(form)
+        until(lambda:js(f"return !!root.querySelector({selector}).querySelector('textarea')"))
+        js(f"const form=root.querySelector({selector});"
+           f"form.querySelector('select').value='{mode}';"
+           f"form.querySelector('textarea').value={json.dumps(tags)}")
+        clickNode(f'{form} .tagActions button:first-of-type')
+        until(lambda:js(f"return !!root.querySelector({selector}).querySelector('[role=status]').textContent"))
 
     def paths(container):
         return js(f"return [...$('{container}').querySelectorAll('small.routePath')].map(n=>n.textContent)")
@@ -4155,13 +5025,37 @@ def check_tag_routing(js,click,clickNode,web,request,url,tmp):
             until(lambda:js("return !$('tagRoutes').hidden"))
             click('settings')
             clickNode('#tagRoutes summary')
-            for count,(tag,folder) in enumerate([('travel','Trips'),('city',str(cities)),('forest',str(trips))],1):
+            for count,(tag,folder) in enumerate([('travel','Trips'),('city',str(cities)),('forest',str(trips)),
+                                                 ('beta','Trips'),('censor',str(cities))],1):
                 js(f"$('routeTag').value='{tag}';$('routeFolder').value={json.dumps(folder)}")
                 click('addRoute')
                 until(lambda:js("return $('routeList').childElementCount")==count)
             assert not batches,batches
+            assert js("""const tag=$('routeTag').getBoundingClientRect(),folder=$('routeFolder').getBoundingClientRect();
+                const add=$('addRoute').getBoundingClientRect();
+                return tag.x===folder.x && tag.width===folder.width && tag.bottom<folder.top && add.width<tag.width;""")
+            assert js(r"""const {color,backgroundColor}=getComputedStyle($('routeTag'));
+                const channels=value=>value.match(/\d+/g).slice(0,3).map(Number);
+                return channels(color).every(n=>n>200) && channels(backgroundColor).every(n=>n<70);""")
             click('videos')
+            until(lambda:js("return !!$('hlsDetails').querySelector('.preview:not([hidden]) code')"))
+            clickNode('#reviewTags summary')
+            edit('#reviewTagForm','travel\ncity')
+            until(lambda:js("return $('hlsDetails').querySelectorAll('.routeChoice').length===2"))
+            def pattern(value):
+                return js(f"""const input=$('pattern');
+                    input.value={json.dumps(value)};input.dispatchEvent(new Event('input'));
+                    const box=$('hlsDetails').querySelector('.preview');
+                    return [box.hidden,box.querySelector('code')?.textContent,$('save').disabled]""")
+            assert pattern('Echoes - {tags}')==[False,'Echoes - travel, city.mp4',True]
+            clickNode('#hlsDetails .routeChoice')
+            until(lambda:js("return $('hlsDetails').querySelector('.preview summary code')?.textContent.includes('…')"))
+            pattern('{title}')
+            click('resetTags')
+            until(lambda:js("return !$('hlsDetails').querySelector('.routeChoice')"))
+            clickNode('#reviewTags summary')
             click('pasteGroup')
+            web.spaced_tags=True
             request('/alert/text',{'text':'\n'.join(url+f'/tag00{i}/video/test' for i in range(6))})
             request('/alert/accept',{})
             until(lambda:js("return $('note').textContent.startsWith('Reviewed 6 of 6 group')"))
@@ -4169,12 +5063,64 @@ def check_tag_routing(js,click,clickNode,web,request,url,tmp):
             pasted=[ids for ids in batches if any(key.startswith('tag00') for key in ids)]
             assert pasted==[[f'tag00{i}' for i in range(6)]],batches
             assert js("return !$('save').disabled && !root.querySelector('.routeChoice')")
-            for index,tags in enumerate(['city','travel\ncity','travel\ncity','other'],3):
-                clickNode(f'#results article:nth-child({index}) .editItemTags')
-                edit('reviewTagForm',tags)
+            last='#results article:last-child .itemTagEditor'
+            clickNode(last+' summary')
+            clickNode(last+' button[aria-label="Remove trip = old from this video"]')
+            until(lambda:js(f"return root.querySelector('{last} [role=status]').textContent")!='')
+            assert js(f"return [...root.querySelectorAll('{last} .tagText')].map(t=>t.textContent)")==['travel']
+            clickNode(last+' .tagActions button:last-child')
+            clickNode(last+' summary')
+            clickNode('#reviewTags summary')
+            edit('#reviewTagForm','beta')
+            third='#results article:nth-child(3)'
+            form=third+' .itemTagEditor'
+            clickNode(form+' summary')
+            edit(form,'censor','merge')
+            until(lambda:js("return root.querySelectorAll('.routeChoice').length===2 && $('save').disabled"))
+            assert js(f"""const editor=root.querySelector('{form}');
+                return editor.open && editor.matches('.effectiveTags') &&
+                    editor.querySelectorAll(':scope > summary').length===1 &&
+                    editor.querySelector('.tagInput textarea').value==='' &&
+                    editor.querySelectorAll('.tagInput .tagText').length===2"""),'expected one item tag field'
+            remove=third+' .effectiveTags button[aria-label="Remove beta from this video"]'
+            assert js(f"return !!root.querySelector('{remove}')"),'missing per-video remove button'
+            edit(form,'local','merge')
+            assert js(f"return [...root.querySelectorAll('{form} .tagText')].map(t=>t.textContent)")==[
+                'beta','censor','local']
+            clickNode(form+' button[aria-label="Remove local from this video"]')
+            js(f"root.querySelector('{form} textarea').value='draft tag'")
+            clickNode(remove)
+            assert js(f"return root.querySelector('{form} textarea').value")=='draft tag'
+            js(f"root.querySelector('{form} textarea').value=''")
+            routed=['Save to '+str(folder) for folder in [trips,trips,cities,trips,trips,trips]]
+            until(lambda:paths('results')==routed and js("return !$('save').disabled"))
+            clickNode(third+' .effectiveTags button[aria-label="Remove censor from this video"]')
+            until(lambda:paths('results')[2]=='Save to '+str(library))
+            assert js(f"return root.querySelector('{form} textarea').value")==''
+            edit(form,'censor','merge')
+            until(lambda:paths('results')==routed)
+            clickNode(form+' .tagActions button:last-child')
+            until(lambda:paths('results')==['Save to '+str(trips)]*6)
+            edit(form,'censor','merge')
+            until(lambda:js("return root.querySelectorAll('.routeChoice').length===2 && $('save').disabled"))
+            clickNode(remove)
+            until(lambda:paths('results')==routed)
+            assert js("""return [...root.querySelectorAll('.tagEditor label')].every(label=>
+                label.textContent.includes('one per line') && label.textContent.includes('commas'))""")
+            edit('#reviewTagForm','beta\nshared')
+            until(lambda:js(f"""return [...root.querySelectorAll('{third} .effectiveTags .tagText')]
+                .map(el=>el.textContent)""")==['shared','censor'])
+            edit('#reviewTagForm','beta')
+            until(lambda:paths('results')==routed)
+            for index,tags in enumerate(['travel\ncity','travel\ncity','other'],4):
+                form=f'#results article:nth-child({index}) .itemTagEditor'
+                clickNode(form+' summary')
+                edit(form,tags)
             until(lambda:js("return root.querySelectorAll('.routeChoice').length===4 && $('save').disabled"))
             clickNode('#results article:nth-child(4) .routeChoice')
             assert js("return $('save').disabled")
+            assert js("""const row=$('results').querySelector('article:nth-child(5)');
+                return row.querySelector('.preview:not([hidden]) summary code')?.textContent""")=='Tag fixture tag004.mp4'
             clickNode('#results article:nth-child(5) .routeChoice:last-child')
             expected=[trips,trips,cities,trips,cities,library]
             destinations=['Save to '+str(folder) for folder in expected]
@@ -4185,16 +5131,17 @@ def check_tag_routing(js,click,clickNode,web,request,url,tmp):
             assert previews==[name+'.mp4' for name in names],previews
             click('save')
             until(lambda:len(queue.waiting)==6)
+            assert [job['info']['tags'] for job in queue.waiting][:3]==[['beta'],['beta'],['censor']]
             click('work')
             clickNode('#waitingTags summary')
             until(lambda:js("return $('entries').querySelectorAll('.waitingTagPick').length===6"))
             clickNode('#entries .item:first-child .waitingTagPick')
-            edit('waitingTagForm','city')
+            edit('#waitingTagForm','city')
             assert queue.waiting[0]['info']['tags']==['city']
             assert paths('entries')==destinations
             click('settings')
             clickNode('#routeList button')
-            until(lambda:len(queue.config['tagRoutes'])==2)
+            until(lambda:len(queue.config['tagRoutes'])==4)
             click('work')
             assert paths('entries')==destinations
             click('pause')
@@ -4206,13 +5153,128 @@ def check_tag_routing(js,click,clickNode,web,request,url,tmp):
                 assert metadata['id']==f'tag00{i}'
                 if i==0:
                     assert metadata['tags']==['city']
+                if i==2:
+                    assert metadata['tags']==['censor']
             print('PASS · tag route settings, per-item review, waiting edits, staging, six media and sidecar pairs')
     finally:
+        web.spaced_tags=False
         web.queue=original
 
 
+def check_panel_persistence(js,click,clickNode,drag,frame,web,request,url,restart,case):
+    video=url+'/live/video/title'
+    playlist=url+'/p/playlist/list'
+    web.queue.action(dict(op='settings',rights=True,dock='float'))
+    request('/url',{'url':video+{'private':'#private-window','container':'#container'}.get(case,'')})
+    click('toggle')
+    until(lambda:js("return root && !$('save').disabled"))
+    if case=='container':
+        assert js("return sessionStorage.registered==='video' && !$('collect').hidden && !$('collect').disabled")
+        click('collect')
+        until(lambda:js("return !$('refreshTabs').hidden && !$('backToPage').hidden"))
+        click('backToPage')
+        until(lambda:js("return !$('collect').hidden && !$('collect').disabled && !$('save').disabled"))
+        print('PASS · ordinary Firefox containers keep Collect tabs through a return to the page')
+        return
+    if case=='private':
+        assert js("return !sessionStorage.getItem('registered')"), 'Private evidence was registered'
+        assert js("""return !$('collect').hidden && $('collect').disabled &&
+            !$('collectHelp').hidden && $('collectHelp').textContent.includes('normal Firefox window')""")
+        print('PASS · private windows explain collection and omit Tampermonkey tab evidence')
+        return
+
+    click('settings')
+    click('sticky')
+    if case=='playlist':
+        counts=web.requests.count('/p-a/playlist/one')
+        js("""document.querySelector('script[type="application/ld+json"]').remove();
+            history.pushState(null,'','/p/playlist/list');
+            document.body.innerHTML='<a href=/p-a/playlist/one>Entry</a>';""")
+        until(lambda:js("return !$('scan').hidden && !$('reviewPanel').hidden"))
+        assert web.requests.count('/p-a/playlist/one')==counts
+        click('videos')
+        until(lambda:web.requests.count('/p-a/playlist/one')>counts)
+        print('PASS · Videos explicitly starts review on a sticky playlist')
+        return
+
+    first=request('/window',method='GET')
+    second=request('/window/new',{'type':'window'})['handle']
+    request('/window',{'handle':second})
+    request('/url',{'url':video})
+    until(lambda:js("return root && !$('rights').disabled"))
+    if case=='placement':
+        drag('resizeY',100)
+        before=frame()[:4]
+        assert js("return !!$('movePanel')"), 'Missing floating drag handle'
+        drag('movePanel',(-110,-70))
+        floating=frame()[:4]
+        assert floating[:2]==[before[0]-110,before[1]-70], (before,floating)
+        assert before[2:]==floating[2:]
+        request('/window',{'handle':first})
+        until(lambda:frame()[:4]==floating)
+        clickNode('button[data-dock="left"]')
+        drag('resizeX',80)
+        pinned=frame()[:4]
+        request('/window',{'handle':second})
+        until(lambda:frame()[:4]==pinned)
+        clickNode('button[data-dock="float"]')
+        assert frame()[:4]==floating
+        rect=request('/window/rect',method='GET')
+        request('/window/rect',{'width':580,'height':420})
+        # WebDriver can return before Firefox dispatches the window resize event.
+        def fits_small_window():
+            x,y,w,h,*_,vw,vh=frame()
+            return vw<=580 and vh<=420 and 0<=x and 0<=y and x+w<=vw and y+h<=vh
+        until(fits_small_window)
+        assert frame()[2:4]!=floating[2:4],frame()
+        request('/window/rect',rect)
+        until(lambda:frame()[:4]==floating)
+        clickNode('button[data-dock="left"]')
+        restart()
+        request('/url',{'url':video+'#offline-panel'})
+        until(lambda:js("return root && $('toggle').hidden"))
+        assert js("return $('rights').disabled")
+        click('settings')
+        until(lambda:js("return $('online').textContent==='Offline' && !$('warning').hidden && $('connection').open"))
+        assert frame()[:4]==pinned
+        clickNode('button[data-dock="float"]')
+        assert frame()[:4]==floating
+        print('PASS · placement across windows, viewport sizes and Firefox restart with helper offline')
+        return
+
+    js("window.savedSticky=localStorage.stickyPanel")
+    click('dismiss')
+    assert js("return !!$('dismissEverywhere')"), 'Missing Close everywhere control'
+    click('dismissEverywhere')
+    assert js("return !root && sessionStorage.registered==='empty' && localStorage.stickyPanel===savedSticky")
+    request('/window',{'handle':first})
+    until(lambda:js("return !root"))
+    js("GM_setValue('stickyPanel',{...GM_getValue('stickyPanel'),change:!GM_getValue('stickyPanel').change})")
+    request('/window',{'handle':second})
+    assert js("return !root")
+    request('/url',{'url':playlist})
+    assert js("return !root && !window.helperCalls")
+    third=request('/window/new',{'type':'tab'})['handle']
+    request('/window',{'handle':third})
+    request('/url',{'url':video})
+    assert js("return !root && !window.helperCalls")
+    restart()
+    request('/url',{'url':video})
+    assert js("return !root && !window.helperCalls")
+    click('toggle')
+    until(lambda:js("return root && $('sticky').checked && $('toggle').hidden"))
+    count=web.requests.count('/p-a/playlist/one')
+    request('/url',{'url':playlist})
+    until(lambda:js("return root && $('sticky').checked && !$('scan').hidden"))
+    assert web.requests.count('/p-a/playlist/one')==count
+    click('settings')
+    js("window.openPocket()")
+    until(lambda:web.requests.count('/p-a/playlist/one')>count)
+    print('PASS · Close everywhere survives broadcasts, navigation and Firefox restart')
+
+
 def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_only=False,
-        tag_editing_only=False,tag_routing_only=False):
+        tag_editing_only=False,tag_routing_only=False,panel_case=None):
     source=tmp/'test.mp4'
     clip(source)
     release=threading.Event()
@@ -4250,6 +5312,15 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             return value
         finally:
             conn.close()
+    def end_session():
+        # Restart tests leave other windows active. Let visibilitychange and
+        # pagehide finish in each one before Marionette tears down its scripts.
+        try:
+            for handle in request('/window/handles',method='GET'):
+                request('/window',{'handle':handle})
+                request('/url',{'url':url+'/finished'})
+        finally:
+            request('',method='DELETE')
     def ready():
         try:
             return request('/status',method='GET')['ready']
@@ -4258,6 +5329,18 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
     def js(body):
         panel="const root=window.pairedRoot??document.documentElement?.lastElementChild?.shadowRoot;"
         return request('/execute/sync',dict(script=panel+"const $=id=>root.getElementById(id);"+body,args=[]))
+    def press(target):
+        # Existing action checks also exercise controls inside the new Settings,
+        # maintenance and history folds. Do not open the summary under test.
+        request('/execute/sync',dict(script="""
+          const target=arguments[0];
+          for(let parent=target.parentElement;parent;parent=parent.parentElement){
+            if(parent.tagName==='DETAILS' && target!==parent.firstElementChild &&
+               !parent.firstElementChild?.contains(target) &&
+               (parent.closest('#preferences,#settingsStatus,#queue'))) parent.open=true;
+          }
+        """,args=[target]))
+        request('/element/'+next(iter(target.values()))+'/click',{})
     def click(key):
         if key=='close':
             click('dismiss')
@@ -4265,12 +5348,12 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             js("return window.openPocket()")
             return
         target=js("return $('jobs').querySelector('.queueActions button:last-child')" if key=='jobAction' else "return $('"+key+"');")
-        request('/element/'+next(iter(target.values()))+'/click',{})
+        press(target)
     def clickNode(selector):
         if selector.startswith('button[data-dock'):
             click('positionMenu')
         target=js("return root.querySelector("+json.dumps(selector)+")")
-        request('/element/'+next(iter(target.values()))+'/click',{})
+        press(target)
     def frame():
         return js("""const p=root.querySelector('section').getBoundingClientRect();
           const n=root.querySelector('nav').getBoundingClientRect();
@@ -4314,7 +5397,10 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 assert abs(left)<1 and abs(right-vw)<1,(edges,frame())
     def drag(element,delta):
         x,y=js("const r=$('"+element+"').getBoundingClientRect(); return [Math.round(r.x+r.width/2), Math.round(r.y+r.height/2)]")
-        dx,dy=(delta,0) if element=='resizeX' else (0,delta)
+        if element=='movePanel':
+            dx,dy=delta
+        else:
+            dx,dy=(delta,0) if element=='resizeX' else (0,delta)
         request('/actions',{'actions':[{'type':'pointer','id':'mouse','parameters':{'pointerType':'mouse'},'actions':[
             {'type':'pointerMove','x':x,'y':y,'duration':0},
             {'type':'pointerDown','button':0},
@@ -4394,6 +5480,36 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
+            def panel_case_run(case):
+                nonlocal session
+                profile=tmp/('panel-profile-'+case)
+                profile.mkdir()
+                panel_caps={'browserName':'firefox','moz:firefoxOptions':{
+                    'args':['-headless','-profile',str(profile)],'prefs':prefs}}
+                def restart():
+                    nonlocal session
+                    if session:
+                        end_session()
+                        session=''
+                    response=request('/session',{'capabilities':{'alwaysMatch':panel_caps}})
+                    session='/session/'+response['sessionId']
+                restart()
+                original=web.queue
+                try:
+                    web.queue=pocket.Queue(tmp/('panel-library-'+case))
+                    check_panel_persistence(js,click,clickNode,drag,frame,web,request,url,restart,case)
+                finally:
+                    web.queue=original
+            panel_cases=('private','container','playlist','closure','placement')
+            if panel_case:
+                for case in panel_cases if panel_case=='all' else (panel_case,):
+                    panel_case_run(case)
+                return
+            if sys.argv[1:]==['--index-only']:
+                check_index_progress(js,click,web,request,url,tmp)
+                check_scan_limits(js,click,web,request,url,tmp)
+                check_duplicate_candidates(js,click,clickNode,web,request,url,tmp)
+                return check_batch_panel(js,click,clickNode,web,request,url,tmp)
             if duplicate_candidates_only:
                 return check_duplicate_candidates(js,click,clickNode,web,request,url,tmp)
             if tag_editing_only:
@@ -4403,7 +5519,40 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             if filename_fallback_only:
                 prepare_paired(web,tmp)
                 return check_filename_fallback(js,click,clickNode,web,request,url,tmp)
+            if sys.argv[1:]==['--views-only']:
+                from browser_views import check_views
+                prepare_paired(web,tmp)
+                return check_views(js,click,clickNode,web,net,request,url,tmp,capture,until)
+            from browser_cards import check_review_cards
+            if sys.argv[1:]==['--cards-only']:
+                prepare_paired(web,tmp)
+                return check_review_cards(js,click,clickNode,web,net,request,url,tmp,capture,until)
+            if sys.argv[1:]==['--settings-only']:
+                from browser_settings import check_settings
+                request('/url',{'url':url+'/web/discovery'})
+                click('toggle')
+                until(lambda:js("return root && !$('rights').disabled"))
+                return check_settings(js,click,clickNode,request,web.queue,until,capture)
+            if sys.argv[1:]==['--unified-only']:
+                prepare_paired(web,tmp)
+                return check_unified(js,click,clickNode,web,net,request,url,tmp,capture)
+            if sys.argv[1:]==['--review-only']:
+                prepare_paired(web,tmp)
+                check_providers(js,click,clickNode,web,net,request,url,tmp,capture)
+                check_group_review(js,click,web,request,url,tmp)
+                return check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
+            if sys.argv[1:]==['--provider-only']:
+                prepare_paired(web,tmp)
+                return check_providers(js,click,clickNode,web,net,request,url,tmp,capture)
             check_paired(js,click,web,net,request,url,tmp)
+            check_review_cards(js,click,clickNode,web,net,request,url,tmp,capture,until)
+            check_unified(js,click,clickNode,web,net,request,url,tmp,capture)
+            from browser_settings import check_settings
+            request('/url',{'url':url+'/web/discovery'})
+            click('toggle')
+            until(lambda:js("return root && !$('rights').disabled"))
+            check_settings(js,click,clickNode,request,web.queue,until,capture)
+            check_providers(js,click,clickNode,web,net,request,url,tmp,capture)
             check_best_quality(js,click,clickNode,web,net,request,url,tmp,paired=True)
             if paired_only:
                 return
@@ -4419,6 +5568,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             check_presentation(js,click,clickNode,web,request,url,tmp)
             check_group_review(js,click,web,request,url,tmp)
             check_saved_redirects(js,click,web,request,url,tmp)
+            check_index_progress(js,click,web,request,url,tmp)
             check_scan_limits(js,click,web,request,url,tmp)
             check_duplicate_candidates(js,click,clickNode,web,request,url,tmp)
             check_batch_panel(js,click,clickNode,web,request,url,tmp)
@@ -4482,13 +5632,13 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             click('pause')
             until(lambda:web.queue.paused)
             request('/window',{'handle':first})
-            until(lambda:js("return $('online').textContent.includes('Queue paused')"))
+            until(lambda:js("return $('helperState').textContent.includes('Queue paused')"))
             assert js("return window.statusCalls===2 && window.reusedHistory")
             click('close')
             until(lambda:js("return window.badgeReplies>0"))
             assert js("return window.badgeTimers===0")
             click('toggle')
-            until(lambda:js("return $('online').textContent.includes('Queue paused')"))
+            until(lambda:js("return $('helperState').textContent.includes('Queue paused')"))
             click('work')
             click('pause')
             until(lambda:not web.queue.paused)
@@ -4589,6 +5739,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             request('/refresh',{})
             until(lambda:js("return root && $('toggle').hidden && !$('reviewPanel').hidden"))
             assert js("return localStorage.stickyPanel")==pref
+            request('/url',{'url':url+'/finished'})
             request('/window',method='DELETE')
             request('/window',{'handle':remote})
             assert js("return !$('toggle').hidden")
@@ -4720,7 +5871,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             js("""const v=document.querySelector('video');
                 v.dataset.src='https://media.example.org/deferred.mp4';
                 v.dataset.resolution='720p'""")
-            until(lambda:js("return $('results').textContent.includes('720p · MP4') && !$('save').disabled"))
+            until(lambda:js("return $('results').textContent.includes('720p') && !$('save').disabled"))
             assert js("return $('report').textContent.includes('720p (label)')")
             request('/url',{'url':url+'/blank'})
             web.queue=pocket.Queue(tmp/'library',local)
@@ -4737,10 +5888,11 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:js("return $('brandIcon').getContext('2d').getImageData(24,24,1,1).data[3]>0"))
             capture('header','header')
             click('settings')
-            assert js("return !$('closeSaved').checked && !$('poster').open && $('posterImage').hidden")
+            assert js("return !$('closeSaved').checked")
+            until(lambda:js("return $('poster').contains($('posterImage')) && !$('posterImage').hidden"))
             assert js("return root.querySelector('[data-art][aria-pressed=true]').dataset.art")== 'professional'
             capture('artwork','#preferences')
-            assert js("return window.posterCalls===0")
+            assert js("return window.posterCalls===1")
             click('artShortcut')
             until(lambda:js("return $('posterImage').dataset.name==='professional' && !$('posterImage').hidden"))
             for name in ('professional','oohlala','lololol'):
@@ -4750,7 +5902,10 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 assert js("return $('posterImage').getContext('2d').getImageData(50,50,1,1).data[3]")>0
                 capture(name,'#poster')
             assert js('return window.posterCalls===3')
-            clickNode('#poster summary')
+            click('viewPoster')
+            assert js("""const p=$('posterImage').getBoundingClientRect(), s=$('preferences').getBoundingClientRect();
+                return $('poster')===$('preferences').lastElementChild && p.bottom<=s.bottom+1 &&
+                    p.top>=s.top-1 && p.width>200 && Math.abs(p.width/p.height-560/512)<.015""")
             click('work')
             until(lambda:js("return !$('posterImage').hidden && $('queueArt').contains($('posterImage'))"))
             assert js('return window.posterCalls===3')
@@ -4835,9 +5990,9 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return $('save').textContent")=='Download 2'
             assert js("return $('results').textContent.includes('1080p')")
             assert js("return $('results').querySelector('.preview code').textContent")=='First _ title.mp4'
-            assert js("return $('results').querySelector('.metadata').textContent.includes('demo, test')")
-            assert not js("return $('results').textContent.includes('https://video.sb-cd.com')")
-            assert js("return $('results').lastChild.querySelector('.preview').hidden")
+            assert js("return [...$('results').querySelector('.metadata').querySelectorAll('.tagText')].map(t=>t.textContent).join(', ')==='demo, test'")
+            assert not js(f"return $('results').textContent.includes('https://video.{HOSTS['sb_cdn']}')")
+            assert js("return !$('results').lastChild.querySelector('.preview code') && !!$('results').lastChild.querySelector('.preview .routePath')")
             assert js("return $('reviewPanel').hidden===false && $('queue').hidden")
             assert js("return $('options').open")
             js("const n=$('pattern'); n.value='{id} {quality}'; n.dispatchEvent(new Event('input'));")
@@ -4855,7 +6010,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             js("root.querySelector('.quality').scrollIntoView({block:'center'})")
             capture('quality')
             js("const n=$('minimum');n.value='800';n.dispatchEvent(new Event('input'))")
-            assert js("return $('results').textContent.includes('720p · MP4 · below minimum') && $('save').disabled")
+            assert js("return $('results').textContent.includes('720p') && $('results').textContent.includes('Below your '+$('minimum').value+'p minimum') && $('save').disabled")
             js("const n=$('minimum');n.value='720';n.dispatchEvent(new Event('input'))")
             click('settings')
             click('qualityPicker')
@@ -4902,7 +6057,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return $('badge').textContent.includes('Paused') && $('badge').textContent.includes('0%')")
             assert not calls
             request('/url',{'url':url+'/blank'})
-            request('',method='DELETE')
+            end_session()
             session=''
             assert web.queue.paused and len(web.queue.waiting)==2 and not calls
             until(lambda:not pocket.firefox_running(OnlyFixtureProcess()))
@@ -4912,7 +6067,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             first=request('/window',method='GET')
             request('/url',{'url':url+'/p/playlist/list'})
             click('toggle')
-            until(lambda:js("return $('online').textContent.includes('Queue paused')"))
+            until(lambda:js("return $('helperState').textContent.includes('Queue paused')"))
             assert frame()[:2]==[0,0] and js("return $('dock').value==='left'")
             dock('float')
             click('work')
@@ -4989,7 +6144,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:js("return $('online').textContent.startsWith('Connected')"))
             assert js("return $('qualityPicker').checked")
             assert js("return $('rights').checked && $('save').disabled")
-            assert js("return $('results').querySelector('label').textContent")=='Single title1080p · MP4'
+            assert js("return $('results').querySelector('label').textContent")=='Single title'
             assert js("return $('results').querySelector('.saved') && !$('results').querySelector('input').checked")
             click('collect')
             assert js("return $('results').children.length===2 && $('save').textContent==='Download 1'")
@@ -5005,7 +6160,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             clickNode('.prior button')
             click('refreshTabs')
             assert js("return $('results').children.length===1 && $('results').textContent.includes('Fresh')")
-            click('collect')
+            click('backToPage')
             assert js("return $('results').children.length===1 && $('save').disabled")
             assert js("return $('results').querySelector('code').textContent")=='a 1080p.mp4'
             before=len(web.requests)
@@ -5028,17 +6183,17 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:js("return window.closeCalls===1"))
             assert web.requests[before:]==['/z/video/unloaded'],web.requests[before:]
             assert len(calls)==2
-            click('collect')
+            click('backToPage')
             js("root.querySelector('.metadata').open=true; $('pattern').select();")
-            token=js("return root.querySelector('.metadata button')")
+            token=js("return root.querySelector('.metadata dt button')")
             request('/element/'+next(iter(token.values()))+'/click',{})
             assert js("return $('pattern').value")=='{title}'
             assert js("return root.querySelector('.preview code').textContent")=='Single title.mp4'
             js("const n=$('pattern'); n.value='{author} - {title} [{quality}]'; n.dispatchEvent(new Event('input'));")
             assert js("return root.querySelector('.preview code').textContent")=='Unknown - Single title [1080p].mp4'
-            assert js("return root.querySelector('.preview').textContent.includes('Unavailable · author')")
+            assert js("return root.querySelector('.preview').textContent.includes('Unavailable · {author}')")
             js("document.title='🌱'.repeat(90);")
-            until(lambda:js("return root.querySelector('.preview').textContent.includes('shortened')"))
+            until(lambda:js("return root.querySelector('.preview').textContent.includes('before shortening')"))
             assert js("return root.querySelector('.preview').open")
             clickNode('.preview summary')
             assert js("return !root.querySelector('.preview').open")
@@ -5070,7 +6225,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             js("document.body.insertAdjacentHTML('afterbegin','<a href=/p-g/playlist/five>Fresh</a>')")
             click('toggle')
             until(lambda:js("return $('note').textContent.startsWith('Reviewed 5')"))
-            assert js("return Array.from($('results').children, n=>n.className)") == ['','saved','saved','','']
+            assert js("return Array.from($('results').children, n=>n.classList.contains('saved'))") == [False,True,True,False,False]
             assert js("return Array.from($('results').querySelectorAll('input'), n=>n.checked)") == [True,False,False,False,False]
             click('all')
             assert js("return $('save').disabled")
@@ -5334,25 +6489,27 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:js("return $('spaceError').hidden && $('done').textContent==='Completed (1)'"))
             print('PASS · saved queue recovery, long queue jump, hold, solo, now, browser policy, fixed detail modes, pinned presets, picker and submitted URL, incremental cards, saved lookup on demand, badge, priority, poster fit, cross-tab success and navigation, low/unknown quality, artwork choices, close after save, ineligible cleanup, group links, unloaded tabs, page reflow, real pointer drags, restored width, version badge, visible pin buttons, steady frame at two viewport sizes, left and right dock, Firefox restart, explicit repeat, auto-review, saved permission, tabs, long names, history, pause, ETA, panels, retry, cancel, clear, permission gate, dedup, 720p floor, highest, unknown, batch, navigation, JSON, single, replay, two tabs, progress, auto-save, completed, clear')
             # Start this fixture with fresh Firefox storage, like the focused run.
-            request('',method='DELETE')
+            end_session()
             session=''
             resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
             session='/session/'+resp['sessionId']
             check_filename_fallback(js,click,clickNode,web,request,url,tmp)
-            request('',method='DELETE')
+            end_session()
             session=''
             resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
             session='/session/'+resp['sessionId']
             check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
-            request('',method='DELETE')
+            end_session()
             session=''
             resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
             session='/session/'+resp['sessionId']
             check_tag_routing(js,click,clickNode,web,request,url,tmp)
+            for case in panel_cases:
+                panel_case_run(case)
         finally:
             release.set()
             if session:
-                request('',method='DELETE')
+                end_session()
             driver.terminate()
             driver.wait(timeout=8)
             web.shutdown()
@@ -5363,5 +6520,6 @@ if __name__=='__main__':
             duplicate_candidates_only=sys.argv[1:]==['--duplicate-candidates-only'],
             filename_fallback_only=sys.argv[1:]==['--filename-fallback-only'],
             tag_editing_only=sys.argv[1:]==['--tag-editing-only'],
-            tag_routing_only=sys.argv[1:]==['--tag-routing-only'])
+            tag_routing_only=sys.argv[1:]==['--tag-routing-only'],
+            panel_case=sys.argv[2] if len(sys.argv)==3 and sys.argv[1]=='--panel-case' else None)
 

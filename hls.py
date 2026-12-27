@@ -1,6 +1,6 @@
 """Bounded, unencrypted VOD playlists. Never hand a playlist to a media tool."""
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
 import hashlib
 import http.client
@@ -12,6 +12,7 @@ import re
 import socket
 import ssl
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -305,8 +306,8 @@ def parse(raw, base):
         average = attrs.get('AVERAGE-BANDWIDTH','')
         rate = float(fps) if re.fullmatch(r'[0-9]{1,5}(?:\.[0-9]{1,6})?',fps) else None
         bitrate = int(average) if re.fullmatch('[1-9][0-9]{0,14}',average) else None
-        # Use the short side for portrait display and keep the other dimension for verification.
-        height,width = sorted(map(int,size.groups()))
+        # Keep the declared orientation until review can compare the player's label.
+        width,height = map(int,size.groups())
         for name, src, meta in choices:
             if src==url or len(variants)>=MAX_VARIANTS:
                 raise Problem('Invalid audio or too many HLS choices',reason='invalid_choices')
@@ -316,7 +317,7 @@ def parse(raw, base):
                                     lang if len(lang)<=64 else ''))
     if not variants:
         raise Problem('No supported HLS variant with a declared height',reason='no_variant')
-    return sorted(variants,key=lambda item:-item.height)
+    return sorted(variants,key=lambda item:-min(item.width,item.height))
 
 
 @dataclass(frozen=True)
@@ -331,12 +332,15 @@ class Choice:
     shared_hosts: tuple = ()
     segment_origin: str | None = None
     bound: bool = False
+    # A conditional grant can be unused during review. Never treat it as a
+    # list of hosts already authorized to receive headers on a new stream.
+    refresh_policy: tuple = ()
 
     def rendition(self):
         # Tokens expire and rotate. Bind the approval separately to the actual
         # source, video, audio and sharing policy without exposing signed URLs.
         identity = (self.video_id,self.manifests[0][0],self.variant,self.origin,self.retry_origin,
-                    self.shared_hosts,self.segment_origin,
+                    self.shared_hosts,self.segment_origin,self.refresh_policy,
                     tuple(ref for ref in self.manifests if ref[0] in self.variant.urls))
         return hashlib.sha256(repr(identity).encode()).hexdigest()
 
@@ -366,18 +370,18 @@ def hosts(urls):
     return tuple(sorted(names))
 
 
-def decode_gzip(raw):
+def decode_gzip(raw,*,limit=MAX_PLAYLIST,label='HLS playlist'):
     # Cap output during inflation. A second member or trailing data could
     # otherwise escape both the size check and the reviewed fingerprint.
     decoder = zlib.decompressobj(16+zlib.MAX_WBITS)
     try:
-        text = decoder.decompress(raw,MAX_PLAYLIST+1)
+        text = decoder.decompress(raw,limit+1)
     except zlib.error:
-        raise Problem('Invalid gzip playlist',reason='invalid_gzip') from None
-    if len(text)>MAX_PLAYLIST:
-        raise Problem('HLS playlist too large after decompression',reason='size_limit')
+        raise Problem(f'Invalid gzip {label}',reason='invalid_gzip') from None
+    if len(text)>limit:
+        raise Problem(f'{label} too large after decompression',reason='size_limit')
     if not decoder.eof or decoder.unused_data:
-        raise Problem('Incomplete gzip playlist or extra data',reason='invalid_gzip')
+        raise Problem(f'Incomplete gzip {label} or extra data',reason='invalid_gzip')
     return text
 
 
@@ -410,6 +414,7 @@ class Client:
         self.shared_hosts = set()
         self.retries = 0
         self.transferring = False
+        self.expired = lambda value: False
         self.reviewed_tracks = ()
         self.connection = connection
         self.version = version
@@ -438,6 +443,8 @@ class Client:
     def get(self, value, *, playlist=False, consume=None, stage=None, parent=None, segment=None):
         url = public_url(value,playlist=playlist)
         site = self.site_for(url.hostname)
+        if self.transferring and self.expired(value):
+            raise Problem('Signed HLS link expired',reason='expired',status=410,stage=stage)
         try:
             try:
                 return self.request(url, value, playlist, consume, site)
@@ -551,6 +558,11 @@ class Client:
             # the same individual approval as an unlabeled direct file.
             variant = Variant(height,'Included',(url,))
             return [self.confirmed(video_id,variant,(ref,),[result])]
+        # A player can label a 500x1080 portrait stream as 1080p. Trust that
+        # label only for a single matching resolution, including audio alternatives.
+        # Otherwise keep the short edge as quality and the long edge for verification.
+        if len({(v.width,v.height) for v in result})!=1 or height!=result[0].height:
+            result=[replace(v,height=v.width,width=v.height) if v.width<v.height else v for v in result]
         # Only a declared master can represent the single player's
         # qualities. A standalone playback hint keeps its exact identity.
         return [Choice(master_id or video_id,v,(ref,),hosts(v.urls),**self.sharing()) for v in result]
@@ -579,7 +591,20 @@ class Client:
         eligible = (self.retry410 and not tracks[0].init and not self.site_for(host)
                     and urlsplit(tracks[0].segments[0]).hostname==host)
         return Choice(video_id,variant,refs,hosts(self.reviewed_media()),sum(len(t.segments) for t in tracks),
-                      segment_origin=self.retry_origin if eligible else None,**self.sharing())
+                      segment_origin=self.retry_origin if eligible else None,
+                      refresh_policy=(self.retry_origin,self.retry410) if self.retry_origin else (),
+                      **self.sharing())
+
+    def retry_first_segment(self, failure, address, site):
+        issue=failure.issue
+        if (not site or issue.get('status')!=410 or issue.get('stage')!='video_segment'
+                or issue.get('segment')!=1 or issue.get('sentOrigin') or issue.get('otherHost')):
+            return False
+        retry_pause()
+        self.check()
+        self.retry_origin=site
+        self.shared_hosts.add(urlsplit(address).hostname)
+        return True
 
     def recheck(self, choice):
         self.restore(choice)
@@ -660,6 +685,11 @@ def check_prefix(client, output, pieces):
 def interrupted(issue):
     return (issue.get('reason') in ('request_failed','request_timeout','incomplete_segment','incomplete_playlist')
             or issue.get('status')==408 or 500<=issue.get('status',0)<600)
+
+
+def retain_prefix(issue):
+    # An in-place renewal may still have the identical reviewed manifest.
+    return interrupted(issue) or issue.get('status') in (404,410)
 
 
 def download_track(client, job, stage, pacer, reserve, track, path, track_index):
@@ -762,7 +792,7 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
             try:
                 fetch(-1,track.init)
             except Problem as exc:
-                if interrupted(exc.issue):
+                if retain_prefix(exc.issue):
                     path.unlink()
                     job['received'] = base
                 raise
@@ -775,14 +805,9 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
             try:
                 fetch(*task)
             except Problem as exc:
-                if (not retry_site or job['received'] or exc.issue.get('status')!=410
-                        or exc.issue.get('sentOrigin') or exc.issue.get('otherHost')):
+                if job['received'] or not client.retry_first_segment(exc,task[1],retry_site):
                     raise
-                retry_pause()
-                client.check()
                 job['retried410'] = True
-                client.retry_origin = retry_site
-                client.shared_hosts.add(urlsplit(task[1]).hostname)
                 fetch(*task)
             if sample:
                 client.check()
@@ -802,7 +827,7 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
             for thread in threads:
                 thread.join()
             job.pop('segmentFailed',None)
-        if isinstance(failure,Problem) and interrupted(failure.issue):
+        if isinstance(failure,Problem) and retain_prefix(failure.issue):
             # Release partially written ranges and any preallocated tail
             # only after the last writer has stopped.
             retained = pieces[-1][0] if pieces else 0
@@ -902,6 +927,10 @@ class AACClock:
     groups: int = 0
     start_shift_ticks: int = 0
 
+    two_frame_start: bool = False
+    low: int = 0
+    high: int = 0
+
     def observe(self, dts):
         # A frame can span a fractional number of ticks, so never sum
         # rounded packet durations.
@@ -921,6 +950,11 @@ class AACClock:
             # start only from a backward step at the next PES in segment one.
             if self.groups==2 and segment==0 and dts<=prior[1] and abs(prior_peak)<=1:
                 self.start_shift_ticks = self.error
+                self.two_frame_start = self.rate==48000 and self.error==-3840
+                self.low = self.high = self.error
+        if self.two_frame_start:
+            self.low=min(self.low,self.error)
+            self.high=max(self.high,self.error)
         # Every remaining packet must confirm the shift. Fractional frame
         # lengths can round the inferred start by one transport tick.
         if abs(self.error-self.start_shift_ticks)>1:
@@ -1007,6 +1041,12 @@ def clock_repair(lines, ends, detail, check, rate=None):
     if aac and not any(b'video' in pair for pair in jumps.values()):
         if aac.fits(detail):
             return ClockRepair('aac',start_shift_ticks=aac.start_shift_ticks)
+        # A two-frame PES start overlap can coexist with sub-frame timestamp
+        # rounding. Require sustained evidence and a tight final clock. A whole
+        # missing frame or a later reset invalidates this reconstruction.
+        if (aac.two_frame_start and aac.groups>=10 and aac.high-aac.low<1920
+                and abs(aac.error+3840)<=90 and abs(aac.low+3840)<=90):
+            return ClockRepair('aac',start_shift_ticks=-3840)
         # A wrong frequency index causes sustained drift at a fixed slope.
         # Require a full second of disagreement and independently check the
         # alternative against every packet and the video decode timeline.
@@ -1201,12 +1241,34 @@ def transfer(client, job, stage, pacer, *, reserve):
     return tracks[0].duration
 
 
+def quiet_audio_tail(path, video, audio, duration):
+    # A muxed playlist can end on the last audio sample. Require aligned
+    # starts and a quiet final half second across every channel. Never
+    # stretch video or discard audio to fit the playlist.
+    try:
+        start = float(audio['start_time'])
+        end = start+float(audio['duration'])
+        tail = end-(float(video['start_time'])+float(video['duration']))
+        channels = audio['channels']
+        if (not 1<=channels<=8 or audio['codec_name']!='aac' or not 0<tail<=.5
+                or abs(start-float(video['start_time']))>.025 or abs(end-duration)>.025):
+            return False
+        pcm = subprocess.check_output(['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror',
+            '-protocol_whitelist','file','-format_whitelist','mov','-f','mov','-sseof','-1',
+            '-i',path,'-map','0:a:0','-t','1.1','-ar','48000','-f','s16le','pipe:1'],
+            timeout=10,stderr=subprocess.DEVNULL)
+        size = 24000*channels*2
+        return len(pcm)>=size and all(abs(sample)<=32 for sample, in struct.iter_unpack('<h',pcm[-size:]))
+    except (OSError,subprocess.SubprocessError,ValueError,TypeError,KeyError):
+        return False
+
+
 def verify(path, height, duration, expected_codec=None, expected_width=None, *, aac_frames_48=None):
     # MP4 sample durations can absorb a missing interior segment. Check every
     # packet as well as both stream timelines, without buffering a packet dump.
     args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist','mov','-f','mov']
     try:
-        data = subprocess.check_output([*args,'-show_entries','stream=codec_name,width,height,duration,start_time,sample_rate,nb_frames',
+        data = subprocess.check_output([*args,'-show_entries','stream=codec_name,width,height,duration,start_time,sample_rate,nb_frames,channels',
                                         '-of','json',path],timeout=40,stderr=subprocess.DEVNULL)
         video, audio = json.loads(data)['streams']
         if aac_frames_48 is not None and (audio.get('sample_rate')!='48000' or
@@ -1224,6 +1286,7 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
         if measured!=height and not portrait:
             raise Problem(f'Video height mismatch · expected {height}p, measured {measured}p ({width}×{measured})',
                           reason='height_mismatch',measuredHeight=measured,measuredWidth=width)
+        tail_ms = None
         for stream,name,codec in ((video,'Video',expected_codec),(audio,'Audio','aac')):
             allowed = (codec,) if codec else VIDEO_CODECS.values()
             if stream['codec_name'] not in allowed:
@@ -1236,6 +1299,11 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
                 if not math.isfinite(delta) or abs(delta)>MAX_SECONDS:
                     raise Problem(f'Invalid {name.lower()} timeline',reason='invalid_timing')
                 if abs(delta)>.25:
+                    if (name=='Video' and prop=='duration' and -.5<=delta<-.25
+                            and quiet_audio_tail(path,video,audio,duration)):
+                        tail_ms = round((float(audio['start_time'])+float(audio['duration'])
+                                        -float(video['start_time'])-float(video['duration']))*1000)
+                        continue
                     ms = round(delta*1000)
                     label = 'duration' if prop=='duration' else 'start'
                     raise Problem(f'{name} timeline · {label} off by {ms:+d} ms',reason=reason,
@@ -1243,6 +1311,7 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
         with subprocess.Popen([*args,'-show_entries','packet=stream_index,dts_time,duration_time',
                                '-of','csv=p=0',path],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
             last = [None,None]
+            cadence = None
             timer = threading.Timer(120,proc.kill)
             timer.start()
             try:
@@ -1251,12 +1320,19 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
                         continue
                     index, dts, length, *_ = line.split(b',')
                     n, start, span = int(index), float(dts), float(length)
+                    if tail_ms is not None and n==0:
+                        # Reject a missing interior frame absorbed into an MP4 sample.
+                        if cadence is None:
+                            cadence = span
+                        if abs(span-cadence)>.001:
+                            raise Problem('Irregular video timeline before audio tail',reason='packet_timing')
                     if (n not in (0,1) or not math.isfinite(start) or not 0<span<=MAX_PACKET_SECONDS or
                             (last[n] is not None and abs(start-last[n])>.01)):
                         raise Problem('Gap or overlap in HLS timeline',reason='packet_timing')
                     last[n] = start+span
                 if proc.wait(timeout=10) or None in last:
                     raise Problem('Incomplete HLS timeline',reason='incomplete_timeline')
+                return tail_ms
             finally:
                 timer.cancel()
                 if proc.poll() is None:
