@@ -5,12 +5,12 @@ on:
     paths-ignore: ['**.md', 'docs/**']
   pull_request:
     branches: ['worktree-*', main]
-    paths-ignore: ['**.md', 'docs/**']
+    types: [opened, synchronize, reopened, edited]
 permissions:
   contents: read
 jobs:
   test:
-    name: ${{ github.ref == 'refs/heads/main' && 'Refresh media cache' || 'test' }}
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'TubePocket main PR offline checks' || github.ref == 'refs/heads/main' && 'Refresh media cache' || 'test' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -18,20 +18,22 @@ jobs:
         if: github.ref != 'refs/heads/main'
         with:
           persist-credentials: false
-          fetch-depth: ${{ github.event.action == 'synchronize' && '0' || '1' }}
-      # PR path filters see the whole branch. Also check the latest update
-      # so a guide edit on a code PR can skip the media setup and tests.
-      - name: Check updated files
-        if: github.event.action == 'synchronize'
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+      - name: Classify the full pull request diff
+        if: github.event_name == 'pull_request'
         id: changes
+        shell: bash
         env:
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          if git merge-base --is-ancestor "$BEFORE" "$AFTER" 2>/dev/null &&
-             git diff --quiet --no-renames "$BEFORE" "$AFTER" -- . ':(exclude)*.md' ':(exclude)docs/**'; then
+          merge_base=$(git merge-base "$BASE" "$HEAD")
+          if git diff --quiet --no-renames "$merge_base" "$HEAD" -- . ':(exclude)*.md' ':(exclude)docs/**'; then
             echo 'Only documentation changed. Skipping application tests.'
             echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [[ $status != 1 ]]; then exit "$status"; fi
           fi
       # PR caches are private to that PR. A main push seeds the next PRs.
       - name: Resolve media packages
