@@ -2,8 +2,10 @@ name: Offline checks
 on:
   push:
     branches: ['sub/**', 'sync/**', main]
+    paths-ignore: ['**.md', 'docs/**']
   pull_request:
     branches: ['worktree-*', main]
+    paths-ignore: ['**.md', 'docs/**']
 permissions:
   contents: read
 jobs:
@@ -12,8 +14,28 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: github.ref != 'refs/heads/main'
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event.action == 'synchronize' && '0' || '1' }}
+      # PR path filters see the whole branch. Also check the latest update
+      # so a guide edit on a code PR can skip the media setup and tests.
+      - name: Check updated files
+        if: github.event.action == 'synchronize'
+        id: changes
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if git merge-base --is-ancestor "$BEFORE" "$AFTER" 2>/dev/null &&
+             git diff --quiet --no-renames "$BEFORE" "$AFTER" -- . ':(exclude)*.md' ':(exclude)docs/**'; then
+            echo 'Only documentation changed. Skipping application tests.'
+            echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+          fi
       # PR caches are private to that PR. A main push seeds the next PRs.
       - name: Resolve media packages
+        if: steps.changes.outputs.docs_only != 'true'
         id: media
         shell: bash
         run: |
@@ -63,12 +85,8 @@ jobs:
           while read -r _ deb; do
             cp "/var/cache/apt/archives/$deb" ffmpeg-debs/
           done < media.sha256
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        if: github.ref != 'refs/heads/main'
-        with:
-          persist-credentials: false
       - name: Check helper and userscript with synthetic fixtures
-        if: github.ref != 'refs/heads/main'
+        if: github.ref != 'refs/heads/main' && steps.changes.outputs.docs_only != 'true'
         run: |
           sudo apt-get install -y --no-install-recommends ffmpeg
           node --check pocket.template.js
