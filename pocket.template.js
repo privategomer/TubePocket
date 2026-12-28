@@ -5657,7 +5657,12 @@ function jobs(reply) {
   syncSettings(reply.settings);
   if(!dirty.size && !writing && $("saved").textContent!=="Saved") $("saved").textContent="Saved";
   reconsider();
-  if(rows.map(matchHistory).some(Boolean) || newHelper || thumbnailsChanged) draw();
+  if(newHelper || thumbnailsChanged) draw();
+  else for(const row of rows){
+    // A poll can see a queued video before its receipt. Keep unrelated editors mounted.
+    const card=row.card;
+    if(matchHistory(row)) card.replaceWith(videoCard(row));
+  }
   if(previousTags.some(([row,old])=>old!==JSON.stringify(savedTags(row)))) updateReviewTags();
   else if(changedLimit) updatePreviews();
   $("online").textContent=reply.settings.rights?"Connected":"Connected · Permission needed";

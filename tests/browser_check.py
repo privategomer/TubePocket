@@ -6091,6 +6091,9 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:len(web.queue.waiting)==1)
             until(lambda:js("return !!window.finishSubmit"))
             click('settings')
+            # Force a queue poll to see the accepted video before its receipt arrives.
+            until(lambda:js("return $('results').textContent.includes('Already queued')"))
+            assert js("return $('results').children.length===2 && window.uncheckedCard.isConnected")
             js("window.finishSubmit()")
             until(lambda:js("return $('results').children.length===1"))
             assert js("""return $('results').firstElementChild===window.uncheckedCard &&
