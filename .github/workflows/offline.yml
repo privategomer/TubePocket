@@ -107,5 +107,12 @@ jobs:
         shell: bash
         run: |
           sudo apt-get install -y --no-install-recommends ffmpeg
-          /usr/bin/python3 -B -m unittest discover -s tests
-          /usr/bin/python3 -B tests/browser_check.py
+          # Keep the shared Firefox session sequence intact. The remaining cases
+          # already start fresh profiles and can follow Python in a second process.
+          /usr/bin/python3 -B -u tests/browser_check.py --core-only &
+          core=$!
+          status=0
+          /usr/bin/python3 -B -m unittest discover -s tests -q || status=$?
+          /usr/bin/python3 -B -u tests/browser_check.py --fresh-only || status=$?
+          wait "$core" || status=$?
+          exit "$status"

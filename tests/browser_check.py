@@ -5358,7 +5358,7 @@ def check_panel_persistence(js,click,clickNode,drag,frame,web,request,url,restar
 
 
 def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_only=False,
-        tag_editing_only=False,tag_routing_only=False,panel_case=None):
+        tag_editing_only=False,tag_routing_only=False,panel_case=None,core_only=False,fresh_only=False):
     source=tmp/'test.mp4'
     clip(source)
     release=threading.Event()
@@ -5564,19 +5564,21 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
-            def panel_case_run(case):
+            def restart_session(capabilities):
                 nonlocal session
+                if session:
+                    end_session()
+                    session=''
+                response=request('/session',{'capabilities':{'alwaysMatch':capabilities}})
+                session='/session/'+response['sessionId']
+
+            def panel_case_run(case):
                 profile=tmp/('panel-profile-'+case)
                 profile.mkdir()
                 panel_caps={'browserName':'firefox','moz:firefoxOptions':{
                     'args':['-headless','-profile',str(profile)],'prefs':prefs}}
                 def restart():
-                    nonlocal session
-                    if session:
-                        end_session()
-                        session=''
-                    response=request('/session',{'capabilities':{'alwaysMatch':panel_caps}})
-                    session='/session/'+response['sessionId']
+                    restart_session(panel_caps)
                 restart()
                 original=web.queue
                 try:
@@ -5585,6 +5587,21 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 finally:
                     web.queue=original
             panel_cases=('private','container','playlist','closure','placement')
+
+            def run_fresh_cases():
+                # These cases each start with fresh Firefox storage.
+                restart_session(caps)
+                check_filename_fallback(js,click,clickNode,web,request,url,tmp)
+                restart_session(caps)
+                check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
+                restart_session(caps)
+                check_tag_routing(js,click,clickNode,web,request,url,tmp)
+                for case in panel_cases:
+                    panel_case_run(case)
+
+            if fresh_only:
+                prepare_paired(web,tmp)
+                return run_fresh_cases()
             if panel_case:
                 for case in panel_cases if panel_case=='all' else (panel_case,):
                     panel_case_run(case)
@@ -6575,24 +6592,8 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:'other' in web.queue.records)
             until(lambda:js("return $('spaceError').hidden && $('done').textContent==='Completed (1)'"))
             print('PASS · saved queue recovery, long queue jump, hold, solo, now, browser policy, fixed detail modes, pinned presets, picker and submitted URL, incremental cards, saved lookup on demand, badge, priority, poster fit, cross-tab success and navigation, low/unknown quality, artwork choices, close after save, ineligible cleanup, group links, unloaded tabs, page reflow, real pointer drags, restored width, version badge, visible pin buttons, steady frame at two viewport sizes, left and right dock, Firefox restart, explicit repeat, auto-review, saved permission, tabs, long names, history, pause, ETA, panels, retry, cancel, clear, permission gate, dedup, 720p floor, highest, unknown, batch, navigation, JSON, single, replay, two tabs, progress, auto-save, completed, clear')
-            # Start this fixture with fresh Firefox storage, like the focused run.
-            end_session()
-            session=''
-            resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
-            session='/session/'+resp['sessionId']
-            check_filename_fallback(js,click,clickNode,web,request,url,tmp)
-            end_session()
-            session=''
-            resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
-            session='/session/'+resp['sessionId']
-            check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
-            end_session()
-            session=''
-            resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
-            session='/session/'+resp['sessionId']
-            check_tag_routing(js,click,clickNode,web,request,url,tmp)
-            for case in panel_cases:
-                panel_case_run(case)
+            if not core_only:
+                run_fresh_cases()
         finally:
             release.set()
             if session:
@@ -6608,5 +6609,6 @@ if __name__=='__main__':
             filename_fallback_only=sys.argv[1:]==['--filename-fallback-only'],
             tag_editing_only=sys.argv[1:]==['--tag-editing-only'],
             tag_routing_only=sys.argv[1:]==['--tag-routing-only'],
-            panel_case=sys.argv[2] if len(sys.argv)==3 and sys.argv[1]=='--panel-case' else None)
+            panel_case=sys.argv[2] if len(sys.argv)==3 and sys.argv[1]=='--panel-case' else None,
+            core_only=sys.argv[1:]==['--core-only'],fresh_only=sys.argv[1:]==['--fresh-only'])
 
