@@ -80,6 +80,9 @@ def fixture(path):
     if path=='/videos/second':
         return """<title>Second item</title><video></video>
             <link rel="preload" as="video" href="https://media.example.org/second-720p.mp4">"""
+    if path in ('/videos/bulk-one','/videos/bulk-two','/videos/bulk-three','/videos/bulk-four'):
+        title = 'Bulk '+path.split('-')[-1]
+        return f'<title>{title}</title><a download href="https://media.example.org/{title[-3:]}-1080p.mp4">1080p</a>'
     if path in ('/videos/dc-one','/videos/dc-two','/videos/dc-three'):
         ident = path.rsplit('-',1)[-1]
         title = 'Candidate '+ident
@@ -1103,6 +1106,106 @@ def check_scan_limits(js,click,web,request,url,tmp):
         web.queue=previous
 
 
+def check_bulk_upgrades(js,click,clickNode,web,request,url,tmp):
+    archive=tmp/'Batch archive'
+    archive.mkdir()
+    qualities={'Bulk one.mp4':720,'Bulk one (2).mp4':720,'Bulk two.mp4':480,'Bulk three.mp4':1080,'Bulk four.mp4':None}
+    for name in qualities:
+        (archive/name).write_bytes(b'fixture file')
+    q=web.queue=pocket.Queue(tmp/'Batch destination')
+    q.action(dict(op='settings',rights=True,pattern='{title} [{quality}]'))
+    q.action(dict(op='pause',paused=True))
+    q.action(dict(op='comparisonFolder',path=str(archive),approved=True,add=True))
+    def open_review():
+        request('/url',{'url':url+'/web/empty#idle'})
+        until(lambda:js("return typeof window.openPocket==='function'"))
+        click('toggle')
+        until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+        click('pasteGroup')
+        request('/alert/text',{'text':' '.join(url+'/videos/bulk-'+n for n in ('one','two','three','four'))})
+        request('/alert/accept',{})
+        until(lambda:js("return $('results').querySelectorAll('.candidateEntry').length===5 && !$('checkDuplicates').disabled"))
+        click('all')
+        assert js("return [...$('results').querySelectorAll('article label.item:first-child input')].every(n=>!n.checked)")
+    open_review()
+    seen=[]
+    release=threading.Event()
+    def measure(root,hit,info):
+        seen.append(hit.name)
+        if not release.wait(12):
+            raise AssertionError('Timed out waiting for the two quality checks')
+        height=qualities[hit.name]
+        if not height:
+            raise pocket.Problem('Fixture file is unreadable')
+        return (dict(quality=height,width=1280,height=height,durationSeconds=1,container='mp4',tracks=[],chapters=0,
+                     exact=hit.name!='Bulk one (2).mp4',blocked='',tagIssue=''),[],{})
+    def progress():
+        return js("return $('bulkProgress').textContent")
+    def dialog_text():
+        return js("return root.querySelector('.upgradeDialog')?.textContent")
+    with patch.object(pocket,'read_copy',side_effect=measure):
+        click('checkDuplicates')
+        try:
+            until(lambda:len(seen)==2)
+            click('cancelDuplicateChecks')
+        finally:
+            release.set()
+        until(lambda:'Cancelled' in progress() and js("return $('cancelDuplicateChecks').hidden"))
+        assert len(seen)==2 and not q.waiting
+        click('checkDuplicates')
+        until(lambda:'5 of 5' in progress() and '2 eligible' in progress())
+        assert sorted(seen)==sorted(qualities),seen
+        assert js("return $('bulkProblems').textContent.includes('Bulk four.mp4') && $('bulkProblems').textContent.includes('unreadable')")
+        click('bulkUpgrade')
+        assert js("return [...root.querySelectorAll('.bulkVideo input')].map(n=>n.checked)")==[True,True]
+        assert all(text in dialog_text() for text in ('720p on disk','480p on disk','Upgrade to 1080p',
+                   'Batch destination','Bulk one [1080p].mp4','/videos/bulk-two','2 copies selected for removal','No backup'))
+        clickNode('.upgradeDialog .bulkIdentity input')
+        assert '3 copies selected for removal' in dialog_text()
+        clickNode('.upgradeDialog .bulkRemove input')
+        assert '0 copies selected for removal' in dialog_text()
+        clickNode('.upgradeDialog .bulkRemove input')
+        clickNode('.upgradeDialog fieldset:nth-of-type(2) .bulkVideo input')
+        assert '1 video selected' in dialog_text()
+        clickNode('.upgradeDialog .actionRow button:first-child')
+        assert not q.waiting and len(seen)==5
+        assert js("return [...$('results').querySelectorAll('.upgradeCandidate')].filter(n=>!n.disabled).length===3")
+        click('bulkUpgrade')
+        assert '3 copies selected for removal' in dialog_text()
+        click('queueBulkUpgrades')
+        until(lambda:'Queued 2 of 2' in (dialog_text() or ''))
+        assert len(seen)==5
+        assert {j['title']:{Path(c.path).name for c in j['upgradeCopies']} for j in q.waiting}=={
+            'Bulk one':{'Bulk one.mp4','Bulk one (2).mp4'},'Bulk two':{'Bulk two.mp4'}}
+        assert all(j['removeCopies'] and j['height']==1080 for j in q.waiting)
+        request('/url',{'url':url+'/finished'})
+        q.action(dict(op='clearQueue',tickets=[j['ticket'] for j in q.waiting]))
+        seen.clear()
+        qualities['Bulk one (2).mp4']=1080
+        open_review()
+        click('checkDuplicates')
+        until(lambda:'2 eligible' in progress())
+        click('bulkUpgrade')
+        clickNode('.upgradeDialog .bulkIdentity input')
+        assert 'confirmed copy already meets the target' in dialog_text()
+        assert '1 video selected' in dialog_text()
+        clickNode('.upgradeDialog .bulkIdentity input')
+        assert '2 videos selected' in dialog_text()
+        clickNode('.upgradeDialog fieldset:nth-of-type(2) .bulkVideo input')
+        clickNode('.upgradeDialog .bulkRemove input')
+        click('queueBulkUpgrades')
+        until(lambda:'Queued 1 of 1 upgrade' in (dialog_text() or ''))
+        assert [j['title'] for j in q.waiting]==['Bulk one'] and not q.waiting[0]['removeCopies']
+        clickNode('.upgradeDialog .actionRow button:first-child')
+        js("""const card=[...$('results').querySelectorAll('article')].find(n=>n.querySelector('label.item').textContent.startsWith('Bulk two'));
+              card.id='remainingBulkVideo'; card.querySelector('.folderCandidates').parentElement.open=true""")
+        clickNode('#remainingBulkVideo .upgradeCandidate')
+        click('queueUpgrade')
+        until(lambda:len(q.waiting)==2)
+        assert sorted(seen)==sorted(qualities) and all((archive/n).exists() for n in qualities)
+    print('PASS · five bulk quality checks, two concurrent, cancelled then resumed, two upgrades from unchecked cards')
+
+
 def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
     previous=web.queue
     archive=tmp/'Candidate archive'
@@ -1361,6 +1464,8 @@ def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
         click('done')
         assert js("return $('entries').innerText.includes('Removed after verified upgrade')")
         assert js("return $('entries').innerText.includes('1080p')")
+        request('/url',{'url':url+'/finished'})
+        check_bulk_upgrades(js,click,clickNode,web,request,url,tmp)
         print('PASS · two independent checks, temporary confirmation, upgrade cancellation and selection')
         print('PASS · confirming one local file embeds measured quality and refreshes the duplicate decision')
     finally:

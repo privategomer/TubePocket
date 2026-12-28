@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import pocket
+from test_candidate_tagging import page_info
 
 
 class DuplicateCandidates(unittest.TestCase):
@@ -55,6 +56,24 @@ class DuplicateCandidates(unittest.TestCase):
     def assert_stale(self,data):
         with self.assertRaisesRegex(pocket.Problem,'changed or expired'):
             self.queue.action(data)
+
+    def test_upgrade_scope_revoked_while_checking_paths(self):
+        q = self.queue
+        for revoke in [dict(rights=False),dict(scanDepth=q.config['scanDepth']+1)]:
+            q.action(dict(op='settings',rights=True))
+            info = page_info()
+            token = self.command(self.report(refresh=True))['token']
+            with patch.object(pocket,'read_copy',return_value=({'quality':720,'blocked':''},[],{})):
+                q.action(dict(op='inspectCandidate',info=info,version=3,folderVersion=q.folder_version,token=token))
+            row = dict(info=info,fixedQuality=True,best=dict(height=1080,ext='mp4',url='https://example.org/fixture.mp4'))
+            data = dict(op='upgrade',approved=True,version=3,folderVersion=q.folder_version,rows=[row],
+                        destination=str(q.library),upgrade=dict(id=info['id'],sourceId=info['sourceId'],
+                        approved=True,height=1080,remove=True,tokens=[token]))
+            with self.subTest(revoke=revoke),patch.object(q,'recheck_upgrade_paths',
+                    side_effect=lambda job:q.action(dict(op='settings',**revoke))),self.assertRaises(pocket.Problem) as err:
+                q.action(data)
+            self.assertEqual(err.exception.issue.get('reason'),'review_scope_changed')
+            self.assertFalse(q.waiting)
 
     def test_older_filename_with_author_and_truncated_title_is_only_a_hint(self):
         self.edit(option='metadata',enabled=False)

@@ -31,6 +31,104 @@ const error=status=>Object.assign(new Error("HTTP "+status),{issue:{status}});
 const review=input=>context.reviewBest(input,()=>true);
 const input=height=>({row:{info},files:[file(height)],streams:[],fallbackPage:"https://example.org/watch/demo"});
 
+async function bulkReview(){
+  let now=1000;
+  const view={performance:{now:()=>now},snapshot:{folderVersion:"one"},tagKey:r=>r.info.id,
+    chosenFile:r=>r.best,upgradeContext:r=>r.info.id,currentCandidate:()=>true,hlsRow:null};
+  vm.runInNewContext(section("const reviewToken=","function confirmedQuality(")+
+    section("function bulkCopies(","async function checkDuplicates(")+
+    section("function checkBulkApproval(","click($(\"bulkUpgrade\"),"),view);
+  const makeRow=id=>({info:{id,sourceId:"s"+id},best:{height:1080},folderCandidates:[]});
+  const row=makeRow("mixed");
+  function hit(row,token,quality,exact){
+    const hit={token,path:"/"+token};
+    row.folderCandidates.push(hit);
+    const state=view.candidateReview(row,hit);
+    Object.assign(state,{data:{quality,exact},expires:2000});
+    return state;
+  }
+  const low=hit(row,"low",720,true),high=hit(row,"high",1080,true);
+  assert.equal(view.bulkCopies(row).length,0);
+  high.data.quality=1440;
+  assert.equal(view.bulkCopies(row).length,0);
+  high.data.exact=false;
+  assert.deepEqual([...view.bulkCopies(row)].map(c=>[c.linked,c.lower]),[[true,true],[false,false]]);
+  high.confirmed=true;
+  assert.equal(view.bulkCopies(row).length,0);
+  high.confirmed=false;
+  row.matchQuality=1080;
+  assert.equal(view.bulkCopies(row).length,0);
+  delete row.matchQuality;
+  row.folderCandidates[1].quality=1080;
+  const measurement=high.data;
+  delete high.data;
+  assert.equal(view.bulkCopies(row).length,0);
+  delete row.folderCandidates[1].quality;
+  high.data={...measurement,blocked:"Conflicting identity"};
+  assert.equal(view.bulkCopies(row).length,1);
+  low.data.exact=false;
+  assert.equal(view.bulkCopies(row)[0].linked,false);
+  low.confirmed=true;
+  assert.equal(view.bulkCopies(row)[0].linked,true);
+  let expire;
+  const buttons={rights:{checked:true}};
+  Object.assign(view,{online:true,current:"page",location:{href:"page"},busy:false,inspectingCopies:0,
+    reviewTags:{},displayedRows:()=>[row],matchLabel:()=>{},renderFolderCandidates:()=>{},
+    shadow:{querySelector:()=>null},$:key=>buttons[key]??={},clearTimeout:()=>{},
+    setTimeout:(callback,ms)=>{assert.equal(ms,1000);expire=callback;}});
+  Object.assign(view.snapshot,{candidateInspection:true,settings:{rights:true}});
+  view.bulkCheck={review:view.reviewTags,href:"page",version:"one",total:2,done:2,failures:[]};
+  view.showBulkActions();
+  assert.match(buttons.bulkProgress.textContent,/1 eligible/);
+  assert.equal(buttons.bulkUpgrade.hidden,false);
+  view.scheduleCandidateExpiry(low.expires);
+  now=2000;
+  expire();
+  assert.match(buttons.bulkProgress.textContent,/0 eligible/);
+  assert.equal(buttons.bulkUpgrade.hidden,true);
+  view.snapshot.folderVersion="changed";
+  view.showBulkActions();
+  assert.equal(buttons.bulkProgress.textContent,"");
+  view.snapshot.folderVersion="one";
+  assert.equal(view.bulkCopies(row).length,0);
+  assert.equal(low.confirmed,false);
+  now=1000;
+  const selected=["a","b","c"].map(id=>{
+    const row=makeRow(id);
+    hit(row,id,720,true);
+    const entries=[...view.bulkCopies(row)].map(e=>({...e,quality:720}));
+    return {row,context:id,height:1080,entries,copies:entries,status:{}};
+  });
+  async function queue(failure,scope=()=>true){
+    const requests=[];
+    let waiting=false;
+    view.submit=async(_stream,confirmation)=>{
+      assert.equal(waiting,false);
+      waiting=true;
+      await Promise.resolve();
+      waiting=false;
+      confirmation.revalidate();
+      const {id,tokens}=confirmation.upgrade;
+      requests.push(id);
+      assert.deepEqual([...tokens],[id]);
+      if(id==="b" && failure) throw failure;
+    };
+    const {added,stopped}=await view.queueBulkSelection(selected,true,"one",scope);
+    return {requests,added,stopped};
+  }
+  assert.deepEqual(await queue(new Error("Changed file")),{requests:["a","b","c"],added:2,stopped:""});
+  for(const failure of [Object.assign(new Error("Disconnected"),{offline:true}),
+                        Object.assign(new Error("Permission revoked"),{issue:{reason:"review_scope_changed"}})]){
+    const result=await queue(failure);
+    assert.deepEqual(result.requests,["a","b"]);
+    assert.equal(result.added,1);
+    assert.ok(result.stopped);
+  }
+  selected[1].entries[0].state.data.quality=480;
+  assert.deepEqual(await queue(),{requests:["a","c"],added:2,stopped:""});
+  console.log("PASS: mixed duplicate qualities, evidence, expiry, sequential revalidation, refusal and lost authority");
+}
+
 async function reviewRetention(){
   const controls={rights:{checked:true},pattern:{checkValidity:()=>true},scan:{},sticky:{},results:{append:()=>{}}};
   const state={jobs:[],completed:[],seen:{},destination:{path:"/fixture",folderId:"folder"},
@@ -77,6 +175,15 @@ async function reviewRetention(){
     view.reviewRows=view.rows;
     return [...view.rows];
   };
+  const [reviewed]=start(1);
+  view.upgradeSelection=row=>view.submissionRow(row);
+  let approvalValid=true;
+  view.flush=async()=>{approvalValid=false};
+  view.send=async()=>assert.fail("An invalidated upgrade reached queue admission");
+  await assert.rejects(view.submit(false,{row:reviewed,bulk:true,revalidate:()=>{
+    if(!approvalValid) throw new Error("Stale file review");
+  }}),/Stale file review/);
+  view.flush=async()=>{};
   const first=start(79);
   for(const row of first.slice(12)) row.checked=false;
   view.send=async data=>{sent.push(data);return accepted(data,()=>true)};
@@ -266,4 +373,4 @@ async function run(){
   await assert.rejects(review(input(1080)),{name:"AbortError"});
   console.log("PASS: review identity, cleanup at both tabs, unknown resolution, bounded retry, refusal and permission");
 }
-run().then(reviewRetention).catch(error=>{console.error(error);process.exitCode=1});
+run().then(reviewRetention).then(bulkReview).catch(error=>{console.error(error);process.exitCode=1});

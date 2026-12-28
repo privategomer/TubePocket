@@ -2557,6 +2557,7 @@ class Queue:
         self.delivery_checks = FolderChecks()
         self.name_cache = None
         self.candidate_reviews = {}
+        self.candidate_inspections = 0
         self.legacy_panel = False
         self.candidate_opens = {}
         self.candidate_tokens = {}
@@ -2960,13 +2961,16 @@ class Queue:
             process = self.start_folder_opener(path)
         return self.folder_opened(process,'candidate folder')
 
+    def check_review_scope(self,version):
+        if self.stopping or not self.config['rights']:
+            raise Problem('Connect to the helper and confirm permission.',reason='review_scope_changed')
+        if version!=self.folder_version:
+            raise Problem('Helper or comparison folders changed. Review the current folder matches.',reason='review_scope_changed')
+
     def inspection_target(self,data):
+        self.check_review_scope(data.get('folderVersion'))
         token = data.get('token')
         review = self.candidate_reviews.get(token) if isinstance(token,str) else None
-        if self.stopping or not self.config['rights']:
-            raise Problem('Connect to the helper and confirm permission.')
-        if data.get('folderVersion')!=self.folder_version:
-            raise Problem('Helper or comparison folders changed. Review the current folder matches.')
         if not review or self.monotonic()>=review.expires:
             raise Problem('File review expired. Refresh matches and confirm the file again.',reason='file_review_expired')
         return self.config['compareFolders'][review.index],review.hit,self.permission_epoch
@@ -2980,6 +2984,9 @@ class Queue:
         source = source_fields(info,ident)
         with self.guard:
             target = self.inspection_target(data)
+            if self.candidate_inspections >= 2:
+                raise Problem('Two duplicate quality checks are running. Try again when one finishes.')
+            self.candidate_inspections += 1
             self.reviewing += 1
         try:
             result,_,_ = read_copy(*target[:2],dict(source,id=ident))
@@ -3000,6 +3007,18 @@ class Queue:
         finally:
             with self.guard:
                 self.reviewing -= 1
+                self.candidate_inspections -= 1
+
+    def recheck_upgrade_paths(self,job):
+        def verify(deadline):
+            for copy in job['upgradeCopies']:
+                with self.guard:
+                    self.check_review_scope(job['upgradeVersion'])
+                verified_candidate_parent(copy.root,copy.hit,deadline,read_media=True)
+        try:
+            self.scan_checks.result(self.scan_checks.start(('upgrade paths',job['ticket']),verify))
+        except OSError as exc:
+            raise Problem('An approved file changed or is unavailable. Refresh matches and review it again.') from exc
 
     def approve_upgrade(self,job,request):
         approval = request.get('upgrade')
@@ -3108,7 +3127,11 @@ class Queue:
         with self.guard:
             publication = path,hit.directory.identity,{hit.name:hit.stamp[:4]}
             remove_publication(publication,commit,before_move=check_before_move)
-            self.clear_candidate_scan()
+            # Removing a link changes the inode stamp for every alias. Other files keep their reviews.
+            for token,review in list(self.candidate_reviews.items()):
+                if review.hit.stamp[:2]==hit.stamp[:2]:
+                    del self.candidate_reviews[token]
+            self.clear_candidate_scan(keep_reviews=True)
             for kind in ('names','embedded'):
                 self.folder_runs.pop((kind,root['path']),None)
             self.next_index = 0
@@ -4279,6 +4302,8 @@ class Queue:
         prepared = previous = routes = None
         if op in ('submit','previewRoutes') or (op=='settings' and ('folder' in data or 'tagRoutes' in data)):
             with self.guard:
+                if upgrade:
+                    self.check_review_scope(data.get('folderVersion'))
                 previous = self.config
                 version = self.route_version
             cfg = previous if op=='previewRoutes' else updated_settings(previous,data)
@@ -4297,6 +4322,13 @@ class Queue:
                     raise Problem('Settings changed in another tab. Review the current selection again.')
                 if cfg['tagRoutes']!=previous['tagRoutes'] or (cfg['tagRoutes'] and data.get('version')!=3):
                     raise Problem('Review tag routes with the updated script before downloading')
+                if upgrade:
+                    # Check the full approval before touching any selected path, then
+                    # revalidate under the admission lock after filesystem I/O.
+                    with self.guard:
+                        job = validate(data['rows'][0],cfg,reviewed=True,resolve_choice=self.resolve_choice)
+                        self.approve_upgrade(job,data)
+                    self.recheck_upgrade_paths(job)
             additions = [rule for rule in cfg['tagRoutes'] if rule not in previous['tagRoutes']]
             if op in ('submit','previewRoutes') or previous['folder']!=cfg['folder'] or additions:
                 prepared = self.folder(cfg,refresh=True)
@@ -4312,6 +4344,8 @@ class Queue:
             if op=='submit' and data.get('version')==2 and not self.library and not cfg['folder']:
                 prepared = self.check_destination(LIBRARY,'Previous script')
         with self.guard:
+            if upgrade:
+                self.check_review_scope(data.get('folderVersion'))
             if self.stopping:
                 raise Problem('Helper is stopping. Start it again to continue.')
             if previous is not None and (previous!=self.config or version!=self.route_version):
