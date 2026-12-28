@@ -54,7 +54,7 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
         js(f"""const form=root.querySelector({selector});
             form.querySelector('select').value='{mode}';
             form.querySelector('textarea').value={json.dumps(tags)}""")
-        click_node(form+' .tagActions button:first-child')
+        click_node(form+' .tagActions button:first-of-type')
         until(lambda:js(f"return !!root.querySelector({selector}+' [role=status]').textContent"))
 
     def conflicts():
@@ -72,31 +72,32 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
             until(lambda:js("return $('results').children.length===21 && !$('pasteGroup').disabled"), 50)
             until(lambda:'(12)' in conflicts())
             # A lower picker choice must not lower the target or its filename.
-            click_node('#results article:first-child .quality select option[value="720"]')
-            until(lambda:js("return $('results').querySelector('.quality select').value==='720'"))
+            quality = '.quality select[aria-label="Download quality for Performance A"]'
+            click_node(quality+' option[value="720"]')
+            until(lambda:js(f"""const q=root.querySelector('{quality}');return !q.disabled && q.value==='720'"""))
             click('all')
             if js("return $('all').checked"):
                 click('all')
-            item = '#results article:first-child .itemTagEditor'
+            item = f'#results article:has({quality}) .itemTagEditor'
             click_node(item+' summary')
             edit(item, 'replace', 'music\nsolo\nSolo\ntype=solo\nindividual')
             click_node('#reviewTags summary')
             edit('#reviewTagForm', 'remove', 'solo\ntype=other')
             until(lambda:not conflicts())
             assert js("return $('reviewTagForm').querySelector('[role=status]').textContent.includes('12 videos')")
-            assert js(f"return [...root.querySelectorAll('{item} .tagText')].map(t=>t.textContent)")==[
+            assert js(f"return [...root.querySelectorAll({json.dumps(item+' .tagText')})].map(t=>t.textContent)")==[
                 'music','Solo','individual','type=solo']
             assert js("return [...$('results').querySelectorAll('small.routePath')].every(n=>n.textContent.endsWith('/Concerts'))")
             click('resetTags')
             until(lambda:'(12)' in conflicts())
-            assert js(f"return [...root.querySelectorAll('{item} .tagText')].some(t=>t.textContent==='solo')")
+            assert js(f"return [...root.querySelectorAll({json.dumps(item+' .tagText')})].some(t=>t.textContent==='solo')")
             click('resolveConflicts')
             assert js("return root.querySelectorAll('.routeMember input:checked').length===12")
             click_node('.routeMember:last-child input')
             click_node('.routeGroup option[value="0"]')
             click('applyDestinations')
             until(lambda:'(1)' in conflicts())
-            click_node('#results article:nth-child(12) .routeChoice:last-child')
+            click_node('#results article:has([aria-label="Download quality for Performance L"]) .routeChoice:last-child')
             until(lambda:not conflicts())
             until(lambda:js("return $('results').querySelectorAll('.candidateEntry').length===20"))
             click('checkDuplicates')
