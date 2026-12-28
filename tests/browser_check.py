@@ -80,6 +80,9 @@ def fixture(path):
     if path=='/videos/second':
         return """<title>Second item</title><video></video>
             <link rel="preload" as="video" href="https://media.example.org/second-720p.mp4">"""
+    if path in ('/videos/bulk-one','/videos/bulk-two','/videos/bulk-three','/videos/bulk-four'):
+        title = 'Bulk '+path.split('-')[-1]
+        return f'<title>{title}</title><a download href="https://media.example.org/{title[-3:]}-1080p.mp4">1080p</a>'
     if path in ('/videos/dc-one','/videos/dc-two','/videos/dc-three'):
         ident = path.rsplit('-',1)[-1]
         title = 'Candidate '+ident
@@ -166,6 +169,9 @@ def fixture(path):
         <script defer src="/bridge.js"></script>"""
     if path=='/template':
         return '<title>Unpaired</title><script defer src="/template.js"></script>'
+    if path == '/p/playlist/review-limit':
+        entries=''.join(f'<a href="/fixture{i}/video/example">Video {i}</a>' for i in range(1,381))
+        return '<title>Review limit</title><div class="playlist-videos">'+entries+'</div><script defer src="/bridge.js"></script>'
     if path == '/p/playlist/list':
         return """<!doctype html><title>Sample collection</title>
         <style>body{margin:0;width:100vw}header{position:fixed;inset:0 auto auto 0;width:100vw}
@@ -805,6 +811,86 @@ def check_group_review(js,click,web,request,url,tmp):
     web.queue=original
     print('PASS · partial group review, HLS tab count, denial stops and private summaries')
 
+def check_review_retention(js,click,clickNode,web,request,url,tmp):
+    from urllib.parse import quote
+
+    previous=web.queue
+    web.queue=queue=pocket.Queue(tmp/'retained-review')
+    queue.action(dict(op='settings',rights=True))
+    queue.action(dict(op='pause',paused=True))
+    pages=[f'https://{HOSTS["xh"]}/videos/retention-{10000+i}' for i in range(79)]
+    titles=[f'Retention {i:02d}' for i in range(len(pages))]
+    tabs={}
+    for i,page in enumerate(pages):
+        ident='web'+hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
+        tabs[i]=dict(tubePocket=dict(page=page,info=dict(id=ident,title=titles[i]),
+            best=dict(height=1080,ext='mp4',url=f'https://media.example.org/retain-{i}.mp4')))
+    session=dict(urls=pages,status='ready',revision='before')
+    def cards():
+        return js("""return [...$('results').querySelectorAll('article > label.item > span')]
+                     .map(name=>name.textContent)""")
+    def choose_first(n):
+        for i in range(n):
+            clickNode(f'#results article:nth-child({i+1}) > label.item > input')
+    try:
+        with patch.object(pocket.firefox_session,'collect',side_effect=lambda *args:dict(session)):
+            home=quote('https://example.org/home',safe='')
+            request('/url',{'url':url+'/web/provider-retention#'+home})
+            until(lambda:js("return typeof window.openPocket==='function'"))
+            auto=js("return GM_getValue('autoHls',null)")
+            js("GM_setValue('autoHls',false);window.batchTabs="+json.dumps(tabs))
+            js("""const original=window.setTimeout;
+                window.setTimeout=(fn,delay,...args)=>{
+                    if(delay===8000){window.refreshCollectedTabs=fn;return 0;}
+                    return original(fn,delay,...args);
+                };
+                window.openPocket()""")
+            until(lambda:js("return root && $('rights').checked"))
+            click('collect')
+            until(lambda:cards()==titles)
+            click('all')
+            choose_first(12)
+            js("""window.retainedCard=$('results').children[15];
+                retainedCard.querySelector('details.preview').open=true""")
+            click('save')
+            until(lambda:len(queue.waiting)==12 and js("return $('videos').getAttribute('aria-pressed')==='false'"))
+            click('videos')
+            assert cards()==titles[12:]
+            assert js("return retainedCard.isConnected && retainedCard.querySelector('details.preview').open")
+            choose_first(2)
+            click('save')
+            until(lambda:len(queue.waiting)==14 and js("return $('videos').getAttribute('aria-pressed')==='false'"))
+            click('videos')
+            assert cards()==titles[14:]
+
+            action=queue.action
+            submitted=[]
+            def split(data):
+                if data.get('op')=='submit':
+                    submitted.append([row['info']['title'] for row in data['rows']])
+                    if len(submitted)==1:
+                        action(dict(data,rows=data['rows'][1:2]))
+                    else:
+                        raise pocket.Problem('Second batch refused')
+                return action(data)
+            with patch.object(queue,'action',side_effect=split):
+                click('all')
+                click('save')
+                until(lambda:js("return $('note').textContent.includes('Second batch refused')"))
+            assert submitted==[titles[14:78],titles[78:]],submitted
+            assert sorted(cards())==[titles[15],titles[78]]
+            assert [job['title'] for job in queue.waiting].count(titles[15])==1
+            assert len(queue.waiting)==78
+            session['revision']='after'
+            js("window.refreshCollectedTabs()")
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 79 of 79')"))
+            assert sorted(cards())==[titles[15],titles[78]]
+            js("GM_setValue('autoHls',"+json.dumps(auto)+")")
+    finally:
+        web.queue=previous
+    print('PASS · 79 to 67 to 65 tab review, partial queue receipt, failed second batch and passive refresh')
+
+
 def check_presentation(js,click,clickNode,web,request,url,tmp):
     original=web.queue
     default=tmp/'presentation'
@@ -1021,6 +1107,106 @@ def check_scan_limits(js,click,web,request,url,tmp):
         print('PASS · Settings scan bounds, retained matches, late evidence and stale approval')
     finally:
         web.queue=previous
+
+
+def check_bulk_upgrades(js,click,clickNode,web,request,url,tmp):
+    archive=tmp/'Batch archive'
+    archive.mkdir()
+    qualities={'Bulk one.mp4':720,'Bulk one (2).mp4':720,'Bulk two.mp4':480,'Bulk three.mp4':1080,'Bulk four.mp4':None}
+    for name in qualities:
+        (archive/name).write_bytes(b'fixture file')
+    q=web.queue=pocket.Queue(tmp/'Batch destination')
+    q.action(dict(op='settings',rights=True,pattern='{title} [{quality}]'))
+    q.action(dict(op='pause',paused=True))
+    q.action(dict(op='comparisonFolder',path=str(archive),approved=True,add=True))
+    def open_review():
+        request('/url',{'url':url+'/web/empty#idle'})
+        until(lambda:js("return typeof window.openPocket==='function'"))
+        click('toggle')
+        until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+        click('pasteGroup')
+        request('/alert/text',{'text':' '.join(url+'/videos/bulk-'+n for n in ('one','two','three','four'))})
+        request('/alert/accept',{})
+        until(lambda:js("return $('results').querySelectorAll('.candidateEntry').length===5 && !$('checkDuplicates').disabled"))
+        click('all')
+        assert js("return [...$('results').querySelectorAll('article label.item:first-child input')].every(n=>!n.checked)")
+    open_review()
+    seen=[]
+    release=threading.Event()
+    def measure(root,hit,info):
+        seen.append(hit.name)
+        if not release.wait(12):
+            raise AssertionError('Timed out waiting for the two quality checks')
+        height=qualities[hit.name]
+        if not height:
+            raise pocket.Problem('Fixture file is unreadable')
+        return (dict(quality=height,width=1280,height=height,durationSeconds=1,container='mp4',tracks=[],chapters=0,
+                     exact=hit.name!='Bulk one (2).mp4',blocked='',tagIssue=''),[],{})
+    def progress():
+        return js("return $('bulkProgress').textContent")
+    def dialog_text():
+        return js("return root.querySelector('.upgradeDialog')?.textContent")
+    with patch.object(pocket,'read_copy',side_effect=measure):
+        click('checkDuplicates')
+        try:
+            until(lambda:len(seen)==2)
+            click('cancelDuplicateChecks')
+        finally:
+            release.set()
+        until(lambda:'Cancelled' in progress() and js("return $('cancelDuplicateChecks').hidden"))
+        assert len(seen)==2 and not q.waiting
+        click('checkDuplicates')
+        until(lambda:'5 of 5' in progress() and '2 eligible' in progress())
+        assert sorted(seen)==sorted(qualities),seen
+        assert js("return $('bulkProblems').textContent.includes('Bulk four.mp4') && $('bulkProblems').textContent.includes('unreadable')")
+        click('bulkUpgrade')
+        assert js("return [...root.querySelectorAll('.bulkVideo input')].map(n=>n.checked)")==[True,True]
+        assert all(text in dialog_text() for text in ('720p on disk','480p on disk','Upgrade to 1080p',
+                   'Batch destination','Bulk one [1080p].mp4','/videos/bulk-two','2 copies selected for removal','No backup'))
+        clickNode('.upgradeDialog .bulkIdentity input')
+        assert '3 copies selected for removal' in dialog_text()
+        clickNode('.upgradeDialog .bulkRemove input')
+        assert '0 copies selected for removal' in dialog_text()
+        clickNode('.upgradeDialog .bulkRemove input')
+        clickNode('.upgradeDialog fieldset:nth-of-type(2) .bulkVideo input')
+        assert '1 video selected' in dialog_text()
+        clickNode('.upgradeDialog .actionRow button:first-child')
+        assert not q.waiting and len(seen)==5
+        assert js("return [...$('results').querySelectorAll('.upgradeCandidate')].filter(n=>!n.disabled).length===3")
+        click('bulkUpgrade')
+        assert '3 copies selected for removal' in dialog_text()
+        click('queueBulkUpgrades')
+        until(lambda:'Queued 2 of 2' in (dialog_text() or ''))
+        assert len(seen)==5
+        assert {j['title']:{Path(c.path).name for c in j['upgradeCopies']} for j in q.waiting}=={
+            'Bulk one':{'Bulk one.mp4','Bulk one (2).mp4'},'Bulk two':{'Bulk two.mp4'}}
+        assert all(j['removeCopies'] and j['height']==1080 for j in q.waiting)
+        request('/url',{'url':url+'/finished'})
+        q.action(dict(op='clearQueue',tickets=[j['ticket'] for j in q.waiting]))
+        seen.clear()
+        qualities['Bulk one (2).mp4']=1080
+        open_review()
+        click('checkDuplicates')
+        until(lambda:'2 eligible' in progress())
+        click('bulkUpgrade')
+        clickNode('.upgradeDialog .bulkIdentity input')
+        assert 'confirmed copy already meets the target' in dialog_text()
+        assert '1 video selected' in dialog_text()
+        clickNode('.upgradeDialog .bulkIdentity input')
+        assert '2 videos selected' in dialog_text()
+        clickNode('.upgradeDialog fieldset:nth-of-type(2) .bulkVideo input')
+        clickNode('.upgradeDialog .bulkRemove input')
+        click('queueBulkUpgrades')
+        until(lambda:'Queued 1 of 1 upgrade' in (dialog_text() or ''))
+        assert [j['title'] for j in q.waiting]==['Bulk one'] and not q.waiting[0]['removeCopies']
+        clickNode('.upgradeDialog .actionRow button:first-child')
+        js("""const card=[...$('results').querySelectorAll('article')].find(n=>n.querySelector('label.item').textContent.startsWith('Bulk two'));
+              card.id='remainingBulkVideo'; card.querySelector('.folderCandidates').parentElement.open=true""")
+        clickNode('#remainingBulkVideo .upgradeCandidate')
+        click('queueUpgrade')
+        until(lambda:len(q.waiting)==2)
+        assert sorted(seen)==sorted(qualities) and all((archive/n).exists() for n in qualities)
+    print('PASS · five bulk quality checks, two concurrent, cancelled then resumed, two upgrades from unchecked cards')
 
 
 def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
@@ -1281,6 +1467,8 @@ def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
         click('done')
         assert js("return $('entries').innerText.includes('Removed after verified upgrade')")
         assert js("return $('entries').innerText.includes('1080p')")
+        request('/url',{'url':url+'/finished'})
+        check_bulk_upgrades(js,click,clickNode,web,request,url,tmp)
         print('PASS · two independent checks, temporary confirmation, upgrade cancellation and selection')
         print('PASS · confirming one local file embeds measured quality and refreshes the duplicate decision')
     finally:
@@ -5358,7 +5546,7 @@ def check_panel_persistence(js,click,clickNode,drag,frame,web,request,url,restar
 
 
 def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_only=False,
-        tag_editing_only=False,tag_routing_only=False,panel_case=None):
+        tag_editing_only=False,tag_routing_only=False,panel_case=None,core_only=False,fresh_only=False):
     source=tmp/'test.mp4'
     clip(source)
     release=threading.Event()
@@ -5564,19 +5752,21 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                     return iter([firefox_process])
             assert pocket.firefox_running(OnlyFixtureProcess())
             first=request('/window',method='GET')
-            def panel_case_run(case):
+            def restart_session(capabilities):
                 nonlocal session
+                if session:
+                    end_session()
+                    session=''
+                response=request('/session',{'capabilities':{'alwaysMatch':capabilities}})
+                session='/session/'+response['sessionId']
+
+            def panel_case_run(case):
                 profile=tmp/('panel-profile-'+case)
                 profile.mkdir()
                 panel_caps={'browserName':'firefox','moz:firefoxOptions':{
                     'args':['-headless','-profile',str(profile)],'prefs':prefs}}
                 def restart():
-                    nonlocal session
-                    if session:
-                        end_session()
-                        session=''
-                    response=request('/session',{'capabilities':{'alwaysMatch':panel_caps}})
-                    session='/session/'+response['sessionId']
+                    restart_session(panel_caps)
                 restart()
                 original=web.queue
                 try:
@@ -5585,6 +5775,21 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 finally:
                     web.queue=original
             panel_cases=('private','container','playlist','closure','placement')
+
+            def run_fresh_cases():
+                # These cases each start with fresh Firefox storage.
+                restart_session(caps)
+                check_filename_fallback(js,click,clickNode,web,request,url,tmp)
+                restart_session(caps)
+                check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
+                restart_session(caps)
+                check_tag_routing(js,click,clickNode,web,request,url,tmp)
+                for case in panel_cases:
+                    panel_case_run(case)
+
+            if fresh_only:
+                prepare_paired(web,tmp)
+                return run_fresh_cases()
             if panel_case:
                 for case in panel_cases if panel_case=='all' else (panel_case,):
                     panel_case_run(case)
@@ -5612,16 +5817,18 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 prepare_paired(web,tmp)
                 return check_review_cards(js,click,clickNode,web,net,request,url,tmp,capture,until)
             if sys.argv[1:]==['--settings-only']:
-                from browser_settings import check_settings
+                from browser_settings import check_review_limit, check_settings
                 request('/url',{'url':url+'/web/discovery'})
                 click('toggle')
                 until(lambda:js("return root && !$('rights').disabled"))
-                return check_settings(js,click,clickNode,request,web.queue,until,capture)
+                check_settings(js,click,clickNode,request,web.queue,until,capture,preview=True)
+                return check_review_limit(js,click,clickNode,request,url,web.queue,until)
             if sys.argv[1:]==['--unified-only']:
                 prepare_paired(web,tmp)
                 return check_unified(js,click,clickNode,web,net,request,url,tmp,capture)
             if sys.argv[1:]==['--review-only']:
                 prepare_paired(web,tmp)
+                check_review_retention(js,click,clickNode,web,request,url,tmp)
                 check_providers(js,click,clickNode,web,net,request,url,tmp,capture)
                 check_group_review(js,click,web,request,url,tmp)
                 return check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
@@ -5631,11 +5838,12 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             check_paired(js,click,web,net,request,url,tmp)
             check_review_cards(js,click,clickNode,web,net,request,url,tmp,capture,until)
             check_unified(js,click,clickNode,web,net,request,url,tmp,capture)
-            from browser_settings import check_settings
+            from browser_settings import check_review_limit, check_settings
             request('/url',{'url':url+'/web/discovery'})
             click('toggle')
             until(lambda:js("return root && !$('rights').disabled"))
             check_settings(js,click,clickNode,request,web.queue,until,capture)
+            check_review_limit(js,click,clickNode,request,url,web.queue,until)
             check_providers(js,click,clickNode,web,net,request,url,tmp,capture)
             check_best_quality(js,click,clickNode,web,net,request,url,tmp,paired=True)
             if paired_only:
@@ -5651,6 +5859,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
             check_presentation(js,click,clickNode,web,request,url,tmp)
             check_group_review(js,click,web,request,url,tmp)
+            check_review_retention(js,click,clickNode,web,request,url,tmp)
             check_saved_redirects(js,click,web,request,url,tmp)
             check_index_progress(js,click,web,request,url,tmp)
             check_scan_limits(js,click,web,request,url,tmp)
@@ -5877,14 +6086,19 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:web.queue.paused)
             click('videos')
             assert not calls and not web.queue.waiting
-            js("window.deferSubmit=true")
+            js("window.uncheckedCard=$('results').lastElementChild;window.deferSubmit=true")
             click('save')
             until(lambda:len(web.queue.waiting)==1)
             until(lambda:js("return !!window.finishSubmit"))
             click('settings')
+            # Force a queue poll to see the accepted video before its receipt arrives.
+            until(lambda:js("return $('results').textContent.includes('Already queued')"))
+            assert js("return $('results').children.length===2 && window.uncheckedCard.isConnected")
             js("window.finishSubmit()")
-            until(lambda:js("return !$('results').children.length"))
-            assert js("return !$('preferences').hidden")
+            until(lambda:js("return $('results').children.length===1"))
+            assert js("""return $('results').firstElementChild===window.uncheckedCard &&
+                         !window.uncheckedCard.querySelector('label.item input').checked &&
+                         !$('preferences').hidden""")
             click('work')
             job=web.queue.waiting[0]
             identity=url+'/web/players\nhttps://cdn.example.org/high.mp4'
@@ -6344,7 +6558,6 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return $('location').textContent.includes('Custom folder')")
             js("const n=$('folder'); n.value=''; n.dispatchEvent(new Event('input'));")
             until(lambda:web.queue.config['folder']=='')
-            capture('settings')
             click('rights')
             until(lambda:not web.queue.config['rights'])
             before=len(web.requests)
@@ -6575,24 +6788,8 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:'other' in web.queue.records)
             until(lambda:js("return $('spaceError').hidden && $('done').textContent==='Completed (1)'"))
             print('PASS · saved queue recovery, long queue jump, hold, solo, now, browser policy, fixed detail modes, pinned presets, picker and submitted URL, incremental cards, saved lookup on demand, badge, priority, poster fit, cross-tab success and navigation, low/unknown quality, artwork choices, close after save, ineligible cleanup, group links, unloaded tabs, page reflow, real pointer drags, restored width, version badge, visible pin buttons, steady frame at two viewport sizes, left and right dock, Firefox restart, explicit repeat, auto-review, saved permission, tabs, long names, history, pause, ETA, panels, retry, cancel, clear, permission gate, dedup, 720p floor, highest, unknown, batch, navigation, JSON, single, replay, two tabs, progress, auto-save, completed, clear')
-            # Start this fixture with fresh Firefox storage, like the focused run.
-            end_session()
-            session=''
-            resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
-            session='/session/'+resp['sessionId']
-            check_filename_fallback(js,click,clickNode,web,request,url,tmp)
-            end_session()
-            session=''
-            resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
-            session='/session/'+resp['sessionId']
-            check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
-            end_session()
-            session=''
-            resp=request('/session',{'capabilities':{'alwaysMatch':caps}})
-            session='/session/'+resp['sessionId']
-            check_tag_routing(js,click,clickNode,web,request,url,tmp)
-            for case in panel_cases:
-                panel_case_run(case)
+            if not core_only:
+                run_fresh_cases()
         finally:
             release.set()
             if session:
@@ -6608,5 +6805,6 @@ if __name__=='__main__':
             filename_fallback_only=sys.argv[1:]==['--filename-fallback-only'],
             tag_editing_only=sys.argv[1:]==['--tag-editing-only'],
             tag_routing_only=sys.argv[1:]==['--tag-routing-only'],
-            panel_case=sys.argv[2] if len(sys.argv)==3 and sys.argv[1]=='--panel-case' else None)
+            panel_case=sys.argv[2] if len(sys.argv)==3 and sys.argv[1]=='--panel-case' else None,
+            core_only=sys.argv[1:]==['--core-only'],fresh_only=sys.argv[1:]==['--fresh-only'])
 

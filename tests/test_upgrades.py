@@ -102,6 +102,78 @@ class VerifiedUpgrade(unittest.TestCase):
         self.assertEqual((data['sourceId'],data['verifiedQuality']),(self.info['sourceId'],1080))
         self.assertNotIn('sourcePage',data)
 
+    def test_earlier_removal_preserves_another_videos_approval(self):
+        q = self.q
+        other = self.archive/'Other.mkv'
+        shutil.copyfile(self.low,other)
+        first = self.request()
+        second_info = dict(page_info('https://example.org/other'),title='Other')
+        hit, = q.action(dict(op='compareNames',names=[['Other']],includeCandidates=True))['candidates'][0]
+        token = hit['token']
+        q.action(dict(op='inspectCandidate',version=3,token=token,info=second_info,folderVersion=q.folder_version))
+        second = dict(first,rows=[dict(self.row,info=second_info)],
+                      upgrade=dict(first['upgrade'],tokens=[token],id=second_info['id'],sourceId=second_info['sourceId']))
+        self.assertEqual(len(q.action(first)['added']),1)
+        job = self.execute()
+        self.assertEqual(job['cleanup'],[dict(path=str(self.path),result='Removed after verified upgrade')])
+        self.assertNotIn(first['upgrade']['tokens'][0],q.candidate_reviews)
+        self.assertEqual(len(q.action(second)['added']),1)
+        self.assertTrue(other.exists())
+
+    def test_recheck_requires_measurement_approval_and_an_unchanged_path(self):
+        q = self.q
+        request = self.request()
+        token, = request['upgrade']['tokens']
+        review = q.candidate_reviews[token]
+        measured = review.measured
+        with patch.object(q,'recheck_upgrade_paths') as probe:
+            for change in (dict(approved=False),dict(upgrade=dict(request['upgrade'],approved=False)),
+                           dict(rows=[dict(self.row,info=page_info('https://example.org/other'))])):
+                with self.subTest(change=change),self.assertRaises(pocket.Problem):
+                    q.action(dict(request,**change))
+            review.measured = None
+            with self.assertRaises(pocket.Problem):
+                q.action(request)
+            probe.assert_not_called()
+        review.measured = measured
+        self.path.write_bytes(b'changed')
+        with self.assertRaisesRegex(pocket.Problem,'changed or is unavailable'):
+            q.action(request)
+        self.assertFalse(q.waiting)
+        self.assertEqual(self.path.read_bytes(),b'changed')
+
+    def test_two_concurrent_file_inspections_across_clients(self):
+        q = self.q
+        token = self.request()['upgrade']['tokens'][0]
+        inspect = dict(op='inspectCandidate',version=3,token=token,info=self.info,folderVersion=q.folder_version)
+        both = threading.Barrier(3,timeout=5)
+        release = threading.Event()
+        errors = []
+        def blocked_read(*args):
+            both.wait()
+            release.wait(5)
+            raise pocket.Problem('fixture finished')
+        def inspect_file():
+            try:
+                q.action(inspect)
+            except pocket.Problem as exc:
+                errors.append(str(exc))
+        with patch.object(pocket,'read_copy',side_effect=blocked_read) as read:
+            workers = [threading.Thread(target=inspect_file) for _ in range(2)]
+            for worker in workers:
+                worker.start()
+            try:
+                both.wait()
+                with self.assertRaisesRegex(pocket.Problem,'Two duplicate quality checks'):
+                    q.action(inspect)
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(5)
+            self.assertEqual(read.call_count,2)
+        self.assertEqual(errors,['fixture finished']*2)
+        self.assertEqual(q.action(inspect)['quality'],720)
+
     def test_scope_and_restart(self):
         req = self.request()
         q = self.q
@@ -219,8 +291,10 @@ class VerifiedUpgrade(unittest.TestCase):
 
     def test_unverified_metadata(self):
         self.q.action(self.request())
-        with patch.object(pocket,'embed_tags',side_effect=pocket.Problem('bad metadata')):
+        with patch.object(pocket,'embed_tags',side_effect=pocket.Problem('bad metadata')), \
+             patch.object(self.q,'published_media',wraps=self.q.published_media) as published:
             job = self.execute()
+        published.assert_not_called()
         self.assertIn('filename',job)
         self.assertTrue(self.path.exists())
         self.assertIn('Kept',job['cleanup'][0]['result'])

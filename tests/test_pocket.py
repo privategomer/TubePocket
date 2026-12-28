@@ -1540,6 +1540,16 @@ pocket.main('activated')
                 task[0].result(timeout=2)
             self.assertTrue(task[0].done())
 
+    def test_submission_limit_points_to_the_settings_field(self):
+        queue=app.Queue(self.lib)
+        data=batch(*(f'fixture{i}' for i in range(380)))
+        with self.assertRaises(app.Problem) as rejected:
+            queue.action(data)
+        self.assertEqual(str(rejected.exception),
+                         '380 videos exceed the limit of 250. Change Settings → Performance → '
+                         'Advanced review and transfer limits → Maximum videos per review')
+        self.assertFalse(queue.waiting)
+
     def test_download_folder_unavailable(self):
         folder=self.base/'mount'
         folder.mkdir()
