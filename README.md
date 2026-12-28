@@ -2,7 +2,7 @@
 
 Review a video, a playlist or a whole group of tabs without leaving Firefox. TubePocket compares direct files and unencrypted HLS streams, picks the best quality it can confirm, and selects audio when available. **You decide what to download.** Choose a resolution in one picker or leave it on **Best available**. Manual controls remain available for ambiguous streams.
 
-- Spot possible duplicates in your history and folders. Measure each match and [upgrade a lower-quality copy](docs/guide.md#upgrade-an-existing-video) without first changing the original
+- Spot possible duplicates in your history and folders. Check qualities together and [approve upgrades in one review](docs/guide.md#check-and-upgrade-several-duplicates)
 - Preview filenames, edit tags for a batch or a single video, and send tagged videos to different folders
 - Let the local Linux helper finish the queue even after Firefox closes. It verifies each file before saving and numbers new copies to keep existing files intact
 
@@ -20,7 +20,7 @@ Review a video, a playlist or a whole group of tabs without leaving Firefox. Tub
 <p>Open TubePocket on a video page or use <strong>Paste links</strong> for a batch. Review each video card, quality, filename and destination in <strong>Videos</strong>.</p>
 <p>Expand <strong>Filename &amp; destination</strong> to see where each file will go. Here the <code>Pink Floyd</code> tag sends both videos to the same folder. The combined estimate is 200 MiB.</p>
 <p><strong>2. Download the checked videos</strong></p>
-<p>Click <strong>Download</strong> to approve the selection. Follow each transfer in <strong>Queue</strong>.</p>
+<p>Click <strong>Download</strong> to approve the selection. Follow each transfer in <strong>Queue</strong>. Return to <strong>Videos</strong> to continue reviewing any videos the helper did not queue.</p>
 <a href="docs/progress.png"><img src="docs/progress.png" alt="Queue showing both transfers to the Pink Floyd folder at 60% and 40%, with speed, time remaining and pause controls"></a>
 <p><strong>3. Find your saves</strong></p>
 <p>Check <strong>Completed</strong> for the final filenames and whether TubePocket embedded your tags.</p>
@@ -52,8 +52,9 @@ Keep `private/` and the installed script out of sync services and public reports
 | Goal | What to do |
 | --- | --- |
 | Review several pages | Choose **Collect tabs** for normal Firefox windows or **Paste links** for mixed public video links. Open a playlist in its own tab and choose **Videos** |
-| Skip likely copies | Add folders in **Settings → Duplicate checks**. Use **Needs attention** to inspect matches or **Uncheck matches** to skip them together |
+| Skip likely copies | Add folders with **Settings → Duplicate checks → + Add folder**. Use **Needs attention** to inspect matches or **Uncheck matches** to skip them together |
 | Upgrade a local video | In **Folder candidates**, click **Check quality**, then **Upgrade to 1080p** if offered. By default, TubePocket removes selected older copies after verifying the upgrade. Uncheck the removal option to keep both versions. [See the safeguards](docs/guide.md#upgrade-an-existing-video) |
+| Check and upgrade several copies | Choose **Check all duplicate qualities**, then **Upgrade all eligible**. Confirm filename matches and review videos, destinations and copies before choosing **Queue selected upgrades** |
 | Link an existing file to its page | In **Folder candidates**, choose [Add source tags](docs/guide.md#add-source-tags-to-an-existing-video). Confirm one file to replace it with a verified tagged copy. No backup is kept |
 | Name files consistently | Under **Videos → Filename pattern**, try `{author\|\|uploader\|\|site} - {title}{? ({date})} [{quality}]`. Missing dates omit their parentheses and spacing |
 | Sort by tag | In **Settings → Folders & organization → Route downloads by tag**, map `Pink Floyd` to an existing `Pink Floyd` subfolder. In **Edit review tags**, merge `Pink Floyd`, click **Apply tags** and check each destination |

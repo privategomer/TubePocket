@@ -181,10 +181,17 @@ def folder_issue(exc):
     return 'unavailable'
 
 
-def folder_problem(label,exc):
+DOWNLOAD_FOLDER_SETTING = 'Settings → Folders & organization → Download folder'
+TAG_ROUTE_SETTING = 'Settings → Folders & organization → Route downloads by tag'
+REVIEW_LIMIT_SETTING = 'Settings → Performance → Advanced review and transfer limits → Maximum videos per review'
+RESERVE_SPACE_SETTING = 'Settings → Performance → Advanced review and transfer limits → Reserve disk space before each download'
+REFRESH_FOLDERS_SETTING = 'Settings → Duplicate checks → Refresh'
+
+
+def folder_problem(label, exc, setting):
     reason = dict(timeout='timed out',permission='access denied or read-only',network='network unavailable',
                   missing='not found or not mounted',stale='stale mount',unavailable='I/O error')
-    return Problem(f'{label} {reason[folder_issue(exc)]}. Check the path and access, then retry.')
+    return Problem(f'{label} {reason[folder_issue(exc)]}. Check the path and access under {setting}, then retry.')
 
 
 class FolderChecks:
@@ -956,6 +963,7 @@ def folder_identity(info):
 
 
 def destination(path, source, deadline=None):
+    setting = TAG_ROUTE_SETTING if source=='Tag route' else DOWNLOAD_FOLDER_SETTING
     try:
         # Keep the resolved path on each queued job, even if the preference later changes.
         try:
@@ -973,14 +981,14 @@ def destination(path, source, deadline=None):
             raise PermissionError(errno.EACCES,'Write access required')
         limit = os.pathconf(check, 'PC_NAME_MAX')
         if limit <= 0:
-            raise Problem('Cannot determine the filename limit for this folder')
+            raise Problem(f'Cannot determine the filename limit for this folder. Check the path under {setting}')
         return dict(path=str(path),source=source,maxBytes=limit,folderId=folder_identity(info) if path==check else None)
     except OSError as exc:
         if deadline is not None:
             raise
-        raise folder_problem('Download folder',exc) from None
+        raise folder_problem('Download folder', exc, setting) from None
     except (ValueError,RuntimeError):
-        raise Problem('Check the download folder and its permissions') from None
+        raise Problem(f'Check the path under {setting} and its permissions') from None
 
 
 def staging_folder(library):
@@ -993,11 +1001,11 @@ def staging_folder(library):
             if not isinstance(exc,PermissionError) and exc.errno != errno.EROFS:
                 raise
             if not inside:
-                raise Problem('Cannot create temporary folder. Choose a writable download folder in Settings') from None
+                raise Problem(f'Cannot create temporary folder. Choose a writable folder under {DOWNLOAD_FOLDER_SETTING}') from None
     try:
         return tempfile.TemporaryDirectory(prefix='.tube-stage-', dir=library)
     except PermissionError:
-        raise Problem('Cannot create temporary folder. Choose a writable download folder in Settings') from None
+        raise Problem(f'Cannot create temporary folder. Choose a writable folder under {DOWNLOAD_FOLDER_SETTING}') from None
 
 
 WEB_ID = re.compile(r'web[0-9a-f]{61}')
@@ -1666,10 +1674,10 @@ def candidate_reader(root,hit):
     try:
         with os.fdopen(os.open(hit.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent),'rb') as source:
             if file_stamp(os.fstat(source.fileno()))!=hit.stamp:
-                raise Problem('Candidate changed. Refresh the folder check.')
+                raise Problem(f'Candidate changed. Run {REFRESH_FOLDERS_SETTING}.')
             yield source.fileno()
             if file_stamp(os.fstat(source.fileno()))!=hit.stamp:
-                raise Problem('Candidate changed. Refresh the folder check.')
+                raise Problem(f'Candidate changed. Run {REFRESH_FOLDERS_SETTING}.')
     finally:
         os.close(parent)
 
@@ -1914,12 +1922,12 @@ def reserve_video(dest, offset, total):
         if exc.errno in SPACE_ERRORS:
             message = SPACE_ERRORS[exc.errno]
         elif exc.errno in (errno.EOPNOTSUPP,errno.ENOSYS,errno.EINVAL):
-            message = 'Storage does not support preallocation. Turn it off in Settings'
+            message = f'Storage does not support preallocation. Turn off {RESERVE_SPACE_SETTING}'
         else:
             message = 'Cannot reserve space · '+errno.errorcode.get(exc.errno,'storage error')
         raise ReservationError(message) from None
     except (AttributeError,OverflowError):
-        raise ReservationError('Cannot reserve this file. Check the size or disable preallocation') from None
+        raise ReservationError(f'Cannot reserve this file. Check the size or turn off {RESERVE_SPACE_SETTING}') from None
 
 
 MAX_DIRECT_REDIRECTS = 3
@@ -2450,7 +2458,7 @@ def write_report(path, entry):
             if entry is None:
                 path.unlink()
             elif info.st_size+len(entry)>MAX_LOG_BYTES:
-                raise Problem('Troubleshooting log full. Clear it in Settings to continue')
+                raise Problem('Troubleshooting log full. Use Settings → Maintenance → Clear troubleshooting log to continue')
             elif stream.write(entry)!=len(entry):
                 raise Problem('Incomplete troubleshooting log entry. Check disk space')
     except OSError:
@@ -2830,7 +2838,8 @@ class Queue:
             task = self.delivery_checks.start((path,source,scope is not None),destination,path,source,scope=scope)
             return self.delivery_checks.result(task)
         except OSError as exc:
-            raise folder_problem('Download folder',exc) from None
+            setting = TAG_ROUTE_SETTING if source=='Tag route' else DOWNLOAD_FOLDER_SETTING
+            raise folder_problem('Download folder', exc, setting) from None
 
     def folder(self, cfg, refresh=False, scope=None):
         if cfg['folder']:
@@ -2847,7 +2856,7 @@ class Queue:
             return
         prior = self.observed_folder
         if prior and prior['path']==location['path'] and prior['folderId']!=location['folderId']:
-            raise Problem('Download folder changed. Check the mount and reselect the folder in Settings.')
+            raise Problem(f'Download folder changed. Check the mount and reselect the folder under {DOWNLOAD_FOLDER_SETTING}.')
         self.observed_folder = location
 
     def route_folder(self,base,folder,checked):
@@ -2860,12 +2869,12 @@ class Queue:
                 checked[target] = dict(error=str(exc))
         location = checked[target]
         if 'error' in location:
-            raise Problem(f"tagRoutes.folder received {folder!r}. Use an existing writable folder. {location['error']}")
+            raise Problem(f"tagRoutes.folder received {folder!r}. Choose an existing writable folder. {location['error']}")
         # An absolute rule can authorize a link outside the base. Check
         # containment for each relative rule even on a shared probe.
         path = Path(location['path'])
         if not Path(folder).is_absolute() and (path==root or not path.is_relative_to(root)):
-            raise Problem(f'tagRoutes.folder received {folder!r}. Use a subfolder of {root} or an absolute path')
+            raise Problem(f'tagRoutes.folder received {folder!r}. Use a subfolder of {root} or an absolute path under {TAG_ROUTE_SETTING}')
         return location
 
     def route_reviews(self,rows,config,base,version):
@@ -2899,7 +2908,7 @@ class Queue:
         return reviews
 
     def open_download_folder(self,data):
-        changed = 'Download folder changed. Refresh Completed or reselect the folder in Settings.'
+        changed = f'Download folder changed. Refresh Completed or reselect the folder under {DOWNLOAD_FOLDER_SETTING}.'
         if set(data)!={'op','folder','destination','folderId'}:
             raise Problem('Invalid open folder request. Refresh Completed.')
         with self.guard:
@@ -2909,7 +2918,7 @@ class Queue:
         try:
             location = self.folder(previous,refresh=True,scope=object())
         except Problem as exc:
-            raise Problem(f'{exc} Refresh Completed or reselect the folder in Settings.') from None
+            raise Problem(f'{exc} Refresh Completed and try again.') from None
         with self.guard:
             if (self.stopping or previous is not self.config or not location['folderId']
                     or location['path'] != data.get('destination')
@@ -2938,7 +2947,7 @@ class Queue:
         return dict(note=f'Requested opening the {label}.')
 
     def open_candidate_folder(self,data):
-        changed = 'Duplicate candidate changed or expired. Refresh the folder check in Settings.'
+        changed = f'Duplicate candidate changed or expired. Run {REFRESH_FOLDERS_SETTING}.'
         if set(data)!={'op','token'} or not isinstance(data['token'],str) or len(data['token'])!=32:
             raise Problem(changed)
         token = data['token']
@@ -2992,7 +3001,7 @@ class Queue:
             result,_,_ = read_copy(*target[:2],dict(source,id=ident))
             with self.guard:
                 if target!=self.inspection_target(data):
-                    raise Problem('Candidate changed. Refresh the folder check.')
+                    raise Problem(f'Candidate changed. Run {REFRESH_FOLDERS_SETTING}.')
                 if not source.get('sourcePage') or not ident or source.get('multiple'):
                     result['blocked'] = 'Review a single video with a public source page'
                 if not result['blocked']:
@@ -3003,7 +3012,7 @@ class Queue:
         except Problem:
             raise
         except MEDIA_ERRORS as exc:
-            raise Problem('Cannot measure this candidate. Check file access and refresh the folder check.') from exc
+            raise Problem(f'Cannot measure this candidate. Check file access and run {REFRESH_FOLDERS_SETTING}.') from exc
         finally:
             with self.guard:
                 self.reviewing -= 1
@@ -3182,7 +3191,7 @@ class Queue:
             scan = self.name_cache
             evidence = self.candidate_opens.get(token)
             if not scan or not evidence or self.monotonic()>=scan[0]:
-                raise Problem('Candidate expired. Refresh the folder check.')
+                raise Problem(f'Candidate expired. Run {REFRESH_FOLDERS_SETTING}.')
             _,index,hit = evidence
             root = self.config['compareFolders'][index]
             epoch = self.permission_epoch,self.source_export_epoch
@@ -3218,7 +3227,7 @@ class Queue:
         try:
             def unchanged():
                 if file_stamp(os.stat(hit.name,dir_fd=parent,follow_symlinks=False))!=hit.stamp:
-                    raise Problem('Candidate changed. Refresh the folder check.')
+                    raise Problem(f'Candidate changed. Run {REFRESH_FOLDERS_SETTING}.')
                 try:
                     os.stat(Path(hit.name).with_suffix('.json'),dir_fd=parent,follow_symlinks=False)
                 except FileNotFoundError:
@@ -4116,7 +4125,7 @@ class Queue:
         if (not isinstance(names,list) or len(names)>limit or type(data.get('refresh',False)) is not bool
                 or any(not isinstance(row,list) or len(row)>2 or
                        any(not isinstance(s,str) or len(s)>1024 for s in row) for row in names)):
-            raise Problem(f'Invalid names. Compare up to {limit} pairs of filename stems at the current Maximum videos per review.')
+            raise Problem(f'Invalid names. Compare up to {limit} pairs of filename stems at the current limit in {REVIEW_LIMIT_SETTING}.')
         details = data.get('details',[{}]*len(names))
         if (not isinstance(details,list) or len(details)!=len(names) or
                 any(not isinstance(row,dict) or any(k not in DETAIL_LIMITS or not isinstance(v,str)
@@ -4262,7 +4271,7 @@ class Queue:
                 try:
                     root = self.scan_checks.result(self.scan_checks.start(('add',path),comparison_root,path))
                 except OSError as exc:
-                    raise folder_problem('Comparison folder',exc) from None
+                    raise folder_problem('Comparison folder', exc, 'Settings → Duplicate checks') from None
         if op in ('troubleshoot','clearTroubleshooting'):
             if not self.debug_path or data.get('approved') is not True:
                 raise Problem('Troubleshooting requires explicit approval')
@@ -4287,7 +4296,7 @@ class Queue:
                 self.expire_choices()
                 tokens = data.get('choices')
                 if not isinstance(tokens,list) or len(tokens)>self.config['maxReview'] or any(not isinstance(k,str) for k in tokens):
-                    raise Problem('Expected choice tokens within Maximum videos per review')
+                    raise Problem(f'Expected choice tokens within the limit in {REVIEW_LIMIT_SETTING}')
                 return dict(expired=[key for key in tokens if key not in self.choices])
         if op=='thumbnail':
             return self.thumbnail(data)
@@ -4358,7 +4367,7 @@ class Queue:
             for key in ('compareFolders','compareOptions'):
                 if key in data:
                     if data[key]!=self.config[key]:
-                        raise Problem(f'{key} changed. Edit one folder in Settings')
+                        raise Problem(f'{key} changed. Edit one folder under Settings → Duplicate checks')
                     data = {k:v for k,v in data.items() if k!=key}
             if op=='status' and 'reviewing' in data:
                 self.legacy_panel = data.get('candidateProtocol')!=1
@@ -4406,11 +4415,11 @@ class Queue:
                 if not isinstance(rows,list) or not rows:
                     raise Problem('Select at least one video')
                 if len(rows)>cfg['maxReview']:
-                    raise Problem(f"{len(rows)} videos exceed {cfg['maxReview']}. Change Settings → Maximum videos per review")
+                    raise Problem(f"{len(rows)} videos exceed the limit of {cfg['maxReview']}. Change {REVIEW_LIMIT_SETTING}")
                 location = prepared
                 if data.get('version') == 3 and (location['path'] != data.get('destination')
                         or data.get('folderId',location['folderId'])!=location['folderId']):
-                    raise Problem('Download folder changed. Review the new location before submitting.')
+                    raise Problem(f'Download folder changed. Review the new location under {DOWNLOAD_FOLDER_SETTING} before submitting.')
                 if location['source']!='Previous script':
                     self.observe_folder(location)
                 jobs = [dict(validate(row,cfg,reviewed=data.get('version')==3,
@@ -4742,7 +4751,7 @@ class Queue:
             # Build the snapshot after checking the mount, so a delayed reply carries
             # the current queue and never restores another tab's previous destination.
             if config['folder']!=self.config['folder']:
-                location = self.observed_folder or dict(error='Download folder changed. Check Settings.')
+                location = self.observed_folder or dict(error=f'Download folder changed. Check {DOWNLOAD_FOLDER_SETTING}.')
             elif 'error' in location:
                 if not failure or location is not failure[1]:
                     self.folder_error = (self.monotonic()+3,location)
