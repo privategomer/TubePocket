@@ -169,6 +169,9 @@ def fixture(path):
         <script defer src="/bridge.js"></script>"""
     if path=='/template':
         return '<title>Unpaired</title><script defer src="/template.js"></script>'
+    if path == '/p/playlist/review-limit':
+        entries=''.join(f'<a href="/fixture{i}/video/example">Video {i}</a>' for i in range(1,381))
+        return '<title>Review limit</title><div class="playlist-videos">'+entries+'</div><script defer src="/bridge.js"></script>'
     if path == '/p/playlist/list':
         return """<!doctype html><title>Sample collection</title>
         <style>body{margin:0;width:100vw}header{position:fixed;inset:0 auto auto 0;width:100vw}
@@ -5814,11 +5817,12 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 prepare_paired(web,tmp)
                 return check_review_cards(js,click,clickNode,web,net,request,url,tmp,capture,until)
             if sys.argv[1:]==['--settings-only']:
-                from browser_settings import check_settings
+                from browser_settings import check_review_limit, check_settings
                 request('/url',{'url':url+'/web/discovery'})
                 click('toggle')
                 until(lambda:js("return root && !$('rights').disabled"))
-                return check_settings(js,click,clickNode,request,web.queue,until,capture)
+                check_settings(js,click,clickNode,request,web.queue,until,capture,preview=True)
+                return check_review_limit(js,click,clickNode,request,url,web.queue,until)
             if sys.argv[1:]==['--unified-only']:
                 prepare_paired(web,tmp)
                 return check_unified(js,click,clickNode,web,net,request,url,tmp,capture)
@@ -5834,11 +5838,12 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             check_paired(js,click,web,net,request,url,tmp)
             check_review_cards(js,click,clickNode,web,net,request,url,tmp,capture,until)
             check_unified(js,click,clickNode,web,net,request,url,tmp,capture)
-            from browser_settings import check_settings
+            from browser_settings import check_review_limit, check_settings
             request('/url',{'url':url+'/web/discovery'})
             click('toggle')
             until(lambda:js("return root && !$('rights').disabled"))
             check_settings(js,click,clickNode,request,web.queue,until,capture)
+            check_review_limit(js,click,clickNode,request,url,web.queue,until)
             check_providers(js,click,clickNode,web,net,request,url,tmp,capture)
             check_best_quality(js,click,clickNode,web,net,request,url,tmp,paired=True)
             if paired_only:
@@ -6550,7 +6555,6 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return $('location').textContent.includes('Custom folder')")
             js("const n=$('folder'); n.value=''; n.dispatchEvent(new Event('input'));")
             until(lambda:web.queue.config['folder']=='')
-            capture('settings')
             click('rights')
             until(lambda:not web.queue.config['rights'])
             before=len(web.requests)

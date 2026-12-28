@@ -908,12 +908,12 @@ header{flex-wrap:wrap;gap:var(--gap)}
 #resizeY{inset:0 10px auto;height:10px;cursor:ns-resize}
 #resizeY::after{width:50px;height:3px}
 #preferences{flex:1 1 auto;min-height:80px;overflow:auto;scrollbar-gutter:stable;padding-right:4px}
-#settingsStatus{flex:none;max-height:45%;overflow:auto;scrollbar-gutter:stable;padding-right:4px;background:var(--surface)}
-#connection{margin:0}
+.fixedControls{flex:none;max-height:45%;overflow:auto;scrollbar-gutter:stable;padding-right:4px;margin-bottom:var(--gap)}
+.fixedControls>details{margin:0;border:var(--outline);border-radius:var(--card-radius);background:var(--card)}
 #connection .settingsStatusLine{display:block;margin-left:15px;font-weight:400}
 #online,#saved{display:inline;margin:0}
 #fixSetting{margin:3px 0;flex:none;font-size:var(--secondary);padding:3px 6px}
-#settingsGroups>details,#settingsMaintenance,#connection,.candidateEntry{border:var(--outline);border-radius:var(--card-radius);background:var(--well)}
+#settingsGroups>details,#settingsMaintenance,.candidateEntry{border:var(--outline);border-radius:var(--card-radius);background:var(--well)}
 #settingsGroups>details>summary,#settingsMaintenance>summary,#connection>summary{padding:8px 10px;color:var(--label);font-weight:650}
 #settingsGroups>details>summary small{margin-left:15px;font-weight:400}
 #settingsGroups>details[open]>summary,#settingsMaintenance[open]>summary,#connection[open]>summary{border-bottom:var(--outline);color:var(--accent)}
@@ -1094,7 +1094,7 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <small id="warning" role="alert" hidden></small>
 <div id="note" role="status">Open a video or a playlist to start.</div>
 <div id="firstPermission"></div>
-<label class="item" id="permission"><input type="checkbox" id="rights" disabled><span>I have permission for automated access and saving the files I choose.<small>Remember on this helper. Reset in Settings.</small></span></label>
+<label class="item" id="permission"><input type="checkbox" id="rights" disabled><span>I have permission for automated access and saving the files I choose.<small>Remember on this helper. Reset under Settings → Connection &amp; permissions.</small></span></label>
 <div id="reviewPanel">
 <div class="line toolbar"><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste links</button><button id="collect" aria-describedby="collectHelp">Collect tabs</button><button id="backToPage" hidden>Back to page</button><button id="refreshTabs" hidden>Refresh</button><button id="redetect" title="Check the page and recent playback for stream addresses without fetching media">Redetect</button><button id="scan" hidden>Review again</button></div>
 <small id="collectHelp" hidden></small>
@@ -1158,7 +1158,7 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <button id="viewQueued" hidden><span><span id="queuedLabel"></span><small id="queuedSize" hidden></small></span><span>View in Queue</span></button>
 </div>
 </div>
-<div id="settingsStatus" hidden>
+<div id="settingsStatus" class="fixedControls" hidden>
 <details id="connection" open>
 <summary>Connection &amp; permissions<span class="settingsStatusLine"><small id="online">Connecting…</small> · <small id="saved" aria-live="polite">Auto-save</small></span></summary>
 <div class="settingsBody">
@@ -1564,9 +1564,34 @@ let rows=[], current="", busy=false, timer, scanning, online=false, polling=fals
 let submittingUpgrade=false,inspectingCopies=0,bulkCheck;
 let dirty=new Set(), writing=null, saveTimer, page="videos", snapshot, sequence=0;
 const settingErrors=new Map();
-const settingLabels={minimum:"Minimum video quality",maxReview:"Maximum videos per review",
-  parallel:"Simultaneous downloads",hlsParallel:"Stream segments per video",kib:"Speed limit",
-  scanDepth:"Maximum scan depth",scanEntries:"Maximum entries per folder scan"};
+const settingPaths={
+  rights:"Connection & permissions",
+  minimum:"Downloads → Minimum video quality (p)",
+  closePolicy:"Downloads → When Firefox closes",
+  folder:"Folders & organization → Download folder",
+  tagRoutes:"Folders & organization → Route downloads by tag",
+  compareFolders:"Duplicate checks",
+  compareOptions:"Duplicate checks",
+  refreshFolders:"Duplicate checks → Refresh",
+  scanDepth:"Duplicate checks → Advanced folder scan limits → Maximum scan depth",
+  scanEntries:"Duplicate checks → Advanced folder scan limits → Maximum entries per folder scan",
+  removeOlderCopies:"Duplicate checks → Remove older copies after a verified upgrade",
+  metadata:"Tags & file information → Save matching metadata JSON",
+  embeddingMode:"Tags & file information → Embedded metadata",
+  exportSource:"Tags & file information → Include source page URLs in saved JSON and detailed embedded metadata",
+  showThumbnails:"Browser & appearance → Show video thumbnails",
+  parallel:"Performance → Simultaneous downloads",
+  kib:"Performance → Speed limit (KiB/s)",
+  maxReview:"Performance → Advanced review and transfer limits → Maximum videos per review",
+  hlsParallel:"Performance → Advanced review and transfer limits → Stream segments per video",
+  preallocate:"Performance → Advanced review and transfer limits → Reserve disk space before each download",
+  autoHls:"Performance → Check the best quality automatically",
+  retryHls:"Privacy & troubleshooting → Retry with the site name after HTTP 412",
+  diagnostics:"Privacy & troubleshooting → Show private event log in Queue"
+};
+function settingPath(name){
+  return "Settings → "+settingPaths[name]+(name==="retryHls" && !$("retrySegment").hidden?" or 410":"");
+}
 let openingFolder=false;
 let mode="page", autoStarted=false, submitted="", scanTimer;
 const dismissedTabs=new Set(),submittedTabs=new Set();
@@ -1765,7 +1790,7 @@ function displayState(){
   const problems=state?[state.sessionError && "Session not saved · Check private/session.json",
     state.pendingError && "Queue choices not saved",state.historyError && "History not saved",
     state.destination.error && (state.destination.error.startsWith("Download folder")?
-      state.destination.error:"Download folder unavailable · Check Settings"),
+      state.destination.error:"Download folder unavailable · Check "+settingPath("folder")),
     state.browserHold && "Waiting for Firefox",state.paused && page!=="jobs" && "Queue paused",
     $("saved").textContent==="Unsaved" && "Unsaved settings"]:[$("online").title||status];
   const message=problems.filter(Boolean).join(" · ");
@@ -1877,11 +1902,11 @@ function showSettingError(name,message){
 }
 function settingDraftError(name){
   const input=$(name);
-  if(Object.hasOwn(settingLabels,name) && !input.checkValidity())
-    return settingLabels[name]+" needs a whole number from "+input.min+" to "+input.max+".";
+  if(input.type==="number" && Object.hasOwn(settingPaths,name) && !input.checkValidity())
+    return settingPath(name)+" needs a whole number from "+input.min+" to "+input.max+".";
   if(name==="folder" && input.value &&
       (!/^(?:\/|~\/)/.test(input.value) || /[\x00-\x1f]/.test(input.value) || input.value.split("/").includes("..")))
-    return "Use an absolute path, a path beginning with ~/ or leave Download folder blank.";
+    return settingPath(name)+" accepts an absolute path, a path beginning with ~/ or a blank value.";
   return "";
 }
 function value(name) {
@@ -1911,7 +1936,7 @@ function overLimit(count,retry){
   rejectedReview=null;
   if(count<=reviewLimit()) return false;
   rejectedReview={count,retry,href:current};
-  note(count+" videos exceed the limit of "+reviewLimit()+". Change Settings → Maximum videos per review.","videos");
+  note(count+" videos exceed the limit of "+reviewLimit()+". Change "+settingPath("maxReview")+".","videos");
   return true;
 }
 function reconsider(){
@@ -1987,6 +2012,8 @@ async function flush() {
     }
   }).catch(error=>{
     const name=/^([a-zA-Z]+) received /.exec(error.message)?.[1];
+    if(Object.hasOwn(settingPaths,name) && !error.message.includes("Settings → "))
+      error.message+=" See "+settingPath(name)+".";
     if(name && Object.hasOwn(changes,name) && !settingErrors.has(name) && $(name).checkValidity() &&
         value(name)===changes[name])
       showSettingError(name,error.message);
@@ -2253,7 +2280,7 @@ function retrySite(source,trigger){
 }
 function applyHlsSetting(key,value){
   if(typeof value!=="boolean"){
-    note(key+" received "+String(value).slice(0,20)+". Use true or false. Disabled.","settings");
+    note(key+" received "+String(value).slice(0,20)+". Use true or false. Disabled. See "+settingPath(key)+".","settings");
     value=false;
   }
   $(key).checked=value;
@@ -2364,11 +2391,11 @@ function nextPlayback(){
 function hlsBlock(){
   if(!online) return {message:"Connect to the helper."};
   if(!snapshot?.hls) return {message:"HLS requires the updated helper and FFmpeg."};
-  if(!$("rights").checked || !snapshot.settings.rights) return {message:"Confirm permission to check this stream."};
+  if(!$("rights").checked || !snapshot.settings.rights) return {message:"Confirm permission to check this stream under "+settingPath("rights")+"."};
   if(inQueue.has(hlsSource()?.info.id)) return {message:"Already in the queue.",queued:true};
   if(!hlsReady) return;
-  if(!snapshot.destination.path) return {message:"Choose a writable download folder in Settings.",setting:"folder"};
-  if(!$("minimum").validity.valid) return {message:"Set a minimum height from 1 to 8640 in Settings.",setting:"minimum"};
+  if(!snapshot.destination.path) return {message:"Choose a writable folder under "+settingPath("folder")+".",setting:"folder"};
+  if(!$("minimum").validity.valid) return {message:"Set a height from 1 to 8640 under "+settingPath("minimum")+".",setting:"minimum"};
 }
 function hlsSelection(upgrading=false){
   const info=hlsSource()?.info;
@@ -2461,7 +2488,7 @@ function showHls(local){
       " for checks and queued downloads. No page path or cookies.";
   }else if(!$("originNote").hidden){
     $("originNote").textContent="Sent "+new URL(pageOrigin).hostname+
-      " to "+(recipients.join(", ")||"the playlist host")+" after HTTP 412. Change in Settings.";
+      " to "+(recipients.join(", ")||"the playlist host")+" after HTTP 412. Change "+settingPath("retryHls")+".";
   }
   showHlsDetails(source,option?option.height:source.height||null);
   let message="Check availability on "+new URL(source.url).hostname+" without saving video.";
@@ -3007,7 +3034,7 @@ click($("undoMatches"),()=>{
 
 function scanLimitLabels(limits){
   return [...new Set(limits)].filter(key=>Object.hasOwn(scanBounds,key)).map(key=>
-    scanBounds[key]+" limit reached ("+snapshot.settings[key].toLocaleString()+")");
+    scanBounds[key]+" limit reached ("+snapshot.settings[key].toLocaleString()+"). See "+settingPath(key));
 }
 function folderStatus(state,limits=[]){
   if(!state) return "Not checked";
@@ -3073,7 +3100,7 @@ async function editComparison(data,scope){
     if(data.option==="embedded" && fresh.embeddedComparison!==true)
       throw new Error("Update the helper when idle to check embedded tags.");
     if(folderScope(fresh)!==scope)
-      throw new Error("Comparison folders changed. Check the updated settings and try again.");
+      throw new Error("Comparison folders changed. Check the updated settings under "+settingPath("compareFolders")+" and try again.");
     await command({...data,op:"comparisonFolder",approved:true,folderVersion:fresh.folderVersion});
   }catch(error){
     await status();
@@ -3177,7 +3204,7 @@ let taggingCandidate=false;
 async function addSourceTags(row,hit,version,button,status){
   if(taggingCandidate) throw new Error("Wait for the current file to finish tagging.");
   if(!currentCandidate(row,hit,version))
-    throw new Error("Check permission and refresh the folder check in Settings.");
+    throw new Error("Confirm permission under "+settingPath("rights")+" and run "+settingPath("refreshFolders")+".");
   const info=metadata(row),exportSource=snapshot.settings.exportSource;
   const address=exportSource?"The page URL will be included.":"The page URL will stay out of the file.";
   if(!confirm(["Is this file the same video as this page?",displayCandidatePath(hit.path),
@@ -3250,7 +3277,7 @@ function currentCandidate(row,hit,version){
 }
 async function checkCandidate(row,hit,version){
   const state=candidateReview(row,hit);
-  if(!currentCandidate(row,hit,version)) throw new Error("Refresh the folder check and confirm permission.");
+  if(!currentCandidate(row,hit,version)) throw new Error("Run "+settingPath("refreshFolders")+" and confirm permission under "+settingPath("rights")+".");
   if(inspectingCopies>=2) throw new Error("Two quality checks are running. Try again when one finishes.");
   const started=performance.now();
   inspectingCopies++;
@@ -3258,7 +3285,7 @@ async function checkCandidate(row,hit,version){
   try{
     const reply=await send({op:"inspectCandidate",version:3,token:reviewToken(hit),folderVersion:version,info:metadata(row)});
     if(!currentCandidate(row,hit,version) || state!==candidateReview(row,hit))
-      throw new Error("File or page changed. Refresh the folder check.");
+      throw new Error("File or page changed. Run "+settingPath("refreshFolders")+".");
     state.data=reply;
     state.expires=started+snapshot.reviewSeconds*1000;
     scheduleCandidateExpiry(state.expires);
@@ -3276,7 +3303,7 @@ async function checkCandidate(row,hit,version){
   }
 }
 function sourceIssue(row){
-  if(!online || !$("rights").checked || !snapshot.settings.rights) return "Connect and confirm permission.";
+  if(!online || !$("rights").checked || !snapshot.settings.rights) return "Connect and confirm permission under "+settingPath("rights")+".";
   if(row.info.multiple) return "Multiple players found. TubePocket could not verify which one belongs to this page. Try Redetect.";
   if(!row.info.sourcePage || !row.info.sourceId || row.info.sourceWithheld)
     return "A verified public source URL is required to tag or upgrade.";
@@ -3356,7 +3383,7 @@ function showBulkActions(){
   const pending=offers.length-eligible;
   const text=[progress,issues && issues+(issues===1?" file check issue":" file check issues"),active && !running && eligible+" eligible",
     pending && pending+(pending===1?" needs":" need")+" identity confirmation",
-    incomplete && "Folder coverage incomplete. See Settings → Duplicate checks."].filter(Boolean).join(" · ");
+    incomplete && "Folder coverage incomplete. See "+settingPath("compareFolders")+"."].filter(Boolean).join(" · ");
   if($("bulkProgress").textContent!==text) $("bulkProgress").textContent=text;
   $("bulkProblems").hidden=!issues;
 }
@@ -3698,7 +3725,7 @@ function candidateControls(row,hit,version,entry,status){
     confirmCopy.className="confirmCopy";
     confirmCopy.title="Treat this file as the same video until this review ends. No file changes.";
     click(confirmCopy,()=>{
-      if(!currentCandidate(row,hit,version)) throw new Error("Refresh the folder check.");
+      if(!currentCandidate(row,hit,version)) throw new Error("Run "+settingPath("refreshFolders")+".");
       state.confirmed=!state.confirmed;
       refreshCandidateDecision(row);
     });
@@ -3762,7 +3789,7 @@ function renderFolderCandidates(row){
     if(token){
       click(open,async()=>{
         if(!online || !displayedRows().includes(row) || snapshot?.folderVersion!==version)
-          throw new Error("Refresh the folder check in Settings.");
+          throw new Error("Run "+settingPath("refreshFolders")+".");
         open.disabled=true;
         try{
           const reply=await send({op:"openCandidateFolder",token});
@@ -3818,7 +3845,7 @@ function showCoverage(records,checkedAt,showVideo){
   const status=active?progress:last?"Last check · "+new Date(last*1000).toLocaleTimeString():"";
   if($("folderState").textContent!==status) $("folderState").textContent=status;
   if(showVideo){
-    const hint=$("compareNote"),message=progress || (issue?issue+" · See Settings":
+    const hint=$("compareNote"),message=progress || (issue?issue+" · See "+settingPath("compareFolders"):
       embedded.length?"Embedded check complete":"");
     hint.hidden=!message;
     if(hint.textContent!==message) hint.textContent=message;
@@ -3963,7 +3990,7 @@ function compareReview(refresh=false,poll=false){
       hint.hidden=!names.length;
       for(const row of candidates) row.incompleteCoverage=true;
       showBulkActions();
-      $("folderState").textContent=hint.textContent="Duplicate check failed · Refresh in Settings";
+      $("folderState").textContent=hint.textContent="Duplicate check failed · Run "+settingPath("refreshFolders");
     }finally{
       if(pendingComparison===run){
         pendingComparison=undefined;
@@ -5504,7 +5531,7 @@ function renderQueue(){
       const action=el("button",item.retry?retryLabel(item):"Cancel");
       if(item.retry && !snapshot.settings.rights){
         action.disabled=true;
-        action.title="Confirm permission in Settings";
+        action.title="Confirm permission under "+settingPath("rights");
       }
       click(action,()=>item.retry?retry(item):command({op:"cancel",id:item.id,ticket:item.ticket}));
       if(item.pausable && snapshot.browserHold!=="pause" && (!snapshot.solo || snapshot.solo===item.ticket)){
@@ -5558,7 +5585,7 @@ function openFolderControls(){
   $("openFolder").hidden=$("openFolderPath").hidden=!visible;
   $("openFolder").disabled=!visible || !online || openingFolder || dirty.has("folder") || !location?.folderId;
   $("openFolderPath").textContent=location?.folderId?location.path:
-    location?.error || "Download folder unavailable. Check Settings.";
+    location?.error || "Download folder unavailable. Check "+settingPath("folder")+".";
 }
 click($("openFolder"),async()=>{
   if($("openFolder").disabled || $("openFolder").hidden) return;
@@ -6621,7 +6648,7 @@ function groupLinks(text){
 click($("pasteGroup"),async()=>{
   if(busy) return;
   if(!online || !$("rights").checked || !snapshot?.settings.rights)
-    return note("Connect to the helper and confirm permission before reviewing group links.");
+    return note("Connect to the helper and confirm permission under "+settingPath("rights")+" before reviewing group links.");
   const pasted=prompt("In Firefox, right-click the group and copy its links. Paste up to "+reviewLimit()+" single-video links here. Unloaded pages are requested without cookies. Downloads wait for your selection.");
   if(!pasted?.trim()) return;
   return pasteReview(pasted);
@@ -7085,7 +7112,7 @@ function autoReview(){
 }
 click($("scan"),()=>{
   if(scanning){scanning.abort();return;}
-  if(!$("rights").checked) return note("Confirm permission before reviewing.");
+  if(!$("rights").checked) return note("Confirm permission under "+settingPath("rights")+" before reviewing.");
   autoStarted=false;submitted="";startPlaylist();
 });
 // Deferred saved rows need the same HLS comparison as a new review.

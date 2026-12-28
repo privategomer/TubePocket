@@ -1,14 +1,18 @@
 """Settings accessibility and draft persistence checks for the Firefox suite."""
+import json
 from pathlib import Path
+
+
+REVIEW_LIMIT_PATH = "Settings → Performance → Advanced review and transfer limits → Maximum videos per review"
 
 
 SECTIONS = ('settingsDownloads', 'settingsFolders', 'settingsDuplicates', 'settingsTags',
             'settingsAppearance', 'settingsPerformance', 'settingsPrivacy')
 
 
-def check_settings(js, click, click_node, request, queue, until, capture):
+def check_settings(js, click, click_node, request, queue, until, capture, *, preview=False):
     """Run on an open, connected panel backed by a disposable queue."""
-    original = {key: queue.config[key] for key in ('minimum', 'showThumbnails', 'wide', 'removeOlderCopies', 'rights')}
+    original = {key: queue.config[key] for key in ('minimum', 'showThumbnails', 'wide', 'removeOlderCopies', 'rights', 'dock')}
 
     def type_value(name, value):
         field = js(f"return $('{name}');")
@@ -19,6 +23,32 @@ def check_settings(js, click, click_node, request, queue, until, capture):
     def active(name):
         return js(f"return root.activeElement===$('{name}')")
 
+    def check_control_group():
+        geometry=js("""
+            const fixed=$('settingsStatus'), list=$('preferences'), connection=$('connection');
+            const style=getComputedStyle(connection), tokens=getComputedStyle(root.host);
+            const sample=document.createElement('span');
+            sample.style.backgroundColor='var(--card)';
+            fixed.append(sample);
+            const card=getComputedStyle(sample).backgroundColor;
+            sample.remove();
+            return {background:style.backgroundColor, card,
+                listBackground:getComputedStyle($('settingsDownloads')).backgroundColor,
+                border:style.borderColor, listBorder:getComputedStyle($('settingsDownloads')).borderColor,
+                gap:list.getBoundingClientRect().top-fixed.getBoundingClientRect().bottom,
+                gapToken:parseFloat(tokens.getPropertyValue('--gap')),
+                separate:!fixed.contains(list)};
+        """)
+        assert geometry['background']==geometry['card']!=geometry['listBackground'],geometry
+        assert geometry['border']==geometry['listBorder'] and abs(geometry['gap']-geometry['gapToken'])<0.1,geometry
+        assert geometry['separate'],geometry
+
+    # This viewport gives the default 472px floating and 332px pinned widths.
+    rect=request('/window/rect',method='GET')
+    request('/window/rect',dict(width=790,height=700))
+    # WebDriver can return before Firefox delivers resize to a previously wider panel.
+    until(lambda:js("""const r=$('settings').getBoundingClientRect();
+        return r.width>0 && r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight;"""))
     click('settings')
     try:
         assert js("return $('settingsGroups').children.length")==len(SECTIONS)
@@ -26,11 +56,40 @@ def check_settings(js, click, click_node, request, queue, until, capture):
         assert js("return !$('settingsPerformance').open && !$('settingsAppearance').open")
         assert js("return $('connection').open") is not original['rights']
         assert js("return $('connection').contains($('rights')) && $('connection').contains($('location'))")
+        click_node('button[data-dock="float"]')
+        until(lambda:queue.config['dock']=='float')
+        if preview:
+            assert js("return root.querySelector('section').getBoundingClientRect().width")==472
+        check_control_group()
+        click_node('button[data-dock="right"]')
+        until(lambda:queue.config['dock']=='right')
+        if preview:
+            assert js("return root.querySelector('section.pinned').getBoundingClientRect().width")==332
+        check_control_group()
         if not original['rights']:
             click('rights')
             until(lambda:queue.config['rights'] and js("return $('saved').textContent==='Saved'"))
         if js("return $('connection').open"):
             click_node('#connection > summary')
+        check_control_group()
+        click_node('button[data-dock="float"]')
+        until(lambda:queue.config['dock']=='float')
+        check_control_group()
+        if preview:
+            request('/window/rect',dict(width=790,height=960))
+            until(lambda:js("return innerHeight>=810"))
+            # Resize only the preview and keep its full frame inside the viewport.
+            js("""root.querySelector('section').style.height='786px';
+                   root.host.style.setProperty('top','10px','important')""")
+            until(lambda:js("""const r=root.querySelector('section').getBoundingClientRect();
+                return r.height===786 && r.top===10 && r.bottom<innerHeight"""))
+        js("$('version').style.visibility='hidden'")
+        try:
+            capture('settings')
+        finally:
+            js("$('version').style.removeProperty('visibility')")
+            if preview:
+                request('/window/rect',dict(width=790,height=700))
         click_node('#settingsDuplicates > summary')
         click('removeOlderCopies')
         until(lambda:queue.config['removeOlderCopies']!=original['removeOlderCopies'])
@@ -41,6 +100,22 @@ def check_settings(js, click, click_node, request, queue, until, capture):
         until(lambda:js("return $('minimum').getAttribute('aria-invalid')==='true' && "
                         "$('minimumError').textContent.includes('1 to 8640')"))
         assert queue.config['minimum']==original['minimum']
+        assert js("return $('minimumError').textContent.startsWith('Settings → Downloads → Minimum video quality (p)')")
+        assert active('minimum')
+        # The preferences list can move without shifting the fixed controls.
+        assert js("""
+            const fixed=$('settingsStatus'), list=$('preferences');
+            const top=fixed.getBoundingClientRect().top;
+            list.scrollTop=list.scrollHeight;
+            return list.scrollTop>0 && fixed.getBoundingClientRect().top===top && fixed.scrollTop===0;
+        """)
+        paused=queue.paused
+        try:
+            queue.action(dict(op='pause',paused=not paused))
+            until(lambda:js("return $('helperState').textContent.includes('Queue paused')")!=paused)
+            assert active('minimum') and js("return $('minimum').value==='8641'")
+        finally:
+            queue.action(dict(op='pause',paused=paused))
         click_node('#settingsAppearance > summary')
         click('showThumbnails')
         until(lambda:queue.config['showThumbnails']!=original['showThumbnails'])
@@ -97,9 +172,59 @@ def check_settings(js, click, click_node, request, queue, until, capture):
                     js(f"$('{field}').scrollIntoView({{block:'center'}})")
                     capture('dropdown-'+field,'#'+field)
         print('PASS · Show and Hide details cover visible and nested sections on all four tabs')
-        print('PASS · Firefox settings folds, shortcut keyboard focus and isolated autosave')
+        print('PASS · Firefox Settings fixed controls, independent scroll, background status, keyboard and autosave')
     finally:
+        click_node(f'button[data-dock="{original["dock"]}"]')
         queue.action(dict(op='settings', **original))
+        request('/window/rect',rect)
+
+
+def check_review_limit(js, click, click_node, request, url, queue, until):
+    """The complete 380/250 warning wraps at the narrowest pinned width."""
+    rect=request('/window/rect',method='GET')
+    original={key:queue.config[key] for key in ('rights','dock','maxReview')}
+    layout=js("return localStorage.getItem('panelPixels')")
+    queue.action(dict(op='settings',maxReview=250))
+    request('/window/rect',dict(width=790,height=700))
+    try:
+        js("localStorage.removeItem('panelPixels')")
+        request('/url',{'url':url+'/p/playlist/review-limit'})
+        click('toggle')
+        until(lambda:js("return !$('rights').disabled"))
+        click('settings')
+        if not js("return $('rights').checked"):
+            click('rights')
+            until(lambda:js("return $('online').textContent==='Connected'"))
+        click_node('button[data-dock="right"]')
+        click('videos')
+        expected=f'380 videos exceed the limit of 250. Change {REVIEW_LIMIT_PATH}.'
+        until(lambda:js("return $('note').textContent.includes('380 videos')"))
+        assert js("return $('note').textContent")==expected,js("return $('note').textContent")
+        assert js("""
+            const note=$('note'), panel=root.querySelector('section.pinned');
+            const words=document.createRange();
+            words.selectNodeContents(note);
+            const rects=[...words.getClientRects()];
+            const bounds=note.getBoundingClientRect();
+            return rects.length>1 && panel.getBoundingClientRect().width===332 &&
+                rects.every(r=>r.left>=bounds.left && r.right<=bounds.right &&
+                    r.top>=bounds.top && r.bottom<=bounds.bottom);
+        """)
+        click('settings')
+        assert js("""
+            const field=$('maxReview'), group=$('settingsPerformance');
+            return [ $('settings').textContent, group.firstElementChild.firstChild.textContent,
+                field.closest('details').firstElementChild.textContent,
+                field.labels[0].textContent.trim() ].join(' → ');
+        """)==REVIEW_LIMIT_PATH
+        print('PASS · 380/250 playlist warning wraps with its complete Settings path in a 332px pinned panel')
+    finally:
+        queue.action(dict(op='settings',**original))
+        if layout is None:
+            js("localStorage.removeItem('panelPixels')")
+        else:
+            js("localStorage.setItem('panelPixels',"+json.dumps(layout)+")")
+        request('/window/rect',rect)
 
 
 if __name__ == '__main__':

@@ -822,7 +822,7 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
                 threads.append(thread)
             worker()
         except RuntimeError:
-            stop(Problem('Could not start HLS reader. Reduce HLS segments per video in Settings'))
+            stop(Problem('Could not start HLS reader. Reduce Settings → Performance → Advanced review and transfer limits → Stream segments per video'))
         finally:
             for thread in threads:
                 thread.join()
