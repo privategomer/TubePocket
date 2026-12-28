@@ -4993,7 +4993,10 @@ async function removeTag(row,tag,index){
     const slot=tagSlot(selected[0]??tag);
     const removed=new Set(item?.removed).add(slot);
     const local=edit.tags.filter(value=>tagSlot(value)!==slot);
-    const remaining=current.filter(value=>tagSlot(value)!==slot);
+    // Keep tags hidden by a review removal in the underlying item. Resetting
+    // the review must restore them after an unrelated chip was removed.
+    const underlying=item?.tags??review.batch.get(key)?.tags??current;
+    const remaining=underlying.filter(value=>tagSlot(value)!==slot);
     return ()=>{
       review.items.set(key,{edit:{...edit,tags:local},removed,tags:remaining});
       const {editor}=row.tagEntry;

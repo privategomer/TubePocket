@@ -233,6 +233,40 @@ function reviewDecisions(){
 
 reviewDecisions();
 
+async function reviewRemoval(){
+  const row={info:{id:"individual",tags:["source"]},checked:false,card:{hidden:true},
+    tagEntry:{list:{querySelectorAll:()=>[{focus(){}}]}}};
+  const other={info:{id:"plain",tags:["Solo","solo","type=live"]}};
+  const tags=["solo","keep","another"],edit={mode:"replace",tags};
+  const reviewTags={batch:new Map(),items:new Map([[row.info.id,{tags,edit}]])};
+  const view={reviewTags,tagKey:r=>r.info.id,baseTags:r=>r.info.tags,savedTags:()=>undefined,
+    online:true,busy:false,reviewTagBusy:false,suspended:false,location:{href:"page"},
+    readyTagRows:()=>[row,other],selection(){},updateReviewTags(){},
+    send:({op,edit,tags})=>{
+      assert.equal(op,"previewTags");
+      return {tags:tags.map(base=>edit.mode==="remove"?base.filter(tag=>!edit.tags.includes(tag)):
+        [...new Set([...(edit.mode==="merge"?base:[]),...edit.tags])])};
+    }};
+  vm.runInNewContext(section("function editedTags(","function reviewTagControls(")+
+    section("const readTagRows=","const reviewTagEditor=")+
+    section("async function removeTag(","function showEffectiveTags("),view);
+  const visible=r=>[...(view.editedTags(r)??r.info.tags)];
+  const remove={mode:"remove",tags:["solo","type=other"]};
+  assert.equal(await view.applyBatchTags(remove),"Removed 2 tags from 2 videos.");
+  assert.deepEqual(visible(row),["keep","another"]);
+  assert.deepEqual(visible(other),["Solo","type=live"]);
+  assert.equal(await view.applyBatchTags(remove),"Removed 0 tags from 0 videos.");
+  await view.applyBatchTags({mode:"merge",tags:["solo"]});
+  assert.deepEqual(visible(row),tags);
+  await view.applyBatchTags(remove);
+  await view.removeTag(row,"keep",0);
+  assert.deepEqual(visible(row),["another"]);
+  await view.applyBatchTags(null);
+  assert.deepEqual(visible(row),["solo","another"]);
+  assert.deepEqual(visible(other),other.info.tags);
+  console.log("PASS: exact review removal, hidden item override, re-add and reset after an individual edit");
+}
+
 async function bulkReview(){
   let now=1000;
   const view={performance:{now:()=>now},snapshot:{folderVersion:"one"},tagKey:r=>r.info.id,
@@ -579,4 +613,4 @@ async function run(){
   await assert.rejects(review(input(1080)),{name:"AbortError"});
   console.log("PASS: review identity, cleanup at both tabs, unknown resolution, bounded retry, refusal and permission");
 }
-run().then(reviewRetention).then(stagedSavedReview).then(bulkReview).catch(error=>{console.error(error);process.exitCode=1});
+run().then(reviewRetention).then(stagedSavedReview).then(reviewRemoval).then(bulkReview).catch(error=>{console.error(error);process.exitCode=1});
