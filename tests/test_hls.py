@@ -951,8 +951,10 @@ class Reviews(unittest.TestCase):
         for path in self.directory.glob('*.json'):
             self.assertNotIn('https:',path.read_text())
 
-    def run_next(self):
+    def run_next(self,*,alternative=False):
         job = self.queue.waiting.popleft()
+        if alternative:
+            job['mediaRecovery'] = True
         self.queue.active[job['id']] = job
         self.queue.run(job)
         return job
@@ -1987,7 +1989,7 @@ class Reviews(unittest.TestCase):
             self.net.requests.clear()
             self.queue.action(self.submit(self.select(0)))
             with patch.object(hls,'run_assembly',wraps=hls.run_assembly) as assemble:
-                job=self.run_next()
+                job=self.run_next(alternative=True)
             self.assertTrue(job['timingRetry'])
             self.assertEqual(assemble.call_count,2)
             self.assertEqual(self.net.requests,[self.mid,self.mid,*urls])
@@ -2121,7 +2123,7 @@ class Reviews(unittest.TestCase):
         self.net.files.update(zip(urls,parts))
         self.net.requests.clear()
         self.queue.action(self.submit(self.select(0)))
-        job=self.run_next()
+        job=self.run_next(alternative=True)
         self.assertEqual(self.net.requests,[self.mid,self.mid,*urls])
         self.assertTrue(job.get('filename'),job.get('hlsFailure'))
         self.assertIn('corrected AAC rate to 48 kHz',job['state'])
@@ -2163,7 +2165,7 @@ class Reviews(unittest.TestCase):
             self.net.requests.clear()
             self.queue.action(self.submit(self.select(0)))
             with patch.object(hls,'run_assembly',wraps=hls.run_assembly) as assemble:
-                job=self.run_next()
+                job=self.run_next(alternative=True)
             self.assertEqual(assemble.call_count,2)
             self.assertEqual(self.net.requests,[self.mid,self.mid,first,second])
             if offset:
