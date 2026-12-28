@@ -5976,14 +5976,16 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:web.queue.paused)
             click('videos')
             assert not calls and not web.queue.waiting
-            js("window.deferSubmit=true")
+            js("window.uncheckedCard=$('results').lastElementChild;window.deferSubmit=true")
             click('save')
             until(lambda:len(web.queue.waiting)==1)
             until(lambda:js("return !!window.finishSubmit"))
             click('settings')
             js("window.finishSubmit()")
-            until(lambda:js("return !$('results').children.length"))
-            assert js("return !$('preferences').hidden")
+            until(lambda:js("return $('results').children.length===1"))
+            assert js("""return $('results').firstElementChild===window.uncheckedCard &&
+                         !window.uncheckedCard.querySelector('label.item input').checked &&
+                         !$('preferences').hidden""")
             click('work')
             job=web.queue.waiting[0]
             identity=url+'/web/players\nhttps://cdn.example.org/high.mp4'
