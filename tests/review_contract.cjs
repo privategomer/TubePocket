@@ -31,6 +31,156 @@ const error=status=>Object.assign(new Error("HTTP "+status),{issue:{status}});
 const review=input=>context.reviewBest(input,()=>true);
 const input=height=>({row:{info},files:[file(height)],streams:[],fallbackPage:"https://example.org/watch/demo"});
 
+async function reviewRetention(){
+  const controls={rights:{checked:true},pattern:{checkValidity:()=>true},scan:{},sticky:{},results:{append:()=>{}}};
+  const state={jobs:[],completed:[],seen:{},destination:{path:"/fixture",folderId:"folder"},
+    settings:{rights:true,compareFolders:[]},watch:{}};
+  const sent=[],removed=[],watch=[],notices=[],views=[];
+  const view={
+    $:name=>controls[name],rows:[],mode:"tabs",autoStarted:true,reviewTags:{},
+    reviewRows:null,undo:[],tagKey:r=>JSON.stringify([r.info.id,r.info.sourceId]),
+    matchHistory:()=>{},videoCard:row=>row.card,
+    current:"fixture",location:{href:"fixture"},suspended:false,busy:false,reviewTagBusy:false,hlsRequest:null,
+    snapshot:state,navigation:0,sequence:0,document:{hidden:false},panel:{hidden:false},Blob,
+    selection:()=>view.rows.filter(row=>row.checked),chosenFile:row=>row.best,editedTags:row=>row.tags,
+    qualityDecision:()=>undefined,priorFor:()=>undefined,autoClose:()=>true,routing:()=>false,
+    config:()=>({rights:true}),flush:async()=>{},debugSession:null,debugFailure:()=>({}),
+    note:message=>notices.push(message),jobs:reply=>{view.snapshot=reply},draw:()=>{},
+    notifyAccepted:reply=>watch.push(reply.watch),trackTransfer:()=>{},recordDebug:()=>{},
+    reveal:()=>{},switchPanel:page=>views.push(page),inspectSingle:()=>{},linkState:()=>"linked",
+    status:async()=>assert.fail("Unexpected status poll")
+  };
+  vm.runInNewContext(section("const dismissedTabs=", "// A page stylesheet")+
+    section("function appendReview(", "function draw(")+
+    section("function comparisonInput(", "function showExceptions(")+
+    section("function approvedFile(", "async function refreshReviews(")+
+    section("function submissionRow(", "// Old installs stored only dimensions")+
+    "\nObject.assign(globalThis,{submittedTabs,restoredTab:appendReview});",view);
+  assert.doesNotThrow(()=>view.comparisonInput({error:"Unavailable",names:[]}));
+  view.refreshReviews=async()=>true;
+  const makeRows=n=>Array.from({length:n},(_,i)=>({
+    info:{id:"item"+i,sourceId:"source"+i},best:file(1080),quality:720,input:{},tags:["review "+i],
+    route:{selected:{choice:"destination"}},showCandidates:true,inspections:new Map([["file",720]]),
+    checked:true,card:{remove:()=>removed.push(i)}
+  }));
+  const ticket=n=>(n+1).toString(16).padStart(16,"0");
+  function accepted(data,selectors){
+    const entries=data.rows.flatMap((row,index)=>selectors(row,index)?
+      [{index,ticket:ticket(Number(row.info.id.slice(4)))}]:[]);
+    const jobs=entries.map(({index,ticket})=>({id:data.rows[index].info.id,ticket}));
+    return {...state,jobs,accepted:entries,added:entries.map(entry=>entry.ticket),watch:{}};
+  }
+  const start=n=>{
+    sent.length=removed.length=watch.length=views.length=0;
+    view.reviewTags={};view.snapshot=state;view.submittedTabs.clear();
+    view.rows=makeRows(n);
+    view.reviewRows=view.rows;
+    return [...view.rows];
+  };
+  const first=start(79);
+  for(const row of first.slice(12)) row.checked=false;
+  view.send=async data=>{sent.push(data);return accepted(data,()=>true)};
+  await view.submit(false);
+  assert.equal(view.rows.length,67);
+  assert.deepEqual([...view.rows],first.slice(12));
+  assert.deepEqual(removed,Array.from({length:12},(_,i)=>i));
+  assert.deepEqual(views,["jobs"]);
+  const retained=view.rows[3],route=retained.route,inspections=retained.inspections;
+  view.rows[0].checked=view.rows[1].checked=true;
+  await view.submit(false);
+  assert.equal(view.rows.length,65);
+  assert.deepEqual([...view.rows],first.slice(14));
+  assert.deepEqual(view.rows[1].tags,["review 15"]);
+  assert.equal(view.rows[1].route,route);
+  assert.equal(view.rows[1].inspections,inspections);
+  assert.equal(view.rows[1].showCandidates,true);
+  assert.deepEqual(sent.map(call=>call.rows.length),[12,2]);
+
+  const split=start(79);
+  const watchToken="f".repeat(32);
+  view.send=async data=>{
+    sent.push(data);
+    if(sent.length===1) return {...accepted(data,(_row,index)=>index!==1),watch:{[watchToken]:ticket(0)}};
+    assert.deepEqual([...view.rows],[split[1],...split.slice(64)]);
+    assert.equal(watch[0][watchToken],ticket(0));
+    throw Object.assign(new Error("Second batch refused"),{issue:{reason:"expired"}});
+  };
+  await assert.rejects(view.submit(false),/Queued 63.*Second batch refused/);
+  assert.deepEqual(sent.map(call=>call.rows.length),[64,15]);
+  assert.deepEqual([...view.rows],[split[1],...split.slice(64)]);
+  assert.equal(view.submittedTabs.has(view.tagKey(split[0])),true);
+  assert.equal(view.submittedTabs.has(view.tagKey(split[1])),false);
+  assert.deepEqual(views,[]);
+  view.restoredTab(split[0]);
+  assert.deepEqual([...view.rows],[split[1],...split.slice(64)]);
+  const conflict={...split[0],info:{...split[0].info,sourceId:"other source"}};
+  view.restoredTab(conflict);
+  assert.equal(view.rows.at(-1),conflict);
+
+  const lost=start(3);
+  view.send=async data=>{
+    sent.push(data.op);
+    if(sent.length===1) throw Object.assign(new Error("transport"),{offline:true});
+    return state;
+  };
+  await assert.rejects(view.submit(false),/Check Queue and Completed/);
+  assert.deepEqual(sent,["submit","status"]);
+  assert.deepEqual([...view.rows],lost);
+  await assert.doesNotReject(()=>view.submit(false));
+  assert.deepEqual(sent,["submit","status","status"]);
+  assert.match(notices.at(-1),/Check them before downloading/);
+  view.send=async data=>{sent.push(data.op);return accepted(data,()=>true)};
+  await view.submit(false);
+  assert.deepEqual(sent,["submit","status","status","submit"]);
+  assert.equal(view.rows.length,0);
+
+  const legacy=start(3);
+  view.send=async data=>{
+    sent.push(data.op);
+    if(data.op==="status") return {...state,jobs:[{id:"item0",ticket:ticket(0)}],
+      completed:[{id:"item2",ticket:ticket(2)}]};
+    const reply=accepted(data,(_row,index)=>index!==1);
+    delete reply.accepted;
+    return reply;
+  };
+  await view.submit(false);
+  assert.deepEqual(sent,["submit","status"]);
+  assert.deepEqual([...view.rows],[legacy[1]]);
+
+  for(const receipt of [
+    [{index:0,ticket:ticket(2)},{index:2,ticket:ticket(0)}],
+    [{index:2,ticket:ticket(0)},{index:0,ticket:ticket(2)}],
+    [{index:0,ticket:ticket(0)},{index:0,ticket:ticket(2)}],
+    [{index:0,ticket:ticket(0)},{index:3,ticket:ticket(2)}],
+    [{index:0,ticket:ticket(0)},{index:-1,ticket:ticket(2)}],
+    [{index:"0",ticket:ticket(0)},{index:2,ticket:ticket(2)}],
+    [{index:0,ticket:1000000000000000},{index:2,ticket:ticket(2)}]
+  ]){
+    const original=start(3);
+    const reply={...accepted({rows:original},(_row,index)=>index!==1),accepted:receipt};
+    if(typeof receipt[0].ticket==="number") reply.added[0]=receipt[0].ticket;
+    view.send=async data=>{
+      sent.push(data.op);
+      // The reply is unusable and the fresh snapshot cannot verify its tickets.
+      return data.op==="submit"?reply:state;
+    };
+    await assert.rejects(view.submit(false),/Check Queue and Completed/);
+    assert.deepEqual(sent,["submit","status"]);
+    assert.deepEqual([...view.rows],original);
+  }
+
+  const changed=start(66);
+  view.send=async data=>{
+    sent.push(data.op);
+    view.location.href="a new page";
+    return accepted(data,()=>true);
+  };
+  await assert.rejects(view.submit(false),/Selection or settings changed/);
+  assert.deepEqual(sent,["submit"]);
+  assert.deepEqual([...view.rows],changed);
+  console.log("PASS: 79 to 67 to 65 review retention, partial batches, lost receipts, legacy tickets and navigation");
+}
+
 async function run(){
   // No real waiting. Simulate local contention separately from HTTP refusals.
   let elapsed=0,active=true;
@@ -116,4 +266,4 @@ async function run(){
   await assert.rejects(review(input(1080)),{name:"AbortError"});
   console.log("PASS: review identity, cleanup at both tabs, unknown resolution, bounded retry, refusal and permission");
 }
-run().catch(error=>{console.error(error);process.exitCode=1});
+run().then(reviewRetention).catch(error=>{console.error(error);process.exitCode=1});

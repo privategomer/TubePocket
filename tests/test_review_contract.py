@@ -5,6 +5,31 @@ from discovery import HOSTS
 
 
 class ReviewContract(unittest.TestCase):
+    def test_queue_receipt_names_accepted_request_rows(self):
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            queue=pocket.Queue(Path(tmp))
+            queue.action(dict(op='pause',paused=True))
+            state=queue.action(dict(op='settings',rights=True))
+            def row(key,tab):
+                return dict(info=dict(id=key,title=key),tab=tab,
+                            best=dict(url=f'https://media.{HOSTS["sb_cdn"]}/video.mp4',height=720,ext='mp4'))
+            def submit(*rows):
+                return queue.action(dict(op='submit',version=3,approved=True,
+                                         destination=state['destination']['path'],rows=list(rows)))
+
+            middle,=submit(row('b','b'*32))['added']
+            reply=submit(row('a','a'*32),row('b','b'*32),row('c','c'*32))
+            first,last=reply['added']
+            self.assertEqual(reply['accepted'],[dict(index=0,ticket=first),dict(index=2,ticket=last)])
+            self.assertEqual(reply['watch'],{'a'*32:first,'c'*32:last})
+            self.assertEqual({job['id']:job['ticket'] for job in reply['jobs']},
+                             dict(a=first,b=middle,c=last))
+            skipped=submit(row('a','a'*32),row('b','b'*32),row('c','c'*32))
+            self.assertEqual((skipped['added'],skipped['watch'],skipped['accepted']),([],{},[]))
+
     def test_public_xv_slug_does_not_relax_opaque_path_checks(self):
         page=f'https://www.{HOSTS["xv"]}/video.abc123/a_word_separated_synthetic_very_long_video_name'
         self.assertTrue(pocket.session_video(page))

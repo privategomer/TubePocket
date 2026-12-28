@@ -805,6 +805,86 @@ def check_group_review(js,click,web,request,url,tmp):
     web.queue=original
     print('PASS · partial group review, HLS tab count, denial stops and private summaries')
 
+def check_review_retention(js,click,clickNode,web,request,url,tmp):
+    from urllib.parse import quote
+
+    previous=web.queue
+    web.queue=queue=pocket.Queue(tmp/'retained-review')
+    queue.action(dict(op='settings',rights=True))
+    queue.action(dict(op='pause',paused=True))
+    pages=[f'https://{HOSTS["xh"]}/videos/retention-{10000+i}' for i in range(79)]
+    titles=[f'Retention {i:02d}' for i in range(len(pages))]
+    tabs={}
+    for i,page in enumerate(pages):
+        ident='web'+hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
+        tabs[i]=dict(tubePocket=dict(page=page,info=dict(id=ident,title=titles[i]),
+            best=dict(height=1080,ext='mp4',url=f'https://media.example.org/retain-{i}.mp4')))
+    session=dict(urls=pages,status='ready',revision='before')
+    def cards():
+        return js("""return [...$('results').querySelectorAll('article > label.item > span')]
+                     .map(name=>name.textContent)""")
+    def choose_first(n):
+        for i in range(n):
+            clickNode(f'#results article:nth-child({i+1}) > label.item > input')
+    try:
+        with patch.object(pocket.firefox_session,'collect',side_effect=lambda *args:dict(session)):
+            home=quote('https://example.org/home',safe='')
+            request('/url',{'url':url+'/web/provider-retention#'+home})
+            until(lambda:js("return typeof window.openPocket==='function'"))
+            auto=js("return GM_getValue('autoHls',null)")
+            js("GM_setValue('autoHls',false);window.batchTabs="+json.dumps(tabs))
+            js("""const original=window.setTimeout;
+                window.setTimeout=(fn,delay,...args)=>{
+                    if(delay===8000){window.refreshCollectedTabs=fn;return 0;}
+                    return original(fn,delay,...args);
+                };
+                window.openPocket()""")
+            until(lambda:js("return root && $('rights').checked"))
+            click('collect')
+            until(lambda:cards()==titles)
+            click('all')
+            choose_first(12)
+            js("""window.retainedCard=$('results').children[15];
+                retainedCard.querySelector('details.preview').open=true""")
+            click('save')
+            until(lambda:len(queue.waiting)==12 and js("return $('videos').getAttribute('aria-pressed')==='false'"))
+            click('videos')
+            assert cards()==titles[12:]
+            assert js("return retainedCard.isConnected && retainedCard.querySelector('details.preview').open")
+            choose_first(2)
+            click('save')
+            until(lambda:len(queue.waiting)==14 and js("return $('videos').getAttribute('aria-pressed')==='false'"))
+            click('videos')
+            assert cards()==titles[14:]
+
+            action=queue.action
+            submitted=[]
+            def split(data):
+                if data.get('op')=='submit':
+                    submitted.append([row['info']['title'] for row in data['rows']])
+                    if len(submitted)==1:
+                        action(dict(data,rows=data['rows'][1:2]))
+                    else:
+                        raise pocket.Problem('Second batch refused')
+                return action(data)
+            with patch.object(queue,'action',side_effect=split):
+                click('all')
+                click('save')
+                until(lambda:js("return $('note').textContent.includes('Second batch refused')"))
+            assert submitted==[titles[14:78],titles[78:]],submitted
+            assert sorted(cards())==[titles[15],titles[78]]
+            assert [job['title'] for job in queue.waiting].count(titles[15])==1
+            assert len(queue.waiting)==78
+            session['revision']='after'
+            js("window.refreshCollectedTabs()")
+            until(lambda:js("return $('note').textContent.startsWith('Reviewed 79 of 79')"))
+            assert sorted(cards())==[titles[15],titles[78]]
+            js("GM_setValue('autoHls',"+json.dumps(auto)+")")
+    finally:
+        web.queue=previous
+    print('PASS · 79 to 67 to 65 tab review, partial queue receipt, failed second batch and passive refresh')
+
+
 def check_presentation(js,click,clickNode,web,request,url,tmp):
     original=web.queue
     default=tmp/'presentation'
@@ -5639,6 +5719,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 return check_unified(js,click,clickNode,web,net,request,url,tmp,capture)
             if sys.argv[1:]==['--review-only']:
                 prepare_paired(web,tmp)
+                check_review_retention(js,click,clickNode,web,request,url,tmp)
                 check_providers(js,click,clickNode,web,net,request,url,tmp,capture)
                 check_group_review(js,click,web,request,url,tmp)
                 return check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
@@ -5668,6 +5749,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
             check_presentation(js,click,clickNode,web,request,url,tmp)
             check_group_review(js,click,web,request,url,tmp)
+            check_review_retention(js,click,clickNode,web,request,url,tmp)
             check_saved_redirects(js,click,web,request,url,tmp)
             check_index_progress(js,click,web,request,url,tmp)
             check_scan_limits(js,click,web,request,url,tmp)
@@ -5894,14 +5976,16 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:web.queue.paused)
             click('videos')
             assert not calls and not web.queue.waiting
-            js("window.deferSubmit=true")
+            js("window.uncheckedCard=$('results').lastElementChild;window.deferSubmit=true")
             click('save')
             until(lambda:len(web.queue.waiting)==1)
             until(lambda:js("return !!window.finishSubmit"))
             click('settings')
             js("window.finishSubmit()")
-            until(lambda:js("return !$('results').children.length"))
-            assert js("return !$('preferences').hidden")
+            until(lambda:js("return $('results').children.length===1"))
+            assert js("""return $('results').firstElementChild===window.uncheckedCard &&
+                         !window.uncheckedCard.querySelector('label.item input').checked &&
+                         !$('preferences').hidden""")
             click('work')
             job=web.queue.waiting[0]
             identity=url+'/web/players\nhttps://cdn.example.org/high.mp4'
