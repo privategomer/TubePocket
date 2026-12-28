@@ -443,6 +443,21 @@ async function reviewRetention(){
   assert.equal(view.rows[1].showCandidates,true);
   assert.deepEqual(sent.map(call=>call.rows.length),[12,2]);
 
+  const [current,fresh,untouched]=start(3);
+  current.info.title="Current";
+  current.matchQuality=1080;
+  untouched.checked=false;
+  Object.assign(view,{hlsRow:null,reviewLimit:()=>3,priorFor:()=>null,meetsMinimum:()=>true,
+    confirmedQuality:row=>row.matchQuality,goneFile:()=>false});
+  assert.equal(view.dismissCurrentRows(),1);
+  await view.submit(false);
+  assert.deepEqual(sent.map(call=>call.rows.map(row=>row.info.id).join()),[fresh.info.id]);
+  view.restoredTab({...current});
+  view.restoredTab({...fresh});
+  assert.deepEqual([...view.rows],[untouched]);
+  assert.equal(view.undoCurrentRows(),1);
+  assert.deepEqual([...view.rows],[current,untouched]);
+
   const split=start(79);
   const watchToken="f".repeat(32);
   view.send=async data=>{

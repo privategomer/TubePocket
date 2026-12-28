@@ -1719,10 +1719,13 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     assert js("return $('results').firstChild.querySelector('input').checked && getComputedStyle($('results').firstChild.querySelector('.match')).color==='rgb(255, 218, 83)'")
     clickNode('#results article:last-child input')
     assert js("return $('save').textContent==='Download 2' && $('results').lastChild.querySelector('.match').textContent.includes('Archive')")
+    # Needs attention moves actionable cards ahead of the hidden selections.
+    js("window.folderMatch=$('results').lastChild")
     click('filterExceptions')
-    assert js("return $('results').firstChild.hidden && !$('results').lastChild.hidden")
+    assert js("""return $('results').querySelectorAll('article:not([hidden])').length===1 &&
+        $('results').querySelector('article:not([hidden])')===window.folderMatch""")
     click('skipMatches')
-    assert js("return $('save').textContent==='Download 1' && !$('results').lastChild.querySelector('input').checked")
+    assert js("return $('save').textContent==='Download 1' && !window.folderMatch.querySelector('input').checked")
     click('undoMatches')
     assert js("return $('save').textContent==='Download 2'")
     click('save')
