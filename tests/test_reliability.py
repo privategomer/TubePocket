@@ -607,9 +607,11 @@ class Reliability(unittest.TestCase):
         old='https://cdn.example.org/old.m3u8'
         new='https://cdn.example.org/new.m3u8'
         track=b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nvideo.ts\n#EXT-X-ENDLIST\n'
-        for mode in ('success','repeat','fixed','same','below','duplicate','audio'):
+        for mode in ('success','repeat','fixed','same','alias','below','duplicate','audio'):
             with self.subTest(mode=mode):
-                net=FakeHTTPS({old:track,new:track,'https://cdn.example.org/video.ts':b'media'})
+                alternate = track if mode=='alias' else track.replace(b'video.ts',b'independent.ts')
+                net=FakeHTTPS({old:track,new:alternate,'https://cdn.example.org/video.ts':b'media',
+                               'https://cdn.example.org/independent.ts':b'other media'})
                 def mismatch():
                     return Problem('Video timeline · duration off by -539 ms',reason='duration_mismatch',
                                    track='audio' if mode=='audio' else 'video',deltaMs=-539)
@@ -622,14 +624,14 @@ class Reliability(unittest.TestCase):
                     with patch.object(self.q,'index_quality',return_value=720 if mode=='duplicate' else None):
                         job=self.run_job()
                 self.assertEqual(job['ticket'],ticket)
-                self.assertEqual(read.call_count,0 if mode in ('fixed','audio') else 1)
-                self.assertEqual(verify.call_count,2 if mode in ('success','repeat') else 1)
-                if mode=='success':
+                self.assertEqual(read.call_count,1)
+                self.assertEqual(verify.call_count,2 if mode in ('success','same','audio','repeat') else 1)
+                if mode in ('success','same','audio'):
                     self.assertIn('filename',job,job['state'])
-                    self.assertEqual(job['height'],720)
+                    self.assertEqual(job['height'],other)
                     self.assertEqual(job['info']['tags'],['edited'])
                     self.assertEqual(len(self.q.history),1)
-                    self.assertIn('720p',job['state'])
+                    self.assertIn(f'{other}p',job['state'])
                     self.q.clear_history('all')
                 else:
                     self.assertNotIn('filename',job)

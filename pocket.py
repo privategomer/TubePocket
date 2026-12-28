@@ -2371,7 +2371,7 @@ LOG_CHOICES = {
                'track_mismatch','request_failed','offline','refused','playlist_changed','incomplete_segment',
                'transfer_failed','cancelled','below_minimum','assembly_failed','verification_failed',
                'height_mismatch','video_codec','audio_codec','duration_mismatch','start_mismatch',
-               'invalid_timing','packet_timing','incomplete_timeline'),
+               'invalid_timing','packet_timing','incomplete_timeline','incomplete_audio'),
     'tag': hls.REPORT_TAGS,
     'attribute': hls.REPORT_ATTRIBUTES,
     'encoding': ('br','deflate','zstd','gzip','unknown')
@@ -2386,9 +2386,9 @@ LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
               'session':(0,2**32-1),'step':(1,65536),'variant':(1,hls.MAX_VARIANTS),
               'retries412':(0,3),'elapsedMs':(0,86400000),'attempt':(1,65536),
               'segment':(1,hls.MAX_SEGMENTS),'segmentsDone':(0,2*hls.MAX_SEGMENTS),'hlsParallel':(1,10),
-              'ffmpegExit':(-255,255),'aacRateHz':(8000,96000),
+              'ffmpegExit':(-255,255),'aacRateHz':(8000,96000),'audioFrames':(1,hls.MAX_SECONDS*96000//hls.AAC_SAMPLES+1),
               **{key:(-1000*hls.MAX_SECONDS,1000*hls.MAX_SECONDS)
-                 for key in ('deltaMs','aacPeakMs','aacEndMs','aac48PeakMs')}}
+                 for key in ('deltaMs','aacPeakMs','aacEndMs','aac48PeakMs','sourceGapMs','sourceDriftMs')}}
 
 
 def log_entry(data, now, limit=250):
@@ -2511,7 +2511,9 @@ def session_row(item, completed=False):
         notes = item.get('state','').split(' · ')
         row['state'] = ' · '.join(note for note in notes if note in (
             'Saved','Saved video','metadata failed','tags embedded',
-            'tag embedding failed, original kept','corrected AAC rate to 48 kHz')) or 'Saved'
+            'tag embedding failed, original kept','corrected AAC rate to 48 kHz','corrected packet timestamps')
+            or re.fullmatch(r'verified source audio ended (?:[1-9]?[0-9]|[1-4][0-9]{2}|500) ms earlier',note)
+            or re.fullmatch(r'verified alternative source at [1-9][0-9]{0,3}p',note)) or 'Saved'
     return row
 
 
@@ -4814,6 +4816,8 @@ class Queue:
                 data.update(measuredHeight=job['measuredHeight'],measuredWidth=job['measuredWidth'])
             if 'hlsParallel' in job:
                 data['hlsParallel'] = job['hlsParallel']
+            if 'audioEvidence' in job:
+                data['audioEvidence'] = job['audioEvidence']
             if 'hlsFailure' in job:
                 data['hlsFailure'] = job['hlsFailure']
             if job.get('filename') and 'hlsCodec' in job:
@@ -5073,12 +5077,8 @@ class Queue:
                 return False
             return True
 
-        timing=failure and failure.issue.get('reason')=='duration_mismatch'
+        timeline = failure and self.media_failure(failure)
         def add(height,choice=None,file=None):
-            # Signed URLs can rotate without changing the failing encoding.
-            if timing and height==job['height'] and (not job['fixedQuality'] or
-                    (choice and choice.variant.urls==job['hls'].variant.urls)):
-                return
             if not height or (job['fixedQuality'] and height!=job['height']):
                 return
             variant=choice.variant if choice else None
@@ -5111,7 +5111,10 @@ class Queue:
                         raise
                     client.check()
                     rejected=exc
-        for key,choice,file in discovery.ranked(options):
+        ranked = discovery.ranked(options)
+        if timeline:
+            ranked.sort(key=lambda item:-item[0][0]!=job['height'])
+        for key,choice,file in ranked:
             client.check()
             retried=False
             try:
@@ -5124,8 +5127,9 @@ class Queue:
                         tracks=client.reviewed_tracks
                     else:
                         tracks=reviewed[choice]
-                    if self.track_identity(choice) in failed_tracks:
-                        rejected=rejected or failure
+                    failed_media = getattr(failure,'failed_media',None)
+                    if (self.track_identity(choice) in failed_tracks or (failed_media and
+                            hls.media_identity(tracks[failed_media[0]])==failed_media[1])):
                         continue
                     if failure and failure.issue.get('status') in (404,410):
                         # A fresh manifest can still point at the missing segment.
@@ -5176,13 +5180,13 @@ class Queue:
                             ext=file['ext'] if file else 'mp4',minimum=min(height,self.config['minimum']),override=override)
         if original and result.get('identified') and not fallback and not result.get('fallback'):
             return self.replacement(job,client,failure,failed_tracks,checked=checked,rejected=rejected)
-        if job['fixedQuality'] or job['fixedAudio']:
-            raise Problem('Explicit quality or audio unavailable. Choose another option on the source page')
-        if timing:
-            failure.issue['stage']='verification'
-            detail=str(rejected) if rejected else 'No other usable quality'
+        if timeline:
+            detail = str(rejected) if rejected else ('No other source for explicit quality or audio'
+                     if job['fixedQuality'] or job['fixedAudio'] else 'No other usable quality')
             failure.args=(str(failure)+' · '+detail,)
             raise failure
+        if job['fixedQuality'] or job['fixedAudio']:
+            raise Problem('Explicit quality or audio unavailable. Choose another option on the source page')
         if rejected:
             # Keep the request stage and HTTP status without exposing signed addresses.
             status=rejected.issue.get('status')
@@ -5208,7 +5212,9 @@ class Queue:
                 try:
                     return hls.transfer(client,job,stage,self.pacer,
                                         reserve=reserve_video if job['preallocate'] else None)
-                except Problem:
+                except Problem as exc:
+                    if self.media_failure(exc) and client.reviewed_tracks:
+                        self.exclude_failed_media(exc,client.reviewed_tracks)
                     failed_tracks.add(self.track_identity(job['hls']))
                     raise
             self.fetch(job,stage,self.pacer)
@@ -5272,7 +5278,7 @@ class Queue:
                     job['partial']=staging_folder(library)
                     stage=Path(job['partial'].name)/'video'
                     for key in ('etag','resumeUrl','retried410','sample','segmentsDone','hlsFailure','goneMedia',
-                                'aacFrames48','segmentFailed'):
+                                'aacFrames48','segmentFailed','timingRetry','audioEvidence','sourceEndMs'):
                         job.pop(key,None)
                     job.update(received=0,total=None,resuming=False)
                 with self.guard:
@@ -5280,8 +5286,11 @@ class Queue:
                     job.update(replacement)
                     job.pop('httpStatus',None)
                     job.update(hlsParallel=self.config['hlsParallel'],expires=self.clock()+hls.REVIEW_SECONDS)
-                    cause=('Video duration mismatch' if verification and verification.issue.get('reason')=='duration_mismatch'
-                           else 'Verification failed' if verification else 'Link refreshed')
+                    media_recovery = verification and self.media_failure(verification)
+                    if media_recovery:
+                        job['mediaRecovery'] = True
+                    cause=('Checking alternative source' if media_recovery else
+                           'Verification failed' if verification else 'Link refreshed')
                     job['recovery']=f"{cause} · {job['height']}p selected"
                     self.event(job,job['recovery'])
                 if stale():
@@ -5297,6 +5306,20 @@ class Queue:
                 failure=exc
         raise Problem('Link refresh exhausted · '+(str(failure) if failure else 'source still expired'),
                       **(failure.issue if failure else {}))
+
+    @staticmethod
+    def media_failure(failure):
+        issue = failure.issue
+        if issue.get('reason')=='assembly_failed':
+            return issue.get('assembly') in ('missing_audio','timing','corrupt','codec','format')
+        return (issue.get('reason') in ('duration_mismatch','start_mismatch','audio_codec','incomplete_audio',
+                                        'packet_timing','invalid_timing','incomplete_timeline')
+                or (issue.get('reason')=='verification_failed' and issue.get('track')=='audio'))
+
+    @staticmethod
+    def exclude_failed_media(failure,tracks):
+        index = 0 if failure.issue.get('track')=='video' else -1
+        failure.failed_media = index,hls.media_identity(tracks[index])
 
     @staticmethod
     def recoverable_transfer(failure,status):
@@ -5318,11 +5341,20 @@ class Queue:
             variant = job['hls'].variant
             tail_ms = hls.verify(stage,expected,duration,variant.codec,variant.width,
                                  aac_frames_48=job.get('aacFrames48'))
+            if isinstance(duration,hls.SourceTiming) and duration.metrics:
+                job['audioEvidence'] = dict(duration.metrics)
+                video,audio,_ = duration.original
+                if video.end-audio.end>.25:
+                    job['sourceEndMs'] = round(1000*(video.end-audio.end))
+                    with self.guard:
+                        self.event(job,f"Verified source audio ended {job['sourceEndMs']} ms earlier")
             if tail_ms:
                 with self.guard:
                     self.event(job,f'Accepted {tail_ms} ms quiet AAC tail after continuous video')
             job['measuredWidth'] = measured['width']
             job['hlsCodec'] = measured['codec_name']
+        elif job.get('mediaRecovery'):
+            hls.verify_direct_audio(stage,job['ext'],lambda:self.authorized(job))
         return measured
 
     @staticmethod
@@ -5373,19 +5405,22 @@ class Queue:
                     self.event(job,f"HLS limit · {job['hlsParallel']} segments at a time")
                 self.event(job, 'Connecting')
             failed_tracks=set()
-            stage,duration=self.download(job,library,stage,failed_tracks)
+            duration = None
             try:
+                stage,duration=self.download(job,library,stage,failed_tracks)
                 measured=self.verify_download(job,stage,duration)
             except Problem as exc:
-                # One independently reviewed alternative must pass the same final checks.
-                direct_failure=not job['hls'] and exc.issue.get('reason') in (
-                    'verification_failed','height_mismatch','below_minimum')
-                timing=(job['hls'] and exc.issue.get('reason')=='duration_mismatch' and
-                        exc.issue.get('track')=='video' and job['height'] and not (job['fixedQuality'] and job['fixedAudio']))
-                if (not (direct_failure or timing)
-                        or 'epoch' not in job or job['info'].get('multiple')
-                        or not job_source(job).get('sourcePage','').startswith('https://')):
+                direct_failure=(not job['hls'] and job['state']=='Checking' and exc.issue.get('reason') in (
+                    'verification_failed','height_mismatch','below_minimum'))
+                timing=job['hls'] and self.media_failure(exc)
+                if not (direct_failure or timing) or 'epoch' not in job or not retry_page(job):
                     raise
+                self.authorized(job)
+                if timing:
+                    failed_tracks.add(self.track_identity(job['hls']))
+                    exc.issue.setdefault('stage','verification')
+                    if isinstance(duration,hls.SourceTiming):
+                        self.exclude_failed_media(exc,duration.tracks)
                 stage,duration=self.download(job,library,stage,failed_tracks,verification=exc)
                 measured=self.verify_download(job,stage,duration)
             tag_note = ''
@@ -5412,6 +5447,8 @@ class Queue:
                             raise Problem('Embedding changed video dimensions')
                         hls.verify(tagged,measured['height'],duration,measured['codec_name'],
                                    aac_frames_48=job.get('aacFrames48'))
+                    elif job.get('mediaRecovery'):
+                        hls.verify_direct_audio(tagged,job['ext'],lambda:self.authorized(job))
                     stage, measured = tagged, result
                     tag_note = ' · tags embedded'
                 except (Problem, OSError, subprocess.SubprocessError, ValueError, KeyError):
@@ -5435,10 +5472,16 @@ class Queue:
                 self.event(job, 'Publishing verified file')
                 published = self.publish(job, stage, measured)
                 state = published + tag_note
-                if job.get('recovery'):
+                if job.get('mediaRecovery'):
+                    state += f" · verified alternative source at {job['height']}p"
+                elif job.get('recovery'):
                     state += ' · '+job['recovery']
                 if job.get('aacFrames48'):
                     state += ' · corrected AAC rate to 48 kHz'
+                elif job.get('timingRetry'):
+                    state += ' · corrected packet timestamps'
+                if 'sourceEndMs' in job:
+                    state += f" · verified source audio ended {job['sourceEndMs']} ms earlier"
                 if self.history_error:
                     state += ' · history not saved'
             if 'upgradeCopies' in job:
