@@ -3,7 +3,8 @@
 Review a video, a playlist or a whole group of tabs without leaving Firefox. TubePocket compares direct files and unencrypted HLS streams, picks the best quality it can confirm, and selects audio when available. **You decide what to download.** Choose a resolution in one picker or leave it on **Best available**. Manual controls remain available for ambiguous streams.
 
 - Spot possible duplicates in your history and folders. Check qualities together and [approve upgrades in one review](docs/guide.md#check-and-upgrade-several-duplicates)
-- Preview filenames, edit tags for a batch or a single video, and send tagged videos to different folders
+- Remove tags across a review, preview filenames and choose a destination once for videos that match the same folders
+- Merge saved choices into an open review without losing edits. Check the differences on overlapping videos before you download
 - Let the local Linux helper finish the queue even after Firefox closes. It verifies each file before saving and numbers new copies to keep existing files intact
 
 [Install](#install) · [Update](#update) · [Common tasks](#common-tasks) · [Reference](docs/guide.md) · [Troubleshooting](docs/troubleshooting.md)
@@ -52,14 +53,15 @@ Keep `private/` and the installed script out of sync services and public reports
 | Goal | What to do |
 | --- | --- |
 | Review several pages | Choose **Collect tabs** for normal Firefox windows or **Paste links** for mixed public video links. Open a playlist in its own tab and choose **Videos** |
-| Skip likely copies | Add folders with **Settings → Duplicate checks → + Add folder**. Use **Needs attention** to inspect matches or **Uncheck matches** to skip them together |
+| Skip likely copies | Add folders with **Settings → Duplicate checks → + Add folder**. Check **Needs attention** for uncertain matches. **Dismiss up-to-date** hides confirmed duplicates from this review with Undo |
 | Upgrade a local video | In **Folder candidates**, click **Check quality**, then **Upgrade to 1080p** if offered. By default, TubePocket removes selected older copies after verifying the upgrade. Uncheck the removal option to keep both versions. [See the safeguards](docs/guide.md#upgrade-an-existing-video) |
-| Check and upgrade several copies | Choose **Check all duplicate qualities**, then **Upgrade all eligible**. Confirm filename matches and review videos, destinations and copies before choosing **Queue selected upgrades** |
+| Check and upgrade several copies | Choose **Check all duplicate qualities** and confirm the filename matches you recognize. Open **Upgrades → Review upgrades**, check destinations and the permanent removal count, then choose **Queue selected upgrades** |
 | Link an existing file to its page | In **Folder candidates**, choose [Add source tags](docs/guide.md#add-source-tags-to-an-existing-video). Confirm one file to replace it with a verified tagged copy. No backup is kept |
 | Name files consistently | Under **Videos → Filename pattern**, try `{author\|\|uploader\|\|site} - {title}{? ({date})} [{quality}]`. Missing dates omit their parentheses and spacing |
 | Sort by tag | In **Settings → Folders & organization → Route downloads by tag**, map `Pink Floyd` to an existing `Pink Floyd` subfolder. In **Edit review tags**, merge `Pink Floyd`, click **Apply tags** and check each destination |
 | See artwork | Turn on **Settings → Browser & appearance → Show video thumbnails** to request images for visible and nearby cards. It starts off |
 | Return to the player | Choose **View video** or click the thumbnail. If several matching tabs are open, select one |
+| Recover unfinished choices | Choose **Queue → Review saved queue**. Use **Merge into review** to keep your work or **Replace review** to discard the current review edits. Recheck recovered items before downloading |
 | Retry a failed stream | In **Queue**, choose **Restart**. TubePocket can [refresh expired streams](docs/guide.md#queue-and-recovery) with the original tab closed |
 | Revisit a video | Choose **Open source page** on a failed item in **Queue** or a saved item in **Completed** when a public address is available |
 
