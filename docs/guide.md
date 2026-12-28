@@ -121,6 +121,8 @@ Optional groups start with `{?` and end with `}`. They are included only when ev
 | **Save matching metadata JSON** | By default, save video details alongside the media |
 | **Embedded metadata** | Choose **Detailed metadata** (default for new installs), **Keywords only** or **Off**. The setting in effect when embedding starts applies |
 
+![Review tag editor set to remove Progressive rock from both ready videos](review-tags.png)
+
 For example, merge `Pink Floyd` and `album=The Dark Side of the Moon` across a mixed review. For **Echoes**, merge `album=Meddle` under **Tags & metadata**. The album changes only for that video. With MP4 embedding enabled, TubePocket writes edited tags to both the standard and QuickTime keyword fields.
 
 To route **Comfortably Numb** to a different folder, merge `The Wall` on that video and click **×** beside `Pink Floyd` in the same box. If only `The Wall` matches a folder rule, TubePocket selects its folder. The other videos keep `Pink Floyd`.

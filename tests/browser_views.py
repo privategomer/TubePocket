@@ -95,7 +95,7 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             click('pasteGroup')
             until(lambda:js("return !$('save').disabled && $('save').textContent.includes('2') && "
                             "$('results').querySelectorAll('article:not([hidden])').length===2"))
-            js("for(const box of $('results').querySelectorAll('.preview')) box.open=true")
+            js("$('version').style.visibility='hidden';for(const box of $('results').querySelectorAll('.preview')) box.open=true")
             for view,nav,height,expected in (
                 ('review','videos',1125,('Time','Money','Download')),
                 ('progress','work',560,('Time','Money','60.0%','40.0%')),
@@ -112,6 +112,14 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                     capture(f'demo-{view}-{width}')
                     if view in ('progress','saved') and width==431:
                         capture(f'demo-{view}-entries','#entries')
+            click('videos')
+            layout(431,1125)
+            clickNode('#reviewTags summary')
+            clickNode('#reviewTagForm option[value="remove"]')
+            js("$('reviewTagForm').querySelector('textarea').value='Progressive rock'")
+            animation_frames()
+            assert 'Remove exact' in js("return $('reviewTags').innerText")
+            capture('demo-review-tags','#reviewTags')
     finally:
         web.queue=previous
         try:
