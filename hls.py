@@ -1377,6 +1377,18 @@ class SourceTiming:
         self.original = None
         self.metrics = None
 
+    def embedding_filters(self):
+        if not self.metrics:
+            return []
+        # FFmpeg 6 can subtract the MP4 start offset from the last packet
+        # when remuxing. Preserve the verified source durations, including
+        # any trimmed AAC padding, without changing timestamps or content.
+        filters = []
+        for selector,track in zip(('v','a'),self.original[:2]):
+            duration = rf'if(eq(N\,{track.frames-1})\,round({track.last_span:.9f}/TB)\,DURATION)'
+            filters.extend(['-bsf:'+selector,'setts=duration='+duration])
+        return filters
+
     def inspect(self,rate):
         video_path,video_fmt,video_ends = self.sources[0]
         audio_path,audio_fmt,audio_ends = self.sources[-1]

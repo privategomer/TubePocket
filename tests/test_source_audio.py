@@ -81,8 +81,8 @@ class SourceAudio(unittest.TestCase):
         damaged = self.root/'broken.ts'
         damaged.write_bytes(self.net.files['https://cdn.example.org/broken.ts'])
         original_embed = pocket.embed_tags
-        def lose_frame(stage,job,tags,measured):
-            path,result = original_embed(stage,job,tags,measured)
+        def lose_frame(stage,job,tags,measured,**options):
+            path,result = original_embed(stage,job,tags,measured,**options)
             subprocess.run(['/usr/bin/ffmpeg','-y','-v','error','-copyts','-i',damaged,'-map','0:v',
                             '-map','0:a','-c','copy','-avoid_negative_ts','make_zero','-f','mp4',path],check=True)
             return path,result
@@ -175,6 +175,24 @@ class SourceAudio(unittest.TestCase):
         self.assertEqual([Path(u).name for u in self.net.requests if u.endswith('.ts')],
                          ['unreadable.ts','sound.ts'])
 
+    def test_missing_video_map_on_unreadable_segment_can_recover(self):
+        # FFmpeg 6 reports a missing stream map for the same invalid input
+        # that newer versions identify as a demuxing error.
+        old = self.stream('damaged')
+        self.stream('usable')
+        assemble = hls.run_assembly
+        attempts = 0
+        def missing_map(args):
+            nonlocal attempts
+            attempts += 1
+            if attempts==1:
+                raise subprocess.CalledProcessError(1,'ffmpeg',stderr=b"Stream map '0:V' matches no streams.")
+            return assemble(args)
+        with patch.object(hls,'run_assembly',side_effect=missing_map):
+            job = self.queue_job(old)
+        self.assertEqual(attempts,2)
+        self.assertIn('verified alternative source at 120p',job['state'])
+
     def test_storage_and_permission_errors_do_not_rediscover(self):
         for text,kind in ((b'No space left on device','space'),(b'Permission denied','access')):
             with self.subTest(kind=kind):
@@ -192,8 +210,8 @@ class SourceAudio(unittest.TestCase):
         substitute = self.root/'substitute.ts'
         substitute.write_bytes(self.net.files['https://cdn.example.org/noise.ts'])
         original_embed = pocket.embed_tags
-        def change_audio(stage,job,tags,measured):
-            path,result = original_embed(stage,job,tags,measured)
+        def change_audio(stage,job,tags,measured,**options):
+            path,result = original_embed(stage,job,tags,measured,**options)
             subprocess.run(['/usr/bin/ffmpeg','-y','-v','error','-copyts','-i',substitute,'-map','0:v',
                             '-map','0:a','-c','copy','-avoid_negative_ts','make_zero','-f','mp4',path],check=True)
             return path,result

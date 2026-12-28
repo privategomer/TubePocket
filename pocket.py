@@ -1565,7 +1565,7 @@ def stream_layout(path):
     return data['streams']
 
 
-def embed_tags(stage, job, tags, measured):
+def embed_tags(stage, job, tags, measured, *, timing=None):
     target = stage.with_name('tagged')
     if STRUCTURED_TAG in tags:
         # Retain meaningful existing conventional descriptions. The structured
@@ -1590,9 +1590,10 @@ def embed_tags(stage, job, tags, measured):
     output = ['-f', 'webm'] if job['ext']=='webm' else [
         '-movflags', 'use_metadata_tags', '-f', 'mp4']
     metadata = [arg for k,v in tags.items() for arg in ('-metadata',k+'='+v)]
+    filters = timing.embedding_filters() if timing else []
     subprocess.run(['/usr/bin/ffmpeg', '-nostdin', '-v', 'error', '-n',
                     '-protocol_whitelist', 'file', '-format_whitelist', 'mov,matroska,webm',
-                    '-i', stage, '-map', '0', '-c', 'copy', *metadata,
+                    '-i', stage, '-map', '0', '-c', 'copy', *filters, *metadata,
                     *output, target], check=True, timeout=600, stderr=subprocess.DEVNULL)
     result = verify(target,job['minimum'],ext=job['ext'],expected_tags=tags)
     if (any(result[key]!=measured[key] for key in ('width','height','codec_name'))
@@ -5319,14 +5320,15 @@ class Queue:
     def media_failure(failure):
         issue = failure.issue
         if issue.get('reason')=='assembly_failed':
-            return issue.get('assembly') in ('missing_audio','timing','corrupt','codec','format')
+            return issue.get('assembly') in ('missing_audio','missing_video','timing','corrupt','codec','format')
         return (issue.get('reason') in ('duration_mismatch','start_mismatch','audio_codec','incomplete_audio',
                                         'packet_timing','invalid_timing','incomplete_timeline')
                 or (issue.get('reason')=='verification_failed' and issue.get('track')=='audio'))
 
     @staticmethod
     def exclude_failed_media(failure,tracks):
-        index = 0 if failure.issue.get('track')=='video' else -1
+        issue = failure.issue
+        index = 0 if issue.get('track')=='video' or issue.get('assembly')=='missing_video' else -1
         failure.failed_media = index,hls.media_identity(tracks[index])
 
     @staticmethod
@@ -5449,7 +5451,8 @@ class Queue:
             if tags and not job['cancel'].is_set():
                 job['state'] = 'Embedding tags'
                 try:
-                    tagged, result = embed_tags(stage, job, tags, measured)
+                    options = {'timing':duration} if isinstance(duration,hls.SourceTiming) else {}
+                    tagged, result = embed_tags(stage, job, tags, measured, **options)
                     if job.get('hls'):
                         if (result['width'],result['height'])!=(measured['width'],measured['height']):
                             raise Problem('Embedding changed video dimensions')
