@@ -874,6 +874,10 @@ label.item{cursor:pointer;font-size:var(--body);margin:9px 0}.item>div,.item>spa
 .upgradeDialog{width:min(100% - 24px,460px);max-height:90dvh;overflow:auto;color:var(--text);background:var(--surface);border:var(--control-outline);border-radius:var(--card-radius);padding:14px;overflow-wrap:anywhere}
 .upgradeDialog::backdrop{background:#0009}
 .upgradeDialog .item{align-items:flex-start}
+.upgradeDialog fieldset{min-width:0;margin:8px 0;border:var(--outline);border-radius:var(--radius)}
+.upgradeDialog .routeGroup select{max-width:100%;width:100%;font:inherit;color:var(--text);background:var(--input);padding:var(--compact)}
+.matchPick code,.bulkDialog code{display:block;overflow-wrap:anywhere}
+.matchPick{padding:7px 0;border-bottom:var(--outline)}
 .upgradeDialog .actionRow{justify-content:flex-end}
 .upgradeDialog .primaryAction{font-size:var(--primary)}
 .upgradeDialog .candidatePath{font-size:var(--secondary)}
@@ -3111,6 +3115,10 @@ function showExceptions(){
   $("undoDismissal").disabled=busy || reviewTagBusy || rows.length+(latestDismissal?.rows.length||0)>reviewLimit();
   $("skipMatches").hidden=!rows.some(canSkipFolderMatch);
   $("undoMatches").hidden=!undo.length || streamPicked();
+  const conflicts=routing()?destinationGroups(readyTagRows()).reduce((n,group)=>n+group.members.length,0):0;
+  $("resolveConflicts").hidden=!conflicts;
+  $("resolveConflicts").disabled=busy || reviewTagBusy || !online;
+  $("resolveConflicts").textContent="Resolve destination conflicts ("+conflicts+")";
   $("reviewActions").hidden=[...$("reviewActions").children].every(button=>button.hidden);
   const text=reviewFilter==="all"?"":(counts[reviewFilter]?"":"No videos in this view.")+
     (reviewFilter==="upgrades"?" Review upgrades uses its own selection.":hidden?" Download includes "+hidden+" selected file"+(hidden===1?"":"s")+" hidden by this filter.":selected?"":" Nothing selected.");
@@ -4312,6 +4320,7 @@ function tagEditor(box, apply, {list,reset,resetLabel}={}){
   mode.setAttribute("aria-label","Tag edit mode");
   mode.add(new Option("Merge","merge"));
   mode.add(new Option("Replace","replace"));
+  if(box===$("reviewTagForm")) mode.add(new Option("Remove","remove"));
   const button=el("button","Apply tags");
   const status=el("small");
   status.setAttribute("role","status");
@@ -4322,10 +4331,12 @@ function tagEditor(box, apply, {list,reset,resetLabel}={}){
   const instructions=el("small");
   function describe(){
     instructions.textContent=mode.value==="merge"?
-      "Merge adds tags and updates matching keys.": "Replace keeps only the lines you type. Leave the field empty to clear all tags.";
+      "Merge adds tags and updates matching keys.":mode.value==="remove"?
+      "Remove exact, case-sensitive tags from all ready videos, including item edits. Enter the complete key=value.":
+      "Replace keeps only the lines you type. Leave the field empty to clear all tags.";
     if(list) input.placeholder=mode.value==="merge"?"Add tags…":"Enter replacement tags…";
   }
-  mode.onchange=describe;
+  mode.onchange=()=>{describe();if(box===$("reviewTagForm")) reviewTagControls();};
   describe();
   const run=async operation=>{
     status.textContent="";
@@ -4374,13 +4385,14 @@ const baseTags=row=>savedTags(row) ?? row.info.tags ?? [];
 function editedTags(row){
   if(!row) return;
   const key=tagKey(row);
-  return reviewTags.items.get(key)?.tags ?? reviewTags.batch.get(key)?.tags ?? savedTags(row);
+  const batch=reviewTags.batch.get(key);
+  return visibleTags(reviewTags.items.get(key)?.tags ?? batch?.tags ?? savedTags(row),batch?.omitted);
 }
 function reviewTagControls(){
   const ready=new Set(readyTagRows().map(tagKey));
   const disabled=!online || busy || reviewTagBusy;
   $("reviewTags").hidden=!snapshot?.tagEditing || !ready.size;
-  $("tagScope").textContent=ready.size===1?"Item tags override review tags. Review tags override detected or saved tags.":
+  $("tagScope").textContent=reviewTagEditor.mode.value==="remove"?"All "+ready.size+" ready items, including unchecked and hidden videos.":ready.size===1?"Item tags override review tags. Review tags override detected or saved tags.":
     "All "+ready.size+" ready items. Item tags override review tags. Review tags override detected or saved tags.";
   reviewTagEditor.button.disabled=disabled || !ready.size;
   reviewTagEditor.clear.disabled=disabled || !reviewTags.batch.size;
@@ -4439,12 +4451,55 @@ async function itemBase(base,removed,fromReview){
   if(!fromReview) [base]=await previewTagEdit({mode:"merge",tags:[]},[base]);
   return base.filter(tag=>!removed.has(tagSlot(tag)));
 }
+// A batch omission hides exact effective tags without rewriting item edits.
+// Reset removes the omission. Explicit later edits can restore a hidden tag.
+function visibleTags(tags,omitted){
+  return omitted?.size?tags.filter(tag=>!omitted.has(tag)):tags;
+}
+async function remainingOmissions(omitted,edit){
+  if(!omitted?.size) return;
+  const [added]=await previewTagEdit({mode:"replace",tags:edit.tags},[[]]);
+  return new Set([...omitted].filter(tag=>!added.includes(tag)));
+}
+async function removeReviewTags(edit){
+  let videos=0,count=0;
+  const applied=await changeReviewTags(undefined,async(review,rows)=>{
+    const inherited=await previewTagEdit({mode:"merge",tags:[]},[...rows.values()]);
+    const entries=[...rows].map(([key,base],i)=>{
+      const batch=review.batch.get(key)??{base,tags:inherited[i]};
+      const tags=visibleTags(review.items.get(key)?.tags??batch.tags,batch.omitted);
+      return {key,batch,tags};
+    });
+    const results=await previewTagEdit(edit,entries.map(entry=>entry.tags));
+    const changes=new Map();
+    entries.forEach(({key,batch,tags},index)=>{
+      const removed=tags.filter(value=>!results[index].includes(value));
+      if(!removed.length) return;
+      videos++;
+      count+=removed.length;
+      changes.set(key,{...batch,omitted:new Set([...(batch.omitted||[]),...removed])});
+    });
+    return ()=>{for(const [key,batch] of changes) review.batch.set(key,batch);};
+  });
+  if(applied) return "Removed "+count+(count===1?" tag":" tags")+" from "+videos+(videos===1?" video.":" videos.");
+}
 async function applyBatchTags(edit){
+  if(edit?.mode==="remove") return removeReviewTags(edit);
   const applied=await changeReviewTags(undefined,async(review,rows)=>{
     const next=new Map();
     if(edit){
-      const results=await previewTagEdit(edit,[...rows.values()]);
-      for(const [index,[key,base]] of [...rows].entries()) next.set(key,{base,tags:results[index]});
+      const inputs=[...rows].map(([key,base])=>{
+        const previous=review.batch.get(key);
+        return previous?.omitted && edit.mode==="merge"?previous.tags:base;
+      });
+      const results=await previewTagEdit(edit,inputs);
+      const [added]=[...review.batch.values()].some(batch=>batch.omitted?.size)?
+        await previewTagEdit({mode:"replace",tags:edit.tags},[[]]):[[]];
+      for(const [index,[key,base]] of [...rows].entries()){
+        const previous=review.batch.get(key)?.omitted;
+        const omitted=previous && new Set([...previous].filter(tag=>!added.includes(tag)));
+        next.set(key,{base,tags:results[index],omitted});
+      }
     }
     // Validate every affected item Merge before publishing any change.
     const merged=new Map();
@@ -4496,7 +4551,12 @@ function itemTagEditor(row){
         // review edit must not turn inherited chips into item overrides.
         const [tags,local]=await previewTagEdit(edit,[base,previous?.edit.tags??[]]);
         const item={edit:{mode:previous?.edit.mode??edit.mode,tags:local},tags,removed:previous?.removed};
-        return ()=>review.items.set(key,item);
+        const batch=review.batch.get(key);
+        const omitted=await remainingOmissions(batch?.omitted,edit);
+        return ()=>{
+          if(batch) batch.omitted=omitted;
+          review.items.set(key,item);
+        };
       });
       if(!applied) return;
       const {input,mode}=entry.editor;
@@ -4582,6 +4642,84 @@ function showDestination(row){
     }
   }
 }
+function destinationGroups(items){
+  const groups=new Map();
+  for(const row of items){
+    const route=row.route;
+    if(!route?.options || route.options.length<2 || route.selected || route.error) continue;
+    const paths=route.options.map(option=>option.path).sort();
+    const key=JSON.stringify(paths);
+    if(!groups.has(key)) groups.set(key,{paths,members:[]});
+    groups.get(key).members.push({row,route});
+  }
+  return [...groups.values()];
+}
+function destinationOption({row,route},path){
+  // A choice identifies this row's approved folder. Never reuse a token from
+  // the first card, even when its display path is identical.
+  if(row.route===route && !route.selected) return route.options.find(option=>option.path===path);
+}
+function resolveConflicts(){
+  const groups=destinationGroups(readyTagRows()),review=reviewTags,version=snapshot.routeVersion;
+  if(!groups.length || busy || reviewTagBusy || !permittedReview()) return;
+  const dialog=el("dialog"),actions=el("div"),message=el("small");
+  dialog.className="upgradeDialog destinationDialog";
+  dialog.setAttribute("aria-label","Resolve destination conflicts");
+  dialog.append(el("strong","Resolve destination conflicts"),el("p",
+    "Choose a folder for each group. Uncheck exceptions to decide on their cards. Choices apply to this review only."));
+  for(const group of groups){
+    const block=el("fieldset"),select=el("select"),count=group.members.length;
+    block.className="routeGroup";
+    const title=count+(count===1?" video":" videos");
+    block.append(el("legend",title));
+    select.setAttribute("aria-label","Destination for "+title);
+    select.add(new Option("Choose a destination",""));
+    group.paths.forEach((path,index)=>select.add(new Option(displayCandidatePath(path),String(index))));
+    block.append(select);
+    for(const path of group.paths) block.append(el("small",displayCandidatePath(path)));
+    for(const member of group.members)
+      member.check=bulkCheckbox(block,displayCandidatePath(member.row.info.title),true,"routeMember");
+    group.select=select;
+    dialog.append(block);
+  }
+  const apply=el("button"),cancel=el("button","Cancel");
+  cancel.autofocus=true;
+  apply.id="applyDestinations";
+  apply.className="primaryAction";
+  message.setAttribute("role","alert");
+  actions.className="actionRow";
+  actions.append(cancel,apply);
+  dialog.append(message,actions);
+  const choices=()=>groups.flatMap(({select,members,paths})=>members.filter(m=>m.check.checked)
+    .map(member=>({member,option:destinationOption(member,paths[select.value])})));
+  function update(){
+    const selected=choices();
+    apply.disabled=!selected.length || selected.some(choice=>!choice.option);
+    apply.textContent="Apply destinations ("+selected.length+")";
+  }
+  dialog.onchange=update;
+  update();
+  click(cancel,()=>dialog.close());
+  click(apply,()=>{
+    const selected=choices(),ready=new Set(readyTagRows());
+    if(!selected.length || !permittedReview() || busy || reviewTagBusy || review!==reviewTags ||
+        version!==snapshot.routeVersion || selected.some(({member,option})=>!option || !ready.has(member.row))){
+      message.textContent="Destinations changed. Cancel and review the current choices again.";
+      return;
+    }
+    for(const {member,option} of selected){
+      member.route.selected=option;
+      showDestination(member.row);
+    }
+    updatePreviews(selected.map(({member})=>member.row));
+    dialog.close();
+    selection();
+  });
+  shadow.append(dialog);
+  dialog.onclose=()=>dialog.remove();
+  dialog.showModal();
+}
+click($("resolveConflicts"),resolveConflicts);
 function reviewDestinations(){
   const pending=[];
   for(const row of readyTagRows()){
@@ -5610,6 +5748,7 @@ function showSavedReviewChoices(row){
       Object.assign(row,{best,alternates,input,quality,fileChoice,versions,previousIds,
         recovered:true,checked:false,error:"",issue:undefined,deferred:null,override:null,
         folderRepeat:false,explicitRepeat:false});
+      reviewTags.batch.get(tagKey(row))?.omitted?.clear();
       reviewTags.items.set(tagKey(row),{edit:{mode:"replace",tags},tags});
       row.savedReviewChoices=[];
       matchHistory(row);

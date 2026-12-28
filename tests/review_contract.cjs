@@ -129,6 +129,84 @@ async function stagedSavedReview(){
   console.log("PASS: 100 + 5 saved review staging, repeat merge, cancellation, failure, limit and dismissal undo");
 }
 
+function reviewDecisions(){
+  const state={folderVersion:"v1"};
+  const controls={minimum:{validity:{valid:true},valueAsNumber:720}};
+  const view={snapshot:state,$:key=>controls[key],tagKey:r=>r.info.id,performance:{now:()=>1},
+    goneFile:f=>!!f.gone,priorFor:info=>info.prior,hlsRow:null,
+    chosenFile:r=>r.picked||r.best};
+  vm.runInNewContext(section("function meetsMinimum(","function chosenFile(")+
+    section("const reviewToken=","function currentCandidate(")+
+    section("function upgradeTarget(","function reviewIssue(")+
+    section("function destinationGroups(","function resolveConflicts("),view);
+  const make=(id,highest)=>({best:file(720),picked:file(720),input:{confirmedBest:file(1080),heights:[2160,1080,720]},
+    info:{id,sourceId:"s"+id,prior:highest?{id,highest,sourceId:"s"+id}:undefined},
+    folderCandidates:[]});
+  function add(row,path,quality,exact=true){
+    const hit={token:path,path};
+    row.folderCandidates.push(hit);
+    const state=view.candidateReview(row,hit);
+    if(quality) Object.assign(state,{data:{quality,exact},expires:2000});
+    else state.error="Unreadable";
+    return state;
+  }
+  const result=row=>view.reviewClassification(row);
+  const mixed=make("mixed");
+  assert.equal(result(mixed),"new");
+  add(mixed,"a",720);
+  assert.equal(result(mixed),"upgrades");
+  add(mixed,"b",1080);
+  assert.equal(result(mixed),"current");
+  const hinted=make("hinted",1080);
+  const low=add(hinted,"hint",720,false);
+  assert.equal(result(hinted),"attention");
+  low.confirmed=true;
+  assert.equal(result(hinted),"upgrades");
+  assert.equal(view.upgradeTarget(hinted).height,1080);
+  assert.equal(hinted.picked.height,720);
+  controls.minimum.valueAsNumber=1440;
+  assert.equal(result(hinted),"attention");
+  controls.minimum.valueAsNumber=720;
+  const history=make("history",720);
+  assert.equal(result(history),"upgrades");
+  assert.equal(result(make("history",1080)),"current");
+  assert.equal(result(make("history",2160)),"current");
+  history.info.prior.ambiguous=true;
+  assert.equal(result(history),"attention");
+  history.info.prior.ambiguous=false;
+  add(history,"broken",null);
+  assert.equal(result(history),"attention");
+  const other=make("other");
+  add(other,"hint",720,false);
+  const available=make("available");
+  add(available,"unique",720,false);
+  low.confirmed=false;
+  const pending=view.confirmableMatches([hinted,other,available]);
+  assert.deepEqual([...pending].map(m=>m.hit.path),["unique"]);
+
+  function route(id,...paths){
+    const options=paths.map(path=>({path,choice:id+path}));
+    return {info:{id},route:{options}};
+  }
+  const one=route("one","/Music","/Solo"),two=route("two","/Solo","/Music");
+  const three=route("three","/Music","/solo"),four=route("four","/Solo","/Music","/Other");
+  const chosen=route("chosen","/Music","/Solo");
+  chosen.route.selected=chosen.route.options[1];
+  const groups=view.destinationGroups([one,two,three,four,chosen]);
+  assert.equal(groups.length,3);
+  assert.deepEqual([...groups].map(group=>group.members.length),[2,1,1]);
+  const [first,second]=groups[0].members;
+  assert.equal(view.destinationOption(first,"/Music")?.choice,"one/Music");
+  assert.equal(view.destinationOption(second,"/Music")?.choice,"two/Music");
+  two.route={...two.route};
+  assert.equal(view.destinationOption(second,"/Music"),undefined);
+  assert.equal(view.destinationOption(first,"/Missing"),undefined);
+  assert.equal(chosen.route.selected.choice,"chosen/Solo");
+  console.log("PASS: best confirmed quality, disk precedence, ambiguity, conflicting file identities and exact route groups");
+}
+
+reviewDecisions();
+
 async function bulkReview(){
   let now=1000;
   const view={performance:{now:()=>now},snapshot:{folderVersion:"one"},tagKey:r=>r.info.id,

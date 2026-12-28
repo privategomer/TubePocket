@@ -1204,9 +1204,11 @@ def normalize_tags(tags, *, user):
             yield None, tag
 
 
-def tag_edit(edit):
-    if not isinstance(edit,dict) or set(edit)!={'mode','tags'} or edit['mode'] not in ('merge','replace'):
-        raise Problem('Tag edit needs a mode of merge or replace and a tags list')
+def tag_edit(edit, *, preview=False):
+    modes = ('merge','replace','remove') if preview else ('merge','replace')
+    if not isinstance(edit,dict) or set(edit)!={'mode','tags'} or edit['mode'] not in modes:
+        mode = edit.get('mode') if isinstance(edit,dict) else None
+        raise Problem(f"Tag edit mode received {mode!r}. Use a mode of {' or '.join(modes)} and a tags list")
     validate_tags(edit['tags'],'User tags')
     return edit['mode'], list(normalize_tags(edit['tags'],user=True))
 
@@ -1214,6 +1216,12 @@ def tag_edit(edit):
 def resolve_tags(detected, edit):
     mode, user = edit
     plain, keyed = {}, {}
+    if mode=='remove':
+        # Resolve duplicate keys first so removing the visible value cannot
+        # silently restore an older value from the same metadata.
+        current = resolve_tags(detected, ('merge', []))
+        removed = {tag for _, tag in user}
+        return [tag for tag in current if tag not in removed]
     baseline = normalize_tags(detected,user=False) if mode=='merge' else ()
     for key, tag in itertools.chain(baseline,user):
         if key is None:
@@ -4236,7 +4244,7 @@ class Queue:
             raise Problem('Expected a command')
         op = data.get('op')
         if op=='previewTags':
-            edit = tag_edit(data.get('edit'))
+            edit = tag_edit(data.get('edit'),preview=True)
             rows = data.get('tags')
             if not isinstance(rows,list) or not 1<=len(rows)<=max(self.config['maxReview']+1,len(self.waiting)):
                 raise Problem('Expected tags within the current review or queue size')
