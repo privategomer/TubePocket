@@ -1566,7 +1566,8 @@ const settingLabels={minimum:"Minimum video quality",maxReview:"Maximum videos p
   scanDepth:"Maximum scan depth",scanEntries:"Maximum entries per folder scan"};
 let openingFolder=false;
 let mode="page", autoStarted=false, submitted="", scanTimer;
-const dismissedTabs=new Set();
+const dismissedTabs=new Set(),submittedTabs=new Set();
+const excludedTabRow=row=>dismissedTabs.has(row.info.id) || submittedTabs.has(tagKey(row));
 // A page stylesheet is reversible even if the site changes its own inline styles.
 const pageSpace=document.createElement("style");
 const bars=new Set();
@@ -2922,6 +2923,10 @@ function selection() {
 let filtering=false,undo=[],reviewRows,comparisonKey="",comparisonTimer,comparisonRun=0,folderListKey;
 let comparedRows=[],pendingComparison,indexingFolders=false;
 const comparedInputs=new WeakMap();
+function comparisonInput(row){
+  const {site,id,title,author,sourceId,multiple}=row.info??{};
+  return JSON.stringify([row.names,site,id,title,author,sourceId,multiple]);
+}
 function showExceptions(){
   if(reviewRows!==rows){reviewRows=rows;filtering=false;undo=[];}
   const counts=new Map();
@@ -3548,13 +3553,14 @@ function compareReview(refresh=false,poll=false){
   if(incremental && online && !refresh && !poll && pendingComparison===comparisonRun) return;
   let candidates=roots.length?displayedRows().filter(row=>row.names?.length):[];
   if(incremental && online && !refresh && !poll){
-    const changed=candidates.filter(row=>comparedInputs.get(row)!==row.names);
+    const changed=candidates.filter(row=>comparedInputs.get(row)!==comparisonInput(row));
     if(!changed.length) return;
     // A new batch replaces the scheduled poll. Include earlier rows if
     // their matches were based on an unfinished folder index.
     if(!indexingFolders) candidates=changed;
   }
   const names=candidates.map(row=>row.names);
+  const inputs=candidates.map(comparisonInput);
   const options=Object.values(snapshot?.settings.compareOptions||{});
   const embedded=snapshot?.embeddedComparison===true && options.some(v=>v.embedded)?
     candidates.map(({info})=>({sourceId:/^src[0-9a-f]{61}$/.test(info.sourceId)?info.sourceId:"",
@@ -3577,7 +3583,7 @@ function compareReview(refresh=false,poll=false){
   const run=++comparisonRun;
   comparisonKey=key;
   if(!poll && !refresh) for(const row of displayedRows()){
-    if(!key || comparedInputs.get(row)!==row.names) clearFolderEvidence(row);
+    if(!key || comparedInputs.get(row)!==comparisonInput(row)) clearFolderEvidence(row);
   }
   const hint=$("compareNote");
   hint.hidden=!roots.length || !names.length;
@@ -3620,12 +3626,12 @@ function compareReview(refresh=false,poll=false){
         hint.hidden=!names.length;
       }
       candidates.forEach((row,i)=>{
-        if(incremental && row.names!==names[i]){
+        if(!displayedRows().includes(row)) return;
+        if(comparisonInput(row)!==inputs[i]){
           comparisonKey=null;
           return;
         }
-        if(incremental) comparedInputs.set(row,names[i]);
-        else comparedInputs.delete(row);
+        comparedInputs.set(row,inputs[i]);
         const hit=tags?.embedded[i],folder=roots[reply.matches[i]]?.path;
         if(!hit?.quality && !unavailable) row.folderDuplicate=false;
         if(hit && (hit.quality || !folder)) matchLabel(row,roots[hit.root].path,"embedded",hit.quality);
@@ -4621,6 +4627,7 @@ function videoCard(row){
   return card;
 }
 function appendReview(row,recovery){
+  if(mode==="tabs" && excludedTabRow(row)) return;
   if(recovery) row.recovery=recovery;
   matchHistory(row);
   rows.push(row);
@@ -6160,7 +6167,7 @@ async function collectTabs(refresh){
     const unlinked=[...list.values()].filter(r=>!r.recoveryPage && r.best);
     if(overLimit(group.list.length+unlinked.length,()=>collectTabs(refresh))) return;
     mode="tabs";
-    if(!refresh) dismissedTabs.clear();
+    if(!refresh){dismissedTabs.clear();submittedTabs.clear();}
     tabRevision=session.revision;
     if(group.list.length){
       await review(group.list,{...group,loaded:list,evidence,labels,tabs:true,previous:refresh?previous:null});
@@ -6187,7 +6194,7 @@ async function collectTabs(refresh){
       return note("No direct videos found. Choose Open TubePocket in the Tampermonkey menu on each tab first."+extra,"videos");
     }
     resetReviewTags();
-    dismissedTabs.clear();
+    dismissedTabs.clear();submittedTabs.clear();
     rows=[...list.values()];
   }else{
     // Keep review decisions in order, but never reuse stale file URLs or tab tokens.
@@ -6195,14 +6202,14 @@ async function collectTabs(refresh){
     for(const old of previous){
       const key=old.info.id+"\n"+old.info.sourceId;
       const fresh=list.get(key)||list.get(old.info.id);
-      if(!fresh) continue;
+      if(!fresh || excludedTabRow(fresh)) continue;
       list.delete(list.has(key)?key:old.info.id);
       const {checked,quality,fileChoice,saved,queued,expanded,showName,showTags,override,comparison,explicitRepeat,upgrade}=old;
       rows.push({...fresh,checked,quality,fileChoice,saved,queued,expanded,showName,showTags,override,comparison,explicitRepeat,upgrade,
         dismissedPrior:old.dismissedPrior});
     }
     for(const fresh of list.values()){
-      if(!dismissedTabs.has(fresh.info.id)) rows.push({...fresh,checked:false});
+      if(!excludedTabRow(fresh)) rows.push({...fresh,checked:false});
     }
   }
   mode="tabs";
@@ -6917,7 +6924,7 @@ async function review(list,group=null){
       const kept=group?.previous?.find(row=>row.tabPage===item.url);
       if(kept && performance.now()-kept.best?.checkedAt<snapshot.reviewSeconds*1000 &&
           (!cached?.best || kept.input?.files.some(f=>f.url===cached.best.url))){
-        if(kept && !kept.error && !dismissedTabs.has(kept.info.id)){
+        if(!kept.error && !excludedTabRow(kept)){
           publish({...kept,sourceTab:cached?.sourceTab,sources:cached?.sources||[]});
           pending.delete(item);reused++;reviewed++;continue;
         }
@@ -7037,7 +7044,7 @@ async function review(list,group=null){
           for(const key of ["quality","expanded","showName","showTags","override","explicitRepeat","comparison","saved","queued","dismissedPrior"])
             row[key]=kept[key];
         }
-        if(group?.tabs && dismissedTabs.has(row.info.id)) return publish(null);
+        if(group?.tabs && excludedTabRow(row)) return publish(null);
         publish({...row,reviewPage:row.error?item.url:undefined,tabPage:group?.tabs?item.url:undefined,checked:supported && !group?.recovered && (!group?.previous || !!kept?.checked),
           sourceTab:linked?sourceTab:undefined,sources:linked?sources:[]},savedChoice);
         if(supported) pending.delete(item);
@@ -7140,6 +7147,54 @@ function submissionRow(row){
     override:!!row.override && !meetsMinimum(chosenFile(row)),repeat:row.saved,tab:autoClose()?row.sourceTab:undefined
   };
 }
+function acceptedRows(reply,batch){
+  const {accepted,added}=reply??{};
+  if(!Array.isArray(accepted) || !Array.isArray(added) || accepted.length!==added.length ||
+     new Set(added).size!==added.length) return;
+  let previous=-1;
+  for(const [position,entry] of accepted.entries()){
+    const {index,ticket}=entry??{};
+    if(!Number.isInteger(index) || index<=previous || index>=batch.length ||
+       typeof ticket!=="string" || !/^[a-f0-9]{16}$/.test(ticket) || ticket!==added[position]) return;
+    previous=index;
+  }
+  return accepted;
+}
+function acceptedFromQueue(added,batch,state){
+  if(!Array.isArray(added) || new Set(added).size!==added.length) return;
+  const items=[...state.jobs,...state.completed],found=[];
+  for(const ticket of added){
+    if(typeof ticket!=="string" || !/^[a-f0-9]{16}$/.test(ticket)) return;
+    const item=items.find(item=>item.ticket===ticket);
+    if(!item) return;
+    // A legacy ticket proves acceptance only when it identifies one request row.
+    const index=batch.findIndex(row=>row.info.id===item.id);
+    if(index<0 || batch.some((row,i)=>i!==index && row.info.id===item.id)) return;
+    found.push({index,ticket});
+  }
+  if(new Set(found.map(entry=>entry.index)).size===found.length) return found;
+}
+function removeAcceptedRows(cards,receipt){
+  const accepted=new Set(receipt.map(({index})=>cards[index]));
+  if(!accepted.size) return;
+  const previous=rows;
+  rows=previous.filter(row=>{
+    if(!accepted.has(row)) return true;
+    if(mode==="tabs") submittedTabs.add(tagKey(row));
+    row.card?.remove();
+    return false;
+  });
+  if(reviewRows===previous) reviewRows=rows;
+  undo=undo.filter(([row])=>!accepted.has(row));
+}
+const unconfirmedReviews=new WeakSet();
+const queueReceiptMissing="Queue receipt unavailable. Check Queue and Completed before retrying.";
+async function refreshSubmissionQueue(active){
+  const seq=sequence;
+  const reply=await send({op:"status",candidateProtocol:1,reviewing:true}).catch(()=>null);
+  if(active() && reply?.seen && Array.isArray(reply.jobs) && Array.isArray(reply.completed) && seq===sequence)
+    return reply;
+}
 async function submit(stream,confirmation){
   function declined(message){
     if(confirmation) throw new Error(message);
@@ -7148,9 +7203,31 @@ async function submit(stream,confirmation){
   if(busy || reviewTagBusy || hlsRequest || !$("rights").checked || !$("pattern").checkValidity())
     return declined("Review permission and settings and wait for the current check to finish.");
   if(location.href!==current) return declined("Page changed. Review again.");
+  const review=reviewTags,href=current;
+  const active=()=>!suspended && review===reviewTags && href===current && href===location.href;
+  const keepReview=!confirmation && !stream && (mode!=="page" || autoStarted);
+  if(keepReview && unconfirmedReviews.has(review)){
+    busy=true;
+    selection();
+    try{
+      const state=await refreshSubmissionQueue(active);
+      if(state){
+        ++sequence;
+        jobs(state);
+        unconfirmedReviews.delete(review);
+        note("Queue and Completed are up to date. Check them before downloading remaining videos.","videos");
+      }else if(active()) note(queueReceiptMissing,"videos");
+    }finally{
+      busy=false;
+      selection();
+      if(location.href!==current) inspectSingle();
+    }
+    return;
+  }
   const selectedFiles=()=>confirmation?[upgradeSelection(confirmation.row)].filter(Boolean):
     stream?hlsSelection():selection().map(submissionRow);
-  const selected=selectedFiles();
+  const cards=keepReview?selection():null;
+  const selected=cards?cards.map(submissionRow):selectedFiles();
   if(!selected.length || (routing() && selected.some(item=>!item.route)))
     return declined("Review the selected quality and destination again.");
   const session=debugSession,event=stream?"submit_hls":"submit_direct";
@@ -7160,6 +7237,8 @@ async function submit(stream,confirmation){
     context.override=selected[0].override;
   }
   const started=navigation;
+  const added=[],watch={};
+  let reply,processed=0;
   submittingUpgrade=!!confirmation;
   busy=true; $("scan").disabled=true; selection();
   try {
@@ -7167,68 +7246,106 @@ async function submit(stream,confirmation){
     const routeVersion=routing()?snapshot.routeVersion:undefined;
     const folderVersion=snapshot.scanBounds && snapshot.settings.compareFolders.length?snapshot.folderVersion:undefined;
     const {path:destination,folderId}=snapshot.destination;
+    const settingsCurrent=()=>active() && $("rights").checked &&
+      JSON.stringify(reviewed)===JSON.stringify(config()) && (!folderVersion || folderVersion===snapshot.folderVersion);
     note("Sending selection to the local queue…");
     await flush();
-    let reply;
     for(let attempt=0; ;attempt++){
       if(!await refreshReviews(selected,stream,confirmation?.row)) return declined("Selection changed. Review the replacement before downloading.");
-      if(location.href!==current || !$("rights").checked || JSON.stringify(reviewed)!==JSON.stringify(config()) ||
-          (folderVersion && folderVersion!==snapshot.folderVersion) ||
-          JSON.stringify(selected)!==JSON.stringify(selectedFiles())) {
+      if(!settingsCurrent() || JSON.stringify(selected)!==JSON.stringify(selectedFiles()))
         return declined("Selection or settings changed. Review again.");
-      }
       try{
-        const added=[],watch={};
-        for(let offset=0;offset<selected.length;){
-          let end=Math.min(selected.length,offset+64);
-          while(end>offset+1 && new Blob([JSON.stringify(selected.slice(offset,end))]).size>3500000)
-            end=offset+Math.floor((end-offset)/2);
+        while(processed<selected.length){
+          if(!settingsCurrent()) throw new Error("Selection or settings changed. Review again.");
+          let end=Math.min(selected.length,processed+64);
+          while(end>processed+1 && new Blob([JSON.stringify(selected.slice(processed,end))]).size>3500000)
+            end=processed+Math.floor((end-processed)/2);
+          const batch=selected.slice(processed,end);
           try{
             reply=await send({op:confirmation?"upgrade":"submit",upgrade:confirmation?.upgrade,
               version:3,approved:true,destination,folderId,folderVersion,routeVersion,
-              ...reviewed,rows:selected.slice(offset,end)});
-            added.push(...reply.added);
-            Object.assign(watch,reply.watch);
+              ...reviewed,rows:batch});
           }catch(error){
-            if(offset) throw new Error(offset+" reviewed entries already submitted. Check Queue before continuing. "+error.message);
-            throw error;
+            if(!keepReview || !error.offline) throw error;
+            const state=await refreshSubmissionQueue(active);
+            if(state){
+              ++sequence;
+              jobs(state);
+            }
+            if(active()) unconfirmedReviews.add(review);
+            throw new Error(queueReceiptMissing);
           }
-          offset=end;
-        }
-        if(selected.length>64 || reply.added.length!==added.length){
-          reply.added=added;
-          reply.watch=watch;
-          reply.note="Queued "+reply.added.length+" · "+(selected.length-reply.added.length)+" already queued or saved";
+          if(keepReview){
+            let receipt=acceptedRows(reply,batch),state=reply;
+            if(!receipt){
+              state=await refreshSubmissionQueue(active);
+              if(state) receipt=acceptedFromQueue(reply?.added,batch,state);
+              if(!receipt){
+                if(state){
+                  ++sequence;
+                  jobs(state);
+                }
+                if(active()) unconfirmedReviews.add(review);
+                throw new Error(queueReceiptMissing);
+              }
+            }
+            const batchReply={...state,added:receipt.map(entry=>entry.ticket),watch:reply.watch};
+            notifyAccepted(batchReply);
+            if(active()){
+              const batchContext={...context};
+              trackTransfer(batchReply,session,batchContext,true,batch);
+              context.attempt??=batchContext.attempt;
+              removeAcceptedRows(cards.slice(processed,end),receipt);
+              if(receipt.length) submitted=href;
+              ++sequence;
+              jobs(state);
+            }
+          }
+          added.push(...reply.added);
+          Object.assign(watch,reply.watch);
+          processed=end;
         }
         break;
       }catch(error){
-        // Only an atomic expiry rejection guarantees nothing was queued.
-        if(attempt || error.issue?.reason!=="expired") throw error;
+        // Only an atomic expiry rejection before the first receipt is safe to replay.
+        if(processed || attempt || error.issue?.reason!=="expired") throw error;
       }
     }
     if(confirmation && !reply.added.length){
       jobs(reply);
       return declined("No upgrade added. This video is already queued or saved. Check Queue and Completed.");
     }
-    if(current===location.href && !suspended) trackTransfer(reply,session,context,!stream,selected);
-    const result=reply.added?.length?"queued":"skipped";
-    const link=reply.tabDiagnostics?{tabLink:Object.keys(reply.watch).length?"linked":result==="skipped"?"skipped":linkState()}:{};
-    recordDebug(session,event,{...context,...link,result,added:reply.added?.length||0});
-    ++sequence;
-    const keepPage=mode==="page" && !autoStarted;
-    if(!confirmation && !stream && !keepPage) submitted=current;
-    notifyAccepted(reply);
-    if(stream) clearHls();
-    else if(!confirmation && !keepPage) rows=[];
-    draw();jobs(reply);note(reply.note,"videos");
-    if(started===navigation && !document.hidden && !panel.hidden && !$("sticky").checked) switchPanel("jobs");
-    note(reply.note+(Object.keys(reply.watch||{}).length?" · Linked tabs close after saving.":" · You can close this tab."),"jobs");
-    if(reply.added?.length) reveal(reply.added[0]);
+    if(keepReview || selected.length>64 || reply.added.length!==added.length){
+      reply={...reply,added,watch,note:"Queued "+added.length+" · "+(selected.length-added.length)+" already queued or saved"};
+    }
+    if(!keepReview && active()) trackTransfer(reply,session,context,!stream,selected);
+    const result=added.length?"queued":"skipped";
+    const link=reply.tabDiagnostics?{tabLink:Object.keys(watch).length?"linked":result==="skipped"?"skipped":linkState()}:{};
+    recordDebug(session,event,{...context,...link,result,added:added.length});
+    if(!keepReview){
+      ++sequence;
+      notifyAccepted(reply);
+      if(stream && active()) clearHls();
+      if(active()) draw();
+      jobs(reply);
+    }
+    if(active()){
+      note(reply.note,"videos");
+      if(started===navigation && !document.hidden && !panel.hidden && !$("sticky").checked) switchPanel("jobs");
+      note(reply.note+(Object.keys(watch).length?" · Linked tabs close after saving.":" · You can close this tab."),"jobs");
+      if(added.length) reveal(added[0]);
+    }
+    return reply;
   } catch(error) {
     recordDebug(session,event,{...context,...debugFailure(error)});
-    if(!confirmation && routing()) for(const row of displayedRows()) delete row.route;
-    if(snapshot?.onDemand) await status();
-    if(stream && location.href===current && selected[0].best.choice===hlsReady?.choice) hlsError=error.message;
+    if(!keepReview && !confirmation && active() && routing()) for(const row of displayedRows()) delete row.route;
+    if(snapshot?.onDemand && error.message!==queueReceiptMissing) await status();
+    if(stream && active() && selected[0].best.choice===hlsReady?.choice) hlsError=error.message;
+    if(keepReview && active()){
+      const message=(added.length?"Queued "+added.length+" · ":"")+error.message;
+      note(message,"videos");
+      throw new Error(message);
+    }
     throw error;
   } finally {
     submittingUpgrade=busy=false;$("scan").disabled=false;selection();

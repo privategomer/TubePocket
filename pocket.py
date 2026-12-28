@@ -4345,6 +4345,7 @@ class Queue:
                 self.idle_since = None
             signals = {}
             added = []
+            accepted = []
             note = ''
             if op == 'tabState':
                 key, ticket = data.get('id'), data.get('ticket')
@@ -4397,7 +4398,7 @@ class Queue:
                 self.quality_history()
                 provider_keys={provider_key(j['info']) for j in itertools.chain(self.active.values(),self.waiting)}
                 fresh = []
-                for job, row in zip(jobs, rows):
+                for index, (job, row) in enumerate(zip(jobs, rows)):
                     key = job['id']
                     source = self.pending_sources.get(key,{}).get('sourceId')
                     if (key in self.pending_tags and 'editedTags' not in job and source
@@ -4423,21 +4424,22 @@ class Queue:
                         job['repeat']=repeat
                     if row.get('folderRepeat') is True and data.get('folderVersion')==self.folder_version:
                         job['folderRepeat']=self.folder_version
-                    fresh.append(job)
+                    fresh.append((index,job))
                     seen.add(key)
                 if len(self.waiting) + len(fresh) > 2*cfg['maxReview']:
                     raise Problem('Queue full. Wait for existing jobs to finish')
                 self.update(cfg)
-                accepted = {job['id'] for job in fresh}
-                if accepted.intersection(self.pending):
-                    self.replace_pending({k:h for k,h in self.pending.items() if k not in accepted})
-                for job in fresh:
+                accepted_ids = {job['id'] for _,job in fresh}
+                if accepted_ids.intersection(self.pending):
+                    self.replace_pending({k:h for k,h in self.pending.items() if k not in accepted_ids})
+                for index,job in fresh:
                     if data.get('version')==3:
                         job.update(epoch=self.permission_epoch)
                     if job['hls']:
                         job.update(expires=self.clock()+hls.REVIEW_SECONDS,epoch=self.permission_epoch)
                     self.enqueue(job)
                     added.append(job['ticket'])
+                    accepted.append(dict(index=index,ticket=job['ticket']))
                     if job['tab']:
                         signals[job['tab']] = job['ticket']
                 note = f'Queued {len(fresh)} · {len(jobs)-len(fresh)} already queued or saved'
@@ -4740,7 +4742,8 @@ class Queue:
                         completed=list(self.history), seenVersion=self.seen_version, seenCount=len(self.records),
                         seen=None if unchanged else {k:max(v) for k,v in self.records.items()},
                         qualityHistory=None if unchanged else self.quality_history(),
-                        historyError=self.history_error, paused=self.paused)
+                        historyError=self.history_error, paused=self.paused,
+                        **({'accepted':accepted} if op=='submit' else {}))
 
     @staticmethod
     def pausable(job):
