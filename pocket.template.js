@@ -1170,7 +1170,7 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <label id="originControl" class="item" hidden><input type="checkbox" id="shareOrigin" autocomplete="off"><span id="originLabel"></span></label>
 <small id="originNote" hidden></small>
 <button id="hlsSettings" hidden>Open Settings</button>
-<div id="hlsDetails"></div>
+<div id="hlsDetails"></div><div id="hlsSavedChoices" hidden></div>
 </article>
 <div id="attentionEntries" hidden></div>
 <div id="results" aria-label="Video choices"></div>
@@ -1335,6 +1335,8 @@ shadow.innerHTML=await new Response(stream.pipeThrough(new DecompressionStream("
 const $ = id=>shadow.getElementById(id);
 const panel=shadow.querySelector("section");
 let hlsManual=false,hlsSources=[],hlsOptions=[],hlsReady,hlsRequest,hlsException,hlsError="",hlsRow;
+let convertedHlsReview="";
+const liveSavedChoices=new Map();
 let autoChecked=false,directTouched=false,lastCheck=null,pageInput,reviewKey="",manualStream=false,fixedRendition=false;
 const pageOrigin=location.origin;
 let sharedPage="";
@@ -2456,7 +2458,7 @@ function showHls(local){
   $("hlsUpgrade").hidden=!online || !!snapshot?.reviewSeconds;
   if(!$("rights").checked || !snapshot?.settings.rights ||
      (sharedPage && (sharedPage!==location.href || !canShareOrigin()))) clearOrigin();
-  $("hls").hidden=!local || !source || !!pageInput?.unified;
+  $("hls").hidden=!local || !source || !!pageInput?.unified || convertedHlsReview===tagKey(source);
   if($("hls").hidden){
     if($("results").contains($("hls"))) $("results").before($("hls"));
     if(hlsRow){hlsRow=null;$("hlsView").replaceChildren();$("hlsDetails").replaceChildren();}
@@ -2872,6 +2874,8 @@ function pageControls(){
   $("redetect").disabled=busy || mergedReview;
   $("player").hidden=!local || !$("wide").checked || !$("player").textContent;
   showHls(local);
+  const stream=liveSavedReview();
+  if(stream) showSavedReviewChoices(stream);
   if(local && !autoChecked && pageInput && mayDiscover()) queueMicrotask(autoCheck);
 }
 // Queue position follows the live order, including running and paused jobs.
@@ -2938,7 +2942,7 @@ function selection() {
   if($("collectHelp").textContent!==reason) $("collectHelp").textContent=reason;
   $("backToPage").hidden=mode==="page" && !mergedReview;
   $("backToPage").disabled=busy;
-  $("refreshTabs").hidden=mode!=="tabs" || mergedReview;
+  $("refreshTabs").hidden=mode!=="tabs";
   $("refreshTabs").disabled=busy;
   $("tabHelp").hidden=mode!=="tabs" || !!snapshot?.discovery;
   $("pasteGroup").disabled=busy;
@@ -2997,6 +3001,7 @@ function reviewIssue(row){
   if(row.deferred) return ["Load details",1];
   if(row.conflict) return ["Video identity needs confirmation",1];
   if(routing() && row.route?.options?.length>1 && !row.route.selected) return ["Choose a download destination",1];
+  if(row.route?.error) return ["Check the download destination",1];
   if(row.queued) return ["Already queued",3];
   if(!row.info?.title || !row.info?.id) return ["Video identity unavailable",1];
   const file=chosenFile(row);
@@ -3047,7 +3052,9 @@ function showExceptions(){
   dismiss.disabled=busy || reviewTagBusy;
   dismiss.textContent="Dismiss up-to-date ("+counts.current+")";
   $("undoDismissal").hidden=!latestDismissal;
-  $("undoDismissal").disabled=busy || reviewTagBusy || rows.length+(latestDismissal?.rows.length||0)>reviewLimit();
+  const undoLimit=rows.length+(latestDismissal?.rows.length||0)>reviewLimit();
+  $("undoDismissal").disabled=busy || reviewTagBusy || undoLimit;
+  $("undoDismissal").title=undoLimit?"Restoring these videos exceeds the current review limit.":"";
   $("skipMatches").hidden=!rows.some(canSkipFolderMatch);
   $("undoMatches").hidden=!undo.length || streamPicked();
   $("reviewActions").hidden=[...$("reviewActions").children].every(button=>button.hidden);
@@ -3089,7 +3096,8 @@ function dismissCurrentRows(){
   const order=rows.map(tagKey);
   const keys=new Set(removed.map(tagKey));
   for(const key of keys) dismissedReviewKeys.add(key);
-  rows=rows.filter(row=>!keys.has(tagKey(row)));
+  const dismissed=new Set(removed);
+  rows=rows.filter(row=>!dismissed.has(row));
   for(const row of removed) row.card?.remove();
   latestDismissal={order,rows:removed};
   return removed.length;
@@ -4233,6 +4241,8 @@ function reviewTagControls(){
 function resetReviewTags(){
   reviewTags=emptyReviewTags();
   mergedReview=false;
+  convertedHlsReview="";
+  liveSavedChoices.clear();
   dismissedTabs.clear();submittedTabs.clear();
   dismissedReviewKeys.clear();
   latestDismissal=null;
@@ -5379,7 +5389,9 @@ async function forgetSavedChoice(row){
     if(!reply.pending.some(item=>item.id===id) && rows.includes(row)){
       rows.splice(rows.indexOf(row),1);
       row.card.remove();
-      if(url) manualReviewLinks.delete(url);
+      if(url) for(const [original,{page}] of manualReviewLinks){
+        if(url===original || url===page) manualReviewLinks.delete(original);
+      }
       selection();
     }
   }finally{
@@ -5430,6 +5442,11 @@ function showSavedReviewChoices(row){
   const box=row.savedChoiceBox;
   if(!box) return;
   const choices=(row.savedReviewChoices||[]).filter(saved=>savedChoiceConflict(row,saved));
+  if(row.liveStream){
+    const previous=box.savedChoices;
+    if(previous && previous.length===choices.length && choices.every((choice,index)=>choice===previous[index])) return;
+    box.savedChoices=choices;
+  }
   box.hidden=!choices.length;
   box.replaceChildren(...choices.map(saved=>{
     const line=el("div"),quality=saved.recovery.fixedQuality===false?"best available":saved.recovery.height?saved.recovery.height+"p":"quality not specified";
@@ -5442,7 +5459,20 @@ function showSavedReviewChoices(row){
     line.append(el("small","Saved choice · "+quality+" · "+(tags.length?tags.join(", "):"No tags")+
       (chosenFile(saved)?"":" · Source or quality unavailable")),button);
     click(button,()=>{
-      if(busy || reviewTagBusy || !rows.includes(row) || !chosenFile(saved)) return;
+      if(busy || reviewTagBusy || !chosenFile(saved)) return;
+      if(row.liveStream){
+        const stream=liveSavedReview();
+        if(!stream || tagKey(stream)!==tagKey(row)) return;
+        convertedHlsReview=tagKey(row);
+        liveSavedChoices.delete(convertedHlsReview);
+        clearHls();
+        rows.unshift(saved);
+        draw();
+        saved.check.focus({preventScroll:true});
+        note("Saved quality and tags applied. Review this video and select it to download.","videos");
+        return;
+      }
+      if(!rows.includes(row)) return;
       // The staged row was independently reviewed for the exact saved quality.
       const {best,alternates,input,quality,fileChoice,versions,previousIds}=saved;
       Object.assign(row,{best,alternates,input,quality,fileChoice,versions,previousIds,
@@ -5459,20 +5489,31 @@ function showSavedReviewChoices(row){
     return line;
   }));
 }
-function reviewVideoCount(){
-  const stream=$("hls").hidden?null:hlsSource();
-  return rows.length+Number(!!stream && !matchingReview(rows,stream.info));
+function liveSavedReview(){
+  const source=$("hls").hidden?null:hlsSource();
+  if(!source) return null;
+  const {info}=source,best=hlsReady || hlsRow?.best || {height:source.height};
+  const key=tagKey(source);
+  return {info,best,quality:fixedRendition?best.height:null,liveStream:true,
+    savedReviewChoices:liveSavedChoices.get(key),savedChoiceBox:$("hlsSavedChoices")};
+}
+function savedMergeRows(){
+  const stream=liveSavedReview();
+  return stream && !matchingReview(rows,stream.info)?[...rows,stream]:rows;
 }
 function commitSavedReview(staged,merge){
   const incoming=staged.rows.filter(row=>!merge || !reviewDismissed(row));
-  const {additions,choices}=savedMergePlan(rows,incoming);
+  const existing=savedMergeRows();
+  const {additions,choices}=savedMergePlan(existing,incoming);
   if(merge){
-    if(reviewVideoCount()+additions.length>reviewLimit()) return false;
+    if(existing.length+additions.length>reviewLimit()) return false;
+    if(mode==="page") ++inspection;
     mergedReview=true;
     for(const [row,saved] of choices){
       if(!savedChoiceConflict(row,saved)) continue;
       row.savedReviewChoices??=[];
       if(!row.savedReviewChoices.some(choice=>sameSavedChoice(choice,saved))) row.savedReviewChoices.push(saved);
+      if(row.liveStream) liveSavedChoices.set(tagKey(row),row.savedReviewChoices);
       showSavedReviewChoices(row);
     }
     $("results").append(...additions.map(videoCard));
@@ -5480,6 +5521,7 @@ function commitSavedReview(staged,merge){
     manualLinks(staged.links,true);
   }else{
     resetReviewTags();
+    clearHls();
     mode="saved";autoStarted=true;
     $("scan").hidden=true;
     rows=staged.rows;
@@ -5511,7 +5553,8 @@ click($("reviewPending"),async()=>{
   const list=savedReviewBatch();
   if(!list.length) return;
   const scope=reviewTags,href=current,existing=rows;
-  const currentCount=reviewVideoCount();
+  const existingVideos=savedMergeRows();
+  const currentCount=existingVideos.length;
   const hasReview=currentCount>0 || manualReviewLinks.size>0 || dismissedReviewKeys.size>0;
   const {dialog,merge,replace,cancel,message}=savedReviewDialog(currentCount,list.length);
   const currentScope=()=>!suspended && !panel.hidden && href===current && href===location.href &&
@@ -5519,7 +5562,7 @@ click($("reviewPending"),async()=>{
   const controller=new AbortController();
   dialog.onclose=()=>{controller.abort();dialog.remove();};
   click(cancel,()=>{controller.abort();dialog.close();});
-  const estimated=savedMergePlan(rows,list.map(item=>({info:{id:item.id,sourceId:snapshot.pendingSources?.[item.id]?.sourceId}}))
+  const estimated=savedMergePlan(existingVideos,list.map(item=>({info:{id:item.id,sourceId:snapshot.pendingSources?.[item.id]?.sourceId}}))
     .filter(row=>!reviewDismissed(row)));
   const warnLimit=count=>{
     merge.disabled=true;
@@ -5547,8 +5590,9 @@ click($("reviewPending"),async()=>{
       if(!stage.complete && (hasReview || !stage.rows.length)) throw new Error(stage.summary || "Could not prepare the saved review.");
       // Keep the review intact when the staged identities exceed the limit.
       if(!commitSavedReview(stage,mergeChoice)){
-        const {additions}=savedMergePlan(rows,stage.rows.filter(row=>!reviewDismissed(row)));
-        warnLimit(reviewVideoCount()+additions.length);
+        const existing=savedMergeRows();
+        const {additions}=savedMergePlan(existing,stage.rows.filter(row=>!reviewDismissed(row)));
+        warnLimit(existing.length+additions.length);
         tooLarge=true;
         return;
       }
@@ -6576,6 +6620,7 @@ async function inspectSingle(force=false,includePlayback=false){
     mode="page";autoStarted=false;submitted="";singleId="";
     rows=[];draw();registerTab(null);
   }
+  if(mergedReview && mode==="page") return;
   if(newVisit && !document.hidden){
     newVisit=false;
     if($("sticky").checked && !hostDismissed()){
@@ -6792,14 +6837,26 @@ let tabRevision,tabTimer;
 function reconcileTabs(){
   clearTimeout(tabTimer);
   tabTimer=setTimeout(async()=>{
-    if(mode!=="tabs" || mergedReview || suspended || panel.hidden || privateWindow() || !snapshot?.settings.rights) return;
+    if(mode!=="tabs" || suspended || panel.hidden || privateWindow() || !snapshot?.settings.rights) return;
     if(!busy && page==="videos" && !document.hidden){
       const state=await send({op:"collectTabs",approved:true}).catch(()=>null);
-      if(state?.status==="ready" && state.revision!==tabRevision && mode==="tabs" && !mergedReview && !busy)
+      if(state?.status==="ready" && state.revision!==tabRevision && mode==="tabs" && !busy)
         return collectTabs(true).catch(()=>reconcileTabs());
     }
     reconcileTabs();
   },8000);
+}
+function addCollectedToMergedReview(collected,links=[]){
+  const input=collected.filter(row=>!excludedTabRow(row));
+  const existing=savedMergeRows();
+  const {additions}=savedMergePlan(existing,input);
+  if(existing.length+additions.length>reviewLimit()){
+    note("New tabs exceed the review limit of "+reviewLimit()+". See "+settingPath("maxReview")+".","videos");
+    return;
+  }
+  for(const row of additions) appendReview({...row,checked:false});
+  manualLinks(links,true);
+  selection();
 }
 async function collectTabs(refresh){
   const previous=rows;
@@ -6811,6 +6868,26 @@ async function collectTabs(refresh){
     const inputs=new Set([...session.urls,...counts.pages,...Array.from(list.values(),r=>r.recoveryPage)].filter(Boolean));
     const group=groupLinks([...inputs].join("\n"));
     const unlinked=[...list.values()].filter(r=>!r.recoveryPage && r.best);
+    if(refresh && mergedReview){
+      tabRevision=session.revision;
+      const active=()=>rows===previous && mode==="tabs" && !panel.hidden && current===location.href && !suspended;
+      const stage={controller:new AbortController(),rows:[],active,report:message=>note(message,"videos")};
+      try{
+        if(group.list.length){
+          busy=true;
+          selection();
+          await review(group.list,{...group,loaded:list,evidence,labels,tabs:true,previous,stage});
+        }
+        if(active() && (!group.list.length || stage.complete))
+          addCollectedToMergedReview([...stage.rows,...unlinked],stage.links||[]);
+      }finally{
+        busy=false;
+        selection();
+        if(location.href!==current) inspectSingle();
+        else reconcileTabs();
+      }
+      return;
+    }
     if(overLimit(group.list.length+unlinked.length,()=>collectTabs(refresh))) return;
     mode="tabs";
     if(!refresh){dismissedTabs.clear();submittedTabs.clear();}
@@ -6833,8 +6910,13 @@ async function collectTabs(refresh){
     streamOnly:Math.min(counts.streamOnly,65535),outcome:list.size>reviewLimit()?"too_many":"complete",
     total:list.size>reviewLimit()?undefined:list.size
   });
+  const links=counts.pages.map(url=>[url,{page:url,reason:"Open TubePocket on this tab to review the stream."}]);
+  if(refresh && mergedReview){
+    addCollectedToMergedReview([...list.values()],links);
+    return;
+  }
   if(overLimit(list.size,()=>collectTabs(refresh))) return;
-  manualLinks(counts.pages.map(url=>[url,{page:url,reason:"Open TubePocket on this tab to review the stream."}]));
+  manualLinks(links);
   if(!refresh){
     if(!list.size){
       selection();
@@ -6866,7 +6948,7 @@ async function collectTabs(refresh){
     "Found "+rows.length+" unique videos in activated tabs.")+extra,"videos");
 }
 click($("refreshTabs"),()=>{
-  if(!busy && mode==="tabs" && !mergedReview) return collectTabs(true);
+  if(!busy && mode==="tabs") return collectTabs(true);
 });
 click($("backToPage"),()=>{
   if(busy || mode==="page" && !mergedReview) return;
