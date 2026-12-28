@@ -3516,11 +3516,15 @@ def check_streams(js,click,clickNode,queue,net):
         const source=[...files.querySelectorAll('article:not(#hls) .metadata dd')].at(-1);
         source.scrollIntoView({block:'end'});
         const bounds=list.getBoundingClientRect(), bottom=source.getBoundingClientRect();
+        const panel=$('reviewPanel').getBoundingClientRect(), bar=$('reviewToolbar').getBoundingClientRect();
+        const footer=$('batchInfo').getBoundingClientRect();
+        window.streamLayout=[panel,bar,bounds,footer,bottom,stream.getBoundingClientRect(),list.scrollTop];
         return files.lastChild.textContent.includes('An extended description') &&
-          list.clientHeight>=$('reviewPanel').clientHeight-$('pasteGroup').parentElement.offsetHeight-81 &&
+          bar.height<=panel.height*.45+1 && bar.bottom<=bounds.top &&
+          list.clientHeight>=75 && Math.abs(bounds.bottom-footer.top)<=1 &&
           $('collect').getBoundingClientRect().bottom<=bounds.top && list.scrollTop>0 &&
           stream.getBoundingClientRect().bottom<bounds.top && bottom.top>=bounds.top && bottom.bottom<=bounds.bottom+1 &&
-          files.scrollHeight<=files.clientHeight+1 && list.scrollWidth<=list.clientWidth+1"""),'Metadata needs the full list'
+          files.scrollHeight<=files.clientHeight+1 && list.scrollWidth<=list.clientWidth+1"""),js('return window.streamLayout')
     js("$('videoList').scrollTop=0")
     click('sizing')
     assert js("return [...$('reviewPanel').querySelectorAll('details')].every(d=>!d.open) && $('player').hidden")
@@ -5928,6 +5932,14 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             if filename_fallback_only:
                 prepare_paired(web,tmp)
                 return check_filename_fallback(js,click,clickNode,web,request,url,tmp)
+            if sys.argv[1:]==['--streams-only']:
+                prepare_paired(web,tmp)
+                web.queue.action(dict(op='settings',rights=True))
+                web.queue.action(dict(op='pause',paused=True))
+                request('/url',{'url':url+'/web/empty#idle'})
+                js("GM_setValue('autoHls',false);GM_setValue('qualityPicker',true)")
+                request('/url',{'url':url+'/web/streams'})
+                return check_streams(js,click,clickNode,web.queue,net)
             if sys.argv[1:]==['--bulk-only']:
                 from browser_bulk import check_bulk_review
                 prepare_paired(web,tmp)
