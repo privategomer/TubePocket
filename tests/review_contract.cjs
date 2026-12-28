@@ -63,7 +63,7 @@ async function stagedSavedReview(){
   };
   vm.runInNewContext(section("const dismissedReviewKeys=", "function dismissalNotice(")+
     section("function matchingReview(", "function showSavedReviewChoices(")+
-    section("function reviewVideoCount(", "function savedReviewDialog(")+
+    section("function liveSavedReview(", "function savedReviewDialog(")+
     section("async function review(list,group=", "click($(\"save\"),")+"\nglobalThis.reviewDismissed=reviewDismissed;",view);
   view.showSavedReviewChoices=()=>{};
   const incoming=["item0","item42","newA","newB","newC"].map((id,i)=>({id,height:720,
@@ -125,6 +125,26 @@ async function stagedSavedReview(){
   assert.deepEqual([...view.rows].slice(0,3),[originals[0],originals[2],originals[3]]);
   assert.equal(view.reviewDismissed(originals[0]),false);
   assert.equal(view.undoCurrentRows(),0);
+
+  const stream=makeRow("stream");
+  pendingControl.hls.hidden=false;
+  Object.assign(view,{hlsSource:()=>({info:stream.info,height:1080}),hlsReady:{height:1080},
+    hlsRow:null,fixedRendition:true,liveSavedChoices:new Map(),mode:"page",inspection:0,reviewLimit:()=>103});
+  const savedStream={...stream,quality:720,recovery:{id:stream.info.id,height:720,savedTags:["Saved stream"]}};
+  assert.equal(view.commitSavedReview({rows:[savedStream],links:[]},true),true);
+  assert.equal(view.rows.length,102);
+  assert.equal(view.liveSavedChoices.get(view.tagKey(stream))[0],savedStream);
+  assert.equal(view.commitSavedReview({rows:[makeRow("extra")],links:[]},true),false);
+
+  const savedHistory={id:"history",highest:720,revision:"confirmed"};
+  const historyView={inQueue:new Map(),$:name=>({value:"720"}),chosenFile:row=>row.best,
+    priorFor:()=>savedHistory,savedAt:()=>1,meetsMinimum:()=>true,goneFile:()=>false};
+  vm.runInNewContext(section("function qualityUpgrade(","function qualityDecision(")+
+    section("function matchHistory(","function selectable("),historyView);
+  const ready={info:{id:"history"},best:file(1080),recovered:true,checked:false};
+  historyView.matchHistory(ready);
+  assert.equal(ready.upgrade,true);
+  assert.equal(ready.checked,false);
   function checkedRows(){return view.rows.filter(row=>row.checked).length;}
   console.log("PASS: 100 + 5 saved review staging, repeat merge, cancellation, failure, limit and dismissal undo");
 }
