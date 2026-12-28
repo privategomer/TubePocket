@@ -1,13 +1,16 @@
 name: Offline checks
 on:
   push:
-    branches: ['sub/**', 'sync/**', main]
+    branches: ['feature/**', 'sub/**', 'sync/**', 'worktree-*', main]
     paths-ignore: ['**.md', 'docs/**']
   pull_request:
     branches: ['worktree-*', main]
     types: [opened, synchronize, reopened, edited]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     name: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'TubePocket main PR offline checks' || github.ref == 'refs/heads/main' && 'Refresh media cache' || 'test' }}
@@ -35,9 +38,21 @@ jobs:
             status=$?
             if [[ $status != 1 ]]; then exit "$status"; fi
           fi
+      - name: Check JavaScript syntax and contracts
+        if: github.ref != 'refs/heads/main' && steps.changes.outputs.docs_only != 'true'
+        shell: bash
+        run: |
+          node --check pocket.template.js
+          node tests/filename_contract.cjs
+          node tests/review_contract.cjs
+      - name: Check focused Python contracts
+        if: github.event_name == 'push' && github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          /usr/bin/python3 -B -m unittest discover -s tests -p 'test_*_contract.py'
       # PR caches are private to that PR. A main push seeds the next PRs.
       - name: Resolve media packages
-        if: steps.changes.outputs.docs_only != 'true'
+        if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && steps.changes.outputs.docs_only != 'true'
         id: media
         shell: bash
         run: |
@@ -88,11 +103,9 @@ jobs:
             cp "/var/cache/apt/archives/$deb" ffmpeg-debs/
           done < media.sha256
       - name: Check helper and userscript with synthetic fixtures
-        if: github.ref != 'refs/heads/main' && steps.changes.outputs.docs_only != 'true'
+        if: github.event_name == 'pull_request' && steps.changes.outputs.docs_only != 'true'
+        shell: bash
         run: |
           sudo apt-get install -y --no-install-recommends ffmpeg
-          node --check pocket.template.js
-          node tests/filename_contract.cjs
-          node tests/review_contract.cjs
           /usr/bin/python3 -B -m unittest discover -s tests
           /usr/bin/python3 -B tests/browser_check.py
