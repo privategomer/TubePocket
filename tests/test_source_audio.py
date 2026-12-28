@@ -125,6 +125,8 @@ class SourceAudio(unittest.TestCase):
         self.stream('third')
         job = self.queue_job(old)
         self.assertNotIn('filename',job)
+        self.assertEqual(self.queue.discover.call_count,1)
+        self.assertEqual(job['hlsFailure']['sourceGapMs'],107)
         self.assertFalse(list(self.library.glob('*.mp4')) or self.queue.history or self.queue.records)
         self.assertEqual([Path(u).name for u in self.net.requests if u.endswith('.ts')],['first.ts','second.ts'])
 
@@ -222,6 +224,13 @@ class SourceAudio(unittest.TestCase):
 
 
 class SourceBounds(unittest.TestCase):
+    def test_signed_alias_exclusion_keeps_distinct_query_selected_encodings(self):
+        def fingerprint(query):
+            url = 'https://cdn.example.org/segment?'+query
+            return hls.media_identity(hls.Track('',(url,),1))
+        self.assertEqual(fingerprint('quality=720&sig=a'),fingerprint('sig=b&quality=720'))
+        self.assertNotEqual(fingerprint('quality=720&token=a'),fingerprint('quality=1080&token=b'))
+
     def test_source_ending_and_alignment_inclusive_bounds(self):
         for difference,start,accepted in ((.5,0,True),(.50001,0,False),(.349,.025,True),(.349,.02501,False)):
             with self.subTest(difference=difference,start=start):
