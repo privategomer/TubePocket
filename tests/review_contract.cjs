@@ -46,7 +46,7 @@ async function stagedSavedReview(){
   const fixture=Array.from({length:100},(_,i)=>makeRow("item"+i));
   const tags=new Map([[fixture[0].info.id,["Edited"]]]);
   const manual=new Map([["https://example.org/watch/unvisited",{reason:"Unvisited"}]]);
-  const view={rows:fixture,mode:"tabs",mergedReview:false,$:id=>pendingControl[id], AbortController,
+  const view={rows:fixture,hlsRow:null,mode:"tabs",mergedReview:false,$:id=>pendingControl[id], AbortController,
     tagKey:row=>JSON.stringify([row.info.id,row.info.sourceId]),performance:{now:()=>1e6},
     reviewIssue:row=>row.error,reviewClassification:row=>row.matchQuality===1080?"current":"new",
     reviewLimit:()=>250,showSavedReviewChoices:()=>{},hlsSource:()=>null,URL,
@@ -135,6 +135,12 @@ async function stagedSavedReview(){
   assert.equal(view.rows.length,102);
   assert.equal(view.liveSavedChoices.get(view.tagKey(stream))[0],savedStream);
   assert.equal(view.commitSavedReview({rows:[makeRow("extra")],links:[]},true),false);
+
+  Object.assign(view,{hlsRow:stream,hlsError:"",hlsBlock:()=>null});
+  stream.matchQuality=1080;
+  // Undo restored both confirmed files earlier, so all three qualify.
+  assert.equal(view.dismissCurrentRows(),3);
+  assert.equal(view.undoCurrentRows(),3);
 
   const savedHistory={id:"history",highest:720,revision:"confirmed"};
   const historyView={inQueue:new Map(),$:name=>({value:"720"}),chosenFile:row=>row.best,

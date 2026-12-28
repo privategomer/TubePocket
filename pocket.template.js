@@ -2462,7 +2462,8 @@ function showHls(local){
   $("hlsUpgrade").hidden=!online || !!snapshot?.reviewSeconds;
   if(!$("rights").checked || !snapshot?.settings.rights ||
      (sharedPage && (sharedPage!==location.href || !canShareOrigin()))) clearOrigin();
-  $("hls").hidden=!local || !source || !!pageInput?.unified || convertedHlsReview===tagKey(source);
+  $("hls").hidden=!local || !source || !!pageInput?.unified ||
+    convertedHlsReview===tagKey(source) || dismissedStream===tagKey(source);
   if($("hls").hidden){
     if($("results").contains($("hls"))) $("results").before($("hls"));
     if(hlsRow){hlsRow=null;$("hlsView").replaceChildren();$("hlsDetails").replaceChildren();}
@@ -3094,10 +3095,14 @@ function showExceptions(){
     }
   }
   const hasStream=!$("hls").hidden;
-  const streamAttention=hasStream && !!hlsError;
-  if(hasStream) counts.all++;
-  if(streamAttention) counts.attention++;
-  $("hls").classList.toggle("reviewFiltered",reviewFilter!=="all" && !(reviewFilter==="attention" && streamAttention));
+  let streamFilter="new";
+  if(hasStream){
+    if(hlsError || hlsBlock() || hlsReady && reviewIssue(hlsRow)) streamFilter="attention";
+    else if(hlsReady) streamFilter=reviewClassification(hlsRow);
+    if(Object.hasOwn(counts,streamFilter)) counts[streamFilter]++;
+    counts.all++;
+  }
+  $("hls").classList.toggle("reviewFiltered",reviewFilter!=="all" && reviewFilter!==streamFilter);
   if(streamPicked()){
     selected++;
     if($("hls").classList.contains("reviewFiltered")) hidden++;
@@ -3137,7 +3142,8 @@ function orderReviewCards(){
   const results=$("results"),focused=shadow.activeElement;
   const ordered=rows.filter(row=>row.card).sort((a,b)=>
     (reviewFilter==="attention"?Number(a.card.hidden)-Number(b.card.hidden) || a.attentionRank-b.attentionRank:0) ||
-    Number(b.check.checked)-Number(a.check.checked) || Number(b.saved!=null)-Number(a.saved!=null));
+    Number(!!a.mergedAddition)-Number(!!b.mergedAddition) ||
+    (!a.mergedAddition && (Number(b.check.checked)-Number(a.check.checked) || Number(b.saved!=null)-Number(a.saved!=null))));
   let next=results.firstElementChild;
   if(next===$("hls")) next=next.nextElementSibling;
   for(const {card} of ordered){
@@ -3156,28 +3162,32 @@ for(const [filter,[id]] of Object.entries(reviewFilters)) click($(id),()=>{
 });
 
 const dismissedReviewKeys=new Set();
-let latestDismissal;
+let latestDismissal,dismissedStream;
 const reviewDismissed=row=>dismissedReviewKeys.has(tagKey(row));
 function dismissCurrentRows(){
   const removed=rows.filter(row=>!reviewIssue(row) && reviewClassification(row)==="current");
-  if(!removed.length) return 0;
+  const stream=hlsRow && hlsReady && !hlsError && !hlsBlock() && !reviewIssue(hlsRow) &&
+    reviewClassification(hlsRow)==="current"?tagKey(hlsRow):null;
+  if(!removed.length && !stream) return 0;
+  if(stream) dismissedStream=stream;
   const order=rows.map(tagKey);
   const keys=new Set(removed.map(tagKey));
   for(const key of keys) dismissedReviewKeys.add(key);
   const dismissed=new Set(removed);
   rows=rows.filter(row=>!dismissed.has(row));
   for(const row of removed) row.card?.remove();
-  latestDismissal={order,rows:removed};
-  return removed.length;
+  latestDismissal={order,rows:removed,stream};
+  return removed.length+Number(!!stream);
 }
 function undoCurrentRows(){
   if(!latestDismissal || rows.length+latestDismissal.rows.length>reviewLimit()) return 0;
-  const {order,rows:removed}=latestDismissal;
+  const {order,rows:removed,stream}=latestDismissal;
+  if(stream) dismissedStream=null;
   const rank=new Map(order.map((key,index)=>[key,index]));
   for(const row of removed) dismissedReviewKeys.delete(tagKey(row));
   rows=[...rows,...removed].sort((a,b)=>(rank.get(tagKey(a))??Infinity)-(rank.get(tagKey(b))??Infinity));
   latestDismissal=null;
-  return removed.length;
+  return removed.length+Number(!!stream);
 }
 function dismissalNotice(text){
   $("dismissalStatus").textContent=text;
@@ -4418,7 +4428,7 @@ function resetReviewTags(){
   liveSavedChoices.clear();
   dismissedTabs.clear();submittedTabs.clear();
   dismissedReviewKeys.clear();
-  latestDismissal=null;
+  latestDismissal=dismissedStream=null;
   dismissalNotice("");
   reviewFilter="all";
   undo=[];
@@ -5013,6 +5023,7 @@ function showEffectiveTags(row){
 }
 function updateReviewTags(){
   for(const row of displayedRows()){
+    if(row.savedReviewChoices) showSavedReviewChoices(row);
     if(!row.tagEntry) continue;
     showEffectiveTags(row);
     if(row.metadataDetails){
@@ -5764,6 +5775,8 @@ function showSavedReviewChoices(row){
         if(!stream || tagKey(stream)!==tagKey(row)) return;
         convertedHlsReview=tagKey(row);
         liveSavedChoices.delete(convertedHlsReview);
+        reviewTags.batch.get(tagKey(saved))?.omitted?.clear();
+        reviewTags.items.set(tagKey(saved),{edit:{mode:"replace",tags},tags});
         clearHls();
         rows.unshift(saved);
         draw();
@@ -5816,6 +5829,7 @@ function commitSavedReview(staged,merge){
       if(row.liveStream) liveSavedChoices.set(tagKey(row),row.savedReviewChoices);
       showSavedReviewChoices(row);
     }
+    for(const row of additions) row.mergedAddition=true;
     $("results").append(...additions.map(videoCard));
     rows.push(...additions);
     manualLinks(staged.links,true);
@@ -7166,7 +7180,7 @@ function addCollectedToMergedReview(collected,links=[]){
     note("New tabs exceed the review limit of "+reviewLimit()+". See "+settingPath("maxReview")+".","videos");
     return;
   }
-  for(const row of additions) appendReview({...row,checked:false});
+  for(const row of additions) appendReview({...row,checked:false,mergedAddition:true});
   manualLinks(links,true);
   selection();
 }
