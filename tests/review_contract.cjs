@@ -31,6 +31,14 @@ const error=status=>Object.assign(new Error("HTTP "+status),{issue:{status}});
 const review=input=>context.reviewBest(input,()=>true);
 const input=height=>({row:{info},files:[file(height)],streams:[],fallbackPage:"https://example.org/watch/demo"});
 
+vm.runInNewContext(section("function audioMeasurements(","function cleanupResults("),context);
+const timing={audioFrames:171,aacRateHz:48000,deltaMs:-349,sourceGapMs:0,sourceDriftMs:0,url:"private"};
+assert.equal(context.audioMeasurements({audioEvidence:timing}),
+  "171 audio frames · 48000 Hz · Duration difference -349 ms · Largest packet gap or overlap 0 ms · Clock drift 0 ms");
+assert.equal(context.audioMeasurements({hlsFailure:{audioFrames:170,sourceGapMs:21,segment:3}}),
+  "170 audio frames · Largest packet gap or overlap 21 ms · Segment 3");
+assert.equal(context.audioMeasurements({hlsFailure:{}}),"");
+
 async function bulkReview(){
   let now=1000;
   const view={performance:{now:()=>now},snapshot:{folderVersion:"one"},tagKey:r=>r.info.id,

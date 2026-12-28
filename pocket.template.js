@@ -1371,7 +1371,7 @@ function observeTransfers(reply){
       recordDebug(entry.session,entry.direct?"transfer_direct":"transfer_hls",{...entry.context,codec:item.hlsCodec,
         redirects:item.redirects,redirectHostChanged:item.redirectHostChanged,
         retried410:item.retried410,timingRetry:item.timingRetry,measuredWidth:item.measuredWidth,
-        ...item.directFailure,...item.hlsFailure,
+        ...item.audioEvidence,...item.directFailure,...item.hlsFailure,
         result:item.filename?"saved":"failed",segments:item.segments,segmentsDone:item.segmentsDone,
         resumable:reply.tabDiagnostics && item.retry?item.resumable:undefined,
         hlsParallel:item.hlsParallel,measuredHeight:item.filename?(item.measuredHeight??item.height):item.hlsFailure?.measuredHeight});
@@ -5277,6 +5277,16 @@ click($("reviewPending"),async()=>{
   switchPanel("videos");
   await review(list,{loaded,evidence,recovered:true});
 });
+function audioMeasurements(item){
+  const evidence=item.audioEvidence ?? item.hlsFailure;
+  if(!Number.isInteger(evidence?.audioFrames)) return "";
+  const {audioFrames,aacRateHz,deltaMs,sourceGapMs,sourceDriftMs,segment}=evidence;
+  return [audioFrames+" audio frames",Number.isInteger(aacRateHz) && aacRateHz+" Hz",
+    Number.isInteger(deltaMs) && "Duration difference "+deltaMs+" ms",
+    Number.isInteger(sourceGapMs) && "Largest packet gap or overlap "+sourceGapMs+" ms",
+    Number.isInteger(sourceDriftMs) && "Clock drift "+sourceDriftMs+" ms",
+    Number.isInteger(segment) && "Segment "+segment].filter(Boolean).join(" · ");
+}
 function cleanupResults(item){
   return item.cleanup.map(({path,result})=>{
     const line=el("small",result+" · "+displayCandidatePath(path));
@@ -5472,13 +5482,15 @@ function renderQueue(){
         figures.append(el("span","No new data for "+item.idle+"s"));
       title.append(figures);
     }
-    if(item.retried410 || item.timingRetry){
+    const timing=audioMeasurements(item);
+    if(item.retried410 || item.timingRetry || timing){
       const technical=el("details");
       technical.className="queueTechnical";
       technical.open=!!cached?.querySelector(".queueTechnical")?.open;
       technical.append(el("summary","Transfer details"));
       if(item.retried410) technical.append(el("small","Retried with the site name on the playlist host after HTTP 410."));
       if(item.timingRetry) technical.append(el("small",item.filename?"Corrected packet timestamps.":"Tried local timestamp correction."));
+      if(timing) technical.append(el("small",timing));
       title.append(technical);
     }
     const gone=(item.hlsFailure || item.directFailure)?.status===410;
