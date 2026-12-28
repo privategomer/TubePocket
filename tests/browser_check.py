@@ -5784,6 +5784,9 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 check_tag_editing(js,click,clickNode,web,net,request,url,tmp)
                 restart_session(caps)
                 check_tag_routing(js,click,clickNode,web,request,url,tmp)
+                restart_session(caps)
+                from browser_bulk import check_bulk_review
+                check_bulk_review(js,click,clickNode,web,request,url,tmp,until)
                 for case in panel_cases:
                     panel_case_run(case)
 
@@ -5808,6 +5811,10 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             if filename_fallback_only:
                 prepare_paired(web,tmp)
                 return check_filename_fallback(js,click,clickNode,web,request,url,tmp)
+            if sys.argv[1:]==['--bulk-only']:
+                from browser_bulk import check_bulk_review
+                prepare_paired(web,tmp)
+                return check_bulk_review(js,click,clickNode,web,request,url,tmp,until)
             if sys.argv[1:]==['--views-only']:
                 from browser_views import check_views
                 prepare_paired(web,tmp)
