@@ -45,7 +45,8 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
 
     def measure(root, hit, info):
         assert Path(hit.name).stem in titles[:20]
-        return dict(quality=720, exact=False, blocked='', tagIssue=''), [], {}
+        return dict(quality=720, width=1280, height=720, durationSeconds=1, container='mp4',
+                    tracks=[], chapters=0, exact=False, blocked='', tagIssue=''), [], {}
 
     def edit(form, mode, tags):
         selector = json.dumps(form)

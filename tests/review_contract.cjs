@@ -132,8 +132,11 @@ async function stagedSavedReview(){
 async function bulkReview(){
   let now=1000;
   const view={performance:{now:()=>now},snapshot:{folderVersion:"one"},tagKey:r=>r.info.id,
-    chosenFile:r=>r.best,upgradeContext:r=>r.info.id,currentCandidate:()=>true,hlsRow:null};
-  vm.runInNewContext(section("const reviewToken=","function confirmedQuality(")+
+    chosenFile:r=>r.best,upgradeContext:r=>r.info.id,currentCandidate:()=>true,hlsRow:null,
+    reviewIssue:()=>null,priorFor:()=>null,reviewFilter:"all",reviewTagBusy:false,showExceptions:()=>{},
+    meetsMinimum:f=>f?.height>=720,goneFile:()=>false};
+  vm.runInNewContext(section("const reviewToken=","function currentCandidate(")+
+    section("function upgradeTarget(","function reviewIssue(")+
     section("function bulkCopies(","async function checkDuplicates(")+
     section("function checkBulkApproval(","click($(\"bulkUpgrade\"),"),view);
   const makeRow=id=>({info:{id,sourceId:"s"+id},best:{height:1080},folderCandidates:[]});
@@ -197,6 +200,7 @@ async function bulkReview(){
     const entries=[...view.bulkCopies(row)].map(e=>({...e,quality:720}));
     return {row,context:id,height:1080,entries,copies:entries,status:{}};
   });
+  view.displayedRows=()=>selected.map(group=>group.row);
   async function queue(failure,scope=()=>true){
     const requests=[];
     let waiting=false;
