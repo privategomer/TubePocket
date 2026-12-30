@@ -81,7 +81,7 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
             item = f'#results article:has({quality}) .itemTagEditor'
             click_node(item+' summary')
             edit(item, 'replace', 'music\nsolo\nSolo\ntype=solo\nindividual')
-            click_node('#reviewTags summary')
+            click('editReviewTags')
             edit('#reviewTagForm', 'remove', 'solo\ntype=other')
             until(lambda:not conflicts())
             assert js("return $('reviewTagForm').querySelector('[role=status]').textContent.includes('12 videos')")

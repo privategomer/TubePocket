@@ -4,16 +4,40 @@
 
 ## Helper connection
 
-- If **Settings → Connection & permissions** shows **Offline**, confirm the paired script came from this installation. Run `/usr/bin/python3 pocket.py status` in the project folder. This can start the helper when on-demand startup is enabled
-- Check on-demand startup with `systemctl --user status tubepocket.socket tubepocket.service`. A listening socket and idle service are normal. For manual startup, run `/usr/bin/python3 pocket.py start`
-- To switch to manual startup, finish queued work, close activated panels, run `systemctl --user disable --now tubepocket.socket`, then run `/usr/bin/python3 pocket.py stop`
-- Before moving an on-demand installation, switch to manual startup. Move the generated `tubepocket.socket` and `tubepocket.service` out of `~/.config/systemd/user/` (or `$XDG_CONFIG_HOME/systemd/user/`), run `systemctl --user daemon-reload`, then run `/usr/bin/python3 pocket.py enable` from the new installation folder
+- If **Settings → Connection & permissions** shows **Offline**, confirm the paired script came from this installation. Run `python3 pocket.py status` in the project folder. This leaves an idle listener asleep. **Suspended** means you need `python3 pocket.py start`
+- Check on-demand startup with `systemctl --user status tubepocket.socket tubepocket.service`. A listening socket and an idle service are normal
+- If two folders exist, use `systemctl --user cat tubepocket.service tubepocket.socket` to identify the registered script and port. Run commands from that folder. If they disagree, leave both folders intact. Never kill an unknown listener to free the port
+- During owner maintenance, finish jobs and retries, close panels and stop the registered engine. Verify that the listener and service are inactive and the socket disabled. To change folders, keep copies of the generated units outside the user unit directory, remove only those verified units from the search path and run `systemctl --user daemon-reload`. Run `python3 pocket.py enable` from the preferred original folder for on-demand use, or `python3 pocket.py start` for manual use. Check the registered path, pairing, destination, history and pending work before retiring the other copy. Preserve its files
+
+## Development builds
+
+- [Build a fresh kit](development.md) from the development checkout. The short development ID identifies the runtime contents, including local edits. Checksums detect damage. Obtain the entire kit from a trusted source
+- Run `python3 -I /path/to/new-kit/deploy.py` from the existing paired installation. The command checks the selected folder against any registered systemd units. A conflict leaves both copies alone. An older on-demand helper has up to 90 seconds to go idle. An older manual helper must be stopped using its own command after jobs finish. The script never kills an unidentified listener
+- Leave the installed files in place before deploying. The verified backup includes the exact program files present before replacement. If the original had no updater, rollback removes the added tools. Keep the kit until you have checked the restored installation
+- If the installation already has the updater, the standalone archive commands `python3 update.py package TubePocket-dev.tar.gz` in the development source and `python3 update.py apply TubePocket-dev.tar.gz` in the paired folder remain available
+- [Apply or roll back](../README.md#test-a-development-build-in-place) with a healthy queue and space for the original runtime, private data and temporary staging. Private data must be local ordinary files and folders on the same filesystem. Keep linked files and media collections outside these directories
+- If interrupted, leave the folder and `.tubepocket/` intact. Fix space or permission errors and repeat the kit command with `--recover` from the same folder. This works even if the installed updater is missing. With a complete installed updater you can also use `python3 update.py recover`. Incomplete replacements are undone. A verified replacement resumes startup restoration. Check the resulting version and paired script before reopening panels. Keep the protected backup until restoration has been verified
+- The protected original is in `.tubepocket/original/`. A successful rollback retires it after verification and keeps the newer private data under `.tubepocket/recovered-…/`. Keep these folders out of reports, shared storage and sync services. Never merge private directories or unpack a development archive over an installation
+
+### Git status after testing
+
+Deployment replaces runtime files in place and leaves the branch, Git index and `.gitignore` alone. A branch can be up to date with its remote while the installed files differ from that branch.
+
+| What Git shows | What to do |
+| --- | --- |
+| `.tubepocket/` or `DEV_BUILD` | These are local recovery data and the build marker. Keep both in place. Older installations may lack the current ignore rules |
+| Modified `pocket.py`, `pocket.template.js` or other tracked runtime files | Compare the changes with the kit and any work present before testing. Git still reports tracked files even when a pattern matches them |
+| Untracked `engine.py` and `update.py` | A kit can add these modules to an older installation. They are required source files. Leave them visible and in place |
+
+Run `git check-ignore -v -- .tubepocket/original/sha256 DEV_BUILD` to see which rules apply. If the installed checkout predates those rules, the two entries are `.tubepocket/` and `DEV_BUILD`, each on its own line in `.gitignore`. Preserve existing rules. The kit never updates that file.
+
+Keep development commits in the source checkout. Avoid blanket staging, forced cleanup or restoring individual runtime files in the paired folder. Those operations can expose private state, lose edits or leave the helper and script on different builds. Use [the updater's rollback](../README.md#test-a-development-build-in-place) to end a test series. It restores the files present before the first deployment, including any original local changes. Preserve any edits made since then separately before rolling back.
 
 ## Updating and restoring a backup
 
 - If `stop` refuses to exit, check Queue for active, paused or waiting jobs. Let them finish. Stopping discards partial data for failed jobs. Finish any retries you need before [updating](../README.md#update)
 - For a rollback option, back up the stopped installation, including `private/`, in secure storage before replacing the program files
-- If you need to roll back, stop while idle and back up the newer installation separately. Before restoring the earlier program files, change **Videos → Filename pattern** to a pattern supported by that version, save it, and regenerate the paired script. Then restore the earlier program files and their matching `private/` backup together. Replace the Tampermonkey entry with that backup’s paired script and reload the tabs. New review preferences such as thumbnail display and fixed resolution may not be used by an older helper. Keep the newer backup if you need its settings later
+- If you need to roll back, stop while idle and back up the newer installation separately. Before restoring the earlier program files, change **Videos → Actions → Filename pattern** to a pattern supported by that version, save it, and regenerate the paired script. Then restore the earlier program files and their matching `private/` backup together. Replace the Tampermonkey entry with that backup’s paired script and reload the tabs. New review preferences such as thumbnail display and fixed resolution may not be used by an older helper. Keep the newer backup if you need its settings later
 - Check the pairing, destination, history and pending choices before resuming. Account for files saved since the backup. Keep the newer backup to restore its settings and edits later
 
 ## Review and missing choices
@@ -25,6 +49,7 @@
 - If **View video** offers several tabs, choose the one you want. A suspended or closed tab may require **Open in new tab**. Confirm Tampermonkey granted `window.focus` after updating
 - Use **Redetect** if the page changed. If a batch misses a source that requires playback, open TubePocket on the original page. Open **Needs attention** and use **Copy URLs** to keep the outstanding links before leaving the review
 - **Public page gone · HTTP 410** means the host returned Gone for the page itself. Check the original link number. Choose **View video** to visit a validated public page. A media link failure happens later and may be recoverable with a new stream
+- **Source list incomplete** means that higher qualities may still be unchecked. **Recheck quality** refreshes that card without starting the whole playlist over. A listed resolution alone cannot confirm a working download
 - An increasing seconds counter means the review is still waiting on that item. **Public page timed out** means it ran out of time. If the site returns HTTP 429, wait for the rate limit to clear before starting another review
 - **Collect tabs** stays above the scrolling list. In a tab review, use **Refresh** or **Back to page**. Private windows show a disabled control. If it is missing in an ordinary Firefox container, update the paired script and reload the tab
 - For a saved choice with an unavailable link, open its source page when offered and try **Review saved queue** again. Use **Forget item** to remove just that choice
@@ -39,7 +64,7 @@
 - **Refreshing availability** shows the position of a selection that needs another check. If a request times out, check **Queue** before retrying. Keep the group review open while editing tags so the helper can retain its confirmed stream choices locally
 - Open **Queue** to see whether a failure occurred during a direct request, playlist check, segment transfer, assembly or verification
 - **Refreshing expired link** keeps the same queue position. A replacement must match the video identity, minimum, repeat permission and any fixed resolution. Older explicit HLS audio approvals also need to remain available. If no recoverable page was retained, review the original public video page. An expired standalone media URL may be impossible to renew
-- **No usable replacement** means the helper revisited the public video page but could not confirm another source. The message gives the last failed check, such as HTTP 410, or says whether the page listed no streams or no measurable quality. With **Settings → Privacy & troubleshooting → Show private event log in Queue** enabled, **Recent helper events** shows what triggered the refresh while that event is still available
+- **No usable replacement** means the helper revisited the public video page but could not confirm another source. Expand **Transfer details** to compare the requested and initially selected qualities, the original failure and later checks. After a successful save, look for the measured dimensions under **Verified file**. For example, a 1080p stream can have an unavailable segment and the last replacement can be below your 720p minimum. At **0 B**, the quality shown is the selection. TubePocket has no downloaded file to measure yet. With **Settings → Privacy & troubleshooting → Show private event log in Queue** enabled, **Recent helper events** shows what triggered the refresh while that event is still available
 - A fresh manifest can still contain missing segments. HTTP 404 or 410 can trigger a bounded refresh. A denial or rate limit stops the request. Respect the host’s access decision
 - **Resume** can reuse data when the source and retained content still match. **Restart** starts over and automatically rechecks an expired stream against its saved public page. If all segments arrived but the save failed, **Restart** also checks for fresh links. The segment count alone cannot confirm a successful save
 - A fixed quality or audio choice still has to match. Click **Open source page** in the failed row to choose another option. This link appears only when TubePocket could keep a verified public page for one video. After a helper restart, use **Queue → Review saved queue** and approve the refreshed selection

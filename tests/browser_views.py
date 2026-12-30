@@ -37,6 +37,12 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                               received=total*MIB,bps=speed*MIB,elapsedMs=total*1000//speed,
                               hasMetadata=True))
 
+    jobs[0].update(initialHeight=1080,listedHeights=[720,1080],fixedQuality=False,
+                   recovery='Link refreshed · 1080p selected',sourceChecks=['Previous link expired · HTTP 410'],
+                   destination='/Downloads/'+'collection-'*15+'last')
+    completed[0].update(canOpenFolder=True,canDelete=True)
+    opened=[]
+
     def public_page(client,page,*args,**kwargs):
         title,qualities=pages[page]
         metadata={'@type':'VideoObject','url':page,'name':title,'author':ARTIST,
@@ -57,6 +63,9 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
         return value
 
     def demo_action(data):
+        if data['op']=='openCompletedFolder':
+            opened.append(data)
+            return dict(note='Requested opening the saved folder.')
         reply=public_paths(action(data))
         if data['op']=='discover':
             size=120*MIB if reply['title']=='Time' else 80*MIB
@@ -92,9 +101,25 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             js('window.openPocket()')
             until(lambda:js("return root && $('rights').checked && !$('pasteGroup').disabled"))
             js(f'window.prompt=()=>{json.dumps(chr(10).join(pages))};')
+            js(f'window.holdPage={json.dumps(list(pages)[1])}')
             click('pasteGroup')
+            until(lambda:js("return !!window.finishPage && $('results').querySelectorAll('article').length===1"))
+            click('scan')
+            until(lambda:js("return !$('stoppedReview').hidden && !$('save').disabled"))
+            js("""window.holdPage=null;window.finishPage();
+                window.keptCard=$('results').querySelector('article');keptCard.querySelector('.preview').open=true""")
+            for width in (332,431,560):
+                layout(width,850)
+                assert js("""const box=$('stoppedReview');
+                    return box.scrollWidth<=box.clientWidth+1 && $('reviewRemaining').innerText.includes('1 of 2 reviewed') &&
+                      $('reviewFilterButton').innerText.includes('All (1)') && !$('resumeReview').disabled""")
+                capture(f'demo-stopped-{width}')
+            click('startOver')
+            clickNode('.restartReview button:first-child')
+            click('resumeReview')
             until(lambda:js("return !$('save').disabled && $('save').textContent.includes('2') && "
                             "$('results').querySelectorAll('article:not([hidden])').length===2"))
+            assert js("return keptCard.isConnected && keptCard.querySelector('.preview').open && $('stoppedReview').hidden")
             js("$('version').style.visibility='hidden';for(const box of $('results').querySelectorAll('.preview')) box.open=true")
             for view,nav,height,expected in (
                 ('review','videos',1125,('Time','Money','Download')),
@@ -112,9 +137,46 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                     capture(f'demo-{view}-{width}')
                     if view in ('progress','saved') and width==431:
                         capture(f'demo-{view}-entries','#entries')
+                    if view=='progress':
+                        assert js("""const row=$('entries').firstElementChild;
+                            return !row.querySelector('.transferDetails').open &&
+                              row.innerText.includes('#1 · 1080p · Downloading') &&
+                              !row.innerText.includes('Save to') && !row.innerText.includes('Link refreshed') &&
+                              ['Pause','Cancel','ETA','MiB/s'].every(s=>row.innerText.includes(s)) &&
+                              !$('entries').lastElementChild.querySelector('.queueTechnical')""")
+                        clickNode('#entries .transferDetails > summary')
+                        assert js("""const row=$('entries').firstElementChild;
+                            return row.innerText.includes('Link refreshed') && row.innerText.includes('last') &&
+                              row.innerText.includes('Diagnostics') && !row.innerText.includes('HTTP 410') &&
+                              $('jobs').scrollWidth <= $('jobs').clientWidth+1""")
+                        clickNode('#entries .queueTechnical > summary')
+                        jobs[0]['received']=73*MIB
+                        until(lambda:js("return $('entries').firstElementChild.innerText.includes('60.8%')"))
+                        assert js("""const row=$('entries').firstElementChild;
+                            return row.querySelector('.transferDetails[open] .queueTechnical[open]')!==null &&
+                              row.innerText.includes('HTTP 410') && row.innerText.includes('Listed qualities') &&
+                              row.scrollWidth<=row.clientWidth+1""")
+                        capture(f'demo-diagnostics-{width}')
+                        clickNode('#entries .transferDetails > summary')
+                        jobs[0]['received']=72*MIB
+                        until(lambda:js("return $('entries').firstElementChild.innerText.includes('60.0%')"))
+                        assert js("""return !!$('entries').querySelector('.transferDetails:not([open]) .queueTechnical[open]')""")
+                        # Restore both initial states before the next width.
+                        clickNode('#entries .transferDetails > summary')
+                        clickNode('#entries .queueTechnical > summary')
+                        clickNode('#entries .transferDetails > summary')
+                    if view=='saved':
+                        assert js("""return !$('entries').lastElementChild.querySelector('.openCompletedFolder')""")
+                        clickNode('#entries .queueMore > summary')
+                        assert js("""return [...$('entries').firstElementChild.querySelectorAll('button')].map(b=>b.textContent)""")==[
+                            'Open folder','Remove','Delete…']
+                        clickNode('#entries .openCompletedFolder')
+                        until(lambda:bool(opened))
+                        assert opened.pop()==dict(op='openCompletedFolder',ticket=completed[0]['ticket'])
+                        clickNode('#entries .queueMore > summary')
             click('videos')
             layout(431,1125)
-            clickNode('#reviewTags summary')
+            click('editReviewTags')
             clickNode('#reviewTagForm option[value="remove"]')
             js("$('reviewTagForm').querySelector('textarea').value='Progressive rock'")
             animation_frames()

@@ -63,7 +63,7 @@ async function stagedSavedReview(){
   };
   vm.runInNewContext(section("const dismissedReviewKeys=", "function dismissalNotice(")+
     section("function matchingReview(", "function showSavedReviewChoices(")+
-    section("function liveSavedReview(", "function savedReviewDialog(")+
+    section("function liveSavedReview(", "async function chooseSavedReview(")+
     section("async function review(list,group=", "click($(\"save\"),")+"\nglobalThis.reviewDismissed=reviewDismissed;",view);
   view.showSavedReviewChoices=()=>{};
   const incoming=["item0","item42","newA","newB","newC"].map((id,i)=>({id,height:720,
@@ -628,4 +628,459 @@ async function run(){
   await assert.rejects(review(input(1080)),{name:"AbortError"});
   console.log("PASS: review identity, cleanup at both tabs, unknown resolution, bounded retry, refusal and permission");
 }
-run().then(reviewRetention).then(stagedSavedReview).then(reviewRemoval).then(bulkReview).catch(error=>{console.error(error);process.exitCode=1});
+function compactReview(){
+  const nodes={},get=id=>nodes[id]??={setAttribute(name,value){this[name]=value;}};
+  const rows=Array.from({length:359},(_,i)=>({key:i,kind:i<73?"current":i<352?"attention":"new",
+    check:{checked:i>=73 && (i<320 || i>=352)},card:{remove(){}}}));
+  const view={rows,$:get,click:(button,fn)=>button.click=fn,shadow:{},hlsRow:null,
+    tagKey:r=>r.key,reviewIssue:()=>null,reviewClassification:r=>r.kind,duplicateEvidence:r=>r,
+    renderAttentionLinks:()=>0,streamPicked:()=>false,routing:()=>false,reviewLimit:()=>400,
+    reviewTagBusy:false,busy:false,online:true,canSkipFolderMatch:()=>false,orderReviewCards(){},
+    selection:()=>view.showExceptions()};
+  nodes.hls={hidden:true,classList:{toggle(){}}};
+  vm.runInNewContext(section("let reviewFilter=","let comparedRows=")+
+    section("function showExceptions(","function orderReviewCards(")+
+    section("for(const [filter,[id]] of Object.entries(reviewFilters))","function dismissalNotice("),view);
+  view.selection();
+  assert.equal(get("dismissCurrent").textContent,"Dismiss up-to-date (73)");
+  assert.equal(view.dismissCurrentRows(),73);
+  const picks=()=>view.rows.filter(r=>r.check.checked).map(r=>r.key);
+  const selected=picks();
+  assert.equal(selected.length,254);
+  for(const name of ["filterUpgrades","filterCurrent","filterAll","filterExceptions"]){
+    get(name).click();
+    assert.deepEqual(picks(),selected);
+    assert.equal(view.rows.length,286);
+    assert.equal(get(name)["aria-pressed"],"true");
+    assert.equal(get("reviewFilterButton").textContent,get(name).textContent+" ▾");
+  }
+  assert.equal(get("filterAll").textContent,"All (286)");
+  assert.equal(get("filterExceptions").textContent,"Needs attention (279)");
+  assert.match(get("exceptionSummary").textContent,/7 selected files hidden/);
+  assert.equal(get("undoDismissal").hidden,false);
+  assert.equal(view.undoCurrentRows(),73);
+  assert.equal(view.rows.length,359);
+  console.log("PASS: 359 videos, 73 dismissals, 254 retained selections, 7 hidden picks and Undo");
+}
+
+async function waitingEditor(){
+  const nodes={},get=id=>nodes[id]??=el();
+  function el(){return {options:[],append(){},setAttribute(){},add(o){this.options.push(o);},
+    querySelector(){return this.options.find(o=>o.value==="remove");}};}
+  let finish,sent;
+  const view={el,$:get,click:(b,fn)=>b.click=fn,reviewTagControls(){},
+    Option:class {constructor(text,value){Object.assign(this,{text,value});}},
+    page:"jobs",online:true,snapshot:{tagEditing:true,jobs:[{ticket:"one",state:"Queued",canResetTags:true}]},
+    command:data=>new Promise(resolve=>{sent=data;finish=resolve;})};
+  vm.runInNewContext(section("let tagFieldId=","const emptyReviewTags=")+
+    section("const waitingTagTickets=",'$("waitingTags").ontoggle=')+
+    'waitingTagTickets.add("one");globalThis.editor=waitingTagEditor;waitingTagControls();',view);
+  const {mode,input,button,clear}=view.editor;
+  assert.deepEqual(mode.options.map(o=>o.text),["Merge","Replace","Remove"]);
+  assert.equal(mode.options[2].disabled,true);
+  assert.equal(clear.disabled,true);
+  view.snapshot.waitingTagReset=true;
+  view.waitingTagControls();
+  assert.equal(clear.disabled,false);
+  mode.value="remove";
+  input.value="travel\ntrip=old";
+  const apply=button.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),{op:"editWaitingTags",tickets:["one"],
+    edit:{mode:"remove",tags:["travel","trip=old"]}});
+  assert.equal(clear.disabled,true);
+  finish({note:"Removed"});
+  await apply;
+  const reset=clear.click();
+  assert.equal(sent.edit.mode,"reset");
+  assert.equal(sent.edit.tags.length,0);
+  assert.equal(button.disabled,true);
+  input.value="new draft";
+  input.oninput();
+  mode.value="replace";
+  mode.onchange();
+  finish({note:"Reset"});
+  await reset;
+  assert.equal(input.value,"new draft");
+  assert.equal(mode.value,"replace");
+  console.log("PASS: waiting editor capabilities, targeted removal and late reset preserves new input");
+}
+
+async function copySources(){
+  const address="https://example.org/watch/sample?id=12";
+  const menu={style:{},items:[],setAttribute(){},hidePopover(){this.open=false;},showPopover(){this.open=true;},
+    replaceChildren(...items){this.items=items;},append(item){this.items.push(item);},contains(b){return this.items.includes(b);},
+    matches(){return this.open;},querySelector(){return this.items[0];}};
+  const anchor={href:address,getBoundingClientRect:()=>({left:1,top:1})};
+  const event={isTrusted:true,target:{closest:()=>anchor},preventDefault(){}};
+  const copied=[];
+  const clipboard={writeText:async text=>copied.push(text)};
+  const view={menu,el:(tag,text)=>({tag,text,focus(){},setAttribute(){},select(){this.selected=this.value;}}),
+    $:()=>anchor,navigator:{clipboard},click:(b,fn)=>b.click=fn,clamp:()=>0,innerWidth:332,innerHeight:600,
+    URL,videoPageURL:value=>new URL(value),providerPage:()=>false,xvId:()=>null,note(){}};
+  vm.runInNewContext(section("function safeRecoveryPage(","function pastedPage(")+
+    section("function showRowMenu(",'$("reopenSaved").oncontextmenu='),view);
+  const show=()=>view.showRowMenu(event,anchor);
+  show();
+  assert.equal(copied.length,0);
+  await menu.items[0].click();
+  assert.deepEqual(copied,[address]);
+  show();
+  anchor.href=address+"3";
+  await menu.items[0].click();
+  assert.equal(copied.length,1);
+  assert.equal(menu.open,false);
+  clipboard.writeText=async()=>{throw new Error("Denied");};
+  show();
+  await menu.items[0].click();
+  assert.equal(menu.items[1].selected,anchor.href);
+  assert.equal(menu.items[1].readOnly,true);
+  let deny;
+  clipboard.writeText=()=>new Promise((resolve,reject)=>{deny=reject;});
+  show();
+  const pending=menu.items[0].click();
+  show();
+  deny(new Error("Late refusal"));
+  await pending;
+  assert.equal(menu.items[0].text,"Copy URL");
+  menu.hidePopover();
+  anchor.href=address+"&token=private";
+  show();
+  assert.equal(menu.open,false);
+  console.log("PASS: explicit source copy, stale selection, clipboard denial, late reply and invalid address");
+}
+
+async function incompleteQuality(){
+  const nodes={...controls,scan:{}},messages=[];
+  let reads=0,checks=0,complete=false,changed=false,tab=false,now=1000;
+  const sourceInfo={...info,tags:["original"]};
+  const view={URL,AbortController,AbortSignal,DOMException,performance:{now:()=>now},$:id=>nodes[id],
+    setTimeout:(fn,ms)=>{now+=ms;fn();},setInterval:()=>0,clearInterval:()=>{},
+    reviewTags:{},reviewTagBusy:false,rows:[],inspection:0,location:{href:"playlist"},current:"playlist",panel:{},online:true,suspended:false,
+    snapshot:{settings:{rights:true},discovery:true,hls:true},pageId:async()=>info.id,
+    overLimit:()=>false,resetReviewTags(){},manualLinks(){},draw(){},selection(){},playlistMetadata:()=>null,
+    note:text=>messages.push(text),pendingReviewLinks:()=>[],sourceFields:async()=>info,
+    publicVideoPage:()=>false,retrySite:()=>false,autoEnabled:()=>true,applyPlaylist(){},matchHistory(){},
+    exceptionKey:row=>row.best.height,videoCard:row=>row.card,
+    appendReview:row=>view.rows.push({...row,card:{replaceWith(){}},route:{selected:"folder"}}),
+    loadedVideos:async(a,b,evidence)=>{
+      if(tab) evidence.set(info.sourceId,{row:{info},files:[file(720)],streams:[]});
+      return new Map();
+    },
+    readOne:async()=>{
+      reads++;
+      const identity=changed?{...info,sourceId:"other"}:sourceInfo;
+      return {input:{row:{info:identity},files:[file(480)],streams:[],sourceListFailed:!complete}};
+    },
+    send:async()=>{checks++;return {};}
+  };
+  vm.runInNewContext(section("const codec=f=>","function qualityFiles(")+
+    section("function meetsMinimum(","function chosenFile(")+section("function candidates(","function showChoice(")+
+    section("function inputInfo(","function emptyEvidence(")+section("async function checkVideo(","async function loadDetails(")+
+    section("function batchChoice(","click($(\"save\"),"),view);
+  const advertised=view.candidates({facts:new Set(["Source list unavailable"]),
+    videos:[{info,best:file(480),alternates:[]}],sources:[{info,height:720,url:"https://example.org/check",scope:"page",sameFiles:true}]});
+  view.send=async data=>{if(data.op==="reviewHls") throw error(412);return {};};
+  const partial=await view.reviewBest(advertised,()=>true);
+  assert.equal(advertised.sourceListFailed,true);
+  assert.equal(partial.best.height,480);
+  assert.equal(partial.best.partial,true);
+  assert.deepEqual([...advertised.heights],[720,480]);
+  view.send=async()=>{checks++;return {};};
+  const playlist=()=>view.review([{url:"https://example.org/watch/test"}]);
+  await playlist();
+  assert.equal(reads,2);
+  assert.equal(checks,2);
+  assert(messages.some(text=>text.includes("Rechecking")));
+  const row=view.rows[0],route=row.route;
+  assert.equal(row.best.height,480);
+  assert.equal(row.best.partial,true);
+  row.quality=480;
+  await view.recheckQuality(row);
+  assert.equal(reads,2);
+  row.quality=null;
+  changed=true;
+  await view.recheckQuality(row);
+  assert.equal(checks,2);
+  assert.equal(row.best.height,480);
+  row.checked=false;
+  changed=false;
+  tab=complete=true;
+  await view.recheckQuality(row);
+  assert.equal(row.best.height,720);
+  assert.equal(row.best.partial,false);
+  assert.equal(row.checked,false);
+  assert.equal(row.route,route);
+  assert.deepEqual(row.info.tags,["original"]);
+  const prior=reads;
+  tab=false;
+  await playlist();
+  assert.equal(reads,prior+1);
+  complete=false;
+  let finish;
+  const check=view.checkVideo;
+  view.checkVideo=async(item,args)=>{
+    if(!args.fresh) return check(item,args);
+    view.scanning.abort();
+    return new Promise(resolve=>{finish=resolve;});
+  };
+  await playlist();
+  finish({info,best:file(1080)});
+  await Promise.resolve();
+  assert.equal(view.rows[0].best.height,480);
+  assert.match(messages.at(-1),/Cancelled/);
+  console.log("PASS: single playlist retry, complete low quality, fixed choice, changed identity, tab evidence and cancellation");
+}
+
+async function transferControls(){
+  const nodes={},sent=[];
+  function el(tag,textContent=""){
+    return {tag,textContent,style:{},dataset:{},children:[],classList:{toggle(){},add(){}},
+      setAttribute(){},removeAttribute(){},
+      remove(){if(this.parent) this.parent.children=this.parent.children.filter(child=>child!==this);},
+      append(...items){for(const child of items) if(typeof child==="object"){
+        child.remove();child.parent=this;this.children.push(child);
+      }},
+      insertBefore(child){this.append(child);},
+      replaceChildren(...items){this.children=[];this.append(...items);},
+      querySelectorAll(selector){
+        return this.children.flatMap(child=>[
+          ...(selector.split(",").includes("."+child.className)?[child]:[]),...child.querySelectorAll(selector)]);
+      },
+      querySelector(selector){return this.querySelectorAll(selector)[0];}
+    };
+  }
+  const get=id=>nodes[id]??=el("div");
+  const job={ticket:"1".repeat(16),number:13,title:"Example",state:"Downloading",height:720,
+    received:1024,total:2048,bps:128,pausable:true,destination:"/Downloads/"+"long".repeat(100),
+    recovery:"Link refreshed · 720p selected",sourceChecks:["Previous link expired · HTTP 410"],initialHeight:720};
+  const view={el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
+    snapshot:{jobs:[job],completed:[],events:[],seen:{},settings:{rights:true}},
+    waitingTagTickets:new Set(),inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},
+    send:async data=>{sent.push(data);return {note:"ok"};},note(){}};
+  vm.runInNewContext(section("function units(","function reveal(ticket)")+
+    section("function audioMeasurements(",'for(const [id,name] of Object.entries({videos:'),view);
+  const find=selector=>get("entries").querySelector(selector);
+  view.renderQueue();
+  const details=find(".transferDetails"),technical=find(".queueTechnical");
+  assert.equal(details.open,false);
+  assert.equal(details.children[0].textContent,"#13 · 720p · Downloading");
+  assert.equal(details.children[1].textContent,job.recovery);
+  assert.equal(details.querySelector(".routePath").textContent,"Save to "+job.destination);
+  assert.equal(technical.parent,details);
+  assert.equal(technical.children[0].textContent,"Diagnostics");
+  assert.equal(technical.open,false);
+  assert.equal(find(".transfer").parent,details.parent);
+  assert.equal(find(".figures").parent,details.parent);
+  assert.deepEqual(find(".queueActions").children.map(n=>n.textContent),["Pause","Cancel"]);
+  details.open=technical.open=true;
+  job.received+=512;
+  view.renderQueue();
+  assert(find(".transferDetails").open && find(".queueTechnical").open);
+  assert.equal(find(".percent").textContent,"75.0%");
+  find(".transferDetails").open=false;
+  view.renderQueue();
+  assert(!find(".transferDetails").open && find(".queueTechnical").open);
+  delete job.initialHeight;
+  job.sourceChecks=[];
+  view.renderQueue();
+  assert(!find(".queueTechnical"));
+  view.page="completed";
+  const saved={ticket:job.ticket,filename:"Example.mp4",state:"Saved",number:13,canDelete:true};
+  view.snapshot.completed=[saved];
+  view.renderQueue();
+  assert(!find(".openCompletedFolder"));
+  saved.canOpenFolder=true;
+  view.renderQueue();
+  assert.deepEqual(find(".queueActions").children.map(n=>n.textContent),["Open folder","Remove","Delete…"]);
+  await find(".openCompletedFolder").click();
+  assert.deepEqual({...sent[0]},{op:"openCompletedFolder",ticket:job.ticket});
+  console.log("PASS: transfer folds, progress updates, controls and ticket-only Completed folder action");
+}
+
+async function reviewContinuity(){
+  const nodes={},get=id=>nodes[id]??={};
+  const messages=[],reads=[],late=[],starts=[],links=[];
+  let now=0,pauseAt=60,dialog;
+  const view={URL,AbortController,inspection:0,current:"page",location:{href:"page"},panel:{},
+    snapshot:{settings:{rights:true},discovery:true},online:true,suspended:false,mode:"page",
+    mergedReview:false,reviewTagBusy:false,bulkCheck:null,inspectingCopies:0,hlsRequest:null,
+    $:get,click:(node,fn)=>node.click=fn,performance:{now:()=>now},reviewLimit:()=>400,
+    el:(tag,text)=>({text,append(...parts){this.parts=parts;},setAttribute(){},showModal(){},close(){}}),
+    shadow:{append(node){dialog=node;}},startPlaylist:()=>starts.push("playlist"),
+    collectTabs:refresh=>starts.push(refresh),pasteReview:pasted=>starts.push(pasted),
+    overLimit:()=>false,resetReviewTags(){view.stoppedReview=null;},manualLinks(items=[]){links.push(items);},
+    setTimeout(fn,ms){now+=ms;fn();},setInterval(){},clearInterval(){},draw(){},reconcileTabs(){},
+    selection(){view.stoppedReviewControls();},note:text=>messages.push(text),playlistMetadata:()=>({}),
+    pendingReviewLinks:pending=>[...pending],loadedVideos:async()=>new Map(),reviewSite:item=>new URL(item.url).host,
+    pageId:async url=>url.split("/").pop(),autoEnabled:()=>false,publicVideoPage:()=>false,
+    applyPlaylist(){},appendReview:row=>view.rows.push(row),excludedTabRow:()=>false,
+    submittedTabs:new Set(),tagKey:row=>row.info.id,undo:[],inspectSingle(){}};
+  get("rights").checked=true;
+  vm.runInNewContext(section('click($("scan"),','// Deferred saved rows')+
+    section("async function review(list,group=", 'click($("save"),')+
+    section("function removeAcceptedRows(","const unconfirmedReviews="),view);
+  const entries=n=>Array.from({length:n},(_,i)=>({url:"https://example.org/watch/"+i}));
+  const result=item=>({info:{id:item.id},best:file(720)});
+  const group=(list,tabs=false)=>({tabs,pasted:"original links",pendingLinks:new Map(list.map(i=>[i,i.url])),
+    ignored:0,duplicates:0,ignoredSummary:""});
+  const resume=()=>get("resumeReview").click();
+  const stop=()=>get("scan").click();
+  const restart=confirm=>{
+    get("startOver").click();
+    return dialog.parts.at(-1).parts[Number(confirm)].click();
+  };
+  view.checkVideo=async item=>{
+    reads.push([Number(item.id),now]);
+    if(Number(item.id)===pauseAt){
+      stop();
+      return new Promise(resolve=>late.push(()=>resolve(result(item))));
+    }
+    return result(item);
+  };
+  await view.review(entries(380));
+  assert.equal(get("reviewRemaining").textContent,"60 of 380 reviewed · 320 remaining");
+  assert.equal(links.at(-1).length,0);
+  assert.equal(view.rows.length,60);
+  const accepted=n=>view.removeAcceptedRows(view.rows,Array.from({length:n},(_,index)=>({index})));
+  accepted(12);
+  assert.equal(view.rows.length,48);
+  const original=Object.assign(view.rows[0],{checked:false,override:"480",quality:480,route:{},showTags:true,
+    card:{remove(){}},inspections:new Map(),info:{id:"12",tags:["keep"]}});
+  const before={...original};
+  restart(false);
+  assert.equal(starts.length,0);
+  pauseAt=100;
+  await resume();
+  assert.equal(get("reviewRemaining").textContent,"100 of 380 reviewed · 280 remaining");
+  assert.equal(view.rows.length,88);
+  assert.equal(view.rows[0],original);
+  assert.deepEqual({...original},before);
+  assert.equal(reads[61][0],60);
+  assert(reads.every((entry,i)=>!i || entry[1]-reads[i-1][1]>=1000));
+  view.rows.pop(); // dismissed
+  accepted(87);
+  assert.equal(view.rows.length,0);
+  pauseAt=-1;
+  await resume();
+  late.forEach(resolve=>resolve());
+  await Promise.resolve();
+  assert.equal(view.rows.length,280);
+  assert.equal(view.rows[0].info.id,"100");
+  assert.equal(get("stoppedReview").hidden,true);
+  assert.match(messages.at(-1),/Reviewed 380 of 380/);
+  assert.equal(reads.length,382);
+  // Both slots are interrupted. Neither late reply may publish over the retry.
+  view.publicVideoPage=()=>true;
+  const interrupted=[];
+  view.checkVideo=item=>new Promise(resolve=>{
+    interrupted.push(()=>resolve(result(item)));
+    if(interrupted.length===2) stop();
+  });
+  await view.review(entries(2));
+  assert.equal(view.rows.length,0);
+  assert.equal(get("reviewRemaining").textContent,"0 of 2 reviewed · 2 remaining");
+  view.checkVideo=async item=>result(item);
+  await resume();
+  interrupted.forEach(finish=>finish());
+  await Promise.resolve();
+  assert.equal(view.rows.length,2);
+  // A site's refusal remains in force even after another site was interrupted.
+  const mixed=entries(3),attempted=[];
+  mixed[1].url="https://other.example.org/watch/1";
+  view.mode="group";
+  view.checkVideo=async item=>{
+    attempted.push(item.id);
+    if(item.id==="0") throw error(429);
+    if(attempted.length===2) stop();
+    return result(item);
+  };
+  await view.review(mixed,group(mixed));
+  await resume();
+  assert.deepEqual(attempted,["0","1","1"]);
+  assert.match(view.rows[2].error,/HTTP 429/);
+  // A later result arrives before the first request. It must survive the gap.
+  for(const tabs of [false,true]){
+    const list=entries(4),requests=[];
+    view.mode=tabs?"tabs":"group";
+    view.checkVideo=async item=>{
+      requests.push(item.id);
+      if(item.id==="0" && requests.length===1) return new Promise(resolve=>late.push(()=>resolve(result(item))));
+      if(item.id==="1") setImmediate(stop);
+      return result(item);
+    };
+    await view.review(list,group(list,tabs));
+    assert.equal(view.rows.length,1);
+    assert.equal(view.rows[0].info.id,"1");
+    assert.equal(get("reviewRemaining").textContent,"1 of 4 reviewed · 3 remaining");
+    assert.equal(links.at(-1).length,0);
+    const first=view.rows[0];
+    await resume();
+    late.at(-1)();
+    await Promise.resolve();
+    assert.deepEqual(requests,["0","1","0","2","3"]);
+    assert.equal(view.rows[0],first);
+    assert.equal(view.rows.length,4);
+    view.checkVideo=async()=>{stop();};
+    await view.review(list,group(list,tabs));
+    restart(true);
+    assert.equal(starts.at(-1),tabs?false:"original links");
+  }
+  view.mode="page";
+  await view.review(entries(2));
+  get("rights").checked=false;
+  await resume();
+  assert.equal(view.rows.length,0);
+  get("rights").checked=true;
+  restart(true);
+  assert.equal(starts.at(-1),"playlist");
+  for(const cancel of [()=>{get("rights").checked=false;},()=>{view.location.href="changed";},()=>{}]){
+    view.checkVideo=async item=>{cancel();view.scanning.abort();return result(item);};
+    await view.review(entries(2));
+    assert.equal(view.rows.length,0);
+    assert.equal(view.stoppedReview,null);
+    view.location.href="page";
+    get("rights").checked=true;
+  }
+  console.log("PASS: 60/380, 12 accepted, 88 retained, empty review, repeated stops, pacing, late replies, tabs, restart and revocation");
+}
+
+async function savedReviewCancellation(){
+  const nodes={},get=id=>nodes[id]??={focus(){}};
+  const original=[{info}],messages=[];
+  let finish,started,commits=0;
+  const view={AbortController,$:get,click:(node,fn)=>node.click=fn,rows:original,reviewTags:{},panel:{},
+    savedReview:null,reviewLimit:()=>100,savedMergeRows:()=>original,reviewDismissed:()=>false,
+    current:"page",location:{href:"page"},page:"jobs",suspended:false,online:true,
+    snapshot:{settings:{rights:true},pendingSources:{id:{sourceId:"first"}}},savedReviewBatch:()=>[{id:"id"}],
+    savedMergePlan:()=>({additions:[]}),selection(){},renderNotice(){},note:text=>messages.push(text),
+    commitSavedReview:()=>{commits++;return true;},switchPanel(){}};
+  get("rights").checked=true;
+  vm.runInNewContext(section("async function chooseSavedReview(","function audioMeasurements("),view);
+  for(const phase of ["tabs","discovery","changed"]){
+    const pending=new Promise(resolve=>{started=resolve;});
+    const delayed=()=>new Promise(resolve=>{finish=resolve;started();});
+    view.loadedVideos=phase==="tabs"?delayed:async()=>new Map();
+    view.review=async(list,{stage})=>{await delayed();stage.complete=true;};
+    const run=get("reviewPending").click();
+    get("mergeSavedReview").click();
+    await pending;
+    assert.equal(get("reviewPanel").inert,true);
+    if(phase==="changed"){
+      view.snapshot.pendingSources.id.sourceId="different";
+      finish();
+    }else get("cancelSavedReview").click();
+    await run;
+    finish(new Map());
+    await Promise.resolve();
+    assert.equal(view.rows,original);
+    assert.equal(view.busy,false);
+    assert.equal(get("reviewPanel").inert,false);
+    assert.equal(commits,0);
+  }
+  assert.match(messages.at(-1),/saved queue or review changed/);
+  console.log("PASS: inline saved review cancellation during tab lookup and discovery, stale source rejection");
+}
+
+run().then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
+  .then(bulkReview).then(incompleteQuality).then(reviewContinuity).then(transferControls)
+  .catch(error=>{console.error(error);process.exitCode=1});

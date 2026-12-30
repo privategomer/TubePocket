@@ -31,3 +31,14 @@ __pycache__/
 .pytest_cache/
 tmp*/
 .DS_Store
+
+# Private engine state, original backup and recovered data
+.tubepocket/
+
+# Generated development build marker and packages
+DEV_BUILD
+TubePocket-dev*.tar.gz
+
+# A deploy-<8 hex digit Dev ID> kit copied into a checkout includes copies
+# of the tools and SHA256SUMS. Keep the actual Python sources visible.
+deploy-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/

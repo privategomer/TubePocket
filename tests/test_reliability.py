@@ -679,6 +679,87 @@ class Reliability(unittest.TestCase):
         self.assertEqual(job['height'],720)
         self.assertEqual(len(self.q.history),1)
 
+    def test_recovery_does_not_cycle_direct_files_or_lose_initial_failure(self):
+        first=NEW+'?token=private'
+        second=NEW+'?v=2'
+        third=NEW+'?v=3'
+        item=row(url=first)
+        item['info']['heights']=[1080,720]
+        self.submit(item)
+        transfers=[]
+        def transfer(job,path,pacer):
+            transfers.append(job['url'])
+            if job['url']!=third:
+                raise Problem('Failed '+job['url'],status=404,stage='direct_file')
+            path.write_bytes(b'ok')
+        self.q.fetch=transfer
+        files=[dict(url=url,height=height,ext='mp4') for url,height in
+               [(first,1080),(second,1080),(third,720)]]
+        with patch.object(self.q,'discover',return_value=dict(files=files,streams=[])):
+            job=self.run_job()
+        self.assertEqual(transfers,[first,second,third])
+        self.assertIn('filename',job)
+        summary=self.q.history[0]
+        self.assertEqual(summary['listedHeights'],[1080,720])
+        self.assertFalse(summary['fixedQuality'])
+        self.assertEqual(summary['initialHeight'],1080)
+        self.assertEqual(summary['measuredHeight'],720)
+        self.assertIn('HTTP 404',summary['sourceChecks'][0])
+        self.assertIn('720p',summary['sourceChecks'][-1])
+        self.assertNotIn('private',json.dumps(summary['sourceChecks']))
+
+    def test_best_refresh_keeps_highest_eligible_quality(self):
+        self.submit(row(url=NEW))
+        def transfer(job,path,pacer):
+            if job['url']==NEW:
+                raise Problem('Gone',status=410)
+            path.write_bytes(b'ok')
+        self.q.fetch=transfer
+        files=[dict(url=NEW+str(h),height=h,ext='mp4') for h in (720,1080,1440)]
+        with patch.object(self.q,'discover',return_value=dict(files=files,streams=[])):
+            job=self.run_job()
+        self.assertIn('filename',job)
+        self.assertEqual(job['height'],1440)
+        self.assertEqual(job['initialHeight'],1080)
+
+    def test_empty_segment_body_never_becomes_the_replacement(self):
+        from test_hls import FakeHTTPS,Response
+        base='https://cdn.example.org/'
+        old,new=base+'old.m3u8',base+'new.m3u8'
+        track=b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nmissing.ts\n#EXT-X-ENDLIST\n'
+        net=FakeHTTPS({old:track,base+'missing.ts':lambda:Response(b'',404),
+                       new:track.replace(b'missing',b'empty'),
+                       base+'empty.ts':lambda:Response(b'',**{'Content-Length':'999'})})
+        result=dict(files=[dict(url=NEW,height=720,ext='mp4')],streams=[dict(url=new,height=1080)])
+        self.q.fetch=lambda job,path,pacer:path.write_bytes(b'ok')
+        with patch.object(pocket,'DirectConnection',net):
+            self.queue_stream(old)
+            with patch.object(self.q,'discover',return_value=result) as read:
+                job=self.run_job()
+        self.assertEqual(read.call_count,1)
+        self.assertEqual(net.requests.count(base+'empty.ts'),1)
+        self.assertEqual(job['height'],720)
+        self.assertIn('filename',job)
+        self.assertIn('incomplete segment',' '.join(job['sourceChecks']))
+
+    def test_missing_segment_and_rejected_alternative_are_both_visible(self):
+        from test_hls import FakeHTTPS,Response
+        base='https://cdn.example.org/'
+        url=base+'old.m3u8'
+        track=b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nmissing.ts\n#EXT-X-ENDLIST\n'
+        net=FakeHTTPS({url:track,base+'missing.ts':lambda:Response(b'',404)})
+        with patch.object(pocket,'DirectConnection',net):
+            self.queue_stream(url)
+            result=dict(files=[dict(url=NEW,height=360,ext='mp4')],streams=[])
+            with patch.object(self.q,'discover',return_value=result):
+                job=self.run_job()
+        summary=self.q.summary(job)
+        self.assertNotIn('filename',job)
+        self.assertNotIn('measuredHeight',summary)
+        self.assertIn('segment 1',summary['sourceChecks'][0])
+        self.assertIn('HTTP 404',summary['sourceChecks'][0])
+        self.assertIn('below minimum',summary['sourceChecks'][-1])
+
     def test_refresh_ranks_comparable_fps_and_bitrate(self):
         self.submit(row())
         self.q.fetch=lambda job,path,pacer:path.write_bytes(b'complete')

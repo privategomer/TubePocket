@@ -778,7 +778,8 @@ section:not(.wide) .queueTitle{display:-webkit-box;-webkit-line-clamp:2;-webkit-
 [popover] button{display:block;text-align:left;width:100%;background:transparent;font-size:var(--body);overflow-wrap:anywhere}
 [popover] button:is(:hover,:focus-visible),[popover] button[aria-pressed=true]{background:var(--control)}
 [popover] small{padding:4px 8px}
-#rowMenu button:last-child,#clearAllJobs,.deleteSaved{color:#ffb4bf}
+#rowMenu input{max-width:100%;background:var(--input);border:var(--outline);padding:6px;user-select:text}
+#rowMenu .remove,#clearAllJobs,.deleteSaved{color:#ffb4bf}
 #entries .hold{color:var(--accent)}
 #jobs .item .queueActions{flex:none}
 header strong{display:flex;align-items:center;font-size:var(--heading);white-space:nowrap}
@@ -825,9 +826,8 @@ label.item{cursor:pointer;font-size:var(--body);margin:9px 0}.item>div,.item>spa
 #results article.saved{background:#202b3b;border-color:var(--control-edge)}
 #results article .item{padding:0;border:0;align-items:flex-start}
 #results .item input{margin-top:2px}
-#reviewDefaults{background:var(--well);border:var(--outline);border-radius:var(--card-radius);margin:9px 0 12px}
-#reviewDefaults>details{margin:0;padding:8px 10px}
-#reviewDefaults>details+details{border-top:1px solid #303b4b}
+#reviewDefaults>details:not([open]){display:none}
+#reviewDefaults>details{margin:6px 0 0;padding:8px;background:var(--well);border-radius:var(--radius)}
 #reviewDefaults summary{color:var(--accent);font-weight:650}
 #waitingTags,.itemTagEditor{border:var(--outline);border-radius:var(--radius);padding:7px 9px}
 #reviewTags>summary,#waitingTags>summary,.itemTagEditor>summary,#tagRoutes>summary{color:var(--accent);font-weight:650}
@@ -884,7 +884,7 @@ label.item{cursor:pointer;font-size:var(--body);margin:9px 0}.item>div,.item>spa
 .cleanupResult{white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:isolate}
 #upgradeOutcomes:empty{display:none}
 #upgradeOutcomes{margin-bottom:8px}
-.folderOverride{margin:5px 0}
+.folderOverride,.recheckQuality{margin:4px 0;padding:var(--compact);font-size:var(--secondary);color:var(--accent)}
 .preview small:first-child{color:var(--accent);font-weight:600}
 .metadata{margin:6px 0 0}.metadata summary{color:var(--label);font-weight:600}
 .metadata dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 10px;align-items:baseline;margin:8px 0 0;font-size:var(--body)}
@@ -898,11 +898,16 @@ details{margin-top:10px}#pattern,#copyFallback{width:100%;background:var(--input
 #copyFallback{resize:vertical;user-select:text}
 #reviewToolbar{border:var(--outline);border-radius:var(--card-radius);background:var(--card);padding:6px 7px}
 #reviewToolbar .actionRow{margin:0}
-#reviewFilters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px;margin:3px 0}
-#reviewFilters button{font-size:var(--secondary);padding:4px 5px;text-align:left}
-#reviewFilters button[aria-pressed=true]{background:var(--control)}
-#reviewDefaults details{margin-top:4px}
-#reviewToolbar button{overflow-wrap:anywhere}
+#reviewToolbar button{overflow-wrap:anywhere;font-size:var(--secondary);padding:var(--compact)}
+#reviewMenus{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--gap)}
+#reviewFilterButton{text-align:left;color:var(--accent)}
+#reviewFilters button[aria-pressed=true]{color:var(--accent)}
+#reviewFilters button[aria-pressed=true]::before{content:"✓ "}
+#reviewActions>div:not(:has(button:not([hidden]))){display:none}
+#reviewActions>div:has(button:not([hidden]))~div{border-top:var(--outline);margin-top:4px}
+#reviewActions small{color:var(--accent);font-weight:650}
+#reviewToolbar .actionRow small{flex:1;min-width:0}
+#bulkProgress:empty{display:none}
 #attentionLinks{margin-block:5px}
 #attentionLinks .actionRow{margin-block:0}
 #attentionEntries article{margin-top:5px;padding:7px;background:var(--card);border-radius:var(--radius);overflow-wrap:anywhere}
@@ -942,6 +947,9 @@ header{flex-wrap:wrap;gap:var(--gap)}
 #preferences :is(input,button,select,summary){scroll-margin:8px 6px}
 #jobs #entries .queueRecord{border:var(--outline);border-radius:var(--card-radius);background:var(--card);margin:0 0 7px;padding:9px}
 .queueMore>summary,.queueTechnical>summary,#historyControls>summary,#queueMaintenance>summary{color:#d3deef}
+.transferDetails{margin-top:4px;min-width:0;overflow-wrap:anywhere}
+.transferDetails>summary{font-size:var(--secondary);color:#d3deef}
+.transferDetails>:not(summary){margin:5px 0 0 12px}
 .queueMore .queueActions{margin-top:5px}
 #queueMaintenance{margin:0 0 7px}
 #queueMaintenance button{margin-top:5px}
@@ -963,7 +971,12 @@ header .item{gap:var(--gap);margin:0;color:#d3deef}
 nav{display:flex;align-items:stretch;gap:2px;background:#0c111b;padding:4px;border-radius:12px;margin:12px 0}
 nav button{flex:1;padding:8px 5px;font-size:var(--secondary);min-width:0}
 nav button[aria-pressed=true]{background:#283948}
-#note{margin:10px 0;padding:8px 10px}
+#notice{display:flex;flex-wrap:wrap;align-items:center;column-gap:var(--gap)}
+#note{flex:1;min-width:0;margin:10px 0;padding:8px 10px}
+#savedReviewActions:has(#mergeSavedReview:not([hidden])){flex-basis:100%;margin-bottom:8px}
+#savedReviewActions button{flex:auto}
+#savedReviewActions #mergeSavedReview{color:var(--accent)}
+#savedReviewActions #cancelSavedReview{flex:none;margin-left:auto}
 #permission{border:1px solid #42536b;border-radius:var(--card-radius);padding:10px}
 #permission input{margin-top:2px}
 .saved .prior{color:var(--fill);font-weight:600}
@@ -991,7 +1004,7 @@ button.viewVideo{background:transparent;padding:3px 0}
 .videoCard .videoStatus{margin:6px 0 0 25px}
 .videoCard .videoStatus span,.videoCard .prior{display:block}
 .videoCard .prior{margin-top:4px}
-.videoCard .metadata,.videoCard .preview,.videoCard .videoDiagnostics{margin:6px 0 0 25px}
+.videoCard .metadata,.videoCard .preview,.videoCard .videoDiagnostics{margin:6px 0 0;min-width:0;overflow-wrap:anywhere}
 .videoCard .metadata,.videoCard .preview{border:var(--outline);border-radius:var(--radius);padding:var(--compact);background:#0f1621}
 .videoCard .metadata summary,.videoCard .preview summary{color:var(--accent);font-weight:650}
 .videoCard .preview summary{flex-wrap:wrap}
@@ -1108,30 +1121,47 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <button id="videos">Videos</button><button id="work">Queue</button><button id="done">Completed</button><button id="settings">Settings</button>
 </nav>
 <small id="warning" role="alert" hidden></small>
-<div id="note" role="status">Open a video or a playlist to start.</div>
+<div id="notice"><div id="note" role="status">Open a video or a playlist to start.</div>
+<div id="savedReviewActions" class="actionRow" hidden>
+<button id="mergeSavedReview" hidden>Merge into review</button><button id="replaceSavedReview" hidden>Replace review</button>
+<button id="cancelSavedReview">Cancel</button></div></div>
 <div id="firstPermission"></div>
 <label class="item" id="permission"><input type="checkbox" id="rights" disabled><span>I have permission for automated access and saving the files I choose.<small>Remember on this helper. Reset under Settings → Connection &amp; permissions.</small></span></label>
 <div id="reviewPanel">
 <div class="line toolbar"><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste links</button><button id="collect" aria-describedby="collectHelp">Collect tabs</button><button id="backToPage" hidden>Back to page</button><button id="refreshTabs" hidden>Refresh</button><button id="redetect" title="Check the page and recent playback for stream addresses without fetching media">Redetect</button><button id="scan" hidden>Review again</button></div>
 <small id="collectHelp" hidden></small>
+<div id="stoppedReview" class="fixedControls" hidden>
+<strong>Review stopped</strong>
+<small id="reviewRemaining" role="status"></small>
+<div class="line toolbar"><button id="resumeReview">Resume review</button><button id="startOver">Start over</button></div>
+</div>
 <div id="reviewToolbar" class="fixedControls" role="group" aria-label="Review controls">
-<div id="bulkActions" hidden><div class="actionRow"><button id="checkDuplicates">Check all duplicate qualities</button>
-<button id="cancelDuplicateChecks" hidden>Cancel checks</button><button id="reviewMatches" hidden>Review filename matches</button><button id="bulkUpgrade" hidden>Review upgrades</button></div>
-<small id="bulkProgress" role="status"></small><details id="bulkProblems" hidden><summary>File check issues</summary><div></div></details></div>
-<div id="reviewFilters" role="group" aria-label="Filter videos" hidden>
+<div id="reviewMenus">
+<button id="reviewFilterButton" popovertarget="reviewFilters" disabled>All (0) ▾</button>
+<button id="reviewActionButton" popovertarget="reviewActions">Actions ▾</button></div>
+<div id="reviewFilters" popover role="group" aria-label="Filter videos">
 <button id="filterAll" aria-pressed="true">All</button><button id="filterUpgrades" aria-pressed="false">Upgrades</button>
 <button id="filterCurrent" aria-pressed="false">Up to date</button><button id="filterExceptions" aria-pressed="false">Needs attention</button></div>
-<div id="reviewActions" class="actionRow" hidden>
-<button id="dismissCurrent" hidden>Dismiss up-to-date</button><button id="undoDismissal" hidden>Undo</button>
-<button id="resolveConflicts" hidden>Resolve destination conflicts</button>
-<button id="skipMatches" hidden>Uncheck matches</button><button id="undoMatches" hidden>Undo uncheck</button></div>
-<small id="dismissalStatus" role="status" hidden></small>
+<div id="reviewActions" popover role="group" aria-label="Review actions">
+<div id="bulkActions" hidden><small>Quality and duplicates</small>
+<button id="checkDuplicates">Check all duplicate qualities</button>
+<button id="reviewMatches" hidden>Review filename matches</button><button id="bulkUpgrade" hidden>Review upgrades</button></div>
+<div><small>Selection</small><button id="skipMatches" hidden>Uncheck matches</button>
+<button id="dismissCurrent" hidden>Dismiss up-to-date</button></div>
+<div><small>Editing</small><button id="editReviewTags" hidden>Edit review tags</button>
+<button id="editFilename">Filename pattern</button>
+<button id="resolveConflicts" hidden>Resolve destination conflicts</button></div></div>
+<div class="actionRow"><small id="bulkProgress" role="status"></small>
+<button id="cancelDuplicateChecks" hidden>Cancel checks</button></div>
+<details id="bulkProblems" hidden><summary>File check issues</summary><div></div></details>
+<div class="actionRow"><small id="dismissalStatus" role="status" hidden></small>
+<button id="undoDismissal" hidden>Undo</button><button id="undoMatches" hidden>Undo uncheck</button></div>
 <div id="reviewDefaults" role="group" aria-label="Review settings">
-<details id="reviewTags" hidden><summary>Edit review tags</summary>
+<details id="reviewTags" name="reviewEditor" hidden><summary>Edit review tags</summary>
 <small id="tagScope"></small>
 <div id="reviewTagForm"></div>
 </details>
-<details id="options"><summary>Filename pattern</summary>
+<details id="options" name="reviewEditor"><summary>Filename pattern</summary>
 <label><input type="text" aria-label="Filename pattern" aria-describedby="patternHelp patternError patternAction"
   id="pattern" value="{title}" autocomplete="off" spellcheck="false"></label>
 <div class="line">
@@ -1313,7 +1343,7 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <div id="pendingItems"></div></div>
 <button id="resumeOthers" hidden>Resume others</button>
 <details id="waitingTags" hidden><summary>Edit waiting tags</summary>
-<small>Select waiting jobs below.</small><div id="waitingTagForm"></div>
+<small>Select waiting jobs below. Reset restores their tags at queue entry. Approved folders stay fixed.</small><div id="waitingTagForm"></div>
 </details>
 <div id="jobs"><div id="upgradeOutcomes"></div><div id="entries"></div><div id="queueArt" class="panelArt" aria-hidden="true"></div></div>
 <div id="rowMenu" popover="manual" role="group" aria-label="Queue actions"></div>
@@ -1345,12 +1375,17 @@ let autoChecked=false,directTouched=false,lastCheck=null,pageInput,reviewKey="",
 const pageOrigin=location.origin;
 let sharedPage="";
 const notices={videos:$("note").textContent};
+let savedReview;
+function renderNotice(){
+  const active=savedReview && (page==="jobs" || page==="videos");
+  const message=active?savedReview.message:notices[page]||"";
+  $("note").textContent=message;
+  $("note").hidden=!message;
+  $("savedReviewActions").hidden=!active;
+}
 function note(message,target=page){
   notices[target]=message;
-  if(target===page){
-    $("note").textContent=message;
-    $("note").hidden=!message;
-  }
+  if(target===page) renderNotice();
 }
 const el = (tag,text="")=>{const x=document.createElement(tag); x.textContent=text; return x;};
 function click(node,fn) {
@@ -1623,6 +1658,7 @@ function settingPath(name){
 }
 let openingFolder=false;
 let mode="page", autoStarted=false, mergedReview=false, submitted="", scanTimer;
+let stoppedReview;
 const dismissedTabs=new Set(),submittedTabs=new Set();
 const excludedTabRow=row=>dismissedTabs.has(row.info.id) || submittedTabs.has(tagKey(row)) || reviewDismissed(row);
 // A page stylesheet is reversible even if the site changes its own inline styles.
@@ -1862,8 +1898,10 @@ function switchPanel(name,ticket){
   highlighted=ticket;
   menu.hidePopover();
   $("clearActions").hidePopover();
+  $("reviewFilters").hidePopover();
+  $("reviewActions").hidePopover();
   page=name;
-  note(notices[page]||"");
+  renderNotice();
   panelState();
   renderQueue();
   panel.scrollTop=0;
@@ -2016,7 +2054,7 @@ function syncSettings(cfg) {
       if(k==="pattern") validateFilenameInput();
     }
   }
-  if(!$("rights").checked){scanning?.abort();autoChecked=false;listReads.clear();}
+  if(!cfg.rights || !$("rights").checked) revokeReview();
   if(changed) draw();
 }
 async function flush() {
@@ -2075,12 +2113,12 @@ function autosave(name){
   if(name==="wide"){
     // Apply the gesture once, so subsequent polls respect individual changes.
     for(const details of panel.querySelectorAll("details")){
-      if(!details.closest("[hidden]")) details.open=$("wide").checked;
+      if(!details.closest("[hidden],#reviewDefaults")) details.open=$("wide").checked;
     }
     renderQueue();
   }
   if(name==="rights"){
-    if(!$("rights").checked){scanning?.abort();autoStarted=autoChecked=false;listReads.clear();}
+    if(!$("rights").checked) revokeReview();
     selection();
   }
   if(["pattern","metadata","nameLimit"].includes(name)){
@@ -2579,7 +2617,8 @@ function candidates(evidence){
   const row=group?.videos[0] || (!independent && videos.length===1 &&
     (!streams.length || streams.every(s=>s.scope==="page" && s.sameFiles))?videos[0]:null);
   const files=row?.best?[row.best,...row.alternates]:[];
-  if(files.length || streams.length) return {row,files,streams,fallbackPage:evidence.fallbackPage,publicPage:evidence.publicPage};
+  if(files.length || streams.length) return {row,files,streams,fallbackPage:evidence.fallbackPage,publicPage:evidence.publicPage,
+    sourceListFailed:evidence.facts?.has("Source list unavailable")};
 }
 
 function audioRank(option,language){
@@ -2620,6 +2659,7 @@ async function reviewBest(input,valid,{deadline=performance.now()+REVIEW_BUDGET_
   const heights=new Set(input.heights||[]);
   const requested=input.requested;
   for(const f of files) if(f.height) heights.add(f.height);
+  for(const s of streams) if(s.height) heights.add(s.height);
   let best,stream,partial=false,failure,unavailable;
   const check=()=>{
     if(!valid() || !$("rights").checked || !snapshot?.settings.rights) throw new DOMException("Stopped","AbortError");
@@ -2763,7 +2803,7 @@ async function reviewBest(input,valid,{deadline=performance.now()+REVIEW_BUDGET_
   }
   if(!best && unavailable && trigger && !input.unified) return {stream:unavailable};
   if(!best) throw failure || new Error(requested?requested+"p unavailable":"No available source");
-  best.partial=partial;
+  best.partial=partial || !!input.sourceListFailed;
   best.checkedAt=performance.now();
   if(!requested || !input.confirmedBest || best.height>=input.confirmedBest.height) input.confirmedBest=best;
   return {best,stream};
@@ -2912,6 +2952,7 @@ click($("viewQueued"),()=>{
 });
 function selection() {
   pageControls();
+  stoppedReviewControls();
   const available=rows.filter(eligible);
   const chosen=available.filter(r=>r.checked);
   const stream=streamPicked(),hasStream=!$("hls").hidden;
@@ -2948,7 +2989,7 @@ function selection() {
   if($("collectHelp").textContent!==reason) $("collectHelp").textContent=reason;
   $("backToPage").hidden=mode==="page" && !mergedReview;
   $("backToPage").disabled=busy;
-  $("refreshTabs").hidden=mode!=="tabs";
+  $("refreshTabs").hidden=mode!=="tabs" || !!stoppedReview;
   $("refreshTabs").disabled=busy;
   $("tabHelp").hidden=mode!=="tabs" || !!snapshot?.discovery;
   $("pasteGroup").disabled=busy;
@@ -2958,6 +2999,9 @@ function selection() {
   $("clearPending").disabled=busy || !online;
   for(const btn of $("results").querySelectorAll(".loadDetails"))
     btn.disabled=busy || !online || !$("rights").checked || !snapshot?.settings.rights;
+  const retryLocked=busy || reviewTagBusy || !online || !autoEnabled() || !$("rights").checked ||
+    !snapshot?.settings.rights || !!bulkCheck?.running || inspectingCopies>0 || !!hlsRequest || rows.some(row=>row.checking);
+  for(const btn of $("results").querySelectorAll(".recheckQuality")) btn.disabled=retryLocked;
   for(const button of $("results").querySelectorAll(".applySavedChoice"))
     button.disabled=busy || reviewTagBusy || button.dataset.available!=="true";
   for(const row of rows) if(row.forget){
@@ -3115,7 +3159,8 @@ function showExceptions(){
     if(button.textContent!==text) button.textContent=text;
     button.setAttribute("aria-pressed",String(reviewFilter===filter));
   }
-  $("reviewFilters").hidden=!counts.all && !latestDismissal;
+  $("reviewFilterButton").textContent=$(reviewFilters[reviewFilter][0]).textContent+" ▾";
+  $("reviewFilterButton").disabled=!counts.all && !latestDismissal && reviewFilter==="all";
   const dismiss=$("dismissCurrent");
   dismiss.hidden=!counts.current;
   dismiss.disabled=busy || reviewTagBusy;
@@ -3124,19 +3169,20 @@ function showExceptions(){
   const undoLimit=rows.length+(latestDismissal?.rows.length||0)>reviewLimit();
   $("undoDismissal").disabled=busy || reviewTagBusy || undoLimit;
   $("undoDismissal").title=undoLimit?"Restoring these videos exceeds the current review limit.":"";
-  $("skipMatches").hidden=!rows.some(canSkipFolderMatch);
+  const matches=rows.filter(canSkipFolderMatch).length;
+  $("skipMatches").hidden=!matches;
+  $("skipMatches").textContent="Uncheck matches ("+matches+")";
   $("undoMatches").hidden=!undo.length || streamPicked();
   const conflicts=routing()?destinationGroups(readyTagRows()).reduce((n,group)=>n+group.members.length,0):0;
   $("resolveConflicts").hidden=!conflicts;
   $("resolveConflicts").disabled=busy || reviewTagBusy || !online;
   $("resolveConflicts").textContent="Resolve destination conflicts ("+conflicts+")";
-  $("reviewActions").hidden=[...$("reviewActions").children].every(button=>button.hidden);
   const text=reviewFilter==="all"?"":(counts[reviewFilter]?"":"No videos in this view.")+
     (reviewFilter==="upgrades"?" Review upgrades uses its own selection.":hidden?" Download includes "+hidden+" selected file"+(hidden===1?"":"s")+" hidden by this filter.":selected?"":" Nothing selected.");
   $("exceptionSummary").hidden=!text;
   if($("exceptionSummary").textContent!==text) $("exceptionSummary").textContent=text;
   orderReviewCards();
-  if(focused?.closest("article")?.hidden) $(reviewFilters[reviewFilter][0]).focus({preventScroll:true});
+  if(focused?.closest("article")?.hidden) $("reviewFilterButton").focus({preventScroll:true});
 }
 function orderReviewCards(){
   const results=$("results"),focused=shadow.activeElement;
@@ -3205,9 +3251,10 @@ click($("undoDismissal"),()=>{
   if(busy || reviewTagBusy) return;
   const count=undoCurrentRows();
   if(!count) return;
-  dismissalNotice("Restored "+count+(count===1?" video.":" videos."));
+  dismissalNotice("");
+  note("Restored "+count+(count===1?" video.":" videos."),"videos");
   draw();
-  $(reviewFilters[reviewFilter][0]).focus({preventScroll:true});
+  $("reviewFilterButton").focus({preventScroll:true});
 });
 function effectiveFolderMatch(row){
   return !row.ignoreFolderMatches && row.match;
@@ -3356,7 +3403,7 @@ function showFolderHint(row){
   if(!row.hint) return;
   const folder=effectiveFolderMatch(row),reason=row.matchReason,quality=row.matchQuality;
   if(row.match || row.ignoreFolderMatches){
-    row.folderOverride.textContent=row.ignoreFolderMatches?"Use folder matches for this item":"Ignore folder matches for this item";
+    row.folderOverride.textContent=row.ignoreFolderMatches?"Use matches":"Ignore matches";
     if(!row.folderOverride.parentNode)
       (row.candidateDetails.parentNode?row.candidateDetails:row.hint).after(row.folderOverride);
   }else row.folderOverride.remove();
@@ -3580,6 +3627,8 @@ function showBulkActions(){
   const checking=items.some(row=>row.folderCandidates?.length || row.incompleteCoverage || row.folderOverflow);
   $("bulkActions").hidden=!snapshot?.candidateInspection || (!active && !checking && !eligible);
   $("checkDuplicates").hidden=!checking && !active;
+  const copies=items.reduce((n,row)=>n+(row.folderCandidates?.length||0),0);
+  $("checkDuplicates").textContent="Check all duplicate qualities ("+copies+")";
   $("checkDuplicates").disabled=locked;
   $("cancelDuplicateChecks").hidden=!running;
   $("cancelDuplicateChecks").disabled=!!active?.cancelled;
@@ -3602,6 +3651,7 @@ function showBulkActions(){
     pending && pending+(pending===1?" needs":" need")+" identity confirmation",
     incomplete && "Folder coverage incomplete. See "+settingPath("compareFolders")+"."].filter(Boolean).join(" · ");
   if($("bulkProgress").textContent!==text) $("bulkProgress").textContent=text;
+  $("bulkProgress").hidden=!running && !issues && !incomplete && !active?.cancelled;
   $("bulkProblems").hidden=!issues;
 }
 async function checkDuplicates(){
@@ -4337,7 +4387,8 @@ function tagEditor(box, apply, {list,reset,resetLabel}={}){
   mode.setAttribute("aria-label","Tag edit mode");
   mode.add(new Option("Merge","merge"));
   mode.add(new Option("Replace","replace"));
-  if(box===$("reviewTagForm")) mode.add(new Option("Remove","remove"));
+  const waiting=box===$("waitingTagForm");
+  if(waiting || box===$("reviewTagForm")) mode.add(new Option("Remove","remove"));
   const button=el("button","Apply tags");
   const status=el("small");
   status.setAttribute("role","status");
@@ -4349,11 +4400,19 @@ function tagEditor(box, apply, {list,reset,resetLabel}={}){
   function describe(){
     instructions.textContent=mode.value==="merge"?
       "Merge adds tags and updates matching keys.":mode.value==="remove"?
-      "Remove exact, case-sensitive tags from all ready videos, including item edits. Enter the complete key=value.":
+      "Remove exact, case-sensitive tags from "+(waiting?"selected waiting jobs":"all ready videos, including item edits")+
+      ". Enter the complete key=value.":
       "Replace keeps only the lines you type. Leave the field empty to clear all tags.";
     if(list) input.placeholder=mode.value==="merge"?"Add tags…":"Enter replacement tags…";
   }
-  mode.onchange=()=>{describe();if(box===$("reviewTagForm")) reviewTagControls();};
+  let revision=0;
+  input.oninput=()=>{revision++;};
+  mode.onchange=()=>{
+    revision++;
+    describe();
+    if(waiting) waitingTagControls();
+    else if(box===$("reviewTagForm")) reviewTagControls();
+  };
   describe();
   const run=async operation=>{
     status.textContent="";
@@ -4371,8 +4430,9 @@ function tagEditor(box, apply, {list,reset,resetLabel}={}){
   if(clear){
     actions.append(clear);
     click(clear,()=>run(async()=>{
+      const draft=revision;
       const result=await reset();
-      if(result){
+      if(result && draft===revision){
         input.value="";
         mode.value="merge";
         describe();
@@ -4408,7 +4468,8 @@ function editedTags(row){
 function reviewTagControls(){
   const ready=new Set(readyTagRows().map(tagKey));
   const disabled=!online || busy || reviewTagBusy;
-  $("reviewTags").hidden=!snapshot?.tagEditing || !ready.size;
+  $("editReviewTags").hidden=$("reviewTags").hidden=!snapshot?.tagEditing || !ready.size;
+  $("editReviewTags").textContent="Edit review tags ("+ready.size+")";
   $("tagScope").textContent=reviewTagEditor.mode.value==="remove"?"All "+ready.size+" ready items, including unchecked and hidden videos.":ready.size===1?"Item tags override review tags. Review tags override detected or saved tags.":
     "All "+ready.size+" ready items. Item tags override review tags. Review tags override detected or saved tags.";
   reviewTagEditor.button.disabled=disabled || !ready.size;
@@ -4422,6 +4483,7 @@ function reviewTagControls(){
   }
 }
 function resetReviewTags(){
+  stoppedReview=null;
   reviewTags=emptyReviewTags();
   mergedReview=false;
   convertedHlsReview="";
@@ -4542,6 +4604,14 @@ const reviewTagEditor=tagEditor($("reviewTagForm"),applyBatchTags,{
   reset:()=>applyBatchTags(null),resetLabel:"Reset review tags"
 });
 reviewTagEditor.clear.id="resetTags";
+click($("editReviewTags"),()=>{
+  $("reviewTags").open=true;
+  reviewTagEditor.input.focus();
+});
+click($("editFilename"),()=>{
+  $("options").open=true;
+  $("pattern").focus();
+});
 function itemTagEditor(row){
   const key=tagKey(row),viewKey=JSON.stringify([key,row===hlsRow]);
   const cached=reviewTags.editors.get(viewKey);
@@ -4603,11 +4673,15 @@ let waitingTagBusy=false;
 function waitingTagControls(){
   const showing=page==="jobs" && snapshot?.tagEditing && snapshot.jobs.some(j=>j.state==="Queued");
   $("waitingTags").hidden=!showing;
-  waitingTagEditor.button.disabled=!showing || !online || waitingTagBusy || !waitingTagTickets.size;
+  const disabled=!showing || !online || waitingTagBusy || !waitingTagTickets.size;
+  const extended=snapshot?.waitingTagReset===true;
+  waitingTagEditor.mode.querySelector('[value="remove"]').disabled=!extended;
+  waitingTagEditor.button.disabled=disabled || !extended && waitingTagEditor.mode.value==="remove";
+  waitingTagEditor.clear.disabled=disabled || !extended || !snapshot.jobs.some(j=>waitingTagTickets.has(j.ticket) && j.canResetTags);
 }
-const waitingTagEditor=tagEditor($("waitingTagForm"),async edit=>{
+async function editWaitingTags(edit){
   const tickets=[...waitingTagTickets];
-  if(!tickets.length) return;
+  if(!tickets.length || !online || waitingTagBusy) return;
   waitingTagBusy=true;
   waitingTagControls();
   try{
@@ -4616,6 +4690,9 @@ const waitingTagEditor=tagEditor($("waitingTagForm"),async edit=>{
   }finally{
     waitingTagBusy=false;
   }
+}
+const waitingTagEditor=tagEditor($("waitingTagForm"),editWaitingTags,{
+  reset:()=>editWaitingTags({mode:"reset",tags:[]}),resetLabel:"Reset waiting tags"
 });
 $("waitingTags").ontoggle=renderQueue;
 
@@ -5189,11 +5266,15 @@ async function viewVideo(row,panelActions){
   const open=()=>{
     if(!active()) return;
     const fallback=videoLink(pages[0],"Open in new tab");
+    // Pop-up restrictions can require a second click after waiting for a tab.
+    if(navigator.userActivation?.isActive){
+      options.append(fallback);
+      try{fallback.click();}finally{fallback.remove();}
+      return;
+    }
     options.replaceChildren(fallback);
     options.hidden=false;
-    // Pop-up restrictions can require a second click after waiting for a tab.
-    if(navigator.userActivation?.isActive) fallback.click();
-    else fallback.focus({preventScroll:true});
+    fallback.focus({preventScroll:true});
   };
   const matches=await videoTabs(pages);
   if(!active()) return;
@@ -5336,7 +5417,11 @@ function videoCard(row){
   const why=row.error || (row.deferred?"Details skipped":!row.info.id?"Video identity unavailable":
     row.queued?"Already queued":row.quality && !file?"Quality unavailable. Choose again.":!file?"No eligible source found":
     goneFile(file)?"HTTP 410 · Select to retry":low?"Below your "+minimum+"p minimum":!h?"Unknown quality":"");
-  const status=el("small",[why,file?.partial && "Best confirmed so far",file?.sizeBytes &&
+  const partial=file?.partial && !row.quality;
+  const listed=partial && row.input?.heights?.find(height=>height>h);
+  const status=el("small",[partial && h && "Best confirmed · "+h+"p",listed && listed+"p listed · Could not verify",
+    partial && row.input?.sourceListFailed && "Source list incomplete. Higher qualities may be unchecked.",
+    partial && !listed && !row.input?.sourceListFailed && "Quality check incomplete",why,file?.sizeBytes &&
     "Listed size "+units(file.sizeBytes)].filter(Boolean).join(" · "));
   status.className="videoStatus";
   const overrideHint=el("span");
@@ -5346,6 +5431,12 @@ function videoCard(row){
   if(low && !check.disabled){
     showOverride();
     status.append(overrideHint);
+  }
+  if(partial && canRecheck(row)){
+    const retry=el("button","Recheck quality");
+    retry.className="recheckQuality";
+    click(retry,()=>recheckQuality(row));
+    status.append(retry);
   }
   if(row.error || row.deferred || row.queued || !row.info.title || !row.info.id || !meetsMinimum(file) || goneFile(file))
     status.classList.add("exclusion");
@@ -5516,6 +5607,66 @@ const menu=$("rowMenu");
 shadow.addEventListener("pointerdown",e=>{if(!menu.contains(e.target)) menu.hidePopover();},true);
 window.addEventListener("pointerdown",e=>{if(e.target!==box) menu.hidePopover();},true);
 menu.onkeydown=e=>{if(e.key==="Escape") menu.hidePopover();};
+function showRowMenu(e,anchor,actions){
+  if(!e.isTrusted) return;
+  const link=e.target.closest("a.viewVideo[href],#reopenSaved[href]");
+  const source=link && safeRecoveryPage(link.href);
+  if(!source && !actions) return;
+  e.preventDefault();
+  menu.hidePopover();
+  menu.replaceChildren();
+  menu.setAttribute("aria-label",actions?"Queue actions":"Source page");
+  const r=anchor.getBoundingClientRect();
+  function place(){
+    menu.style.left=clamp(e.clientX||r.left,4,innerWidth-menu.offsetWidth-4)+"px";
+    menu.style.top=clamp(e.clientY||r.top,4,innerHeight-menu.offsetHeight-4)+"px";
+  }
+  if(source){
+    const copy=el("button","Copy URL");
+    menu.append(copy);
+    click(copy,async()=>{
+      // Queue polls can replace the link while the clipboard request is pending.
+      const current=()=>{
+        if(!menu.contains(copy) || !menu.matches(":popover-open")) return false;
+        const selected=link===$("reopenSaved")?link.href:
+          snapshot.jobs.find(job=>job.ticket===anchor.dataset.ticket && job.retry)?.sourcePage;
+        if(selected && safeRecoveryPage(selected)===source) return true;
+        menu.hidePopover();
+        return false;
+      };
+      if(!current()) return;
+      try{
+        await navigator.clipboard.writeText(source);
+      }catch{
+        if(!current()) return;
+        const field=el("input");
+        field.readOnly=true;
+        field.setAttribute("aria-label","Source URL to copy");
+        field.value=source;
+        menu.replaceChildren(el("small","Press Ctrl+C to copy the selected URL."),field);
+        place();
+        field.focus();
+        field.select();
+        return;
+      }
+      if(current()){
+        menu.hidePopover();
+        note("Source URL copied.");
+      }
+    });
+  }
+  actions?.((label,task,disabled=false)=>{
+    const b=el("button",label);
+    b.disabled=disabled;
+    click(b,()=>{menu.hidePopover();return task();});
+    menu.append(b);
+    return b;
+  });
+  menu.showPopover();
+  place();
+  menu.querySelector(":enabled").focus();
+}
+$("reopenSaved").oncontextmenu=e=>showRowMenu(e,e.currentTarget);
 function removeJob(item){
   if(confirm("Remove #"+item.number+" from the queue and discard any partial download?"))
     return command({op:"clearQueue",tickets:[item.ticket]});
@@ -5530,17 +5681,7 @@ function queueTools(line,item,queued,nextUp){
     await command({op,id,ticket,before});
     reveal(ticket);
   };
-  function showMenu(e){
-    if(!e.isTrusted || !online) return;
-    e.preventDefault();
-    menu.hidePopover();
-    menu.replaceChildren();
-    function add(label,task,disabled=false){
-      const b=el("button",label);
-      b.disabled=disabled;
-      click(b,()=>{menu.hidePopover();return task();});
-      menu.append(b);
-    }
+  function queueActions(add){
     if(queued){
       add("Move to top",()=>move("next"),nextUp);
       add("Move to bottom",()=>move("move",null),!line.nextElementSibling?.querySelector(".handle"));
@@ -5548,13 +5689,9 @@ function queueTools(line,item,queued,nextUp){
     if(line.querySelector(".hold"))
       add(item.state==="Paused"?"Resume":"Pause",()=>holdTransfer(item));
     if(item.retry) add(retryLabel(item),()=>retry(item),!snapshot.settings.rights);
-    add("Remove from queue",()=>removeJob(item));
-    menu.showPopover();
-    const r=line.getBoundingClientRect();
-    menu.style.left=clamp(e.clientX||r.left,4,innerWidth-menu.offsetWidth-4)+"px";
-    menu.style.top=clamp(e.clientY||r.top,4,innerHeight-menu.offsetHeight-4)+"px";
-    menu.querySelector(":enabled").focus();
+    add("Remove from queue",()=>removeJob(item)).className="remove";
   }
+  const showMenu=e=>showRowMenu(e,line,online?queueActions:null);
   line.oncontextmenu=showMenu;
   if(!queued) return;
   const grip=el("button","⠿");
@@ -5847,98 +5984,95 @@ function commitSavedReview(staged,merge){
   }
   return true;
 }
-function savedReviewDialog(currentCount,count){
-  const dialog=el("dialog"),title=el("strong","Review saved queue"),details=el("small");
-  dialog.className="upgradeDialog savedReviewDialog";
-  details.textContent="You have "+currentCount+(currentCount===1?" video":" videos")+" in review. The saved batch contains "+
-    count+(count===1?" item.":" items.");
-  const actions=el("div"),merge=el("button","Merge into review"),replace=el("button","Replace review"),
-    cancel=el("button","Cancel"),message=el("small");
-  actions.className="actionRow";
-  merge.id="mergeSavedReview";
-  replace.id="replaceSavedReview";
-  cancel.id="cancelSavedReview";
-  cancel.autofocus=true;
-  message.setAttribute("role","status");
-  actions.append(merge,replace,cancel);
-  dialog.append(title,details,el("small","Replacing the review discards current review edits."),message,actions);
-  shadow.append(dialog);
-  return {dialog,merge,replace,cancel,message};
+async function chooseSavedReview(stage,currentCount,count,total){
+  const merge=$("mergeSavedReview"),replace=$("replaceSavedReview");
+  const limit=reviewLimit();
+  merge.disabled=total>limit;
+  merge.hidden=replace.hidden=false;
+  stage.report("You have "+currentCount+(currentCount===1?" video":" videos")+" in review. The saved batch contains "+
+    count+(count===1?" item.":" items.")+(merge.disabled?" "+total+" videos exceed the limit of "+limit+
+    ". See "+settingPath("maxReview")+". Replace the review or cancel.":"")+
+    " Replacing the review discards current review edits.");
+  $("cancelSavedReview").focus({preventScroll:true});
+  const decision=new Promise(resolve=>{stage.choose=resolve;});
+  const choice=await Promise.race([decision,stage.cancelled]);
+  stage.choose=null;
+  merge.hidden=replace.hidden=true;
+  return choice;
 }
+click($("mergeSavedReview"),()=>savedReview?.choose?.(true));
+click($("replaceSavedReview"),()=>savedReview?.choose?.(false));
+click($("cancelSavedReview"),()=>savedReview?.controller.abort());
+$("savedReviewActions").onkeydown=e=>{
+  if(e.key==="Escape") savedReview?.controller.abort();
+};
 click($("reviewPending"),async()=>{
-  if($("reviewPending").disabled || shadow.querySelector(".savedReviewDialog[open]")) return;
+  if($("reviewPending").disabled || savedReview) return;
   const list=savedReviewBatch();
   if(!list.length) return;
-  const scope=reviewTags,href=current,existing=rows;
+  const batchKey=batch=>JSON.stringify(batch.map(item=>[item,snapshot.pendingSources?.[item.id]]));
+  const scope=reviewTags,href=current,existing=rows,original=batchKey(list);
   const existingVideos=savedMergeRows();
   const currentCount=existingVideos.length;
-  const hasReview=currentCount>0 || manualReviewLinks.size>0 || dismissedReviewKeys.size>0;
-  const {dialog,merge,replace,cancel,message}=savedReviewDialog(currentCount,list.length);
+  const hasReview=currentCount>0 || !!stoppedReview || manualReviewLinks.size>0 || dismissedReviewKeys.size>0;
   const currentScope=()=>!suspended && !panel.hidden && href===current && href===location.href &&
     scope===reviewTags && rows===existing && online && $("rights").checked && snapshot?.settings.rights;
-  const controller=new AbortController();
-  dialog.onclose=()=>{controller.abort();dialog.remove();};
-  click(cancel,()=>{controller.abort();dialog.close();});
-  const estimated=savedMergePlan(existingVideos,list.map(item=>({info:{id:item.id,sourceId:snapshot.pendingSources?.[item.id]?.sourceId}}))
-    .filter(row=>!reviewDismissed(row)));
-  const warnLimit=count=>{
-    merge.disabled=true;
-    message.textContent=count+" videos exceed the limit of "+reviewLimit()+". See "+settingPath("maxReview")+
-      ". Replace the review or cancel.";
-  };
-  if(currentCount+estimated.additions.length>reviewLimit()) warnLimit(currentCount+estimated.additions.length);
-  const batchKey=JSON.stringify(list);
-  let staging=false;
-  async function prepare(mergeChoice){
-    if(staging || controller.signal.aborted || !currentScope()) return;
-    staging=merge.disabled=replace.disabled=true;
-    let tooLarge=false;
-    const stage={controller,rows:[],active:currentScope,report:text=>{message.textContent=text;}};
-    try{
-      busy=true;
-      selection();
-      stage.report("Preparing "+list.length+(list.length===1?" saved item…":" saved items…"));
-      const evidence=new Map(),loaded=await loadedVideos(undefined,true,evidence);
-      if(controller.signal.aborted || !currentScope()) return;
-      await review(list.map(item=>({...item})),{loaded,evidence,recovered:true,stage});
-      if(controller.signal.aborted) return;
-      if(!currentScope() || JSON.stringify(savedReviewBatch())!==batchKey)
-        throw new Error("The saved queue or review changed. Review the saved queue again.");
-      if(!stage.complete && (hasReview || !stage.rows.length)) throw new Error(stage.summary || "Could not prepare the saved review.");
-      // Keep the review intact when the staged identities exceed the limit.
-      if(!commitSavedReview(stage,mergeChoice)){
-        const existing=savedMergeRows();
-        const {additions}=savedMergePlan(existing,stage.rows.filter(row=>!reviewDismissed(row)));
-        warnLimit(existing.length+additions.length);
-        tooLarge=true;
-        return;
-      }
-      dialog.close();
-      note(stage.summary,"videos");
-      switchPanel("videos");
-    }catch(error){
-      if(!controller.signal.aborted){
-        const text=error.message+" Saved review was not changed.";
-        if(hasReview) stage.report(text);
-        else {dialog.close();note(text,"jobs");}
-      }
-    }finally{
-      staging=busy=false;
-      selection();
-      if(dialog.open){
-        merge.disabled=tooLarge;
-        replace.disabled=false;
-      }
-      if(location.href!==current) inspectSingle();
-    }
+  function checkBatch(){
+    if(!currentScope() || batchKey(savedReviewBatch())!==original)
+      throw new Error("The saved queue or review changed. Review the saved queue again.");
   }
-  click(merge,()=>prepare(true));
-  click(replace,()=>prepare(false));
-  dialog.showModal();
-  if(!hasReview){
-    merge.hidden=replace.hidden=true;
-    dialog.children[1].hidden=dialog.children[2].hidden=true;
-    await prepare(false);
+  const controller=scanning=new AbortController();
+  const cancelled=new Promise(resolve=>controller.signal.addEventListener("abort",()=>resolve(null),{once:true}));
+  const stage=savedReview={controller,cancelled,rows:[],active:currentScope,report(text){
+    stage.message=text;
+    renderNotice();
+  }};
+  busy=true;
+  // Only the staged review needs protection. Leave the page and download controls usable.
+  $("reviewPanel").inert=$("pendingPage").disabled=true;
+  panel.scrollTop=0;
+  try{
+    selection();
+    let merge=false;
+    if(hasReview){
+      const incoming=list.map(item=>({info:{id:item.id,sourceId:snapshot.pendingSources?.[item.id]?.sourceId}}))
+        .filter(row=>!reviewDismissed(row));
+      const total=currentCount+savedMergePlan(existingVideos,incoming).additions.length;
+      merge=await chooseSavedReview(stage,currentCount,list.length,total);
+      if(controller.signal.aborted) return;
+      checkBatch();
+    }
+    stage.report("Preparing "+list.length+(list.length===1?" saved item…":" saved items…"));
+    $("cancelSavedReview").focus({preventScroll:true});
+    const evidence=new Map();
+    const loaded=await Promise.race([loadedVideos(undefined,true,evidence),cancelled]);
+    if(controller.signal.aborted) return;
+    checkBatch();
+    await Promise.race([review(list.map(item=>({...item})),{loaded,evidence,recovered:true,stage}),cancelled]);
+    if(controller.signal.aborted) return;
+    checkBatch();
+    if(!stage.complete && (hasReview || !stage.rows.length)) throw new Error(stage.summary || "Could not prepare the saved review.");
+    // Verified identities can change the estimated overlap. Reuse the staged results.
+    if(!commitSavedReview(stage,merge)){
+      const actual=savedMergeRows();
+      const {additions}=savedMergePlan(actual,stage.rows.filter(row=>!reviewDismissed(row)));
+      const choice=await chooseSavedReview(stage,actual.length,list.length,actual.length+additions.length);
+      if(controller.signal.aborted || choice!==false) return;
+      checkBatch();
+      commitSavedReview(stage,false);
+    }
+    note(stage.summary,"videos");
+    if(page==="jobs") switchPanel("videos");
+  }catch(error){
+    if(!controller.signal.aborted)
+      note(error.message+" Saved review was not changed.",page==="videos"?"videos":"jobs");
+  }finally{
+    scanning=savedReview=null;
+    busy=false;
+    $("reviewPanel").inert=$("pendingPage").disabled=false;
+    renderNotice();
+    selection();
+    if(location.href!==current) inspectSingle();
   }
 });
 function audioMeasurements(item){
@@ -5977,7 +6111,10 @@ function renderQueue(){
     }));
   }
   const waiting=new Set(work.filter(j=>j.state==="Queued").map(j=>j.ticket));
-  for(const ticket of waitingTagTickets) if(!waiting.has(ticket)) waitingTagTickets.delete(ticket);
+  if([...waitingTagTickets].some(ticket=>!waiting.has(ticket))){
+    waitingTagTickets.clear();
+    waitingTagEditor.status.textContent="Selection changed. Select the waiting jobs again.";
+  }
   waitingTagControls();
   const selectingTags=!$("waitingTags").hidden && $("waitingTags").open;
   const pending=snapshot.pending||[];
@@ -6064,8 +6201,8 @@ function renderQueue(){
     const nextUp=queued && first===item;
     const cached=old.get(item.ticket);
     const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
-      selectingTags,selectingTags?JSON.stringify(item.tags):""].join("/"):null;
-    const completedStamp=page==="completed"?JSON.stringify([item,compact]):null;
+      selectingTags,waitingTagTickets.has(item.ticket),selectingTags?JSON.stringify(item.tags):""].join("/"):null;
+    const completedStamp=page==="completed"?JSON.stringify([item,compact,online]):null;
     if((queued && cached?.waitingStamp===stamp) || (completedStamp && cached?.completedStamp===completedStamp)){
       list.push(cached);
       continue;
@@ -6088,18 +6225,24 @@ function renderQueue(){
       const {height,audio}=item.sample;
       quality="First segment · "+(height?height+"p"+(audio?" with audio":", no audio detected"):"audio detected, no video");
     }
-    const meta=el("small","#"+item.number+" · "+quality+" · "+state+(snapshot.solo===item.ticket?" · Running alone":""));
+    const details=page==="jobs"?el("details"):title;
+    if(details!==title){
+      details.className="transferDetails";
+      details.open=!!cached?.querySelector(".transferDetails")?.open;
+      title.append(details);
+    }
+    const meta=el(page==="jobs"?"summary":"small","#"+item.number+" · "+quality+" · "+state+(snapshot.solo===item.ticket?" · Running alone":""));
     if(nextUp) meta.className="nextUp";
-    title.append(meta);
+    details.append(meta);
     if(item.cleanup) title.append(...cleanupResults(item));
     if(item.upgradeCount) title.append(el("small","Upgrade · "+item.upgradeCount+" selected · "+
       (item.removeCopies?"Remove after verification":"Keep originals")));
-    if(item.recovery && !item.filename) title.append(el("small",item.recovery));
+    if(item.recovery && !item.filename) details.append(el("small",item.recovery));
     if(item.lateMatch) title.append(el("small","Folder check found a "+item.lateMatch+"p copy after approval"));
     if(item.destination){
       const path=el("small","Save to "+item.destination);
       path.className="routePath";
-      title.append(path);
+      details.append(path);
     }
     if(queued && selectingTags){
       const pick=el("input");
@@ -6147,15 +6290,25 @@ function renderQueue(){
       title.append(figures);
     }
     const timing=audioMeasurements(item);
-    if(item.retried410 || item.timingRetry || timing){
+    if(item.initialHeight!==undefined || item.sourceChecks?.length || item.listedHeights?.length ||
+       item.retried410 || item.timingRetry || timing || item.measuredWidth && item.measuredHeight){
       const technical=el("details");
       technical.className="queueTechnical";
       technical.open=!!cached?.querySelector(".queueTechnical")?.open;
-      technical.append(el("summary","Transfer details"));
+      technical.append(el("summary",page==="jobs"?"Diagnostics":"Transfer details"));
+      if(item.listedHeights?.length)
+        technical.append(el("small","Listed qualities · "+item.listedHeights.map(h=>h+"p").join(", ")));
+      if(item.initialHeight!==undefined){
+        const initial=item.initialHeight?item.initialHeight+"p":"Unknown height";
+        technical.append(el("small","Requested · "+(item.fixedQuality?initial:"Best")+" · Initially selected · "+initial));
+      }
+      for(const check of item.sourceChecks||[]) technical.append(el("small",check));
+      if(item.measuredWidth && item.measuredHeight)
+        technical.append(el("small","Verified file · "+item.measuredWidth+"×"+item.measuredHeight));
       if(item.retried410) technical.append(el("small","Retried with the site name on the playlist host after HTTP 410."));
       if(item.timingRetry) technical.append(el("small",item.filename?"Corrected packet timestamps.":"Tried local timestamp correction."));
       if(timing) technical.append(el("small",timing));
-      title.append(technical);
+      details.append(technical);
     }
     const gone=(item.hlsFailure || item.directFailure)?.status===410;
     const source=item.retry && safeRecoveryPage(item.sourcePage);
@@ -6179,6 +6332,23 @@ function renderQueue(){
     line.append(title);
     const controls=el("div");
     controls.className="queueActions";
+    if(page==="completed" && item.canOpenFolder===true){
+      const open=el("button","Open folder");
+      open.className="openCompletedFolder";
+      open.disabled=!online;
+      click(open,async()=>{
+        open.disabled=true;
+        try{
+          const reply=await send({op:"openCompletedFolder",ticket:item.ticket});
+          note(reply.note,"completed");
+        }catch(error){
+          note(error.message,"completed");
+        }finally{
+          open.disabled=!online;
+        }
+      });
+      controls.append(open);
+    }
     if(item.retry || page==="completed"){
       const remove=el("button","Remove");
       remove.className="remove";
@@ -6231,7 +6401,7 @@ function renderQueue(){
     }else line.append(controls);
     if(!queued && !item.retry && page==="jobs"){
       line.classList.add("transferRow");
-      for(const detail of title.querySelectorAll(".transfer,.figures")){
+      for(const detail of title.querySelectorAll(".transferDetails,.transfer,.figures")){
         detail.classList.add("full");
         line.append(detail);
       }
@@ -6342,7 +6512,7 @@ function jobs(reply) {
   if(previousTags.some(([row,old])=>old!==JSON.stringify(savedTags(row)))) updateReviewTags();
   else if(changedLimit) updatePreviews();
   $("online").textContent=reply.settings.rights?"Connected":"Connected · Permission needed";
-  $("online").title="Helper "+(reply.helperVersion||"connected");
+  $("online").title="Helper "+(reply.helperVersion||"connected")+(reply.helperBuild?" · Dev "+reply.helperBuild:"");
   panelState();
   renderQueue();
   selection();
@@ -6430,12 +6600,31 @@ function show(){
   previewPoster();
 }
 let firstView=true,newVisit=false,suspended=false,dismissed="",hostVisit="";
-for(const id of ["dismiss","clear","positionMenu"]) $(id+"Actions").onbeforetoggle=e=>{
-  if(e.newState!=="open") return;
-  const rect=$(id).getBoundingClientRect(),style=$(id+"Actions").style;
-  style.right=Math.max(4,Math.min(innerWidth-rect.right,innerWidth-314))+"px";
-  style.top=Math.min(rect.bottom+3,innerHeight*.54)+"px";
-};
+for(const id of ["dismiss","clear","positionMenu","reviewFilterButton","reviewActionButton"]){
+  const trigger=$(id),popup=id==="clear"?$("clearActions"):trigger.popoverTargetElement;
+  popup.onbeforetoggle=e=>{
+    if(e.newState!=="open") return;
+    const rect=trigger.getBoundingClientRect(),style=popup.style;
+    style.right=Math.max(4,Math.min(innerWidth-rect.right,innerWidth-314))+"px";
+    style.top=Math.min(rect.bottom+3,innerHeight*.54)+"px";
+  };
+  if(!id.startsWith("review")) continue;
+  popup.addEventListener("click",e=>{
+    if(!e.isTrusted || !e.target.closest("button:enabled")) return;
+    popup.hidePopover();
+    trigger.focus({preventScroll:true});
+  },true);
+  function navigate(e){
+    if(!["ArrowDown","ArrowUp","Home","End"].includes(e.key)) return;
+    e.preventDefault();
+    if(!popup.matches(":popover-open")) popup.showPopover();
+    const buttons=[...popup.querySelectorAll("button:enabled")].filter(b=>!b.closest("[hidden]"));
+    const index=buttons.indexOf(shadow.activeElement);
+    const next=e.key==="Home"?0:e.key==="End"?-1:e.key==="ArrowDown"?(index+1)%buttons.length:index<=0?-1:index-1;
+    buttons.at(next)?.focus();
+  }
+  trigger.onkeydown=popup.onkeydown=navigate;
+}
 function stickyControls(enabled){
   const blocked=hostDismissed();
   $("sticky").checked=enabled;
@@ -6465,6 +6654,8 @@ function minimize(){
   comparisonKey=null;
   ++comparisonRun;
   $("positionMenuActions").hidePopover();
+  $("reviewFilters").hidePopover();
+  $("reviewActions").hidePopover();
   menu.hidePopover();
   monitorPlayback(false);
   $("clearActions").hidePopover();
@@ -6472,7 +6663,6 @@ function minimize(){
   panel.hidden=true;$("toggle").hidden=false;clearInterval(timer);placePanel();
   refreshBadge();
   scanning?.abort();
-  shadow.querySelector(".savedReviewDialog[open]")?.close();
 }
 click($("close"),async()=>{
   minimize();
@@ -6480,6 +6670,7 @@ click($("close"),async()=>{
   if(dirty.size) await flush();
 });
 function suspendPanel(){
+  stoppedReview=null;
   shadow.querySelector(".upgradeDialog[open]")?.close();
   suspended=true;
   playlistIntent="";
@@ -6705,7 +6896,7 @@ function knownHeight(row){
   return Math.max(row.best?.height||0,row.playerMax||0,...row.input?.heights||[],...row.info.heights||[]);
 }
 function below(row,min){
-  return row.best?.height>0 && knownHeight(row)<min;
+  return !row.best?.partial && row.best?.height>0 && knownHeight(row)<min;
 }
 function cleanupList(){
   const targets={};
@@ -6949,7 +7140,7 @@ async function inspectSingle(force=false,includePlayback=false){
     mode="page";autoStarted=false;submitted="";singleId="";
     rows=[];draw();registerTab(null);
   }
-  if(mergedReview && mode==="page") return;
+  if(mode==="page" && (mergedReview || stoppedReview || busy && autoStarted)) return;
   if(newVisit && !document.hidden){
     newVisit=false;
     if($("sticky").checked && !hostDismissed()){
@@ -6988,7 +7179,7 @@ async function inspectSingle(force=false,includePlayback=false){
     }
   }catch(error){
     if(error.name==="AbortError" || href!==location.href) return;
-    if(seq===inspection){
+    if(seq===inspection && !stoppedReview){
       discoveryRefused=[401,403,407,429,451].includes(error.status);
       monitorPlayback(false);
       resetTab();singleId="";registerTab(null);setSources([]);
@@ -7050,7 +7241,7 @@ async function inspectSingle(force=false,includePlayback=false){
   reviewKey=key;
   pageInput=input;
   registerTab(videos.length===1?videos[0]:videos.length?videos:null,!videos.length && sources.length>0,input);
-  if(mode!=="page" || mergedReview || busy || submitted===current) return;
+  if(mode!=="page" || mergedReview || stoppedReview || busy || submitted===current) return;
   $("scan").hidden=!!videos.length || !autoStarted;
   pageControls();
   if(!force && signal && !signal.aborted && discoveryPlayer) tryPlayback(discoveryPlayer);
@@ -7166,10 +7357,10 @@ let tabRevision,tabTimer;
 function reconcileTabs(){
   clearTimeout(tabTimer);
   tabTimer=setTimeout(async()=>{
-    if(mode!=="tabs" || suspended || panel.hidden || privateWindow() || !snapshot?.settings.rights) return;
+    if(mode!=="tabs" || stoppedReview || suspended || panel.hidden || privateWindow() || !snapshot?.settings.rights) return;
     if(!busy && page==="videos" && !document.hidden){
       const state=await send({op:"collectTabs",approved:true}).catch(()=>null);
-      if(state?.status==="ready" && state.revision!==tabRevision && mode==="tabs" && !busy)
+      if(state?.status==="ready" && state.revision!==tabRevision && mode==="tabs" && !busy && !stoppedReview)
         return collectTabs(true).catch(()=>reconcileTabs());
     }
     reconcileTabs();
@@ -7188,12 +7379,16 @@ function addCollectedToMergedReview(collected,links=[]){
   selection();
 }
 async function collectTabs(refresh){
-  const previous=rows;
+  if(refresh && stoppedReview) return;
+  const previous=rows,scope=reviewTags,href=current,stopped=stoppedReview;
+  const valid=()=>!busy && !panel.hidden && !suspended && current===href && location.href===href &&
+    rows===previous && scope===reviewTags && stopped===stoppedReview;
   const counts={streamOnly:0,pages:[]};
   const evidence=new Map(),labels=new Map(),list=await loadedVideos(counts,false,evidence,labels);
+  if(!valid()) return;
   if(snapshot?.discovery && location.protocol==="https:" && !privateWindow() && snapshot.settings.rights && $("rights").checked){
     const session=await send({op:"collectTabs",approved:true});
-    if(busy || panel.hidden || current!==location.href || rows!==previous) return;
+    if(!valid() || !$("rights").checked || !snapshot.settings.rights) return;
     const inputs=new Set([...session.urls,...counts.pages,...Array.from(list.values(),r=>r.recoveryPage)].filter(Boolean));
     const group=groupLinks([...inputs].join("\n"));
     const unlinked=[...list.values()].filter(r=>!r.recoveryPage && r.best);
@@ -7222,13 +7417,15 @@ async function collectTabs(refresh){
     if(!refresh){dismissedTabs.clear();submittedTabs.clear();}
     tabRevision=session.revision;
     if(group.list.length){
-      await review(group.list,{...group,loaded:list,evidence,labels,tabs:true,previous:refresh?previous:null});
+      const entries=[...group.list,...unlinked.map(collected=>({collected}))];
+      await review(entries,{...group,loaded:list,evidence,labels,tabs:true,previous:refresh?previous:null});
     }else{
+      if(!refresh) resetReviewTags();
       rows=[];draw();
       note("No eligible session videos · "+session.status,"videos");
+      for(const row of unlinked) if(!rows.some(r=>r.info.id===row.info.id)) appendReview(row);
     }
-    if(mode!=="tabs" || current!==location.href || panel.hidden) return;
-    for(const row of unlinked) if(!rows.some(r=>r.info.id===row.info.id)) appendReview(row);
+    if(mode!=="tabs" || current!==location.href || panel.hidden || stoppedReview) return;
     if(session.status!=="ready") note("Live tabs only · Firefox session "+session.status,"videos");
     reconcileTabs();
     return;
@@ -7442,6 +7639,7 @@ click($("pasteGroup"),async()=>{
   return pasteReview(pasted);
 });
 async function pasteReview(pasted){
+  const scope=reviewTags,href=current,stopped=stoppedReview;
   const group=groupLinks(pasted);
   if(overLimit(group.list.length,()=>pasteReview(pasted))) return;
   if(!group.list.length){
@@ -7453,15 +7651,17 @@ async function pasteReview(pasted){
     return note("No video links eligible for review · "+group.ignored+" ignored"+group.ignoredSummary,"videos");
   }
   const evidence=new Map(),labels=new Map(),loaded=await loadedVideos(null,false,evidence,labels);
-  if(busy || panel.hidden || current!==location.href || !$("rights").checked) return;
+  if(busy || panel.hidden || suspended || current!==href || href!==location.href || scope!==reviewTags || stopped!==stoppedReview ||
+     !$("rights").checked || !snapshot?.settings.rights) return;
   mode="group";
-  await review(group.list,{...group,loaded,evidence,labels});
+  await review(group.list,{...group,pasted,loaded,evidence,labels});
 }
 function refreshSoon(){
   if(suspended || scanTimer) return;
   scanTimer=setTimeout(()=>{scanTimer=null;inspectSingle();},350);
 }
 window.addEventListener("pagehide",evt=>{
+  stoppedReview=null;
   manualLinks();
   monitorPlayback(false);
   stopDebug();
@@ -7840,9 +8040,20 @@ function playlistProgress(total,phase){
   note((total?"0/"+total:"0")+" reviewed · "+phase,"videos");
 }
 let playlistIntent="",playlistLookup;
+function revokeReview(){
+  if(playlistLookup || scanning || stoppedReview){
+    playlistLookup=null;
+    playlistIntent="";
+  }
+  if(stoppedReview && mode==="page") $("scan").hidden=false;
+  stoppedReview=null;
+  scanning?.abort();
+  autoChecked=false;
+  listReads.clear();
+}
 async function loadPlaylist(url){
   const lookup=playlistLookup={};
-  const active=()=>playlistLookup===lookup && current===url && location.href===url &&
+  const active=()=>playlistLookup===lookup && !stoppedReview && current===url && location.href===url &&
     playlistIntent===url && !panel.hidden && !busy && mode==="page" && $("rights").checked;
   const started=performance.now();
   let total=playlistCountHint();
@@ -7876,7 +8087,7 @@ function startPlaylist(){
   else autoReview();
 }
 function autoReview(){
-  if(panel.hidden || page!=="videos" || mode!=="page" || mergedReview || autoStarted || busy ||
+  if(panel.hidden || page!=="videos" || mode!=="page" || stoppedReview || mergedReview || autoStarted || busy ||
      current!==location.href || singleId || hlsSources.length || submitted===current ||
      !online || !$("rights").checked || !snapshot?.settings.rights) return;
   const list=members(document,current);
@@ -7900,9 +8111,62 @@ function autoReview(){
   review(list).catch(error=>note(error.message));
 }
 click($("scan"),()=>{
-  if(scanning){scanning.abort();return;}
+  if(scanning){scanning.abort("stop-review");return;}
+  if(stoppedReview) return;
   if(!$("rights").checked) return note("Confirm permission under "+settingPath("rights")+" before reviewing.");
   autoStarted=false;submitted="";startPlaylist();
+});
+function canContinueReview(state){
+  return state && state===stoppedReview && state.href===current && current===location.href &&
+    !suspended && !panel.hidden && !busy && !reviewTagBusy && !bulkCheck?.running &&
+    !inspectingCopies && !hlsRequest && !rows.some(row=>row.checking) && online &&
+    $("rights").checked && snapshot?.settings.rights;
+}
+function stoppedReviewControls(){
+  const state=stoppedReview;
+  $("stoppedReview").hidden=!state;
+  if(!state) return;
+  if(!scanning) $("scan").hidden=true;
+  const count=state.done.size,total=state.list.length;
+  const text=count+" of "+total+" reviewed · "+(total-count)+" remaining";
+  if($("reviewRemaining").textContent!==text) $("reviewRemaining").textContent=text;
+  $("resumeReview").disabled=$("startOver").disabled=!canContinueReview(state);
+}
+click($("resumeReview"),async()=>{
+  const state=stoppedReview;
+  if(!canContinueReview(state)) return;
+  const count=Math.max(state.list.reported||0,state.list.length,rows.length+state.list.length-state.done.size);
+  if(count>reviewLimit())
+    return note(count+" videos exceed the limit of "+reviewLimit()+". Change "+settingPath("maxReview")+".","videos");
+  await review(state.list,state.group,state);
+  if(!stoppedReview && mode==="tabs" && current===state.href) reconcileTabs();
+});
+click($("startOver"),()=>{
+  const state=stoppedReview;
+  if(!canContinueReview(state)) return;
+  const dialog=el("dialog"),actions=el("div"),cancel=el("button","Cancel"),restart=el("button","Start over");
+  dialog.className="upgradeDialog restartReview";
+  dialog.setAttribute("aria-label","Start this review over?");
+  actions.className="actionRow";
+  actions.append(cancel,restart);
+  dialog.append(el("strong","Start this review over?"),
+    el("p","TubePocket will discard the current review and scan the source again."),
+    el("p","Queued downloads and saved files are unaffected."),actions);
+  dialog.onclose=()=>dialog.remove();
+  click(cancel,()=>dialog.close());
+  click(restart,()=>{
+    dialog.close();
+    if(!canContinueReview(state)) return;
+    if(state.group?.tabs) return collectTabs(false);
+    if(state.group) return pasteReview(state.group.pasted);
+    resetReviewTags();
+    manualLinks();
+    rows=[];autoStarted=false;submitted="";
+    draw();
+    startPlaylist();
+  });
+  shadow.append(dialog);
+  dialog.showModal();
 });
 // Deferred saved rows need the same HLS comparison as a new review.
 async function bindSavedIdentity(input,id){
@@ -7916,13 +8180,16 @@ async function bindSavedIdentity(input,id){
   const bind=source=>({...source,info:{...source.info,id}});
   return {...input,row:input.row && bind(input.row),streams:input.streams.map(bind),savedId:id};
 }
-async function checkVideo(item,{signal,valid,automatic=autoEnabled(),reuse,requested,label,onQuality}){
+async function checkVideo(item,{signal,valid,automatic=autoEnabled(),reuse,requested,label,onQuality,fresh=false}){
   const deadline=performance.now()+REVIEW_BUDGET_MS;
   const timeout=AbortSignal.any([signal,AbortSignal.timeout(REVIEW_BUDGET_MS)]);
   const publicPage=!item.ext && snapshot.discovery && publicVideoPage(new URL(item.url));
   const stale=reuse?.capturedAt && Date.now()-reuse.capturedAt>=snapshot.reviewSeconds*1000;
   const remote=publicPage && (!reuse || stale || !reuse.publicPage && (reuse.row?.info.sourceId || requested));
-  const row=!remote && reuse?{input:reuse}:await readOne(item,timeout,automatic,label,valid,deadline);
+  const row=!fresh && !remote && reuse?{input:reuse}:await readOne(item,timeout,automatic,label,valid,deadline);
+  if(fresh && (!row.input || !valid() || inputInfo(row.input)?.multiple ||
+      inputInfo(row.input)?.sourceId!==item.sourceId || inputInfo(row.input)?.id!==item.id))
+    throw new Error("Could not confirm the original source page");
   if(!row.input && !reuse) return row;
   let input={...combineEvidence(row.input,reuse),requested};
   if("height" in item && publicPage) input=await bindSavedIdentity(input,item.id);
@@ -7977,65 +8244,163 @@ function reviewSite(item){
   const host=new URL(item.url).hostname;
   return Object.values(providers).find(domain=>matchesHost(host,domain)) || host;
 }
-async function review(list,group=null){
+function canRecheck(row){
+  return row.qualityPage && row.best?.partial && row.best.height>0 && !row.quality && !row.fileChoice &&
+    !row.queued && !row.checking && !row.conflict && !row.recovered;
+}
+async function recheckQualities(targets,controller){
+  const {signal}=controller,scope=reviewTags,href=current;
+  const active=()=>!signal.aborted && scope===reviewTags && current===href && location.href===href &&
+    !suspended && !panel.hidden && online && autoEnabled() && $("rights").checked && snapshot?.settings.rights;
+  let done=0,nextRead=performance.now()+1000;
+  const progress=()=>note("Rechecking incomplete qualities · "+done+" of "+targets.length+" reviewed","videos");
+  progress();
+  const cancelled=new Promise(resolve=>signal.addEventListener("abort",()=>resolve(null),{once:true}));
+  const tabEvidence=new Map();
+  // Tab evidence supplements a fresh page. A delayed tab callback must not block cancellation.
+  const tabs=await Promise.race([loadedVideos(null,false,tabEvidence).catch(()=>new Map()),cancelled,
+    new Promise(resolve=>setTimeout(()=>resolve(new Map()),1000))]);
+  const evidence=new Map(tabEvidence);
+  let failures=0;
+  for(const row of targets){
+    if(!active()) break;
+    const before=row.best,{id,sourceId}=row.info;
+    const valid=()=>active() && rows.includes(row) && canRecheck(row) && row.best===before &&
+      row.info.id===id && row.info.sourceId===sourceId;
+    if(!valid()) continue;
+    const delay=nextRead-performance.now();
+    if(delay>0) await Promise.race([new Promise(resolve=>setTimeout(resolve,delay)),cancelled]);
+    if(!valid()) continue;
+    const tab=tabs.get(id);
+    const reuse=evidence.get(sourceId) || (tab?.best && !tab.conflict && tab.info.sourceId===sourceId &&
+      {row:tab,files:[tab.best,...tab.alternates||[]],streams:[]});
+    nextRead=performance.now()+1000;
+    let updated;
+    try{
+      updated=await Promise.race([checkVideo({id,sourceId,url:row.qualityPage,title:row.info.title},
+        {signal,valid,reuse,fresh:true}),cancelled]);
+    }catch(error){
+      if(!active()) break;
+      const status=error.status??error.issue?.status;
+      if(error.offline || [401,403,407,429,451,503].includes(status))
+        return "Quality recheck stopped · "+(status?"HTTP "+status:"Helper offline");
+    }
+    if(!valid()) continue;
+    if(updated?.info.id===id && updated.info.sourceId===sourceId && !updated.info.multiple &&
+       updated.best?.height>=before.height && updated.best.height<=8640){
+      // Only refresh file choices. Keep this card's metadata, edits and approved route.
+      const card=row.card,previousKey=exceptionKey(row),checked=row.checked;
+      Object.assign(row,updated,{info:{...row.info,heights:updated.info.heights}});
+      if(previousKey!==exceptionKey(row)){
+        delete row.override;
+        row.folderRepeat=false;
+        row.explicitRepeat=false;
+      }
+      matchHistory(row);
+      if(!checked) row.checked=false;
+      card.replaceWith(videoCard(row));
+      selection();
+    }else failures++;
+    done++;
+    progress();
+  }
+  return "Rechecked "+done+" of "+targets.length+" incomplete qualities"+
+    (failures?" · Could not verify "+failures+". Previous choices kept.":"");
+}
+async function recheckQuality(row){
+  if(busy || reviewTagBusy || !canRecheck(row) || !rows.includes(row)) return;
+  const scan=$("scan"),hidden=scan.hidden,caption=scan.textContent;
+  busy=true;
+  scanning=new AbortController();
+  scan.hidden=false;
+  scan.textContent="Cancel";
+  selection();
+  try{
+    const message=await recheckQualities([row],scanning);
+    note(scanning.signal.aborted?"Quality recheck cancelled.":message,"videos");
+  }finally{
+    busy=false;
+    scanning=null;
+    scan.hidden=hidden;
+    scan.textContent=caption;
+    selection();
+    if(location.href!==current) inspectSingle();
+  }
+}
+async function review(list,group=null,resume=null){
   const stage=group?.stage;
+  if(!stage) autoStarted=true;
+  if(!stage && !resume && overLimit(list.length,()=>review(list,group))) return;
+  const controller=scanning=stage?.controller || new AbortController();
   if(!stage){
-    autoStarted=true;
+    playlistLookup=null;
     $("scan").hidden=false;
-    if(overLimit(list.length,()=>review(list,group))) return;
-    if(!group?.previous) resetReviewTags();
-    manualLinks();
+    if(!resume && !group?.previous) resetReviewTags();
+    stoppedReview=null;
     busy=true;
-    rows=[];draw();
+    ++inspection;
+    if(!resume){
+      manualLinks();
+      rows=[];draw();
+    }else selection();
     $("scan").textContent="Stop review";
   }
-  const controller=scanning=stage?.controller || new AbortController();
   const report=stage?.report || (message=>note(message,"videos"));
+  const retainedRows=resume && !group?new Set(rows):null;
   const publishRow=stage?(row,recovery)=>{
     if(recovery) row.recovery=recovery;
     matchHistory(row);
     stage.rows.push(row);
-  }:appendReview;
-  const playlist=group?null:playlistMetadata(list.tags);
-  // Remove confirmed choices as we go. A stop leaves the unvisited tail available.
-  const pending=group?.pendingLinks || new Map(list.filter(item=>item.url).map(item=>[item,item.url]));
-  const mixed=group?.pendingLinks && new Set(list.map(reviewSite)).size>1;
-  const heldSites=new Map();
-  let held=0;
-  let nextRead=0,reused=0,reviewed=0,skipped=0;
-  const issues={streamOnly:0,multiple:0,noFile:0,missingPages:0};
+  }:row=>{
+    if(resume && mergedReview && matchingReview(rows,row.info)) return;
+    appendReview(row);
+  };
+  // Input identity survives card removal, out-of-order completion and repeated stops.
+  // Tab evidence and approval tokens are looked up afresh on each resumption.
+  const state=resume || {
+    href:current,list,done:new Set(),nextRead:0,heldSites:new Map(),
+    playlist:group?null:playlistMetadata(list.tags),
+    pending:group?.pendingLinks || new Map(list.filter(item=>item.url).map(item=>[item,item.url])),
+    issues:{streamOnly:0,multiple:0,noFile:0,missingPages:0},held:0,reused:0,skipped:0
+  };
+  const {done,playlist,pending,heldSites,issues}=state;
+  const todo=list.filter(item=>!done.has(item));
+  const mixed=group?.pendingLinks && new Set(list.filter(item=>item.url).map(reviewSite)).size>1;
   let outcome="complete",stop="",status;
-  const evidence=group?.evidence||new Map();
-  const loaded=group?.loaded || (location.protocol==="https:"?
-    await loadedVideos(null,false,evidence).catch(()=>new Map()):new Map());
-  const cancelled=()=>controller.signal.aborted || !$("rights").checked || location.href!==current || (stage && !stage.active());
-  // Use the helper's two review slots only for one site's public pages. Mixed
-  // batches need the preceding site's response before deciding which URLs to skip.
+  const sameSource=()=>current===state.href && location.href===state.href && $("rights").checked;
+  const cancelled=()=>controller.signal.aborted || !sameSource() || (stage && !stage.active());
+  const deliberatelyStopped=()=>!stage && controller.signal.reason==="stop-review" && sameSource() &&
+    snapshot?.settings.rights && !suspended && !panel.hidden;
+  const aborted=new Promise(resolve=>controller.signal.addEventListener("abort",()=>resolve(null),{once:true}));
+  // Limit concurrent public lookups to two, and serialize mixed-site batches.
   const parallel=snapshot?.discovery && !group?.recovered && !mixed && list.length>1 &&
-    list.every(item=>!item.ext && publicVideoPage(new URL(item.url)));
+    list.every(item=>item.collected || !item.ext && publicVideoPage(new URL(item.url)));
   const checking=new Set(),running=[],ready=new Map();
-  let displayed=0,finished=0;
-  report("0/"+list.length+" reviewed · Starting review…");
+  let displayed=0;
+  report(done.size+"/"+list.length+" reviewed · Starting review…");
   function showProgress(){
     const first=checking.values().next().value;
     if(cancelled() || stop) return;
     if(!first){
-      if(finished<list.length) report(finished+"/"+list.length+" reviewed · Preparing next video…");
+      if(done.size<list.length) report(done.size+"/"+list.length+" reviewed · Preparing next video…");
       return;
     }
     const elapsed=Math.floor((performance.now()-first.started)/1000);
-    report(finished+"/"+list.length+" reviewed · "+first.phase+" · "+
+    report(done.size+"/"+list.length+" reviewed · "+first.phase+" · "+
       first.site+" · "+elapsed+" s"+(checking.size>1?" · 2 in progress":"")+
       (first.info?.author?" · "+first.info.author:""));
   }
   const tick=setInterval(showProgress,1000);
   try{
-    for(const [index,item] of list.entries()){
+    const evidence=group?.evidence || new Map(),labels=group?.labels || new Map();
+    const loaded=group?.loaded || (group || location.protocol==="https:"?
+      await Promise.race([loadedVideos(null,false,evidence,labels).catch(()=>new Map()),aborted]):new Map());
+    for(const [index,item] of todo.entries()){
       if(running.length===2) await running.shift();
       if(stop || cancelled()) break;
       // Completion order must not change playlist order, even for a saved row.
       const publish=(row,recovery)=>{
-        finished++;
+        done.add(item);
         ready.set(index,{row,recovery});
         while(ready.has(displayed)){
           const result=ready.get(displayed);
@@ -8043,13 +8408,18 @@ async function review(list,group=null){
           if(result.row) publishRow(result.row,result.recovery);
         }
       };
+      if(item.collected){
+        const fresh=resume?matchingReview([...loaded.values()],item.collected.info):item.collected;
+        publish(fresh?.best && !rows.some(row=>row.info.id===fresh.info.id)?fresh:null);
+        continue;
+      }
       if(!group?.recovered) item.id=await pageId(item.url,"",item.ext?false:undefined);
       if(stop || cancelled()) break;
       const site=mixed && reviewSite(item);
       if(heldSites.has(site)){
         publish({info:item,checked:false,reviewPage:item.url,
           error:"Skipped · "+site+" returned HTTP "+heldSites.get(site)+" earlier in this review"});
-        held++;reviewed++;
+        state.held++;
         continue;
       }
       const expectedPage=item.url||snapshot?.pendingSources?.[item.id]?.sourcePage;
@@ -8060,10 +8430,11 @@ async function review(list,group=null){
           (!cached?.best || kept.input?.files.some(f=>f.url===cached.best.url))){
         if(!kept.error && !excludedTabRow(kept)){
           publish({...kept,sourceTab:cached?.sourceTab,sources:cached?.sources||[]});
-          pending.delete(item);reused++;reviewed++;continue;
+          pending.delete(item);state.reused++;continue;
         }
       }
       const savedChoice=group?.recovered?{...item,url:await knownRecoveryPage(item,cached)}:undefined;
+      if(cancelled()) break;
       const retained=group?.recovered && snapshot.pendingSources?.[item.id];
       const rediscover=savedChoice?.url?.startsWith("https://") && snapshot.discovery && !retained?.multiple;
       if(rediscover) item.url=savedChoice.url;
@@ -8077,7 +8448,7 @@ async function review(list,group=null){
         applyPlaylist(restored,item.playlistMeta);
         publish(restored,savedChoice);
         pending.delete(item);
-        reused++;reviewed++;continue;
+        state.reused++;continue;
       }
       if(group?.recovered && !item.url){
         publish({info:{...item,title:cached?.info?.title||item.title},checked:false,error:
@@ -8085,7 +8456,7 @@ async function review(list,group=null){
           item.unnamed && !cached?.info?.title?
             "Original title and page were not retained. You can forget this saved choice.":
             "Open TubePocket on the original video tab and review the saved queue again."},savedChoice);
-        reviewed++;continue;
+        continue;
       }
       // Pasted links lack Firefox tab/group IDs. Only link an unambiguous exact page.
       const matches=cached?.sources.filter(s=>s.page===item.url)||[];
@@ -8095,38 +8466,38 @@ async function review(list,group=null){
       const automatic=autoEnabled() && (!group?.recovered || rediscover);
       const reuse=automatic && !item.ext && (evidence.get((await sourceFields(item.url)).sourceId) || (exact && cached.best &&
         {row:cached,files:[cached.best,...cached.alternates||[]],streams:[]}));
+      if(stop || cancelled()) break;
       if(!group?.recovered && !automatic && cached?.best?.height && (!group?.pendingLinks || exact)){
         publish({...cached,sourceTab,sources});
         pending.delete(item);
-        reused++;reviewed++;
+        state.reused++;
         continue;
       }
       const prior=snapshot?.qualityHistory?.[item.id];
       if(!group?.recovered && !reuse && Object.hasOwn(snapshot?.seen||{},item.id) && (!Number.isInteger(prior?.highest) || prior.unknown || prior.ambiguous)){
         publish({info:{id:item.id,title:item.title},deferred:item,playlistMeta:playlist,checked:false,sourceTab,sources},savedChoice);
         pending.delete(item);
-        skipped++;reviewed++;
+        state.skipped++;
         continue;
       }
       // Space page starts by one second. A slow page already consumed that interval.
-      const delay=nextRead-performance.now();
-      if(!reuse && delay>0) await new Promise(resolve=>setTimeout(resolve,delay));
+      const delay=state.nextRead-performance.now();
+      if(!reuse && delay>0) await Promise.race([new Promise(resolve=>setTimeout(resolve,delay)),aborted]);
       if(stop || cancelled()) break;
-      if(reuse) reused++;else nextRead=performance.now()+1000;
-      reviewed++;
+      if(!reuse) state.nextRead=performance.now()+1000;
       async function checkItem(){
         let row;
         const progress={site:new URL(item.url).hostname,started:performance.now(),phase:"Reading page"};
         checking.add(progress);
         showProgress();
         try {
-          row=await checkVideo(item,{signal:controller.signal,valid:()=>!stop && !cancelled(),
+          row=await Promise.race([checkVideo(item,{signal:controller.signal,valid:()=>!stop && !cancelled(),
             automatic,reuse,requested:group?.recovered && item.fixedQuality!==false?item.height:kept?.quality,
-            label:group?.labels?.get(item.url),onQuality(info){
+            label:labels.get(item.url),onQuality(info){
               progress.phase="Checking quality";
               progress.info=info;
               showProgress();
-            }});
+            }}),aborted]);
         } catch(error){
           if(stop || cancelled()) return;
           const http=error.status??error.issue?.status;
@@ -8162,6 +8533,7 @@ async function review(list,group=null){
           checking.delete(progress);
         }
         if(stop || cancelled()) return;
+        if(reuse) state.reused++;
         applyPlaylist(row,group?.recovered?item.playlistMeta:playlist);
         if(group?.recovered){
           if(row.info.id!==item.id || retained?.sourceId && row.info.sourceId!==retained.sourceId){
@@ -8172,6 +8544,8 @@ async function review(list,group=null){
           row.quality=item.fixedQuality===false?null:item.height;
         }
         if(row.issue) issues[row.issue]++;
+        if(!group?.recovered && !item.ext && row.input && row.info.sourceId && !row.info.multiple)
+          row.qualityPage=item.url;
         const supported=!row.issue && row.best?.height>0 && row.best.height<=8640;
         const linked=!group?.recovered && row.info.id===cached?.info.id;
         if(kept && kept.info.id===row.info.id && kept.info.sourceId===row.info.sourceId){
@@ -8188,8 +8562,19 @@ async function review(list,group=null){
       else await task;
     }
     await Promise.all(running);
-    // A refusal or cancellation can leave a gap before a finished row.
-    for(const [,result] of [...ready].sort(([a],[b])=>a-b)) if(result.row) publishRow(result.row,result.recovery);
+    // A gap can precede a completed row. Never flush into a replacement review.
+    if(!cancelled() || deliberatelyStopped()){
+      for(const [,result] of [...ready].sort(([a],[b])=>a-b)) if(result.row) publishRow(result.row,result.recovery);
+    }
+    let rechecked="";
+    if(!group && !stop && !cancelled() && autoEnabled()){
+      const incomplete=rows.filter(row=>!retainedRows?.has(row) && canRecheck(row) && !meetsMinimum(row.best));
+      if(incomplete.length){
+        $("scan").textContent="Cancel";
+        rechecked=" · "+await recheckQualities(incomplete,controller);
+      }
+    }
+    const reviewed=done.size,{reused,held,skipped}=state;
     const summary=group?.recovered?" saved choices":group?" group links · "+reused+" reused · "+group.duplicates+" duplicate"+(group.duplicates===1?"":"s")+" · "+group.ignored+" ignored"+group.ignoredSummary
       :list.reported!=null && list.reported!==list.length?" retrieved · "+list.reported+" reported by the playlist.":" loaded links.";
     if(cancelled()) outcome="cancelled";
@@ -8202,17 +8587,26 @@ async function review(list,group=null){
       (individual?" · "+individual+" to review individually":"")+
       (issues.missingPages?" · "+issues.missingPages+" unavailable":"")+
       (held?" · "+held+" skipped after a site stopped responding or refused requests":"")+
-      (stop?" · Stopped at "+reviewed+" of "+list.length+" ("+stop+")":outcome==="cancelled"?" · Cancelled":"");
+      rechecked+(stop?" · Stopped at "+reviewed+" of "+list.length+" ("+stop+")":outcome==="cancelled"?" · Cancelled":"");
     if(stage) Object.assign(stage,{summary:message,complete:outcome==="complete"});
-    else report(message);
+    else if(!stop && done.size<list.length && deliberatelyStopped()){
+      if(group){
+        const {tabs,pasted,duplicates,ignored,ignoredSummary,pendingLinks,linkIssues,previous}=group;
+        state.group={tabs,pasted,duplicates,ignored,ignoredSummary,pendingLinks,linkIssues,previous};
+      }else state.group=null;
+      stoppedReview=state;
+      report("");
+    }else if(current===state.href && location.href===current) report(message);
   } finally {
     clearInterval(tick);
-    scanning=null;
-    const links=pendingReviewLinks(pending,group?.linkIssues);
+    if(!stage || !group.recovered) scanning=null;
+    // String keys describe rejected links. Unfinished inputs remain outside the results.
+    const visible=!stage && stoppedReview===state?[...pending].filter(([item])=>done.has(item) || typeof item==="string"):pending;
+    const links=pendingReviewLinks(visible,group?.linkIssues);
     if(stage) stage.links=links;
     else{
-      if(!suspended && location.href===current) manualLinks(links);
-      busy=false;$("scan").hidden=!!group;$("scan").textContent="Review again";selection();
+      if(!suspended && sameSource()) manualLinks(links,!!resume);
+      busy=false;$("scan").hidden=!!group || !!stoppedReview;$("scan").textContent="Review again";selection();
       if(location.href!==current) inspectSingle();
     }
   }

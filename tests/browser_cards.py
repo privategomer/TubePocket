@@ -173,7 +173,8 @@ def check_review_cards(js,click,click_node,web,net,request,url,tmp,capture,until
             until(lambda:js("return root.querySelector('#results .viewTabs').hidden"))
             assert js('return [window.savedSignals,window.opened]')==[['b'*32],[]]
             assert checked()
-            js("delete window.batchTabs.direct;window.discarded=true")
+            js("""delete window.batchTabs.direct;window.discarded=true;
+                Object.defineProperty(navigator,'userActivation',{configurable:true,value:{isActive:false}})""")
             click_node('#results .viewVideo')
             until(lambda:js("return !!root.querySelector('#results .viewTabs:not([hidden]) a')"))
             assert js('return window.savedSignals')==['b'*32,'b'*32]
@@ -181,6 +182,11 @@ def check_review_cards(js,click,click_node,web,net,request,url,tmp,capture,until
                 return [link.href,link.target,link.rel,link.textContent];""")==[
                 page,'_blank','noopener noreferrer','Open in new tab']
             assert checked()
+            js("window.batchTabs={};delete navigator.userActivation")
+            click_node('#results .viewVideo')
+            until(lambda:js("return window.opened.length===1"))
+            assert js("return window.opened[0]")==[page,'_blank','noopener noreferrer']
+            assert js("return root.querySelector('#results .viewTabs').hidden")
 
         # A distant card must not request its image until we approach it.
         pages=[page+str(i) for i in range(6)]
@@ -207,6 +213,11 @@ def check_review_cards(js,click,click_node,web,net,request,url,tmp,capture,until
             assert covers[-1] not in requested()
             for width in (332,431,560):
                 layout('float',width)
+                assert js("""const card=$('results').querySelector('article'),box=card.getBoundingClientRect();
+                    return ['.itemTagEditor','.preview'].every(sel=>{
+                      const r=card.querySelector(sel).getBoundingClientRect();
+                      return Math.abs((r.left-box.left)-(box.right-r.right))<=1;
+                    }) && $('reviewToolbar').scrollWidth<=$('reviewToolbar').clientWidth+1""")
                 capture(f'video-card-long-{width}')
             js("$('results').lastChild.scrollIntoView({block:'end'})")
             until(lambda:covers[-1] in requested())

@@ -36,17 +36,52 @@ You need Linux, Firefox with [Tampermonkey](https://addons.mozilla.org/firefox/a
 
 1. Extract TubePocket into a private, writable folder you intend to keep. Open a terminal there as your regular user
 2. For on-demand startup with a systemd user session, run `/usr/bin/python3 pocket.py enable` once. For manual startup, run `/usr/bin/python3 pocket.py start` each session. Both prepare the paired script
-3. Open `private/TubePocket.user.js` in a text editor. In Tampermonkey, choose **Create a new script**, replace the template with the entire file and save
+3. Open the full userscript path printed by the command in a text editor. The file is named `TubePocket.user.js` in the `private` subfolder of your TubePocket installation. In Tampermonkey, choose **Create a new script**, replace the template with the entire file and save
 4. Reload an authorized HTTPS page and choose **Tampermonkey → Open TubePocket**. Open **Settings → Connection & permissions** to check the destination and acknowledge permission. Return to **Videos** to review
 
 Keep `private/` and the installed script out of sync services and public reports. They contain your pairing key. The helper listens on `127.0.0.1:38647`. The script can run on all HTTPS sites. By default you open it on each page. See [automatic checks and privacy](docs/guide.md#automatic-checks-and-privacy).
+
+## Engine controls
+
+Run these commands from the installation folder. The browser uses the same loopback port in both modes.
+
+| Command | Result |
+| --- | --- |
+| `python3 pocket.py status` | Shows the version, engine, startup mode and rollback availability without waking an idle engine |
+| `python3 pocket.py stop` | Waits for shutdown, disables the on-demand socket across logins and checks that the port is free |
+| `python3 pocket.py start` | Starts the helper and restores on-demand startup if you previously used `enable` |
+| `python3 pocket.py restart` | Checks shutdown and port release before starting again |
+
+During normal on-demand use the helper can exit when idle and the socket stays available. After an explicit stop, opening a panel cannot restart it. A manual installation stays manual. Let active jobs and reviews finish and resolve any unsaved queue changes before stopping.
 
 ## Update
 
 1. Let the queue finish. When idle, close the panels and run `/usr/bin/python3 pocket.py stop` from the installation folder
 2. Replace the program files in the same folder, **keeping `private/` intact**
-3. Run `/usr/bin/python3 pocket.py prepare`. Replace the contents of the existing Tampermonkey entry with the regenerated `private/TubePocket.user.js` and save
-4. For manual startup, run `/usr/bin/python3 pocket.py start`. Reload the tabs and open TubePocket. Check the version, connection and folder. [Review any unfinished choices](docs/guide.md#queue-and-recovery) and resume the queue when ready
+3. Run `/usr/bin/python3 pocket.py prepare`. Open the file at the full path printed by the command, copy its contents into the existing Tampermonkey entry and save
+4. Run `/usr/bin/python3 pocket.py start` to resume. Reload the tabs and open TubePocket. Check the version, connection and folder. [Review any unfinished choices](docs/guide.md#queue-and-recovery) and resume the queue when ready
+
+### Test a development build in place
+
+This is the standard way to test TubePocket development builds. Use the same paired installation and Tampermonkey entry for each build. Build and review changes in a separate source checkout. [Prepare a kit and check the handoff](docs/development.md).
+
+Keep the trusted build kit outside the installation. Finish jobs and retries, close the panels and run this command **from the existing paired TubePocket folder**. Substitute the path to the kit.
+
+```bash
+python3 -I /path/to/kit/deploy.py
+```
+
+The script checks the kit checksums, pairing and systemd registration. It also works with older paired installations that have no updater. It leaves the service registration and pairing key in place. Add `--check` for a read-only preview.
+
+The updater verifies the package, checks for unfinished work, stops the engine, protects the original runtime and all of `private/`, and prepares the paired script. It verifies the installed files and restores the previous engine mode. A stopped engine stays stopped. The panel and `python3 pocket.py status` show a short development ID alongside the release number.
+
+Open the full userscript path printed by the deployment command. Copy the file’s contents into the **existing** Tampermonkey entry, save and reload the tabs. You can find the path again with `python3 pocket.py status`. Check the version, destination and history. Keep using this folder and entry for subsequent builds. Each application keeps the same original backup.
+
+Keep the kit for recovery. If deployment is interrupted, repeat the same command with `--recover`.
+
+To return to the original, finish jobs and retries, close panels and run `python3 update.py rollback`. Replace the same Tampermonkey entry again. Rollback restores the original private directory as a unit. Newer data stays in the printed recovery directory. Downloaded media and Tampermonkey preferences are outside the backup. Use disposable media for tests.
+
+Keep `.tubepocket/` as private as `private/`. If the installation is a Git checkout, [check which files deployment changes](docs/troubleshooting.md#git-status-after-testing) before doing any Git work there. See [development build troubleshooting](docs/troubleshooting.md#development-builds) for older installations, interruptions and service conflicts.
 
 ## Common tasks
 
