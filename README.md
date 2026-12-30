@@ -92,7 +92,7 @@ Keep `.tubepocket/` as private as `private/`. If the installation is a Git check
 | Upgrade a local video | In **Folder candidates**, click **Check quality**, then **Upgrade to 1080p** if offered. By default, TubePocket removes selected older copies after verifying the upgrade. Uncheck the removal option to keep both versions. [See the safeguards](docs/guide.md#upgrade-an-existing-video) |
 | Check and upgrade several copies | Choose **Check all duplicate qualities** and confirm the filename matches you recognize. Open **Upgrades → Review upgrades**, check destinations and the permanent removal count, then choose **Queue selected upgrades** |
 | Link an existing file to its page | In **Folder candidates**, choose [Add source tags](docs/guide.md#add-source-tags-to-an-existing-video). Confirm one file to replace it with a verified tagged copy. No backup is kept |
-| Name files consistently | Under **Videos → Filename pattern**, try `{author\|\|uploader\|\|site} - {title}{? ({date})} [{quality}]`. Missing dates omit their parentheses and spacing |
+| Name files consistently | Under **Videos → Actions → Filename pattern**, try `{author\|\|uploader\|\|site} - {title}{? ({date})} [{quality}]`. Missing dates omit their parentheses and spacing |
 | Sort by tag | In **Settings → Folders & organization → Route downloads by tag**, map `Pink Floyd` to an existing `Pink Floyd` subfolder. In **Edit review tags**, merge `Pink Floyd`, click **Apply tags** and check each destination |
 | See artwork | Turn on **Settings → Browser & appearance → Show video thumbnails** to request images for visible and nearby cards. It starts off |
 | Return to the player | Choose **View video** or click the thumbnail. If several matching tabs are open, select one |

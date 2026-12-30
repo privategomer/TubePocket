@@ -178,7 +178,7 @@ Use **Actions → Open folder** on a result to open the actual folder used for t
 
 [See the Settings panel](settings.png). Expand any group to edit it. **Connection & permissions** is shaded and stays above the scrolling settings list. It shows connection and save status even when collapsed. Expand it to review permission, helper mode, queue status and destination. It starts collapsed when connected with permission granted. For a first visit, you can also grant permission in **Videos**. If a field is invalid, use **Fix setting** to jump to it. Other valid changes can still save.
 
-**Show details** opens every section on the current tab, including nested settings and the **Download history** and **List maintenance** sections on Completed. **Hide details** folds them again. You can still open and close individual sections.
+**Show details** expands sections on the current tab, including nested settings and the **Download history** and **List maintenance** sections on Completed. **Hide details** folds them again. You can still open and close individual sections. Both controls leave the **Filename pattern** and **Edit review tags** editors unchanged. Open either editor from **Videos → Actions**.
 
 Warnings include the path to the relevant setting. Find **Settings → Duplicate checks → Advanced folder scan limits** and **Settings → Performance → Advanced review and transfer limits**. Queue and Completed keep less common controls under **Actions** and **List maintenance**.
 

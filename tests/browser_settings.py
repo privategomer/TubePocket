@@ -162,16 +162,26 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
             for expanded in (True,False):
                 click('sizing')
                 until(lambda:queue.config['wide']==expanded)
-                states=js("""return [...root.querySelectorAll('details')].filter(d=>!d.closest('[hidden]'))
+                states=js("""return [...root.querySelectorAll('details:not([name="reviewEditor"])')]
+                    .filter(d=>!d.closest('[hidden]'))
                     .map(d=>[d.id||d.className,d.open])""")
                 assert states and all(value==expanded for _,value in states),(tab,states)
                 if tab=='done':
                     assert {'historyControls','queueMaintenance'}<=dict(states).keys()
+                if tab=='videos':
+                    assert 'detection' in dict(states),states
+                    # Show details leaves the editors closed. Hide details preserves the one opened via Actions.
+                    if expanded:
+                        assert js("return !$('options').open && !$('reviewTags').open")
+                        click('editFilename')
+                    assert js("return $('options').open && $('patternFields').checkVisibility()")
+                    if not expanded:
+                        click_node('#options > summary')
                 if expanded and tab in ('settings','videos'):
                     field='embeddingMode' if tab=='settings' else 'patternFields'
                     js(f"$('{field}').scrollIntoView({{block:'center'}})")
                     capture('dropdown-'+field,'#'+field)
-        print('PASS · Show and Hide details cover visible and nested sections on all four tabs')
+        print('PASS · Show and Hide details cover all four tabs and leave review editors unchanged')
         print('PASS · Firefox Settings fixed controls, independent scroll, background status, keyboard and autosave')
     finally:
         click_node(f'button[data-dock="{original["dock"]}"]')
