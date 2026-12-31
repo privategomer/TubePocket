@@ -1096,6 +1096,7 @@ function typedOpaquePlayerSources(){
   const block=setup([push(media),push(alternate)]);
   const matched=files(`start();\n${block}\nafter();\n${push("https://cdn.example.org/decoy")}`);
   assert.deepEqual(matched.map(f=>[f.url,f.ext,f.height]),[[media,"mp4",480],[alternate,"mp4",0]]);
+  assert(matched.every(f=>f.via==="Player list"),"Opaque choices must use the existing direct diagnostic vocabulary");
   assert(matched.every(f=>!view.meetsMinimum(f)),"The measured 480p source and unknown alternate are below 720p");
   for(const currentSrc of ["","blob:https://example.org/session"]){
     const listed=files(setup([push(media)],"player"),{currentSrc});

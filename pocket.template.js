@@ -693,7 +693,7 @@ function inspectPage(doc,href,playback,lists=new Map()){
               for(const url of urls){
                 const current=url===video.currentSrc;
                 const height=current?video.videoHeight:0;
-                add(url,height,"video/mp4",video,"Player settings",!!height,null,
+                add(url,height,"video/mp4",video,"Player list",!!height,null,
                   {width:current?video.videoWidth:0,inferPathHeight:false});
               }
             }
