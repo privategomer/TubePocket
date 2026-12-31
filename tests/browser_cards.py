@@ -145,7 +145,7 @@ def check_review_cards(js,click,click_node,web,net,request,url,tmp,capture,until
             assert queue.config['minimum']==1080
             assert js("return $('results').querySelector('.videoStatus').textContent.includes('Minimum overridden')")
             capture('video-card-override')
-            assert js("return $('dismissLow').hidden")
+            assert js("return $('dismissLow').disabled && $('dismissLow').textContent.endsWith('(0)')")
 
             # An incomplete list still has a best confirmed height. Only this review loses the card.
             queue.action(dict(op='settings',showThumbnails=False))
@@ -156,11 +156,11 @@ def check_review_cards(js,click,click_node,web,net,request,url,tmp,capture,until
                 click('pasteGroup')
                 until(lambda:js("return !$('pasteGroup').disabled && $('results').textContent.includes('Source list incomplete')"))
             click('filterExceptions')
-            assert js("return $('dismissLow').textContent==='Dismiss below 1080p (1)'")
+            assert js("return $('dismissLow').textContent==='Below configured minimum (1)'")
             for attempt in range(2):
                 click('reviewActionButton')
                 click_node('#dismissLow')
-                assert js("""return !$('results').querySelector('.videoCard') && $('dismissLow').hidden &&
+                assert js("""return !$('results').querySelector('.videoCard') && $('dismissLow').disabled &&
                     !$('undoDismissal').hidden && $('filterAll').textContent==='All (0)'""")
                 if attempt==0:
                     click('undoDismissal')

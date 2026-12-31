@@ -1,5 +1,8 @@
 """All playback and transfer inputs are synthetic."""
+import json
+import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -64,6 +67,158 @@ class Recovery(unittest.TestCase):
                         self.assertNotIn('publication',job)
                 finally:
                     fixture.doCleanups()
+
+    def test_boolean_migration_and_supported_mode_updates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prefs = root/'settings.json'
+            legacy = dict(minimum=720,parallel=2,kib=0,metadata=False)
+            for enabled,expected in ((None,'off'),(False,'off'),(True,'separate')):
+                prefs.write_text(json.dumps(legacy if enabled is None else dict(legacy,keepUnverified=enabled)))
+                q = pocket.Queue(root,prefs=prefs)
+                self.assertEqual(q.action(dict(op='status'))['settings']['unverifiedMode'],expected)
+            for mode in ('completed','separate','off','completed'):
+                q.action(dict(op='settings',unverifiedMode=mode))
+                q = pocket.Queue(root,prefs=prefs)
+                self.assertEqual(q.config['unverifiedMode'],mode)
+                self.assertEqual(q.config['keepUnverified'],mode!='off')
+            q.action(dict(op='settings',keepUnverified=True))
+            self.assertEqual(q.config['unverifiedMode'],'completed')
+            for value in ('normal',None,True,1,{}):
+                with self.assertRaisesRegex(pocket.Problem,'unverifiedMode received .*off, separate or completed'):
+                    q.action(dict(op='settings',unverifiedMode=value))
+
+    def test_separate_retains_first_candidates_measurements_after_another_source_fails(self):
+        fixture = test_source_audio.SourceAudio()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        q = fixture.queue
+        q.action(dict(op='settings',unverifiedMode='separate',metadata=True,exportSource=True,
+                      pattern='{title} [{quality}] {height}',nameLimit=64))
+        old = fixture.stream('first',height=120,audio_seconds=1)
+        fixture.stream('second',height=144,audio_seconds=.5)
+        separate = fixture.library/pocket.UNVERIFIED_FOLDER
+        separate.mkdir(parents=True)
+        (separate/'Example [120p] 120.json').write_text('keep this collision')
+        job = fixture.queue_job(old,fixed=False)
+        self.assertIn('unverifiedPath',job,job['state'])
+        path = Path(job['unverifiedPath'])
+        self.assertEqual(path,separate/'Example [120p] 120 (2).mp4')
+        self.assertIn('second.ts',[Path(u).name for u in fixture.net.requests])
+        exported = json.loads(path.with_suffix('.json').read_text())
+        self.assertEqual(q.action(dict(op='status'))['jobs'][0]['measuredHeight'],120)
+        self.assertEqual(exported['measuredHeight'],120)
+        self.assertEqual(exported['selectedHeight'],120)
+        self.assertEqual(exported['sourcePage'],fixture.page)
+        self.assertEqual(exported['tags'],['edited'])
+        self.assertNotIn('verifiedQuality',exported)
+        self.assertEqual(exported['unverifiedReason'],job['unverifiedReason'])
+        self.assertEqual(exported['measured']['bytes'],path.stat().st_size)
+        self.assertEqual((separate/'Example [120p] 120.json').read_text(),'keep this collision')
+        self.assertFalse(q.records or q.history or q.batch_saved)
+
+    def test_changed_retained_candidate_or_revoked_permission_blocks_publication(self):
+        for change in ('rewrite','rewrite after tagging','revoke','off'):
+            with self.subTest(change=change):
+                fixture = test_source_audio.SourceAudio()
+                fixture.setUp()
+                try:
+                    q = fixture.queue
+                    q.action(dict(op='settings',unverifiedMode='completed',
+                                  embeddingMode='detailed' if change=='rewrite after tagging' else 'off'))
+                    url = fixture.stream('short',audio_seconds=1)
+                    keep = q.keep_unverified
+                    def changed(job,library,candidate):
+                        def rewrite(*args):
+                            path = candidate[0]
+                            stamp = path.stat()
+                            with path.open('r+b') as media:
+                                media.write(b'changed')
+                            os.utime(path,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
+                        if change=='rewrite after tagging':
+                            with patch.object(q,'index_quality',side_effect=rewrite):
+                                return keep(job,library,candidate)
+                        if change=='rewrite':
+                            rewrite()
+                        else:
+                            q.action(dict(op='settings',**(
+                                {'rights':False} if change=='revoke' else {'unverifiedMode':'off'})))
+                        return keep(job,library,candidate)
+                    with patch.object(q,'keep_unverified',side_effect=changed) as intercepted:
+                        job = fixture.queue_job(url)
+                    intercepted.assert_called_once()
+                    self.assertNotIn('filename',job)
+                    self.assertFalse(q.records or q.history)
+                    self.assertFalse(list(fixture.library.glob('*.mp4')))
+                finally:
+                    fixture.doCleanups()
+
+    def test_playable_non_aac_source_keeps_its_audio_and_tags(self):
+        fixture = test_source_audio.SourceAudio()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        q = fixture.queue
+        q.action(dict(op='settings',unverifiedMode='completed'))
+        url = fixture.stream('mp3',audio_seconds=1,audio_codec='libmp3lame')
+        job = fixture.queue_job(url)
+        self.assertIn('filename',job,job['state'])
+        self.assertIn('tags embedded',job['state'])
+        self.assertIn('unverifiedReason',q.history[0])
+        self.assertIsNone(q.quality_history()[job['id']]['highest'])
+        path = fixture.library/job['filename']
+        self.assertEqual(hls.playable_codecs(path)['audio'],'mp3')
+        self.assertEqual(pocket.container_tags(path,['keywords'])['keywords'],'edited')
+
+    def test_changed_candidate_after_destination_checks_is_never_linked(self):
+        fixture = test_source_audio.SourceAudio()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        q = fixture.queue
+        q.action(dict(op='settings',unverifiedMode='completed',embeddingMode='off'))
+        url = fixture.stream('short',audio_seconds=1)
+        publish = q.publish_files
+        def changed(job,stage,*args,**options):
+            stage.write_bytes(b'changed before link')
+            return publish(job,stage,*args,**options)
+        with patch.object(q,'publish_files',side_effect=changed):
+            job = fixture.queue_job(url)
+        self.assertIn('changed before publication',job['state'])
+        self.assertNotIn('filename',job)
+        self.assertFalse(list(fixture.library.glob('*.mp4')) or q.records or q.history)
+
+    def test_failed_tagging_keeps_decoded_original_and_warning(self):
+        fixture = test_source_audio.SourceAudio()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        q = fixture.queue
+        q.action(dict(op='settings',unverifiedMode='completed',metadata=True))
+        url = fixture.stream('short',audio_seconds=1)
+        with patch.object(pocket,'embed_tags',side_effect=pocket.Problem('tag failure')):
+            job = fixture.queue_job(url)
+        self.assertIn('tag embedding failed, original kept',job['state'])
+        self.assertIsNone(q.quality_history()[job['id']]['highest'])
+        path = fixture.library/job['filename']
+        hls.decode_streams(path,'mov',('V:0','a:0'),lambda:None)
+        self.assertEqual(json.loads(path.with_suffix('.json').read_text())['unverifiedReason'],job['unverifiedReason'])
+
+    def test_sidecar_error_keeps_completed_warning_and_respects_filename_limit(self):
+        fixture = test_source_audio.SourceAudio()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        q = fixture.queue
+        q.action(dict(op='settings',unverifiedMode='completed',metadata=True,embeddingMode='off',
+                      pattern='{quality} '+'x'*65+'{title}',nameLimit=64))
+        url = fixture.stream('short',audio_seconds=1)
+        with patch.object(pocket,'sidecar',side_effect=OSError('metadata unavailable')):
+            job = fixture.queue_job(url)
+        path = fixture.library/job['filename']
+        self.assertEqual(len(path.stem.encode()),64)
+        self.assertTrue(path.name.startswith('120p '))
+        self.assertTrue(path.is_file())
+        self.assertFalse(path.with_suffix('.json').exists())
+        self.assertIn('metadata failed',q.history[0]['state'])
+        self.assertFalse(q.history[0]['hasMetadata'])
+        self.assertEqual(q.history[0]['unverifiedReason'],job['unverifiedReason'])
 
     def test_best_can_advance_past_equal_copy_to_higher_alternative(self):
         fixture = test_reliability.Reliability()

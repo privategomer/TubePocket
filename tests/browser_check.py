@@ -564,7 +564,7 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     assert '42 of 42' in summary and 'individually' not in summary,summary
     assert web.requests[start:]==['/recovered/video/','/recovered/video/canonical']
     assert js("""return !$('qualityPicker').checked && $('results').querySelectorAll('.quality select').length===42 &&
-        $('filterExceptions').textContent==='Needs attention (0)' && $('tabHelp').hidden && $('allLabel').textContent==='Select ready (42)' &&
+        $('filterExceptions').textContent==='Needs attention (0)' && $('tabHelp').hidden && $('allLabel').textContent==='Select visible (42)' &&
         [...$('results').children].every(a=>a.querySelector('.quality select').value==='720')""")
     click('settings')
     click('qualityPicker')
@@ -614,20 +614,24 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     replace_saved_review(js,click)
     until(lambda:js("return $('note').textContent.startsWith('Reviewed 42 of 42')"))
     assert js("""return !$('all').disabled && !$('all').checked && $('save').disabled &&
-        $('allLabel').textContent==='Select ready (41)' && $('filterExceptions').textContent==='Needs attention (1)'""")
+        $('allLabel').textContent==='Select visible (41)' && $('filterExceptions').textContent==='Needs attention (1)'""")
     click('filterExceptions')
     assert js("""return $('results').querySelectorAll('article:not([hidden])').length===1 &&
         $('results').querySelector('article:not([hidden])').textContent.includes('Item changed') &&
         $('results').querySelector('article:not([hidden]) input').disabled &&
-        $('exceptionSummary').textContent.includes('Nothing selected.')""")
-    click('all')
-    assert js("""return $('save').textContent==='Download 41' && $('results').querySelectorAll('input:checked').length===41 &&
-        $('exceptionSummary').textContent.includes('41 selected files hidden') &&
-        [...$('results').querySelectorAll('article[hidden]')].every(c=>c.querySelector('input:checked')) &&
-        $('results').querySelector('article:not([hidden]) .exclusion')""")
+        $('all').disabled && $('count').textContent==='0 selected'""")
     click('filterAll')
     click('all')
+    click('filterExceptions')
+    assert js("""return !$('save').disabled && $('results').querySelectorAll('input:checked').length===41 &&
+        $('exceptionSummary').textContent.includes('41 selected videos are hidden') &&
+        $('all').disabled && $('results').querySelector('article:not([hidden]) .exclusion')""")
+    click('showSelected')
+    assert js("""return $('filterSelected').getAttribute('aria-pressed')==='true' &&
+        $('results').querySelectorAll('article:not([hidden])').length===41 && $('exceptionSummary').hidden""")
+    click('all')
     assert js("return $('save').disabled && !$('results').querySelector('input:checked')")
+    click('filterAll')
     click('all')
     assert len(q.pending)==42 and not q.waiting and not q.active
     click('save')
@@ -884,14 +888,14 @@ def check_group_review(js,click,web,request,url,tmp):
     click('filterAll')
     assert js("""return $('results').textContent.includes('Review HLS') &&
         $('results').textContent.includes('Multiple videos') && $('save').textContent==='Download 1' &&
-        $('results').firstChild.textContent.includes('Unloaded video') &&
-        [...$('results').children].slice(1).every(c=>c.querySelector('input:disabled:not(:checked)') &&
+        $('results').lastChild.textContent.includes('Unloaded video') &&
+        [...$('results').children].slice(0,2).every(c=>c.querySelector('input:disabled:not(:checked)') &&
             getComputedStyle(c.querySelector('.exclusion')).color==='rgb(255, 218, 83)')""")
-    target=js("window.pastedCheck=$('results').firstChild.querySelector('input');return pastedCheck")
+    target=js("window.pastedCheck=$('results').lastChild.querySelector('input');return pastedCheck")
     request('/element/'+next(iter(target.values()))+'/click',{})
     assert js("return $('save').disabled && $('results').lastChild.contains(pastedCheck) && root.activeElement===pastedCheck")
     request('/element/'+next(iter(target.values()))+'/click',{})
-    assert js("return $('save').textContent==='Download 1' && $('results').firstChild.contains(pastedCheck) && root.activeElement===pastedCheck")
+    assert js("return $('save').textContent==='Download 1' && $('results').lastChild.contains(pastedCheck) && root.activeElement===pastedCheck")
     click('backToPage')
     assert js("return $('attentionLinks').hidden && !$('attentionEntries').childElementCount")
     start_independent_review(js,click,until)
@@ -919,8 +923,8 @@ def check_group_review(js,click,web,request,url,tmp):
     assert requests==['/redirect/video/test',paths[-1]],requests
     assert js("""return $('save').textContent==='Download 70' &&
         $('results').textContent.includes('Page request failed') && $('results').textContent.includes('Redirect') &&
-        $('results').children[69].textContent.includes('Unloaded video') &&
-        [...$('results').children].slice(70).every(c=>c.querySelector('input:disabled:not(:checked)'))""")
+        $('results').lastChild.textContent.includes('Unloaded video') &&
+        [...$('results').children].slice(1,3).every(c=>c.querySelector('input:disabled:not(:checked)'))""")
     until(lambda:path.read_text().count('"event":"review_group"')==2)
     for key,status in [('deny',403),('limited',429)]:
         before_reports=path.read_text().count('"event":"review_group"')
@@ -1712,7 +1716,7 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     assert js("return !!($('comparisonAdd').compareDocumentPosition($('comparisonList')) & Node.DOCUMENT_POSITION_FOLLOWING)")
     js("$('comparePath').value="+json.dumps(str(archive)))
     click('addFolder')
-    until(lambda:js("return !$('skipMatches').hidden"))
+    until(lambda:js("return !$('skipMatches').disabled"))
     assert js("return root.querySelectorAll('#comparisonList input').length===2 && !root.querySelector('#comparisonList input:checked')")
     assert js("return !$('results').querySelector('.folderCandidates')")
     assert js("return $('results').querySelector('.match:not([hidden])').title")==str(archive)
@@ -1746,7 +1750,7 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     clickNode('#comparisonList input[aria-label^="Include subfolders"]')
     until(lambda:js("return $('results').firstChild.querySelector('.match').textContent.includes('Same site and video ID')"))
     clickNode('#comparisonList input[aria-label^="Check metadata"]')
-    until(lambda:js("return $('results').firstChild.querySelector('.match').hidden && !$('skipMatches').hidden"))
+    until(lambda:js("return $('results').firstChild.querySelector('.match').hidden && !$('skipMatches').disabled"))
     share=tmp/'Share'
     share.mkdir()
     js("$('comparePath').value="+json.dumps(str(share)))
@@ -1756,9 +1760,9 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     click('refreshFolders')
     until(lambda:js("return $('comparisonList').lastChild.textContent.includes('Skipped · not found or not mounted')"))
     assert js("""return !$('compareNote').hidden && $('compareNote').textContent.includes('Skipped') &&
-        !$('save').disabled && $('save').textContent==='Download 2' && !$('skipMatches').hidden""")
+        !$('save').disabled && $('save').textContent==='Download 2' && !$('skipMatches').disabled""")
     clickNode('#comparisonList>div:last-child button')
-    until(lambda:js("return $('comparisonList').children.length===1 && $('compareNote').hidden && !$('skipMatches').hidden"))
+    until(lambda:js("return $('comparisonList').children.length===1 && $('compareNote').hidden && !$('skipMatches').disabled"))
     (tmp/'Disconnected').rename(share)
     q.action(dict(op='settings',folder=str(share)))
     share.rename(tmp/'Disconnected')
@@ -2320,14 +2324,14 @@ def check_queued_hls(js,click,clickNode,queue,net,request,url,capture):
           [...list.children].every(row=>row.matches('article') && row.querySelector('.item input') &&
             row.querySelector('.preview') && row.querySelector('.metadata')) &&
           list.lastElementChild.textContent.includes('Direct file') &&
-          $('count').textContent==='1 selected · 2 options' && $('all').parentElement.hidden &&
-          !$('directHeading') && !$('downloadHls') && !$('pick').hidden""")
+          $('count').textContent==='1 selected' && $('pick').hidden &&
+          !$('directHeading') && !$('downloadHls') && !$('reviewSelection').hidden""")
     capture('combined')
     clickNode('#results article:last-child .item input')
     assert js("return !$('selectHls').checked && $('save').textContent==='Download 1 direct file'")
     click('selectHls')
     assert js("""return !$('results').lastElementChild.querySelector('.item input').checked &&
-        $('count').textContent==='1 selected · 2 options' && $('save').textContent==='Download 1080p HLS'""")
+        $('count').textContent==='1 selected' && $('results').children.length===2 && $('save').textContent==='Download 1080p HLS'""")
     click('settings')
     click('debug')
     click('videos')
@@ -2769,7 +2773,7 @@ def check_file_versions(js,click,clickNode,queue,request,url):
     click('toggle')
     until(lambda:js("return !$('save').disabled"))
     assert js("""const rows=$('results').children, menu=rows[0]?.querySelector('select');
-        return rows.length===1 && $('count').textContent==='1 selected · 0 skipped' &&
+        return rows.length===1 && $('count').textContent==='1 selected' &&
           menu?.options.length===4 && menu.options[1].text.includes('AV1') &&
           menu.options[2].text.includes('JSON-LD') && menu.options[3].text.includes('480p')""")
     click('settings')
@@ -3048,10 +3052,15 @@ best.m3u8
     reads=paste([active,mp4,webm,master,bare,site+'other.m4v',mp4+'?token=private',
                  base+'clip-720p.mp4','https://127.0.0.1/clip-720p.mp4',site+'bad-720p.mpd','/web/unloaded'])
     assert reads==['/web/unloaded'],reads
-    assert net.probes[probes:]==[('HEAD',active),('HEAD',mp4),('HEAD',webm),
+    # Independent direct and HLS lookups can interleave across both review slots.
+    checked=net.probes[probes:]
+    assert sorted(checked)==sorted([('HEAD',active),('HEAD',mp4),('HEAD',webm),
         ('GET',site+'start.mp4'),('HEAD',site+'other.m4v'),('GET',site+'other.m4v'),
-        ('HEAD',base+'clip-720p.mp4')],net.probes[probes:]
-    assert net.requests[before:]==[master,site+'high.m3u8',bare]
+        ('HEAD',base+'clip-720p.mp4')]),checked
+    assert checked.index(('HEAD',site+'other.m4v'))<checked.index(('GET',site+'other.m4v'))
+    playlists=net.requests[before:]
+    assert sorted(playlists)==sorted([master,site+'high.m3u8',bare]),playlists
+    assert playlists.index(master)<playlists.index(site+'high.m3u8')
     assert js("return $('save').textContent==='Download 5' && $('note').textContent.includes('3 ignored')"),js("return $('note').textContent")
     print('Media paste ready in',round(time.monotonic()-began,2),'seconds, 5 HEAD, 2 bounded probes, 3 playlists, 1 HTML')
     click('save')
@@ -3415,7 +3424,7 @@ def check_automatic(js,click,clickNode,queue,net,request,url,capture):
     click('videos')
     clickNode('#hlsVariant option[value="4"]')
     until(lambda:js("return !$('streamPick').hidden && $('hlsInfo').textContent.includes('Below minimum')"))
-    assert js("return $('results').lastElementChild===$('hls') && $('count').textContent==='0 selected · 2 options'")
+    assert js("return $('results').lastElementChild===$('hls') && $('count').textContent==='0 selected' && $('results').children.length===2")
     assert js("return !$('selectHls').checked && $('save').disabled")
     click('selectHls')
     ready(240)
@@ -3608,7 +3617,7 @@ def check_streams(js,click,clickNode,queue,net):
         source.scrollIntoView({block:'end'});
         const bounds=list.getBoundingClientRect(), bottom=source.getBoundingClientRect();
         const panel=$('reviewPanel').getBoundingClientRect(), bar=$('reviewToolbar').getBoundingClientRect();
-        const footer=$('batchInfo').getBoundingClientRect();
+        const footer=$('reviewFooter').getBoundingClientRect();
         window.streamLayout=[panel,bar,bounds,footer,bottom,stream.getBoundingClientRect(),list.scrollTop];
         return files.lastChild.textContent.includes('An extended description') &&
           bar.height<=panel.height*.45+1 && bar.bottom<=bounds.top &&
@@ -3638,6 +3647,13 @@ def check_streams(js,click,clickNode,queue,net):
     until(lambda:len(queue.waiting)==1)
     job=queue.waiting[0]
     assert queue.config['preallocate'] and job['height']==720 and job['hls'] and not job['url']
+    click('videos')
+    until(lambda:js("return !$('hls').hidden && $('dismissQueued').textContent==='Already queued (1)'"))
+    click('dismissQueued')
+    assert js("return $('hls').hidden && !$('undoDismissal').hidden")
+    assert [pending['ticket'] for pending in queue.waiting]==[job['ticket']]
+    click('undoDismissal')
+    assert js("return !$('hls').hidden && $('hlsInfo').textContent.includes('Already in the queue')")
     queue.action(dict(op='clearQueue',tickets=[job['ticket']]))
     click('settings')
     click('preallocate')
@@ -4100,7 +4116,7 @@ def check_cards(js,click,clickNode,queue):
     click('toggle')
     until(lambda:js("return $('online').textContent.startsWith('Connected') && $('results').children.length"))
     count=js("return $('count').textContent")
-    assert count=='0 selected · 1 skipped',count
+    assert count=='0 selected' and js("return $('results').children.length===1"),count
     assert js("return $('results').textContent.includes('main-360p') && $('save').disabled")
     js("""document.body.insertAdjacentHTML('beforeend',
         '<video muted loop controls preload="none" src="https://cdn.example.org/other.mp4"></video>')""")
@@ -4550,8 +4566,9 @@ unified-mid.m3u8
         with patch.object(pocket.discovery,'read',side_effect=delayed_page) as read:
             visit('https://example.org/home')
             capture('empty-review')
-            assert js("""return $('editReviewTags').hidden && !$('options').checkVisibility() &&
-                $('reviewFilterButton').disabled && !$('reviewDefaults').offsetHeight""")
+            assert js("""return $('editReviewTags').disabled && !$('editReviewTagsHelp').hidden &&
+                !$('options').checkVisibility() && $('reviewFilterButton').disabled &&
+                !$('reviewDefaults').offsetHeight""")
             click('editFilename')
             assert js("return $('options').open && root.activeElement===$('pattern')")
             clickNode('#options summary')
@@ -4704,7 +4721,7 @@ unified-mid.m3u8
         output=tmp/'stream-output'
         (output/'Trips').mkdir(parents=True)
         now=[0]
-        web.queue=q=pocket.Queue(output,on_demand=True,monotonic=lambda:now[0])
+        web.queue=q=pocket.Queue(output,on_demand=True,monotonic=lambda:time.monotonic()+now[0])
         q.action(dict(op='settings',rights=True,routeVersion=q.route_version,
                       tagRoutes=[dict(tag='travel',folder='Trips')]))
         q.action(dict(op='pause',paused=True))
@@ -4854,7 +4871,7 @@ def check_providers(js,click,clickNode,web,net,request,url,tmp,capture):
     xh=f'https://{HOSTS["xh"]}/videos/fixture-xhA1234'
     playlist=f'https://www.{HOSTS["ph"]}/playlist/123'
     gone=f'https://{HOSTS["xh"]}/videos/'+'a-long-synthetic-title-'*7+'with-a-legacy-id-12345678'
-    slow=f'https://www.{HOSTS["ph"]}/view_video.php?viewkey=timeout1'
+    slow=f'https://{HOSTS["xh"]}/videos/timeout-fixture-xhB5678'
     limited=f'https://www.{HOSTS["ph"]}/view_video.php?viewkey=limited1'
     held=f'https://{HOSTS["ph"]}/view_video.php?viewkey=held1'
     retry_page=f'https://www.{HOSTS["ph"]}/view_video.php?viewkey=retry1'
@@ -4991,7 +5008,10 @@ def check_providers(js,click,clickNode,web,net,request,url,tmp,capture):
             js("$('maxReview').value='398'; $('maxReview').dispatchEvent(new Event('input'))")
             until(lambda:js("return $('note').textContent.startsWith('0/2 reviewed · Reading page')"))
             until(lambda:js("return $('note').textContent.startsWith('1/2 reviewed')"))
-            assert overlap==[True] and not js("return $('results').querySelector('article')!==null")
+            until(lambda:js("""const cards=$('results').querySelectorAll('article');
+                return cards.length===1 && cards[0].textContent.includes('Money') &&
+                    !$('save').disabled && $('save').textContent==='Download 1 ready'"""))
+            assert overlap==[True],overlap
             allow_members.set()
             until(lambda:js("return $('note').textContent.includes('2 retrieved · 398 reported')"))
             assert reads[-3:]==[playlist,*album] and q.config['maxReview']==398
@@ -5051,24 +5071,33 @@ def check_providers(js,click,clickNode,web,net,request,url,tmp,capture):
                 !$('collect').hidden && !$('collect').disabled && !$('backToPage').hidden""")
             def sources():
                 return js("""return [...$('results').querySelectorAll('a.reviewSource')].map(a=>
-                    [a.href,a.target,a.rel,a.textContent.includes(a.href),a.textContent==='View video'])""")
-            assert sources()==[[gone,'_blank','noopener noreferrer',False,True]]
+                    [a.href,a.target,a.rel,a.textContent.includes(a.href),a.textContent==='Open source'])""")
+            assert sources()==[[gone,'_blank','noopener noreferrer',False,True]],sources()
             # Reproduce a stall at the first provider change with 90 loaded tabs
             # and four unloaded pages. No fixture needs a real external request.
             loaded=[f'https://{HOSTS["xh"]}/videos/fixture-{10000+i}' for i in range(90)]
             tabs={}
             for i,page in enumerate(loaded):
                 ident='web'+hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
-                tabs[i]=dict(tubePocket=dict(page=page,info=dict(id=ident,title='Loaded'),
+                tabs[i]=dict(tubePocket=dict(page=page,info=dict(id=ident,title=f'Loaded {i:02d}'),
                     best=dict(height=720,ext='mp4',url=direct+'ph.mp4')))
             js("window.batchTabs="+json.dumps(tabs))
             session.update(urls=[*loaded[:20],slow,limited,held,sb,*loaded[20:]],revision='3')
+            start=len(reads)
             click('collect')
             until(lambda:js("return $('note').textContent.startsWith('Reviewed 94 of 94')"),45)
-            assert reads[-3:]==[slow,limited,sb] and held not in reads,reads
+            requested=reads[start:]
+            assert sorted(requested)==sorted([slow,slow,limited,sb]),requested
+            assert requested.index(sb)<len(requested)-1-requested[::-1].index(slow),requested
+            order=js("""return [...$('results').querySelectorAll('article')].map(card=>
+                card.querySelector('.item > span')?.textContent)""")
+            titles=[f'Loaded {i:02d}' for i in range(90)]
+            assert order[:20]==titles[:20] and order[24:]==titles[20:],order
+            assert [s[0] for s in sources()]==[slow,limited,held],sources()
             assert js("""return $('results').textContent.includes('Public page timed out') &&
                 $('results').textContent.includes('HTTP 429') && $('results').textContent.includes('Skipped') &&
-                $('count').textContent.includes('91 selected') && $('note').textContent.includes('1 skipped')""")
+                $('count').textContent.includes('91 selected') && $('note').textContent.includes('1 skipped') &&
+                $('results').querySelectorAll('.retrySource').length===1""")
             assert {s[0] for s in sources()}=={slow,limited,held}
             assert set(attention_urls(js,click))=={slow,limited,held}
 
@@ -5100,6 +5129,7 @@ def check_providers(js,click,clickNode,web,net,request,url,tmp,capture):
             assert js("""return $('reviewFilters').matches(':popover-open') &&
                 !$('reviewActions').matches(':popover-open') && root.activeElement===$('filterAll')""")
             key(0xe010)  # End
+            key(0xe013)  # Arrow up to Needs attention
             key(0xe007)  # Enter
             assert js("""return $('reviewFilterButton').textContent.startsWith('Needs attention (') &&
                 root.activeElement===$('reviewFilterButton') && $('count').textContent.includes('2 selected') &&
@@ -5182,7 +5212,7 @@ def check_providers(js,click,clickNode,web,net,request,url,tmp,capture):
             # Age both clocks while the panel stays open. Any second source lookup would time out.
             now=[1700000000]
             web.queue=group=pocket.Queue(tmp/'aged-group',clock=lambda:now[0])
-            group.action(dict(op='settings',rights=True))
+            group.action(dict(op='settings',rights=True,reviewDelayMs=250))
             group.action(dict(op='pause',paused=True))
             session.update(urls=aged,revision='5')
             visit('aged','https://example.org/tabs')
@@ -5301,7 +5331,7 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
         request('/alert/accept',{})
         until(lambda:js(f"return $('note').textContent.startsWith('Reviewed {len(paths)} of {len(paths)} group')"),
               seconds=seconds)
-        assert web.requests[started:]==paths
+        assert sorted(web.requests[started:])==sorted(paths),web.requests[started:]
 
     def edit(form, mode, tags):
         # Apply is a real trusted click. Set text directly to exercise multiline
@@ -5327,6 +5357,7 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
 
     try:
         q=new_queue('tag-large-batch')
+        q.action(dict(op='settings',reviewDelayMs=250))
         visit(visit_path)
         paths=[f'/tag{i:03}/video/test' for i in range(100)]
         paste(paths,seconds=145)
@@ -5370,6 +5401,7 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
         expected['tag000']=['solo','trip=row']
         expected['tag001']=['travel','forest','city','local','trip=item']
         assert queue_tags(q)==expected
+        assert [job['id'] for job in q.waiting]==list(expected)
         click('videos')
         paste(['/tag000/video/test','/tagother/video/test'])
         current=effective()
@@ -5640,8 +5672,10 @@ def check_tag_routing(js,click,clickNode,web,request,url,tmp):
             request('/alert/accept',{})
             until(lambda:js("return $('note').textContent.startsWith('Reviewed 6 of 6 group')"))
             until(lambda:paths('results')==['Save to '+str(trips)]*6)
-            pasted=[ids for ids in batches if any(key.startswith('tag00') for key in ids)]
-            assert pasted==[[f'tag00{i}' for i in range(6)]],batches
+            # Ready cards get a destination without waiting for the rest.
+            # Request grouping can vary, but each card needs exactly one check.
+            pasted=[key for ids in batches for key in ids if key.startswith('tag00')]
+            assert sorted(pasted)==[f'tag00{i}' for i in range(6)],batches
             assert js("return !$('save').disabled && !root.querySelector('.routeChoice')")
             last='#results article:last-child .itemTagEditor'
             clickNode(last+' summary')
@@ -5925,10 +5959,10 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
     def click(key):
         if key=='close':
             click('dismiss')
-        if key in ('filterAll','filterExceptions','filterUpgrades','filterCurrent'):
+        if key in ('filterAll','filterExceptions','filterUpgrades','filterCurrent','filterSelected'):
             click('reviewFilterButton')
         if key in ('checkDuplicates','bulkUpgrade','reviewMatches','skipMatches','dismissCurrent',
-                   'resolveConflicts','editReviewTags','editFilename'):
+                   'resolveConflicts','editReviewTags','editFilename','dismissLow','dismissQueued'):
             click('reviewActionButton')
         if key=='toggle' and js("return !root"):
             js("return window.openPocket()")
@@ -6101,6 +6135,9 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 restart_session(caps)
                 from browser_bulk import check_bulk_review
                 check_bulk_review(js,click,clickNode,web,request,url,tmp,until)
+                from browser_progressive import check_progressive
+                restart_session(caps)
+                check_progressive(js,click,clickNode,web,request,url,tmp,until)
                 from browser_views import check_draft_restart, check_views
                 restart_session(caps)
                 check_draft_restart(js,click,clickNode,web,request,url,tmp,until,lambda:restart_session(caps))
@@ -6142,6 +6179,10 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 from browser_bulk import check_bulk_review
                 prepare_paired(web,tmp)
                 return check_bulk_review(js,click,clickNode,web,request,url,tmp,until)
+            if sys.argv[1:]==['--progressive-only']:
+                from browser_progressive import check_progressive
+                prepare_paired(web,tmp)
+                return check_progressive(js,click,clickNode,web,request,url,tmp,until)
             if sys.argv[1:]==['--draft-only']:
                 from browser_views import check_draft_restart
                 prepare_paired(web,tmp)
@@ -6625,7 +6666,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert frame()[2:4]==[w-50,h-60]
             dock('left')
             stable()
-            assert js("return $('count').textContent")=='2 selected · 2 skipped'
+            assert js("return $('count').textContent==='2 selected' && $('results').children.length===4")
             assert web.requests.count('/p-a/playlist/one')==1 and not calls
             assert js("return $('save').textContent")=='Download 2'
             assert js("return $('results').textContent.includes('1080p')")
@@ -6870,9 +6911,10 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             before=len(web.requests)
             js("document.body.insertAdjacentHTML('afterbegin','<a href=/p-g/playlist/five>Fresh</a>')")
             click('toggle')
+            until(lambda:js("return $('online').textContent.startsWith('Connected')"))
             start_independent_review(js,click,until)
             until(lambda:js("return $('note').textContent.startsWith('Reviewed 5')"))
-            assert js("return Array.from($('results').children, n=>n.classList.contains('saved'))") == [False,True,True,False,False]
+            assert js("return Array.from($('results').children, n=>n.classList.contains('saved'))") == [False,True,False,True,False]
             assert js("return Array.from($('results').querySelectorAll('input'), n=>n.checked)") == [True,False,False,False,False]
             click('all')
             assert js("return $('save').disabled")

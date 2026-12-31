@@ -8,6 +8,7 @@ from functools import partial
 import base64
 import configparser
 import datetime
+from email.utils import parsedate_to_datetime
 import errno
 import gzip
 import hashlib
@@ -193,11 +194,11 @@ def folder_issue(exc):
     return 'unavailable'
 
 
-DOWNLOAD_FOLDER_SETTING = 'Settings → Folders & organization → Download folder'
-TAG_ROUTE_SETTING = 'Settings → Folders & organization → Route downloads by tag'
-REVIEW_LIMIT_SETTING = 'Settings → Performance → Advanced review and transfer limits → Maximum videos per review'
-RESERVE_SPACE_SETTING = 'Settings → Performance → Advanced review and transfer limits → Reserve disk space before each download'
-REFRESH_FOLDERS_SETTING = 'Settings → Duplicate checks → Refresh'
+DOWNLOAD_FOLDER_SETTING = 'Settings → Folders & filenames → Download folder'
+TAG_ROUTE_SETTING = 'Settings → Folders & filenames → Route downloads by tag'
+REVIEW_LIMIT_SETTING = 'Settings → Video quality & review → Maximum videos per review'
+RESERVE_SPACE_SETTING = 'Settings → Queue & speed → Reserve disk space before each download'
+REFRESH_FOLDERS_SETTING = 'Settings → Duplicates & upgrades → Refresh'
 
 
 def folder_problem(label, exc, setting):
@@ -813,7 +814,8 @@ def settings(data):
         raise Problem(f'maxReview received {str(maximum)[:30]!r}. Use a positive whole number up to {2**53-1}')
     limits = dict(maxReview=maximum)
     integers = {'minimum': (1, None, 8640), 'parallel': (1, None, 6), 'kib': (0, None, 1048576),
-                'hlsParallel': (1, 2, 10), 'fileReviewMinutes': (10, 120, 1440), **SCAN_BOUNDS}
+                'reviewDelayMs': (250, 1000, 30000), 'hlsParallel': (1, 2, 10),
+                'fileReviewMinutes': (10, 120, 1440), **SCAN_BOUNDS}
     for key,(low,default,high) in integers.items():
         value = data.get(key,default)
         if type(value) is not int or not low <= value <= high:
@@ -826,6 +828,10 @@ def settings(data):
         if type(value) is not bool:
             raise Problem(f'{field} received {str(value)[:30]}. Use true or false')
         limits[field] = value
+    retention = data.get('unverifiedMode','separate' if limits['keepUnverified'] else 'off')
+    if retention not in ('off','separate','completed'):
+        raise Problem(f'unverifiedMode received {str(retention)[:30]!r}. Use off, separate or completed')
+    limits.update(unverifiedMode=retention,keepUnverified=retention!='off')
     mode = data.get('embeddingMode', ('keywords' if data['embedTags'] else 'off')
                     if 'embedTags' in data else 'detailed')
     if mode not in ('detailed','keywords','off'):
@@ -866,6 +872,9 @@ def updated_settings(previous, changes):
             and (changes.get('op')!='submit' or changes.get('version') not in (2,3)
                  or changes['embedTags']!=previous['embedTags'])):
         combined.pop('embeddingMode',None)
+    if ('unverifiedMode' not in changes and 'keepUnverified' in changes
+            and changes['keepUnverified']!=previous['keepUnverified']):
+        combined.pop('unverifiedMode',None)
     return settings(combined)
 
 
@@ -1561,7 +1570,7 @@ def embedding_tags(job, measured, mode, export):
         if field in page:
             tags[tag] = page[field]
     details = save_details(job,measured)
-    fields = ('id','sourceId','multiple','selectedHeight','measuredHeight','measuredWidth','verifiedQuality')
+    fields = ('id','sourceId','multiple','selectedHeight','measuredHeight','measuredWidth','verifiedQuality','unverifiedReason')
     if export:
         fields += ('sourcePage','originalPage')
     structured = dict(page,version=1)
@@ -1976,6 +1985,27 @@ class DirectConnection(http.client.HTTPSConnection):
             return
 
 
+class ReviewConnection:
+    """Honor a provider's wait before discovery or a probe can try another URL."""
+    def __init__(self, queue, host, **options):
+        self.queue = queue
+        self.site = discovery.provider(host) or host
+        self.connection = DirectConnection(host,**options)
+
+    def request(self,*args,**kwargs):
+        self.queue.check_server_wait(self.site)
+        self.connection.request(*args,**kwargs)
+
+    def getresponse(self):
+        response = self.connection.getresponse()
+        if response.status>=300:
+            self.queue.check_server_wait(self.site,response.status,response.getheader('Retry-After'))
+        return response
+
+    def close(self):
+        self.connection.close()
+
+
 SPACE_ERRORS = {errno.ENOSPC:'Not enough disk space',errno.EDQUOT:'Disk quota exceeded'}
 
 
@@ -2017,7 +2047,8 @@ def direct_response(job, *, review=None, probe=False):
         else:
             wait_for_transfer(job)
         timeout = review.timeout(10) if review else 30
-        client = DirectConnection(url.hostname,timeout=timeout)
+        connect = review.connection if review else DirectConnection
+        client = connect(url.hostname,timeout=timeout)
         try:
             target = (url.path or '/') + ('?'+url.query if url.query else '')
             client.request('HEAD' if review and not probe else 'GET',target,headers=headers)
@@ -2216,7 +2247,9 @@ def save_measurements(item):
             result[key] = value
     actual = result.get('measuredHeight')
     width = result.get('measuredWidth')
-    quality = item.get('verifiedQuality')
+    if 'unverifiedReason' in item:
+        result['unverifiedReason'] = metadata_text(item['unverifiedReason'],1024) or 'Media verification failed'
+    quality = None if 'unverifiedReason' in result else item.get('verifiedQuality')
     if type(quality) is int and actual and (quality==actual or
             (quality==width==result.get('selectedHeight') and 0<quality<actual)):
         result['verifiedQuality'] = quality
@@ -2452,7 +2485,8 @@ LOG_CHOICES = {
     'encoding': ('br','deflate','zstd','gzip','unknown')
 }
 LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
-              **{key:(0,86400000) for key in ('readMs','networkMs','paceMs','renderMs','submissionMs')},
+              **{key:(0,86400000) for key in ('readMs','networkMs','paceMs','renderMs','submissionMs',
+                                                'firstReadyMs','destinationMs','reviewRequests','destinationChecks','reviewRetries')},
               'probed':(0,65535),'total':(0,250),'reviewed':(0,250),'streamOnly':(0,65535),'multiple':(0,250),
               'noFile':(0,250),'reused':(0,250),'skipped':(0,250),'missingPages':(0,250),
               'redirects':(1,MAX_DIRECT_REDIRECTS),'measuredWidth':(1,99999),
@@ -2536,7 +2570,7 @@ def write_report(path, entry):
             if entry is None:
                 path.unlink()
             elif info.st_size+len(entry)>MAX_LOG_BYTES:
-                raise Problem('Troubleshooting log full. Use Settings → Maintenance → Clear troubleshooting log to continue')
+                raise Problem('Troubleshooting log full. Use Settings → Privacy & diagnostics → Clear troubleshooting log to continue')
             elif stream.write(entry)!=len(entry):
                 raise Problem('Incomplete troubleshooting log entry. Check disk space')
     except OSError:
@@ -2832,6 +2866,8 @@ class Queue:
         self.clock = clock
         self.choices = {}
         self.reviewing = 0
+        self.page_starts = {}
+        self.server_waits = {}
         # Slow artwork must never occupy either of the two media review slots.
         self.thumbnail_slots = threading.BoundedSemaphore(3)
         self.permission_epoch = 0
@@ -3022,9 +3058,12 @@ class Queue:
                               ((slots[i].get('occurrence') if i<len(slots) and slots[i] else None)==row.get('occurrence'))),None)
             if surviving is not None:
                 used.add((key,surviving))
-                if surviving<len(slots) and (slots[surviving] or {}).get('savedFolder'):
+                slot = (slots[surviving] or {}) if surviving<len(slots) else {}
+                if slot.get('unverifiedReason'):
+                    row['unverifiedReason'] = slot['unverifiedReason']
+                    row['state'] = 'Unverified · '+row['state']
+                if slot.get('savedFolder'):
                     row['canOpenFolder'] = True
-                    slot = slots[surviving]
                     if slot.get('savedFileId') and slot.get('filename')==row['filename']:
                         row['canOpenFile'] = True
                 history.append(dict(row,ticket=secrets.token_hex(8),state=row['state']+' · previous session',
@@ -4073,6 +4112,42 @@ class Queue:
         finally:
             self.thumbnail_slots.release()
 
+    def check_server_wait(self,site,status=None,header=None):
+        with self.guard:
+            now = self.monotonic()
+            until,code = self.server_waits.get(site,(now,None))
+            if isinstance(header,str) and header.strip():
+                value = header.strip()
+                try:
+                    seconds = (int(value) if value.isascii() and value.isdigit() else
+                               parsedate_to_datetime(value).timestamp()-self.clock())
+                    if seconds>0 and now+seconds>until:
+                        until,code = self.server_waits[site] = (now+seconds,status)
+                except (ValueError,TypeError,OverflowError,OSError):
+                    pass
+            if until>now:
+                # Never turn a long server delay into an earlier local retry.
+                raise Denied(f'HTTP {code} · Site requested a wait before another lookup',
+                             status=code,reason='server_wait',retryAfterMs=math.ceil(min(until-now,2**31)*1000))
+            self.server_waits.pop(site,None)
+
+    def admit_page(self,host):
+        # Called under guard. Waiting in the browser leaves both media slots
+        # available and lets Stop cancel the lookup before provider contact.
+        site = discovery.provider(host) or host
+        self.check_server_wait(site)
+        now = self.monotonic()
+        last = self.page_starts.get(site)
+        if last is not None:
+            remaining = last + self.config['reviewDelayMs']/1000 - now
+            if remaining>0:
+                raise Problem('Waiting for the same-site lookup delay',reason='page_delay',
+                              retryAfterMs=math.ceil(remaining*1000))
+        # Retain starts through the largest possible change of preference.
+        if len(self.page_starts)>=512:
+            self.page_starts = {key:t for key,t in self.page_starts.items() if now-t<30}
+        self.page_starts[site] = now
+
     def review_media(self, data):
         video_id = data.get('id')
         budget = data.get('budgetMs',40000)
@@ -4090,6 +4165,24 @@ class Queue:
                 raise Problem('masterId requires a valid video ID on the initial review')
             if self.reviewing>=2:
                 raise Problem('Two media reviews in progress. Try again shortly')
+            if data['op']=='reviewPageSlot':
+                host = data.get('host')
+                if not isinstance(host,str) or (host not in ('localhost','127.0.0.1') and
+                        (len(host)>253 or not hls.DOMAIN.fullmatch(host))):
+                    raise Problem('Expected a public page host')
+                if 'retryAfter' in data:
+                    status,header = data.get('status'),data.get('retryAfter')
+                    if type(status) is not int or not 300<=status<=599 or not isinstance(header,str) or len(header)>128:
+                        raise Problem('Expected an HTTP status and bounded Retry-After value')
+                    self.check_server_wait(discovery.provider(host.lower()) or host.lower(),status,header)
+                    return dict(ok=True)
+                self.admit_page(host.lower())
+                return dict(ok=True)
+            if data['op'] in ('discover','playlist'):
+                page = source_address(data.get('url'))
+                if not page or page.scheme!='https':
+                    raise Problem('No safe public source page for this video',stage='page')
+                self.admit_page(page.hostname)
             choice = None
             if 'choice' in data:
                 choice = self.resolve_choice(data['choice'],video_id)
@@ -4110,7 +4203,7 @@ class Queue:
         stage='page' if data['op'] in ('discover','playlist') else 'media'
         try:
             seconds=180 if data['op']=='playlist' else budget/1000
-            client = hls.Client(DirectConnection,VERSION,gate=check,seconds=seconds,origin=data.get('pageOrigin'),
+            client = hls.Client(partial(ReviewConnection,self),VERSION,gate=check,seconds=seconds,origin=data.get('pageOrigin'),
                                 retry_origin=data.get('retryOrigin'),retry410=data.get('retry410',False))
             if data['op']=='discover':
                 result=self.discover(client,data.get('url'),fallback=data.get('fallback') is True)
@@ -4118,10 +4211,21 @@ class Queue:
                 return result
             if data['op']=='playlist':
                 page=data.get('url')
-                if not source_address(page) or not page.startswith('https://'):
-                    raise Problem('Playlist address excluded by privacy checks')
                 read=discovery.playlist_reader(client,page)
-                result=discovery.playlist(page,read(page),read,self.config['maxReview'])
+                # Later pages share this anonymous session. Wait outside the
+                # queue lock and check permission before each new request.
+                def next_page(url):
+                    while True:
+                        client.check()
+                        try:
+                            with self.guard:
+                                self.admit_page(urlsplit(page).hostname)
+                            return read(url)
+                        except Problem as exc:
+                            if exc.issue.get('reason')!='page_delay':
+                                raise
+                            time.sleep(min(.25,exc.issue['retryAfterMs']/1000))
+                result=discovery.playlist(page,read(page),next_page,self.config['maxReview'])
                 result['tags']=page_metadata(result).get('tags',[])
                 check()
                 return result
@@ -4735,7 +4839,7 @@ class Queue:
                 try:
                     root = self.scan_checks.result(self.scan_checks.start(('add',path),comparison_root,path))
                 except OSError as exc:
-                    raise folder_problem('Comparison folder', exc, 'Settings → Duplicate checks') from None
+                    raise folder_problem('Comparison folder', exc, 'Settings → Duplicates & upgrades') from None
         if op in ('troubleshoot','clearTroubleshooting'):
             if not self.debug_path or data.get('approved') is not True:
                 raise Problem('Troubleshooting requires explicit approval')
@@ -4753,7 +4857,7 @@ class Queue:
                 if epoch!=self.permission_epoch or self.stopping:
                     raise Problem('Tab collection cancelled')
                 return result
-        if op in ('reviewHls','reviewDirect','discover','playlist'):
+        if op in ('reviewHls','reviewDirect','discover','playlist','reviewPageSlot'):
             return self.review_media(data)
         if op=='expiredReviews':
             with self.guard:
@@ -4835,7 +4939,7 @@ class Queue:
             for key in ('compareFolders','compareOptions'):
                 if key in data:
                     if data[key]!=self.config[key]:
-                        raise Problem(f'{key} changed. Edit one folder under Settings → Duplicate checks')
+                        raise Problem(f'{key} changed. Edit one folder under Settings → Duplicates & upgrades')
                     data = {k:v for k,v in data.items() if k!=key}
             if op=='status' and 'reviewing' in data:
                 self.legacy_panel = data.get('candidateProtocol')!=1
@@ -5294,11 +5398,13 @@ class Queue:
             data.update(initialHeight=job['initialHeight'],fixedQuality=job['fixedQuality'])
             if job['info'].get('heights'):
                 data['listedHeights'] = job['info']['heights']
+        if job.get('unverifiedReason'):
+            data['unverifiedReason'] = job['unverifiedReason']
         if job.get('unverifiedPath'):
             data['unverifiedPath'] = job['unverifiedPath']
         if job.get('sourceChecks'):
             data['sourceChecks'] = list(job['sourceChecks'])
-        if job.get('filename') and 'measuredWidth' in job:
+        if (job.get('filename') or job.get('unverifiedPath')) and 'measuredWidth' in job:
             data.update(measuredHeight=job['measuredHeight'],measuredWidth=job['measuredWidth'])
         if job.get('retry') and (page:=retry_page(job)):
             data['sourcePage']=page
@@ -5396,7 +5502,7 @@ class Queue:
                     completed['canOpenFile'] = True
             self.history.appendleft(completed)
             self.prune_publications()
-            if job.get('tab'):
+            if job.get('tab') and not job.get('unverifiedReason'):
                 self.receipts.append((job['id'],job['ticket'],job['tab']))
         else:
             job['retry'] = True
@@ -5472,8 +5578,11 @@ class Queue:
                 self.refresh_eligible(job,actual,job['publicationEvidence'])
         if 'decision' in job:
             self.check_decision(job,job['decision'],job['repeat'],actual=verified_quality(job,measured))
+        return self.publish_files(job,stage,measured,library,fd,folder,completed=True)
+
+    def publish_files(self,job,stage,measured,library,fd,folder,*,completed,expected_stamp=None):
         maximum = os.fpathconf(fd,'PC_NAME_MAX')
-        video = file_identity(stage.stat())
+        video = file_identity(stage.stat(follow_symlinks=False))
         extension = max(len(job['ext'])+1, 5 if job['metadata'] else 0)
         for index in range(1, 10001):
             suffix = '' if index == 1 else f' ({index})'
@@ -5484,7 +5593,17 @@ class Queue:
                 continue
             dest = library / f"{stem}.{job['ext']}"
             try:
-                os.link(stage,dest.name,dst_dir_fd=fd)
+                if expected_stamp is None:
+                    os.link(stage,dest.name,dst_dir_fd=fd,follow_symlinks=False)
+                else:
+                    # Pin the proven object even if a collision search takes time.
+                    pinned = os.open(stage,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+                    try:
+                        if file_stamp(os.fstat(pinned))!=expected_stamp:
+                            raise Problem('Unverified file changed before publication')
+                        os.link(f'/proc/self/fd/{pinned}',dest.name,dst_dir_fd=fd,follow_symlinks=True)
+                    finally:
+                        os.close(pinned)
             except FileExistsError:
                 continue
             job['filename'] = dest.name
@@ -5496,35 +5615,14 @@ class Queue:
             job['savedAt'] = self.clock()
             if 'started' in job:
                 job['elapsedMs'] = max(0,round(1000*(self.monotonic()-job['started'])))
-            times = self.records.setdefault(job['id'], [])
-            slots = self.details.setdefault(job['id'],[None]*len(times))
-            job['occurrence'] = secrets.token_hex(8)
-            slot = dict(save_details(job,measured),savedFolder=str(library),
-                        savedFolderId=f'{folder[0]}:{folder[1]}')
-            slots.append(slot)
-            # Unlinking the staging name changes ctime. Pin the published inode
-            # across that unlink so later same-size edits also invalidate Open file.
-            job.pop('publishedStamp',None)
-            if 'partial' in job and stage.parent==Path(job['partial'].name):
-                with suppress(OSError):
-                    with stage.open('rb') as pinned:
-                        stage.unlink()
-                        stamp = file_stamp(os.fstat(pinned.fileno()))
-                        if stamp[:4]==video:
-                            slot['savedFileId'] = list(stamp)
-                            job['publishedStamp'] = stamp
-            times.append(job['savedAt'])
-            self.seen_version = secrets.token_hex(16)
-            try:
-                save_history(self.records_path, self.records, self.details)
-                self.history_error = False
-            except OSError:
-                self.history_error = True
+            if completed:
+                self.record_publication(job,stage,measured,library,folder,video)
             if job['metadata']:
                 try:
+                    export = job.get('exportSource') is True and self.config.get('exportSource') is True
+                    content = sidecar(dict(job,exportSource=export), measured)
                     with open(f'{stem}.json','x',encoding='utf8',opener=lambda name,flags:os.open(name,flags,dir_fd=fd)) as out:
-                        export = job.get('exportSource') is True and self.config.get('exportSource') is True
-                        out.write(sidecar(dict(job,exportSource=export), measured))
+                        out.write(content)
                         out.flush()
                         identity = file_identity(os.fstat(out.fileno()))
                     files[f'{stem}.json'] = identity
@@ -5532,6 +5630,32 @@ class Queue:
                     return 'Saved video · metadata failed'
             return 'Saved'
         raise Problem('Too many matching filenames')
+
+    def record_publication(self,job,stage,measured,library,folder,video):
+        times = self.records.setdefault(job['id'], [])
+        slots = self.details.setdefault(job['id'],[None]*len(times))
+        job['occurrence'] = secrets.token_hex(8)
+        slot = dict(save_details(job,measured),savedFolder=str(library),
+                    savedFolderId=f'{folder[0]}:{folder[1]}')
+        slots.append(slot)
+        # Unlinking the staging name changes ctime. Pin the published inode
+        # across that unlink so later same-size edits also invalidate Open file.
+        job.pop('publishedStamp',None)
+        if 'partial' in job and stage.parent==Path(job['partial'].name):
+            with suppress(OSError):
+                with stage.open('rb') as pinned:
+                    stage.unlink()
+                    stamp = file_stamp(os.fstat(pinned.fileno()))
+                    if stamp[:4]==video:
+                        slot['savedFileId'] = list(stamp)
+                        job['publishedStamp'] = stamp
+        times.append(job['savedAt'])
+        self.seen_version = secrets.token_hex(16)
+        try:
+            save_history(self.records_path, self.records, self.details)
+            self.history_error = False
+        except OSError:
+            self.history_error = True
 
     def authorized(self,job):
         if 'epoch' in job and (self.permission_epoch!=job['epoch'] or not self.config['rights']):
@@ -6002,36 +6126,86 @@ class Queue:
         job['directFailure']=issue
 
     def keep_unverified(self,job,library,candidate):
-        path,stamp,height,reason = candidate
+        path,stamp,saved,media = candidate
         with self.guard:
             self.authorized(job)
-            if not self.config['keepUnverified']:
-                return False
-            self.check_replacement_minimum(job,height)
-            if job['fixedQuality'] and height!=job['initialHeight']:
-                return False
-            if not job['location'].get('folderId'):
-                library.mkdir(mode=0o700,exist_ok=True)
-            parent = open_directory_chain(library,lambda:None)
+            if self.config['unverifiedMode']=='off':
+                return None
+            mode = self.config['embeddingMode']
+            export_epoch = self.source_export_epoch
+            export = saved['exportSource'] and self.config['exportSource'] and saved['exportEpoch']==export_epoch
+            saved['exportSource'] = export
+        stage,measured = path,media
+        note = ''
+        tags = embedding_tags(saved,media,mode,export)
+        if tags:
             try:
-                if (job['location'].get('folderId') and
-                        folder_identity(os.fstat(parent))!=job['location']['folderId']):
+                if file_stamp(path.lstat())!=stamp:
+                    raise Problem('Unverified file changed before embedding')
+                tagged,result = embed_tags(path,saved,tags,media)
+                tagged_stamp = file_stamp(tagged.lstat())
+                hls.verify_playable_remux(path,tagged,saved['playableCodecs'],lambda:self.authorized(job))
+                stage,measured = tagged,result
+                note = ' · tags embedded'
+            except (Problem,OSError,subprocess.SubprocessError,ValueError,KeyError):
+                note = ' · tag embedding failed, original kept'
+        version = self.folder_version
+        evidence = version,self.index_quality(saved)
+        with self.guard:
+            self.authorized(job)
+            retention = self.config['unverifiedMode']
+            if retention=='off':
+                return None
+            if file_stamp(path.lstat())!=stamp or (stage!=path and file_stamp(stage.lstat())!=tagged_stamp):
+                raise Problem('Unverified file changed before publication')
+            if export_epoch!=self.source_export_epoch or not self.config['exportSource']:
+                saved['exportSource'] = False
+                if export and mode=='detailed' and stage!=path:
+                    stage,measured,note = path,media,' · source export revoked, original kept'
+            height = verified_quality(saved,media)
+            self.refresh_eligible(saved,height,evidence)
+            self.quality_history()
+            owner = self.saved_providers.get(provider_key(saved['info']))
+            if owner is not None and owner!=saved['id']:
+                raise Problem('Skipped · another address for this video is already saved')
+            if not saved['location'].get('folderId'):
+                library.mkdir(mode=0o700,exist_ok=True)
+            fd = open_directory_chain(library,lambda:None)
+            try:
+                if (saved['location'].get('folderId') and
+                        folder_identity(os.fstat(fd))!=saved['location']['folderId']):
                     raise Problem('Download folder changed before retaining unverified media')
-                with suppress(FileExistsError):
-                    os.mkdir(UNVERIFIED_FOLDER,0o700,dir_fd=parent)
-                directory = os.open(UNVERIFIED_FOLDER,DIRECTORY_FLAGS,dir_fd=parent)
-                try:
-                    if file_identity(path.lstat())!=stamp:
-                        raise Problem('Unverified file changed before publication')
-                    name = f"Unverified {secrets.token_hex(8)} {height}p.mp4"
-                    os.link(path,name,dst_dir_fd=directory,follow_symlinks=False)
-                finally:
-                    os.close(directory)
+                if retention=='separate':
+                    with suppress(FileExistsError):
+                        os.mkdir(UNVERIFIED_FOLDER,0o700,dir_fd=fd)
+                    directory = os.open(UNVERIFIED_FOLDER,DIRECTORY_FLAGS,dir_fd=fd)
+                    os.close(fd)
+                    fd = directory
+                    library = library/UNVERIFIED_FOLDER
+                result = self.publish_files(saved,stage,measured,library,fd,file_identity(os.fstat(fd))[:2],
+                                            completed=retention=='completed',
+                                            expected_stamp=stamp if stage==path else tagged_stamp)
             finally:
-                os.close(parent)
-            job['unverifiedPath'] = str(library/UNVERIFIED_FOLDER/name)
-            job['unverifiedReason'] = reason
-            return True
+                os.close(fd)
+            if result!='Saved':
+                note += ' · metadata failed'
+            job['unverifiedReason'] = saved['unverifiedReason']
+            if retention=='separate':
+                job.update(measuredWidth=measured['width'],measuredHeight=measured['height'])
+                job['unverifiedPath'] = str(library/saved['filename'])
+                return 'Unverified · '+saved['unverifiedReason']+note+' · Kept at '+job['unverifiedPath']
+            # Use the retained rendition's transfer measurements and publication.
+            # The worker still owns its current staging folder and cleanup authority.
+            for key in ('height','hls','received','total','ext','segmentsDone','hlsCodec','audioEvidence',
+                        'recovery','retried410','timingRetry','filename','publication','savedAt',
+                        'elapsedMs','occurrence','measuredHeight','measuredWidth','resuming'):
+                if key in saved:
+                    job[key] = saved[key]
+                else:
+                    job.pop(key,None)
+            if self.history_error:
+                note += ' · history not saved'
+            return 'Unverified · '+saved['unverifiedReason']+note
 
     def checked_download(self,job,library,stage):
         failed = set()
@@ -6061,21 +6235,32 @@ class Queue:
                             hls.remember_rejected_prefix(job,duration.tracks,exc)
                             self.exclude_failed_media(exc,duration.tracks,failed)
                         fragment = getattr(exc,'fragment_source',None)
-                        if (self.config['keepUnverified'] and candidate is None and 'epoch' in job
+                        if (self.config['unverifiedMode']!='off' and candidate is None and 'epoch' in job
                                 and (fragment or isinstance(duration,hls.SourceTiming))):
                             # Pin a complete, independently decoded assembly before a
-                            # retry replaces the stage. It cannot enter normal publication.
+                            # retry replaces the stage or changes the selected rendition.
                             try:
                                 proof = (hls.flagged_fragment_copy(*fragment,job) if fragment else duration)
                                 media = verify(proof.stage,job['minimum'],ext='mp4')
                                 height = verified_quality(job,media)
-                                if height and height==job['height']:
-                                    proof.verify_playable(proof.stage)
-                                    held = staging_folder(library)
+                                if height and (height==job['height'] or job['height'] is None):
+                                    codecs = proof.verify_playable(proof.stage)
+                                    if file_stamp(proof.stage.lstat())!=proof.assembled_stamp:
+                                        raise Problem('Unverified file changed after decoding')
+                                    if held is None:
+                                        held = staging_folder(library)
                                     path = Path(held.name)/'candidate'
-                                    os.link(proof.stage,path)
-                                    reason = str(exc)+(' · Copy may have adjusted timestamps' if fragment else '')
-                                    candidate = path,file_identity(path.stat()),height,reason
+                                    proof.stage.rename(path)
+                                    stamp = file_stamp(path.lstat())
+                                    if stamp[:4]!=proof.assembled_stamp[:4]:
+                                        raise Problem('Unverified file changed before retention')
+                                    reason = metadata_text(str(exc),950) or 'Media verification failed'
+                                    if fragment:
+                                        reason += ' · Copy may have adjusted timestamps'
+                                    saved = dict(job,info=dict(job['info']),partial=held,unverifiedReason=reason,
+                                                 exportEpoch=self.source_export_epoch,playableCodecs=codecs)
+                                    saved.pop('upgradeCopies',None)
+                                    candidate = path,stamp,saved,media
                             except (Problem,OSError,subprocess.SubprocessError):
                                 self.authorized(job)
                     if not exhausted and (direct or timing) and 'epoch' in job and retry_page(job):
@@ -6083,9 +6268,10 @@ class Queue:
                         continue
                     if candidate and (timing or direct or isinstance(exc,NoReplacement)
                                       or self.recoverable_transfer(exc,exc.issue.get('status'))):
-                        if self.keep_unverified(job,library,candidate):
-                            self.record_failure(job,exc)
-                            return None
+                        if state:=self.keep_unverified(job,library,candidate):
+                            if 'unverifiedPath' in job:
+                                self.record_failure(job,exc)
+                            return state
                     raise
         finally:
             if held:
@@ -6121,8 +6307,8 @@ class Queue:
                     self.event(job,f"HLS limit · {job['hlsParallel']} segments at a time")
                 self.event(job, 'Connecting')
             checked = self.checked_download(job,library,stage)
-            if checked is None:
-                state = f"Unverified · {job['unverifiedReason']} · Kept at {job['unverifiedPath']}"
+            if isinstance(checked,str):
+                state = checked
                 return
             stage,duration,measured = checked
             tag_note = ''

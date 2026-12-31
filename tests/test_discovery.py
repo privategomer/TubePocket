@@ -311,12 +311,124 @@ class Discovery(unittest.TestCase):
                 self.assertEqual(result['urls'],[urljoin(page,'/12345')])
                 read.assert_not_called()
 
+    def test_provider_retry_after_precedes_page_and_media_admission(self):
+        import pocket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from test_hls import Response
+        with TemporaryDirectory() as tmp, patch.object(pocket,'DirectConnection') as connect:
+            now = 0
+            q = pocket.Queue(Path(tmp),monotonic=lambda:now,clock=lambda:0)
+            q.action(dict(op='settings',rights=True,reviewDelayMs=250))
+            request = dict(op='discover',version=3,id='one',approved=True,url=SB)
+            conn = connect.return_value
+            conn.getresponse.return_value = Response(b'',502,**{'Retry-After':'60'})
+            with self.assertRaises(Problem) as first:
+                q.action(request)
+            self.assertEqual(first.exception.issue.get('retryAfterMs'),60000)
+            self.assertEqual(first.exception.issue['status'],502)
+            now = 30
+            for op,ext in [('discover',''),('reviewDirect','.mp4'),('reviewHls','.m3u8')]:
+                with self.assertRaises(Problem) as held:
+                    q.action(dict(request,op=op,url=SB.replace('://','://www.')+ext))
+                self.assertEqual(held.exception.issue['retryAfterMs'],30000)
+            self.assertEqual(conn.request.call_count,1)
+            now = 60
+            conn.getresponse.return_value = Response(b'',502)
+            with self.assertRaises(Problem) as ordinary:
+                q.action(request)
+            self.assertNotIn('retryAfterMs',ordinary.exception.issue)
+            self.assertEqual(conn.request.call_count,2)
+            with self.assertRaises(Problem) as browser:
+                q.action(dict(request,op='reviewPageSlot',host=HOSTS['xh'],status=503,
+                              retryAfter='Thu, 01 Jan 1970 00:01:00 GMT'))
+            self.assertEqual(browser.exception.issue['retryAfterMs'],60000)
+            with self.assertRaises(Problem):
+                q.action(dict(request,url=XH))
+            self.assertEqual(conn.request.call_count,2)
+
+    def test_page_admission_across_tabs_and_aliases(self):
+        import pocket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            now = 0
+            prefs = Path(tmp)/'settings.json'
+            def helper():
+                return pocket.Queue(Path(tmp)/'out',prefs=prefs,monotonic=lambda:now)
+            q = helper()
+            self.assertEqual(q.config['reviewDelayMs'],1000)
+            for invalid in (249,30001,0,True,'1000',250.5,None):
+                with self.assertRaisesRegex(Problem,'reviewDelayMs'):
+                    q.action(dict(op='settings',reviewDelayMs=invalid))
+            request = dict(op='discover',version=3,id='one',approved=True,url=SB)
+            alias = dict(request,id='two',url=SB.replace('://','://www.'))
+            with self.assertRaisesRegex(Problem,'permission'):
+                q.action(request)
+            for delay in [250,1000,30000]:
+                q.action(dict(op='settings',rights=True,reviewDelayMs=delay))
+                q = helper()
+                self.assertEqual(q.action(dict(op='status'))['settings']['reviewDelayMs'],delay)
+                with patch.object(q,'discover',return_value={}) as read:
+                    q.action(request)
+                    now += (delay-1)/1000
+                    with self.assertRaises(Problem) as wait:
+                        q.action(dict(alias,fallback=True))
+                    self.assertEqual(wait.exception.issue['reason'],'page_delay')
+                    self.assertIn(wait.exception.issue['retryAfterMs'],[1,2])
+                    self.assertEqual(q.reviewing,0)
+                    self.assertEqual(read.call_count,1)
+                    q.action(dict(request,url=XV))
+                    with patch.object(pocket,'review_direct',return_value={}):
+                        q.action(dict(request,op='reviewDirect',url=SB+'.mp4'))
+                    now += .00101
+                    q.action(alias)
+                    self.assertEqual(read.call_count,3)
+                    with self.assertRaises(Problem):
+                        q.action(dict(request,op='reviewPageSlot',host=HOSTS['sb']))
+                    q.reviewing=2
+                    with self.assertRaisesRegex(Problem,'Two media reviews'):
+                        q.action(dict(request,url=XH))
+                    q.reviewing=0
+                    q.action(dict(request,url=XH))
+
+    def test_playlist_pages_share_video_pacing_and_recheck_permission(self):
+        import pocket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            now = 0
+            page = 'https://videos.example.org/playlist/collection'
+            first = '<div class="video-card"><a href="/12345">A</a></div><link href="?page=2" rel="next">'
+            second = '<div class="video-card"><a href="/56789">B</a></div>'
+            request = dict(op='playlist',url=page,id='playlist',version=3,approved=True)
+            q = pocket.Queue(Path(tmp),monotonic=lambda:now)
+            q.action(dict(op='settings',rights=True,reviewDelayMs=250))
+            def advance(seconds):
+                nonlocal now
+                now += seconds
+            with patch.object(discovery,'read',side_effect=[first,second]) as read, patch.object(
+                    pocket.time,'sleep',side_effect=advance):
+                self.assertEqual(len(q.action(request)['urls']),2)
+                self.assertEqual(now,.25)
+                for op in ('playlist','discover'):
+                    with self.assertRaises(Problem) as wait:
+                        q.action(dict(request,op=op))
+                    self.assertEqual(wait.exception.issue['reason'],'page_delay')
+                self.assertEqual(read.call_count,2)
+            now += .25
+            with patch.object(discovery,'read',return_value=first) as read, patch.object(
+                    pocket.time,'sleep',side_effect=lambda seconds:q.action(dict(op='settings',rights=False))):
+                with self.assertRaisesRegex(Problem,'cancelled'):
+                    q.action(request)
+                self.assertEqual(read.call_count,1)
+
     def test_local_parser_only_after_builtin_exhaustion(self):
         import pocket
         from tempfile import TemporaryDirectory
         from pathlib import Path
         with TemporaryDirectory() as tmp:
-            q=pocket.Queue(Path(tmp))
+            q=pocket.Queue(Path(tmp),monotonic=iter(range(10000)).__next__)
             q.action(dict(op='settings',rights=True))
             media='<video class="main" src="/video-1080p.mp4"></video>'
             with patch.object(discovery,'read',return_value=media) as read,patch.object(

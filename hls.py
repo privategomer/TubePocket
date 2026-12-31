@@ -853,7 +853,7 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
                 threads.append(thread)
             worker()
         except RuntimeError:
-            stop(Problem('Could not start HLS reader. Reduce Settings → Performance → Advanced review and transfer limits → Stream segments per video'))
+            stop(Problem('Could not start HLS reader. Reduce Settings → Queue & speed → Advanced stream limits → Stream segments per video'))
         finally:
             for thread in threads:
                 thread.join()
@@ -1304,8 +1304,9 @@ def flagged_fragment_copy(stage,track,client,job):
                   '-map','0:V:0','-map','0:a:0','-c','copy','-avoid_negative_ts','make_zero',
                   '-map_metadata','-1','-map_chapters','-1','-f','mp4',output])
     client.check()
+    audio_codec = playable_codecs(output)['audio']
     if (video_hash(source,'mov',codec)!=video_hash(output,'mov',codec)
-            or audio_hash(source,'mov')!=audio_hash(output,'mov')):
+            or audio_hash(source,'mov',audio_codec)!=audio_hash(output,'mov',audio_codec)):
         raise Problem('The unverified copy did not preserve all encoded content')
     return SourceTiming(output,[track],{'videoFormat':'mov'},job['checkpoints'],client.check,False)
 
@@ -1498,11 +1499,13 @@ def packet_timeline(path,fmt,selector,check,*,ends=(),frame_seconds=None,repair=
     return timeline
 
 
-def audio_hash(path,fmt):
-    # Remove TS ADTS headers to compare exactly the AAC payloads in the MP4 samples.
+def audio_hash(path,fmt,codec='aac'):
+    # Strip TS ADTS headers only for AAC. Other supported MP4 audio codecs
+    # already carry their encoded packet payload without those headers.
+    filters = 'aac_adtstoasc,setts=ts=N' if codec=='aac' else 'setts=ts=N'
     return subprocess.check_output(['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror',
         '-protocol_whitelist','file','-format_whitelist',fmt,'-f',fmt,'-i',path,
-        '-map','0:a:0','-c','copy','-bsf:a','aac_adtstoasc,setts=ts=N','-f','hash','-hash','sha256','pipe:1'],
+        '-map','0:a:0','-c','copy','-bsf:a',filters,'-f','hash','-hash','sha256','pipe:1'],
         timeout=120,stderr=subprocess.DEVNULL)
 
 
@@ -1553,6 +1556,38 @@ def packet_count(path,fmt,selector):
     return int(stream['nb_read_packets'])
 
 
+def playable_codecs(path):
+    output = subprocess.check_output(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file',
+        '-format_whitelist','mov','-f','mov','-show_entries','stream=codec_type,codec_name:stream_disposition=attached_pic',
+        '-of','json',path],timeout=40,stderr=subprocess.DEVNULL)
+    streams = json.loads(output)['streams']
+    if (len(streams)!=2 or {stream['codec_type'] for stream in streams}!={'video','audio'}
+            or any(stream['disposition']['attached_pic'] or not stream.get('codec_name') for stream in streams)):
+        raise Problem('Playable retention requires one video and one audio track',reason='verification_failed')
+    return {stream['codec_type']:stream['codec_name'] for stream in streams}
+
+
+def verify_playable_remux(original,tagged,codecs,check):
+    # Both tracks may move by the same offset. Preserve each packet and the
+    # relative audio/video clock of the independently decoded original.
+    shift = None
+    for selector in ('V:0','a:0'):
+        with closing(packet_rows(original,'mov',selector,check)) as before, closing(
+                packet_rows(tagged,'mov',selector,check)) as after:
+            for left,right in zip_longest(before,after):
+                if left is None or right is None:
+                    raise Problem('Embedding changed packet counts')
+                if shift is None:
+                    shift = right[1]-left[1]
+                if max(abs(right[0]-left[0]-shift),abs(right[1]-left[1]-shift),
+                       abs(right[2]-left[2]))>CLOCK_ROUNDING:
+                    raise Problem('Embedding changed media timing')
+    if (video_hash(original,'mov',codecs['video'])!=video_hash(tagged,'mov',codecs['video'])
+            or audio_hash(original,'mov',codecs['audio'])!=audio_hash(tagged,'mov',codecs['audio'])):
+        raise Problem('Embedding changed encoded content')
+    decode_streams(tagged,'mov',('V:0','a:0'),check)
+
+
 class SourceTiming:
     def __init__(self,stage,tracks,formats,checkpoints,check,require_audio_proof,repair=None):
         self.stage = stage
@@ -1581,6 +1616,7 @@ class SourceTiming:
             if (path!=self.stage or path.is_symlink() or not path.is_file()
                     or self.file_stamp(path)!=self.assembled_stamp or not path.stat().st_size):
                 raise ValueError
+            codecs = playable_codecs(path)
             for track,(source,fmt,ends) in zip(self.tracks,self.sources):
                 if not ends or len(ends)!=len(track.segments) or ends[-1]!=source.stat().st_size:
                     raise ValueError
@@ -1591,6 +1627,12 @@ class SourceTiming:
                 if expected<=0 or packet_count(path,'mov',selector)!=expected:
                     raise ValueError
             decode_streams(path,'mov',('V:0','a:0'),self.check)
+            video,vfmt,_ = self.sources[0]
+            audio,afmt,_ = self.sources[-1]
+            if (video_hash(video,vfmt,codecs['video'])!=video_hash(path,'mov',codecs['video'])
+                    or audio_hash(audio,afmt,codecs['audio'])!=audio_hash(path,'mov',codecs['audio'])):
+                raise Problem('Assembled content differs from the source',reason='verification_failed')
+            return codecs
         except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
             raise Problem('Incomplete assembled media cannot be kept',reason='verification_failed') from None
 

@@ -169,6 +169,50 @@ class FragmentProof(unittest.TestCase):
                 self.assertEqual(str(failure.exception),
                                  f'{track.title()} segment {segment} packet {packet} · {field} {expected}')
 
+    def test_extra_unchecked_track_cannot_enter_playable_retention(self):
+        original = self.fixture(4,2)
+        extra = self.root/'extra.mp4'
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-i',self.stage,'-map','0:V:0',
+                        '-map','0:a:0','-map','0:a:0','-c','copy',extra],check=True)
+        ends = original.sources[0][2]
+        proof = hls.SourceTiming(extra,original.tracks,{'videoFormat':'mov'},
+                                 {0:[(0,None),*((end,None) for end in ends)]},lambda:None,False)
+        with self.assertRaisesRegex(hls.Problem,'one video and one audio'):
+            proof.verify_playable(extra)
+
+    def test_same_packet_counts_cannot_preserve_substituted_playable_media(self):
+        proof = self.fixture(4,2)
+        for digest in ('video_hash','audio_hash'):
+            with self.subTest(digest=digest),patch.object(hls,digest,side_effect=[b'source',b'changed']):
+                with self.assertRaisesRegex(hls.Problem,'differs from the source'):
+                    proof.verify_playable(self.stage)
+
+    def test_playable_remux_rejects_changed_audio_timing_payload_count_or_decode(self):
+        original,tagged = self.root/'original',self.root/'tagged'
+        for change in ('timing','payload','count','decode','none'):
+            with self.subTest(change=change):
+                def packets(path,fmt,selector,check):
+                    for i in range(2):
+                        if path==tagged and selector=='a:0':
+                            if change=='count' and i==1:
+                                return
+                            if change=='timing':
+                                yield .10+i,.10+i,.01,0
+                                continue
+                        yield i,i,.01,0
+                def audio(path,fmt,codec):
+                    return b'changed' if path==tagged and change=='payload' else b'original'
+                def decode(*args):
+                    if change=='decode':
+                        raise hls.Problem('decode failed')
+                with patch.object(hls,'packet_rows',packets),patch.object(hls,'audio_hash',audio), \
+                     patch.object(hls,'video_hash',return_value=b'original'),patch.object(hls,'decode_streams',decode):
+                    if change=='none':
+                        hls.verify_playable_remux(original,tagged,dict(video='h264',audio='aac'),lambda:None)
+                    else:
+                        with self.assertRaises(hls.Problem):
+                            hls.verify_playable_remux(original,tagged,dict(video='h264',audio='aac'),lambda:None)
+
     def test_complete_packet_counts_do_not_qualify_undecodable_video(self):
         original = self.fixture(4,2)
         probe = subprocess.check_output(['/usr/bin/ffprobe','-v','error','-select_streams','V:0',

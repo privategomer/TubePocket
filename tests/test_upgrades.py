@@ -149,6 +149,79 @@ class VerifiedUpgrade(unittest.TestCase):
         self.assertFalse(q.records or q.history or q.batch_saved)
         self.assertNotIn('upgradeCopies',job)
 
+    def test_unverified_completed_occurrence_preserves_verified_720p_and_originals(self):
+        from test_source_audio import SourceAudio
+        source = SourceAudio()
+        source.setUp()
+        self.addCleanup(source.doCleanups)
+        q = self.q
+        q.action(dict(op='settings',unverifiedMode='completed',exportSource=False))
+        previous = self.base/'previous.mp4'
+        sample(previous)
+        first = dict(self.row,best=dict(self.row['best'],height=720))
+        submit = dict(op='submit',version=3,approved=True,destination=str(self.output))
+        q.action(dict(submit,rows=[first]))
+        with patch.object(q,'fetch',side_effect=lambda job,path,pacer:shutil.copyfile(previous,path)):
+            original = self.execute()
+        self.assertEqual(original['filename'],'Example [720p].mp4')
+        verified_file = self.output/original['filename']
+        verified_bytes = verified_file.read_bytes()
+        collision = self.output/'Example [1080p].mp4'
+        collision.write_bytes(b'existing')
+        url = source.stream('short',height=1080,audio_seconds=1)
+        data = dict(op='reviewHls',version=3,approved=True,id=self.info['id'],url=url,height=1080)
+        option, = q.action(data)['options']
+        if not option['segments']:
+            option, = q.action(dict(data,choice=option['choice']))['options']
+        self.row.update(best=dict(kind='hls',ext='mp4',height=1080,choice=option['choice']),
+                        repeat=q.last_save(self.info['id']),tab='a'*32)
+        q.action(self.request(remove=True))
+        with patch.object(q,'discover',return_value=dict(files=[],streams=source.streams)):
+            job = self.execute()
+        self.assertEqual(job.get('filename'),'Example [1080p] (2).mp4',job['state'])
+        self.assertIn('tags embedded',job['state'])
+        self.assertEqual(collision.read_bytes(),b'existing')
+        self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+        self.assertEqual(verified_file.read_bytes(),verified_bytes)
+        path = self.output/job['filename']
+        exported = json.loads(path.with_suffix('.json').read_text())
+        tags = pocket.container_tags(path,[pocket.STRUCTURED_TAG,'keywords'])
+        self.assertEqual(tags['keywords'],'Reviewed')
+        for record in (exported,json.loads(tags[pocket.STRUCTURED_TAG])):
+            self.assertEqual(record['unverifiedReason'],job['unverifiedReason'])
+            self.assertEqual(record['measuredHeight'],1080)
+            self.assertNotIn('verifiedQuality',record)
+            self.assertNotIn('sourcePage',record)
+        self.assertEqual(q.action(dict(op='tabState',id=job['id'],tab=job['tab'],ticket=job['ticket'])),
+                         dict(state='ended'))
+        self.assertTrue(q.history[0]['canDelete'])
+        for instance in (q,pocket.Queue(self.output,prefs=self.base/'limits.json')):
+            status = instance.action(dict(op='status'))
+            saved,lower = status['completed']
+            self.assertEqual(saved['occurrence'],job['occurrence'])
+            self.assertEqual(saved.get('unverifiedReason'),job['unverifiedReason'])
+            self.assertTrue(saved['state'].startswith('Unverified'))
+            self.assertNotIn('unverifiedReason',lower)
+            self.assertEqual(status['qualityHistory'][job['id']]['highest'],720)
+            self.assertIn(job['id'],status['seen'])
+            self.assertFalse(instance.action(dict(submit,rows=[first]))['added'])
+            with patch.object(instance,'start_file_opener') as opener:
+                opener.return_value.wait.return_value = 0
+                instance.action(dict(op='openCompletedFile',ticket=saved['ticket']))
+                opener.assert_called_once_with(str(path))
+        # Losing the private file locator removes file actions only.
+        history = json.loads(q.records_path.read_text())
+        history[job['id']]['details'][-1].pop('savedFolderId')
+        q.records_path.write_text(json.dumps(history))
+        moved = pocket.Queue(self.output,prefs=self.base/'limits.json').history[0]
+        self.assertEqual(moved.get('unverifiedReason'),job['unverifiedReason'])
+        self.assertNotIn('canOpenFile',moved)
+        q.action(dict(op='deleteSaved',ticket=job['ticket'],approved=True))
+        self.assertFalse(path.exists() or path.with_suffix('.json').exists())
+        self.assertEqual(verified_file.read_bytes(),verified_bytes)
+        self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+        self.assertEqual(q.quality_history()[job['id']]['highest'],720)
+
     def test_earlier_removal_preserves_another_videos_approval(self):
         q = self.q
         other = self.archive/'Other.mkv'

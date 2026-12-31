@@ -59,7 +59,7 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
         until(lambda:js(f"return !!root.querySelector({selector}+' [role=status]').textContent"))
 
     def conflicts():
-        return js("return $('resolveConflicts').hidden ? '' : $('resolveConflicts').textContent")
+        return js("return $('resolveConflicts').textContent.endsWith('(0)') ? '' : $('resolveConflicts').textContent")
 
     web.queue = queue
     rect=request('/window/rect',method='GET')
