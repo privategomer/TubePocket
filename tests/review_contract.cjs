@@ -324,10 +324,38 @@ async function bulkReview(){
   view.showBulkActions();
   assert.match(buttons.bulkProgress.textContent,/1 eligible/);
   assert.equal(buttons.bulkUpgrade.disabled,false);
+  high.data=measurement;
+  view.showBulkActions();
+  assert.equal(buttons.checkDuplicates.dataset.actionState,"completed");
+  const added={token:"new",path:"/new"};
+  row.folderCandidates.push(added);
+  view.showBulkActions();
+  assert.notEqual(buttons.checkDuplicates.dataset.actionState,"completed",
+    "The completed run did not check this newly visible candidate");
+  row.folderCandidates.pop();
+  view.busy=true;
+  view.showBulkActions();
+  assert.equal(buttons.checkDuplicates.dataset.actionState,"unavailable");
+  assert(buttons.checkDuplicates.disabled);
+  view.busy=false;
+  view.bulkCheck.running=true;
+  view.showBulkActions();
+  assert.equal(buttons.checkDuplicates.dataset.actionState,"running");
+  view.bulkCheck.running=false;
+  view.bulkCheck.done=1;
+  view.showBulkActions();
+  assert.notEqual(buttons.checkDuplicates.dataset.actionState,"completed");
+  view.bulkCheck.done=2;
+  high.data={...measurement,blocked:"Conflicting identity"};
+  view.showBulkActions();
+  assert.notEqual(buttons.checkDuplicates.dataset.actionState,"completed");
+  high.data=measurement;
   view.scheduleCandidateExpiry(low.expires);
   now=2000;
   expire();
+  assert.notEqual(buttons.checkDuplicates.dataset.actionState,"completed","Expired checks need to run again");
   assert.match(buttons.bulkProgress.textContent,/0 eligible/);
+  assert.doesNotMatch(buttons.bulkProgress.textContent,/file checks complete/);
   assert.equal(buttons.bulkUpgrade.disabled,true);
   view.snapshot.folderVersion="changed";
   view.showBulkActions();
@@ -1030,6 +1058,75 @@ async function incompleteQuality(){
   console.log("PASS: single playlist retry, complete low quality, fixed choice, changed identity, tab evidence and cancellation");
 }
 
+function typedOpaquePlayerSources(){
+  const path="https://example.org/watch/sample";
+  const media="https://cdn.example.org/media-2160p.480?sig=exact";
+  const alternate="https://cdn.example.org/other-1080p";
+  const push=(url,type="video/mp4")=>`sources.push({type:'${type}',src:'${url}',engine:'html5'});`;
+  const setup=(pushes,selector="player6")=>`var sources = [];
+    ${pushes.join("\n")}
+    $_Player = new VideoPlayer({key:'sample',relatedSelector:'#player-related',splash:true,
+      sources: sources,timelineUrl:'https://example.org/sprite.jpg',playerContainerSelector:'.embed',
+      playerSelector:'#${selector}',autoplay:false,late:computeValue()});`;
+  const view={URL,primaryMetadata:()=>({}),permittedReview:()=>true,
+    $:()=>({validity:{valid:true},valueAsNumber:720})};
+  vm.runInNewContext(section("const tidy =","const box =")+section("function meetsMinimum(","function chosenFile("),view);
+  function files(code,{currentSrc=media,other=false,preview=false,ad=false,duplicate=false,detached=false,type}={}){
+    const node=(name,attrs={})=>({localName:name,dataset:{},currentSrc:"",videoHeight:0,videoWidth:0,
+      getAttribute:key=>attrs[key]??null,closest:()=>null,querySelector:()=>null,querySelectorAll:()=>[],
+      matches:()=>false,contains:()=>false});
+    const player=Object.assign(node("video"),{currentSrc,videoHeight:480,videoWidth:854,
+      closest:selector=>selector.includes("[data-preview]") && preview || selector===".ad,.related" && ad ? player:null});
+    const player2=Object.assign(node("video"),{currentSrc:alternate,videoHeight:2160,videoWidth:3840});
+    const container=Object.assign(node("div"),{contains:value=>value===player});
+    const script=Object.assign(node("script",{type}),{textContent:code});
+    const doc={baseURI:path,title:"Fixture",documentElement:{lang:""},querySelector:()=>null,
+      querySelectorAll(selector){
+        if(selector==="video") return other?[player,player2]:[player];
+        if(selector.startsWith("script:not")) return [script];
+        if(selector==="#player6") return duplicate?[container,node("div")]:[container];
+        if(selector==="#player") return [player];
+        if(selector==="#other") return [player2];
+        return [];
+      }};
+    view.document=detached?{}:doc;
+    const evidence=view.inspectPage(doc,path);
+    return Array.from(evidence.videos).flatMap(row=>row.best?[row.best,...row.alternates]:[]);
+  }
+  const block=setup([push(media),push(alternate)]);
+  const matched=files(`start();\n${block}\nafter();\n${push("https://cdn.example.org/decoy")}`);
+  assert.deepEqual(matched.map(f=>[f.url,f.ext,f.height]),[[media,"mp4",480],[alternate,"mp4",0]]);
+  assert(matched.every(f=>!view.meetsMinimum(f)),"The measured 480p source and unknown alternate are below 720p");
+  for(const currentSrc of ["","blob:https://example.org/session"]){
+    const listed=files(setup([push(media)],"player"),{currentSrc});
+    assert.deepEqual(listed.map(f=>[f.url,f.height]),[[media,0]]);
+  }
+  const mismatched=files(setup([push(media)],"player"),{currentSrc:media.replace("exact","different")});
+  assert.deepEqual(mismatched,[],"Different signed request must not supply a decoded height or authorize a mismatch");
+  assert.deepEqual(files(setup([push(media)],"other"),{other:true}),[],"A different player must not get the source");
+  assert.deepEqual(files(block,{duplicate:true}),[],"A nonunique player selector is ambiguous");
+  assert.deepEqual(files(block,{preview:true}),[],"A preview player must not be promoted");
+  assert.deepEqual(files(block,{ad:true}),[],"An ad player must not be promoted");
+  assert.deepEqual(files(block,{detached:true}),[],"Detached HTML has no live player binding");
+  assert.deepEqual(files(block,{type:"text/plain"}),[],"An inert script element cannot initialize a player");
+  const tutorial='const example = `outer ${`\n'+block+'\n`}`;';
+  assert.deepEqual(files(tutorial+"\n"+setup([push(media)])),matched.slice(0,1),
+    "Nested template examples must not conceal the real settings that follow");
+  for(const bad of [
+    tutorial,
+    `/*\n${block}\n*/`,`const example = \`${block}\`;`,
+    block.replace("sources: sources","sources: otherSources"),
+    block.replace("sources: sources","sources: true"),
+    block.replace("var sources = [];","var sources = getSources();"),
+    block.replace("$_Player","sources.splice(0,1); $_Player"),
+    setup([push(media,"audio/mp4")]),
+    setup([push("https://name:secret@cdn.example.org/a")]),
+    setup([push("http://cdn.example.org/a")]),
+    setup([push("https://cdn.example.org/preview/a")])
+  ]) assert.deepEqual(files(bad,{currentSrc:"blob:https://example.org/session"}),[],bad);
+  console.log("PASS: typed opaque MP4s require a live player binding and verified URL to inherit decoded height");
+}
+
 async function transferControls(){
   const nodes={},sent=[];
   function el(tag,textContent=""){
@@ -1090,6 +1187,31 @@ async function transferControls(){
   job.sourceChecks=[];
   view.renderQueue();
   assert(!find(".queueTechnical"));
+  const stages=[
+    ["waiting","Audio verification failed · Waiting for a download slot"],
+    ["checking","Checking other 720p sources · Attempt 1 of 2"],
+    ["retaining","No usable alternative · Keeping playable copy for review"],
+    ["reuse","Reusing downloaded video · Downloading replacement audio"],
+    ["downloading","Downloading another 720p version"]
+  ];
+  for(const [recoveryStage,recoveryStatus] of stages){
+    const transferring=["reuse","downloading"].includes(recoveryStage);
+    Object.assign(job,{recoveryStage,recoveryStatus,state:transferring?"Downloading":"Checking alternatives"});
+    view.renderQueue();
+    assert.equal(find(".transferDetails").children[0].textContent,"#13 · 720p · "+recoveryStatus);
+    assert.equal(!!find(".transfer"),transferring);
+    assert.equal(!!find(".figures"),transferring);
+    if(transferring) assert.equal(find(".percent").textContent,"75.0%");
+  }
+  job.state="Paused";
+  view.renderQueue();
+  assert.equal(find(".transferDetails").children[0].textContent,"#13 · 720p · Paused");
+  assert.deepEqual(find(".queueActions").children.map(n=>n.textContent),["Resume","Cancel"]);
+  delete job.recoveryStage;
+  delete job.recoveryStatus;
+  job.state="Checking alternatives";
+  view.renderQueue();
+  assert(!find(".transfer") && !find(".figures"),"Legacy discovery has stale transfer measurements too");
   view.page="completed";
   const saved={ticket:job.ticket,filename:"Example.mp4",state:"Saved",number:13,canDelete:true};
   view.snapshot.completed=[saved];
@@ -1633,6 +1755,6 @@ process.on("beforeExit",()=>{
   if(!complete && !process.exitCode) assert.fail("Review contract sequence stopped before completing");
 });
 run().then(downloadIntents).then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
-  .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(transferControls)
+  .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(typedOpaquePlayerSources).then(transferControls)
   .then(require("./scheduler_contract.cjs")).then(()=>{require("./tab_contract.cjs");complete=true;})
   .catch(error=>{console.error(error);process.exitCode=1});

@@ -61,6 +61,8 @@ class Recovery(unittest.TestCase):
                         self.assertIn(str(path),job['state'])
                         self.assertIn('Unverified',job['state'])
                         self.assertTrue(any('Unverified' in event for event in q.events))
+                        self.assertTrue(any('No usable alternative · Keeping playable copy for review' in event
+                                            for event in q.events))
                         self.assertFalse(any(str(path) in event for event in q.events))
                         self.assertNotIn(job['ticket'],path.name)
                         self.assertIn(job['id'],q.failed)

@@ -79,66 +79,140 @@ def check_action_accessibility(js, click, click_node, layout, request):
     results = []
     artwork = ('professional', 'oohlala', 'lololol')
     previous = js("return root.querySelector('[data-art][aria-pressed=true]').dataset.art")
+
+    def key(value):
+        request('/actions',dict(actions=[dict(type='key',id='review-keyboard',actions=[
+            dict(type='keyDown',value=value),dict(type='keyUp',value=value)])]))
+
+    def rgb(color):
+        return tuple(map(int,color.removeprefix('rgb(').removesuffix(')').split(',')))
+
     try:
         for theme in artwork:
             click('settings')
             click_node(f'[data-art="{theme}"]')
-            for width in (332, 431, 560):
-                layout(width, 460)
+            for width in (332,431,560):
+                layout(width,460)
                 click('videos')
                 trigger=js("const button=$('reviewActionButton');button.focus();return button")
                 request('/element/'+next(iter(trigger.values()))+'/value',dict(text='\ue007'))
-                request('/actions',dict(actions=[dict(type='key',id='review-keyboard',actions=[
-                    dict(type='keyDown',value='\ue004'),dict(type='keyUp',value='\ue004')])]))
-                review = js("""const menu=$('reviewActions'),bounds=menu.getBoundingClientRect();
-                    const disabled=$('skipMatches'),available=$('dismissQueued');
-                    const keyboardVisible=root.activeElement?.matches(':focus-visible') &&
-                        menu.contains(root.activeElement);
-                    available.focus({focusVisible:true});
-                    return {keyboardVisible, entries:[disabled,available].map(button=>[
-                        getComputedStyle(button).color, getComputedStyle(button).backgroundColor,
-                        getComputedStyle(button).borderColor, getComputedStyle(button.parentElement.closest('[popover]')).backgroundColor,
-                        getComputedStyle(button).outlineColor]),
-                        help:getComputedStyle($('skipMatchesHelp').querySelector('strong')).color,
+                key('\ue004')  # Tab
+                if js("return root.activeElement===$('reviewActions')"):
+                    key('\ue004')  # Firefox can focus the scrollable popover first.
+                review=js("""const menu=$('reviewActions'), bounds=menu.getBoundingClientRect();
+                    const disabled=$('skipMatches'), available=$('dismissQueued'), help=$('skipMatchesHelp');
+                    const marker=help.querySelector('.actionUnavailable'), markerStyle=getComputedStyle(marker);
+                    const surface=getComputedStyle(menu).backgroundColor;
+                    const headings=[...menu.querySelectorAll('h2')];
+                    return {headings:headings.map(heading=>{const style=getComputedStyle(heading);
+                              return [heading.textContent,style.fontSize,style.fontWeight]}),
+                        separators:[...menu.children].slice(1).every(group=>getComputedStyle(group).borderTopStyle==='solid'),
+                        text:[...[disabled,available].map(button=>[getComputedStyle(button).color,
+                            getComputedStyle(button).backgroundColor]),...[marker,help,...headings].map(element=>[
+                            getComputedStyle(element).color,surface])],
+                        edges:[disabled,available,root.activeElement].map(button=>[button===root.activeElement?
+                            getComputedStyle(button).outlineColor:getComputedStyle(button).borderColor,surface]),
+                        sizes:[disabled,available].map(button=>getComputedStyle(button).fontSize),
+                        solid:[disabled,available].every(button=>getComputedStyle(button).borderStyle==='solid'),
+                        focus:{id:root.activeElement?.id, keyboard:root.activeElement?.matches(':focus-visible'),
+                            enabled:root.activeElement?.matches('button:enabled'), inside:menu.contains(root.activeElement),
+                            outline:getComputedStyle(root.activeElement).outlineStyle,
+                            outlineWidth:parseFloat(getComputedStyle(root.activeElement).outlineWidth)},
                         visible:bounds.width>0 && bounds.left>=0 && bounds.right<=innerWidth &&
-                            bounds.top>=0 && bounds.bottom<=innerHeight,
-                        available:!available.disabled, unavailable:disabled.disabled &&
-                            $('skipMatchesHelp').innerText.startsWith('Unavailable'),
-                        outline:parseFloat(getComputedStyle(available).outlineWidth)>0 &&
-                            getComputedStyle(available).outlineStyle!=='none'};
+                            bounds.top>=0 && bounds.bottom<=innerHeight && menu.scrollWidth<=menu.clientWidth+1,
+                        available:!available.disabled,
+                        unavailable:disabled.disabled && marker.textContent==='(Unavailable)' &&
+                            markerStyle.fontSize==='12px' && markerStyle.fontWeight==='400' &&
+                            getComputedStyle(disabled).backgroundColor!==getComputedStyle(available).backgroundColor,
+                        description:disabled.getAttribute('aria-describedby')===help.id &&
+                            help.previousElementSibling===disabled && help.checkVisibility() &&
+                            help.innerText.includes('comparison-folder match'),
+                        accent:getComputedStyle(headings[0]).color};
                 """)
-                assert all(review[key] for key in ('visible','unavailable','available','outline','keyboardVisible')),(theme,width,review)
+                assert all(review[key] for key in ('visible','unavailable','available','solid','description',
+                                                   'separators')),(theme,width,review)
+                focus=review['focus']
+                assert all(focus[key] for key in ('keyboard','enabled','inside','outlineWidth')) and focus['outline']!='none',(
+                    theme,width,focus)
+                assert review['sizes']==['13px']*2,(theme,width,review)
+                assert review['headings']==[[name,'16px','700'] for name in (
+                    'Quality & duplicates','Selection','Dismiss','Editing')],(theme,width,review)
+                if theme=='oohlala':
+                    assert rgb(review['accent'])==(255,191,196),(theme,width,review)
+                key('\ue010')  # End
+                assert js("""return root.activeElement===[...$('reviewActions').querySelectorAll('button:enabled')].at(-1)""")
+                key('\ue011')  # Home
+                assert js("""return root.activeElement===$('reviewActions').querySelector('button:enabled')""")
+                key('\ue015')  # ArrowDown
+                assert js("""return root.activeElement===[...$('reviewActions').querySelectorAll('button:enabled')][1]""")
+                key('\ue00c')  # Escape
+                assert js("return !$('reviewActions').matches(':popover-open') && root.activeElement===$('reviewActionButton')")
                 click('done')
                 click_node('#entries .queueMore > summary')
-                completed = js("""const row=$('entries').firstElementChild;
+                completed=js("""const row=$('entries').firstElementChild;
                     const erase=row.querySelector('.deleteSaved'),feedback=erase.nextElementSibling;
                     const card=getComputedStyle(row).backgroundColor;
-                    return {entries:[[getComputedStyle(erase).color,getComputedStyle(erase).backgroundColor,
-                        getComputedStyle(erase).borderColor,card,getComputedStyle(erase).outlineColor]],
-                        help:getComputedStyle(feedback.querySelector('strong')).color,
-                        warning:feedback.innerText.includes('⚠ Permanent deletion'),
+                    const action=getComputedStyle(erase), warning=feedback.querySelector('.actionStatus');
+                    return {text:[[action.color,action.backgroundColor],[getComputedStyle(warning).color,card],
+                        [getComputedStyle(feedback).color,card]],
+                        edges:[[action.borderColor,card]],
+                        warning:feedback.dataset.actionState==='destructive' && warning.textContent==='⚠ Permanent deletion',
                         visible:erase.getBoundingClientRect().width>0 && row.scrollWidth<=row.clientWidth+1};
                 """)
                 assert completed['warning'] and completed['visible'],(theme,width,completed)
                 click_node('#entries .queueMore > summary')
-                for simulation in ('standard', 'grayscale', 'deuteranopia'):
-                    values = []
-                    for state in (review, completed):
-                        for colors in state['entries']:
-                            foreground, background, edge, surface, focus = [
-                                tuple(map(int, value.strip('rgb()').split(','))) for value in colors]
-                            help_color = tuple(map(int, state['help'].strip('rgb()').split(',')))
-                            text = min(contrast(foreground,background,simulation),contrast(help_color,surface,simulation))
-                            boundary = min(contrast(edge,surface,simulation),contrast(focus,surface,simulation))
-                            assert text>=4.5 and boundary>=3,(theme,width,simulation,text,boundary)
-                            values.append((text,boundary))
-                    results.append((min(t for t,_ in values),min(b for _,b in values)))
+                for simulation in ('standard','grayscale','deuteranopia'):
+                    text=min(contrast(rgb(fg),rgb(bg),simulation) for state in (review,completed) for fg,bg in state['text'])
+                    edge=min(contrast(rgb(fg),rgb(bg),simulation) for state in (review,completed) for fg,bg in state['edges'])
+                    assert text>=4.5 and edge>=3,(theme,width,simulation,text,edge)
+                    results.append((text,edge))
     finally:
         click('settings')
         click_node(f'[data-art="{previous}"]')
         click('videos')
-    print(f'PASS · Actions at 3 themes × 3 widths × 3 vision modes, minimum '
-          f'{min(t for t,_ in results):.2f}:1 text and {min(b for _,b in results):.2f}:1 boundaries and focus')
+    print(f'PASS · Actions heading hierarchy, descriptions and keyboard focus at 3 themes × 3 widths × 3 vision modes, '
+          f'minimum {min(t for t,_ in results):.2f}:1 text and {min(b for _,b in results):.2f}:1 boundaries and focus')
+
+
+def check_download_recovery(js, layout, until, job):
+    original=job.copy()
+    stages=[
+        ('waiting','Audio verification failed · Waiting for a download slot'),
+        ('checking','Audio verification failed · Checking other 1080p sources · Attempt 1 of 2'),
+        ('reuse','Reusing downloaded video · Downloading replacement audio'),
+        ('downloading','Downloading another 1080p version'),
+        ('retaining','No usable alternative · Keeping playable copy for review'),
+    ]
+    record="const row=$('entries').firstElementChild;"
+    try:
+        for width in (332,431,560):
+            layout(width,560)
+            for stage,label in stages:
+                transfer=stage in ('reuse','downloading')
+                state='Downloading' if transfer else 'Embedding tags' if stage=='retaining' else 'Checking alternatives'
+                job.update(recoveryStage=stage,recoveryStatus=label,state=state,
+                           received=10*MIB,total=20*MIB,bps=2*MIB)
+                if stage=='reuse':
+                    job.update(segments=12,segmentsDone=4,total=None)
+                else:
+                    job.pop('segments',None)
+                    job.pop('segmentsDone',None)
+                until(lambda:js(record+f"return row.querySelector('.transferDetails > summary').innerText.includes({json.dumps(label)})"))
+                metrics=js(record+"""return {bar:row.querySelector('.percent')?.innerText ?? null,
+                    figures:[...row.querySelectorAll('.figures span')].map(span=>span.innerText),
+                    folded:!row.querySelector('.transferDetails').open, fits:row.scrollWidth<=row.clientWidth+1};""")
+                assert metrics['folded'] and metrics['fits'],(stage,width,metrics)
+                if stage=='reuse':
+                    assert metrics['bar']=='33.3%' and 'HLS 4/12' in metrics['figures'],(stage,width,metrics)
+                elif transfer:
+                    assert metrics['bar']=='50.0%' and {'2.0 MiB/s','ETA 5s'}<=set(metrics['figures']),(stage,width,metrics)
+                else:
+                    assert metrics['bar'] is None and not metrics['figures'],(stage,width,metrics)
+    finally:
+        job.clear()
+        job.update(original)
+    until(lambda:js(record+"return row.querySelector('.transferDetails > summary').innerText==='#1 · 1080p · Downloading'"))
+    print('PASS · Five recovery stages at 332, 431 and 560 px with stale progress hidden and live progress restored')
 
 
 def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
@@ -389,6 +463,7 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                         assert opened.pop()==dict(op='openCompletedFolder',ticket=completed[0]['ticket'])
                         clickNode('#entries .queueMore > summary')
             click('work')
+            check_download_recovery(js,layout,until,jobs[0])
             assert js("return !$('jobs').querySelector('.completedUpgradeResults,.cleanupResult')")
             flagged='/Downloads/TubePocket Unverified/'+'collection-'*16+'flagged.mp4'
             jobs.append(dict(id='flagged',ticket='000000000000001a',number=3,title='Unverified fixture',

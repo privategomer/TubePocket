@@ -294,6 +294,8 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         saved['cleanup'] = [dict(path=copy['path'],result='Kept · Upgrade did not complete')
                            for copy in originals.get(saved['number'],[])]
     opened,accepted,reviews = [],[],{}
+    batches = []
+    modern = False
     action = queue.action
 
     def manual(data):
@@ -308,6 +310,18 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         if op in ('openOriginal','openCompletedFile'):
             opened.append(data)
             return dict(note='Opening requested')
+        if op=='finishUpgrades':
+            batches.append(data)
+            results = []
+            for entry in data['entries']:
+                item = reviews[entry['token']]
+                selected = entry['automatic']+entry['remove']
+                for copy in item['cleanup']:
+                    if any(c['index'] in selected and c['path']==copy['path'] for c in originals[item['number']]):
+                        copy['result'] = 'Removed after verified upgrade'
+                item.update(manualVerified=True,state='Verified by you')
+                results.append(dict(accepted=True,cleanup=item['cleanup']))
+            return dict(results=results,removed=sum(len(e['automatic'])+len(e['remove']) for e in data['entries']))
         if op=='verifyCompleted':
             item = reviews[data['token']]
             accepted.append(data)
@@ -319,7 +333,7 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
             return dict(accepted=True,cleanup=cleanup)
         reply = action(data)
         if 'completed' in reply:
-            reply.update(manualVerification=True,completed=cards)
+            reply.update(manualVerification=True,finishUpgrades=modern,completed=cards)
         return reply
 
     def press(element):
@@ -416,4 +430,32 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         assert [reviews[data['token']] for data in accepted]==cards
         assert all(data['approved'] is True and data['remove']==[] for data in accepted[1:])
         assert js("return prompts.length===2 && !root.querySelector('.unverifiedWarning')")
+        modern = True
+        for item in cards:
+            item.pop('manualVerified')
+            n = item['number']
+            originals[n] = [dict(copies[0],automatic=True,path=f'/Archive/Old{n}.mp4')]
+            item['cleanup'] = [dict(path=originals[n][0]['path'],result='Kept · Awaiting manual review')]
+        pending(4)
+        click('reviewUnverified')
+        until(lambda:js("return root.querySelectorAll('.manualVideo input').length===4"))
+        press(button('Select all'))
+        assert js("return root.querySelector('.manualDialog footer').innerText.includes('4 permanent removals')")
+        press(button('Verify selected'))
+        until(lambda:len(batches)==1 and js("return $('finishUpgrades').hidden && $('reviewUnverified').hidden"))
+        assert [e['automatic'] for e in batches[0]['entries']]==[[2]]*4
+        assert js("return prompts.length===2")
+        for item in cards:
+            originals[item['number']][0]['automatic'] = False
+            item['cleanup'][0]['result'] = 'Kept · Awaiting manual review'
+        until(lambda:js("return !$('finishUpgrades').hidden"))
+        click('finishUpgrades')
+        until(lambda:js("return root.querySelectorAll('.manualCopy input:checked').length===4"))
+        assert all(d in js("return root.querySelector('.manualDialog').innerText") for d in differences)
+        toggle('manualCopy',1)
+        press(button('Finish upgrades'))
+        until(lambda:len(batches)==2)
+        assert [e['remove'] for e in batches[1]['entries']]==[[2],[],[2],[2]]
+        assert js("return prompts.length===3 && prompts[2].includes('3 older copies')")
+        print('PASS · Firefox automatic cleanup and single approval with excluded legacy copy')
         print('PASS · Firefox manual verification, protected and excluded copies, explicit overrides and permanent count')

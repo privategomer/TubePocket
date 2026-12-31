@@ -54,9 +54,9 @@ class VerifiedUpgrade(unittest.TestCase):
             result = q.action(dict(op='inspectCandidate',info=self.info,version=3,token=hit['token'],
                                    folderVersion=q.folder_version))
             self.assertEqual(result['quality'],720)
-            self.assertEqual(result['container'],'matroska')
+            self.assertEqual(result['container'],'mp4' if self.path.suffix=='.mp4' else 'matroska')
             self.assertIn('audio aac',result['tracks'])
-            self.assertAlmostEqual(result['durationSeconds'],1,delta=.1)
+            self.assertAlmostEqual(result['durationSeconds'],4.25 if self.path.suffix=='.mp4' else 1,delta=.1)
         self.assertTrue(tokens)
         return dict(op='upgrade',version=3,rows=[self.row],folderVersion=q.folder_version,approved=True,
                     destination=str(self.output),upgrade=dict(id=self.info['id'],sourceId=self.info['sourceId'],
@@ -222,7 +222,7 @@ class VerifiedUpgrade(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
         self.assertEqual(q.quality_history()[job['id']]['highest'],720)
 
-    def manual_fixture(self,*,legacy=False):
+    def manual_fixture(self,*,legacy=False,remove=True):
         from test_source_audio import SourceAudio
         source = SourceAudio()
         source.setUp()
@@ -235,7 +235,7 @@ class VerifiedUpgrade(unittest.TestCase):
         if not option['segments']:
             option, = q.action(dict(request,choice=option['choice']))['options']
         self.row['best'] = dict(kind='hls',ext='mp4',height=1080,choice=option['choice'])
-        q.action(self.request())
+        q.action(self.request(remove))
         with patch.object(q,'discover',return_value=dict(files=[],streams=source.streams)):
             job = self.execute()
         self.assertIn('unverifiedReason',job,job['state'])
@@ -245,6 +245,166 @@ class VerifiedUpgrade(unittest.TestCase):
             q.records_path.write_text(json.dumps(history))
         q = self.q = pocket.Queue(self.output,prefs=self.base/'limits.json')
         return self.output/job['filename'],self.manual_review()
+
+    def test_nfs_remount_after_selection_and_before_cleanup(self):
+        export = dict(source='host:/archive',root='/films')
+        with patch.object(pocket,'nfs_mount',return_value=export) as mount:
+            path,_ = self.manual_fixture()
+            root = self.q.config['compareFolders'][0]
+            root['dev'] += 1
+            slot = self.q.details[self.info['id']][-1]
+            copy, = slot['manual']['originals']
+            for stamp in (copy['stamp'],slot['savedFileId'],slot['manual']['sidecar']):
+                stamp[0] += 1
+            copy['folders'][0] = f"{root['dev']}:{root['ino']}"
+            slot['savedFolderId'] = f"{slot['savedFileId'][0]}:{path.parent.stat().st_ino}"
+            review = self.manual_review()
+            self.assertFalse(review['copies'][0].get('blocked'),review)
+            mount.return_value = dict(export,source='other:/archive')
+            with self.assertRaises(pocket.Problem):
+                self.accept(review,True)
+            self.assertTrue(self.path.exists())
+            mount.return_value = export
+            self.accept(self.manual_review(),True)
+            self.assertFalse(self.path.exists())
+            self.assertTrue(path.exists())
+
+    def test_legacy_download_folder_requires_matching_export_mapping(self):
+        folder = self.archive
+        info = folder.stat()
+        export = dict(source='host:/export',root='/archive')
+        slot = dict(savedFolder=str(folder),savedFolderId=f'{info.st_dev+1}:{info.st_ino}')
+        root = dict(path=str(folder),dev=info.st_dev+1,ino=info.st_ino,nfs=export)
+        with patch.object(pocket,'nfs_mount',return_value=export) as mount:
+            pocket.restore_mount(slot,[dict(root,dev=info.st_dev+2)])
+            with self.assertRaisesRegex(pocket.Problem,'older save'):
+                pocket.saved_parent(slot)
+            pocket.restore_mount(slot,[root])
+            os.close(pocket.saved_parent(slot))
+            mount.return_value = dict(export,root='/other')
+            with self.assertRaisesRegex(pocket.Problem,'export'):
+                pocket.saved_parent(slot)
+
+    def test_reject_nested_mount_even_on_same_device(self):
+        subfolder = self.archive/'sub'
+        subfolder.mkdir()
+        file = subfolder/self.path.name
+        shutil.copyfile(self.path,file)
+        cfg = self.q.config
+        cfg['compareOptions'][str(self.archive)] = dict(subfolders=True)
+        with patch.object(pocket,'mount_number',side_effect=['1','1','2']):
+            with self.assertRaisesRegex(pocket.Problem,'nested mount'):
+                pocket.reviewed_original(str(file),cfg)
+
+    def test_nfs_approval_rechecks_export_after_scan(self):
+        with patch.object(pocket,'nfs_mount',return_value=dict(source='host:/a',root='/')) as mount:
+            request = self.request()
+            root = self.q.config['compareFolders'][0]
+            root['dev'] += 1
+            self.q.action(request)
+            job = self.q.waiting[0]
+            original, = job['upgradeCopies']
+            hit = original.hit
+            folder = pocket.replace(hit.directory,identity=f"{root['dev']}:{root['ino']}")
+            rotated = pocket.replace(hit,directory=folder,stamp=(root['dev'],*hit.stamp[1:]))
+            job['upgradeCopies'] = [pocket.replace(original,hit=rotated)]
+            self.q.recheck_upgrade_paths(job)
+            mount.return_value = dict(source='host:/b',root='/')
+            with self.assertRaises(pocket.Problem):
+                self.q.recheck_upgrade_paths(job)
+            self.assertTrue(self.path.exists())
+
+    def test_remove_and_keep_permissions_survive_restart_in_private_history_only(self):
+        path,review = self.manual_fixture(remove=False)
+        q = self.q
+        slot = q.details[self.info['id']][-1]
+        self.assertIs(slot['manual']['remove'],False)
+        self.assertNotIn('originals',path.with_suffix('.json').read_text())
+        self.assertNotIn('originals',q.session_path.read_text())
+        self.assertFalse(review['copies'])
+        self.assertTrue(self.path.exists())
+
+    def test_verification_cannot_count_media_exceptions_as_approved(self):
+        path,review = self.manual_fixture()
+        item, = review['copies']
+        self.assertIn('Duration differs by more than 250 ms',item['differences'])
+        self.assertFalse(item['automatic'])
+        entry = dict(token=review['token'],automatic=[0],remove=[])
+        with self.assertRaises(pocket.Problem):
+            self.q.action(dict(op='finishUpgrades',approved=True,entries=[entry]))
+        result = self.q.action(dict(op='finishUpgrades',approved=True,entries=[dict(entry,automatic=[])]))
+        self.assertEqual(result['removed'],0)
+        self.assertTrue(result['results'][0]['accepted'])
+        self.assertTrue(self.q.history[0]['upgradePending'])
+        self.assertTrue(path.exists() and self.path.exists())
+
+    def test_four_retained_upgrades_then_four_legacy_approvals(self):
+        from copy import deepcopy
+        self.q.action(dict(op='settings',metadata=False))
+        self.path.unlink()
+        self.path = self.archive/'Example.mp4'
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-f','lavfi','-i','color=s=1280x720:r=4:d=4.125',
+                        '-f','lavfi','-i','anullsrc=r=48000:cl=stereo:d=4.125','-threads','1',
+                        '-c:v','libx264','-c:a','aac',self.path],check=True)
+        path,review = self.manual_fixture()
+        q = self.q
+        key = self.info['id']
+        slot = q.details[key][-1]
+        self.assertIs(slot['manual']['remove'],True)
+        self.assertTrue(review['copies'][0]['automatic'],review)
+        # Distinct saved occurrences, each with its own real files and stamps.
+        paths = [self.path]
+        for n in range(1,8):
+            old = self.archive/f'Example ({n}).mp4'
+            new = self.output/f'Replacement {n}.mp4'
+            shutil.copyfile(self.path,old)
+            shutil.copyfile(path,new)
+            paths.append(old)
+            detail = deepcopy(slot)
+            detail.update(occurrence=f'{n:016x}',filename=new.name,savedFileId=list(pocket.file_stamp(new.stat())))
+            original, = detail['manual']['originals']
+            original.update(path=str(old),stamp=list(pocket.file_stamp(old.stat())))
+            if n>=4:
+                del detail['manual']['remove']
+                del original['root']
+                detail['manual']['accepted'] = True
+            q.records[key].append(slot['savedAt'])
+            q.details[key].append(detail)
+            q.history.append(dict(q.history[0],ticket=f'{n:016x}',occurrence=detail['occurrence'],filename=new.name))
+        pocket.save_history(q.records_path,q.records,q.details)
+        q.checkpoint()
+        q = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        def review_all():
+            return [q.action(dict(op='reviewUnverified',ticket=row['ticket'])) for row in q.history]
+        reviews = review_all()
+        self.assertEqual([r['copies'][0]['automatic'] for r in reviews],[True]*4+[False]*4)
+        def finish(selected):
+            return q.action(dict(op='finishUpgrades',approved=True,entries=selected))
+        entries = [dict(token=r['token'],automatic=[0],remove=[]) for r in reviews[:4]]
+        with self.assertRaises(pocket.Problem):
+            finish(entries+[entries[0]])
+        with self.assertRaises(pocket.Problem):
+            finish([dict(entries[0],token=reviews[4]['token'])])
+        # A second approved path can refer to the same object on a bind mount.
+        other = q.manual_reviews[entries[1]['token']]['slot']
+        pinned = other['savedFileId']
+        other['savedFileId'] = list(pocket.file_stamp(self.path.stat()))
+        with self.assertRaisesRegex(pocket.Problem,'also a selected replacement'):
+            finish(entries)
+        other['savedFileId'] = pinned
+        self.assertTrue(all(p.exists() for p in paths))
+        result = finish(entries)
+        self.assertEqual(result['removed'],4,result)
+        self.assertEqual([p.exists() for p in paths],[False]*4+[True]*4)
+        q = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        self.assertTrue(all(row.get('manualVerified') for row in q.history))
+        reviews = review_all()
+        self.assertTrue(all(not r['copies'] for r in reviews[:4]))
+        result = finish([dict(token=r['token'],automatic=[],remove=[0]) for r in reviews[4:]])
+        self.assertEqual(result['removed'],4)
+        self.assertFalse(any(p.exists() for p in paths))
+        self.assertTrue(path.exists())
+        self.assertEqual(len(list(self.output.glob('*.mp4'))),8)
 
     def manual_review(self):
         return self.q.action(dict(op='reviewUnverified',ticket=self.q.history[0]['ticket']))
@@ -459,6 +619,45 @@ class VerifiedUpgrade(unittest.TestCase):
         restarted = pocket.Queue(self.output,prefs=self.base/'limits.json')
         self.assertEqual(restarted.history[0]['cleanup'][0]['result'],'Removed after verified upgrade')
         self.assertTrue(self.path.exists())
+
+    def test_batch_interruption_keeps_first_outcome_and_retries_only_untouched_copy(self):
+        other = self.archive/'Example (2).mkv'
+        shutil.copyfile(self.low,other)
+        path,review = self.manual_fixture()
+        q = self.q
+        remove = q.remove_older
+        def interrupt(job,copy,published):
+            if copy.path==str(other):
+                raise KeyboardInterrupt
+            remove(job,copy,published)
+        entries = [dict(token=review['token'],automatic=[],remove=[0,1])]
+        with patch.object(q,'remove_older',side_effect=interrupt),self.assertRaises(KeyboardInterrupt):
+            q.action(dict(op='finishUpgrades',approved=True,entries=entries))
+        self.q = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        self.assertFalse(self.path.exists())
+        self.assertTrue(other.exists())
+        retry = self.manual_review()
+        self.assertEqual([c['path'] for c in retry['copies']],[str(other)])
+        self.assertFalse(retry['copies'][0]['blocked'])
+        self.accept(retry,True)
+        self.assertFalse(other.exists())
+        self.assertTrue(path.exists())
+
+    def test_batch_reports_verified_and_removed_despite_late_directory_error(self):
+        _,review = self.manual_fixture()
+        rmdir = os.rmdir
+        def fail_temp(name,*args,**kwargs):
+            if str(name).startswith('.tube-delete-'):
+                raise PermissionError
+            rmdir(name,*args,**kwargs)
+        with patch.object(os,'rmdir',side_effect=fail_temp):
+            result = self.q.action(dict(op='finishUpgrades',approved=True,
+                entries=[dict(token=review['token'],automatic=[],remove=[0])]))
+        self.assertEqual(result['removed'],1)
+        row, = result['results']
+        self.assertTrue(row['accepted'])
+        self.assertIn('cleanup incomplete',row['error'])
+        self.assertIn('Removed',row['cleanup'][0]['result'])
 
     def test_manual_retries_failed_removal_with_new_review(self):
         path,review = self.manual_fixture()

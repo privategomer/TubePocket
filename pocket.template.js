@@ -182,7 +182,7 @@ function send(data) {
   return new Promise((resolve,reject)=>{
     const fail = () => reject(Object.assign(new Error("Check tubepocket.socket or run /usr/bin/python3 pocket.py start in the TubePocket folder."),{offline:true}));
     GM_xmlhttpRequest({
-      method:"POST", url:"http://127.0.0.1:38647/queue", anonymous:true, timeout:["reviewUnverified","verifyCompleted"].includes(data.op)?190000:data.op==="tagCandidate"?1350000:data.op==="inspectCandidate"?55000:data.op==="playlist"?190000:data.budgetMs?data.budgetMs+2000:data.op==="reviewHls"?55000:data.embedded?15000:7000,
+      method:"POST", url:"http://127.0.0.1:38647/queue", anonymous:true, timeout:data.op==="finishUpgrades"?1350000:["reviewUnverified","verifyCompleted"].includes(data.op)?190000:data.op==="tagCandidate"?1350000:data.op==="inspectCandidate"?55000:data.op==="playlist"?190000:data.budgetMs?data.budgetMs+2000:data.op==="reviewHls"?55000:data.embedded?15000:7000,
       headers:{"Content-Type":"application/json","X-Pocket-Key":key},
       data:JSON.stringify(data), onerror:fail, onabort:fail,
       ontimeout:data.op==="playlist" || data.budgetMs?()=>reject(new DOMException("Review timed out","TimeoutError")):fail,
@@ -326,6 +326,66 @@ function playerSettings(text,add,addFiles,facts){
   }
   visit(root,0);
 }
+function skipPlayerTemplate(text,offset){
+  const template=/\\[\s\S]|`|\$\{/g;
+  const expression=/\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\r\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[`{}]/g;
+  const depth=[0];
+  while(depth.length){
+    const current=depth.at(-1);
+    const pattern=current?expression:template;
+    pattern.lastIndex=offset;
+    const match=pattern.exec(text);
+    if(!match) return text.length;
+    offset=pattern.lastIndex;
+    const token=match[0];
+    if(current){
+      if(token==="`") depth.push(0);
+      else if(token==="{") depth[depth.length-1]++;
+      else if(token==="}") depth[depth.length-1]--;
+    }else if(token==="`") depth.pop();
+    else if(token==="${") depth[depth.length-1]=1;
+  }
+  return offset;
+}
+// Bind an opaque MP4 only through the player's literal setup. Skip strings
+// and comments so a declaration shown as data cannot supply media.
+function literalPlayerSetup(text){
+  if(!text || text.length>2000000 || !text.includes("VideoPlayer")) return;
+  const declarations=/\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\r\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`|(?:^|[;\r\n}])\s*(var\s+sources\s*=\s*\[\s*\]\s*;)/g;
+  const push=/\s*sources\s*\.\s*push\s*\(\s*\{\s*type\s*:\s*(["'])video\/mp4\1\s*,\s*src\s*:\s*(["'])(https:\/\/[^"'\\\s]+)\2\s*,\s*engine\s*:\s*(["'])html5\4\s*,?\s*\}\s*\)\s*;/y;
+  const constructor=/\s*\$_Player\s*=\s*new\s+VideoPlayer\s*\(\s*\{/y;
+  const option=/\s*(\w+)\s*:\s*(?:"([^"\\\r\n]*)"|'([^'\\\r\n]*)'|(true|false|sources))\s*([,}])/y;
+  for(let match;(match=declarations.exec(text));){
+    if(match[0]==="`") declarations.lastIndex=skipPlayerTemplate(text,declarations.lastIndex);
+    if(!match[1]) continue;
+    let end=match.index+match[0].length;
+    const urls=[];
+    while(urls.length<16){
+      push.lastIndex=end;
+      const entry=push.exec(text);
+      if(!entry) break;
+      urls.push(entry[3]);
+      end=push.lastIndex;
+    }
+    constructor.lastIndex=end;
+    if(!urls.length || !constructor.test(text)) continue;
+    option.lastIndex=constructor.lastIndex;
+    const fields=new Set();
+    let bound=false;
+    for(let field;fields.size<16 && (field=option.exec(text));){
+      const [,key,double,single,bare,separator]=field;
+      if(fields.has(key)) break;
+      fields.add(key);
+      if(key==="sources") bound=bare==="sources";
+      if(key==="playerSelector"){
+        const selector=double??single;
+        if(bound && /^#[a-z][\w-]{0,63}$/i.test(selector)) return {selector,urls};
+        break;
+      }
+      if(separator==="}") break;
+    }
+  }
+}
 function listedBytes(value){
   if(typeof value==="number") return Number.isSafeInteger(value) && value>0?value:undefined;
   if(typeof value!=="string" || value.length>40) return;
@@ -448,7 +508,7 @@ function inspectPage(doc,href,playback,lists=new Map()){
     views:count("WatchAction"), likes:count("LikeAction"), comments:count("CommentAction"),
     categories:Array.from(doc.querySelectorAll('a[href*="/category/"]'), a=>!a.closest(".ad,.recommendations,.related") && tidy(a.textContent,100)).filter(Boolean).slice(0,20)
   };
-  const variants = new Map(), playlists=new Map();
+  const variants=new Map(),playlists=new Map(),typedPlayers=new Set();
   const skip='aside,[data-ad],.advertisement,.related-videos,.recommendations,[data-preview],.preview,.video-preview,.thumb,.thumbnail,.video-thumb,.video-thumbnail';
   function previewCard(el){
     if(el.closest(skip)) return true;
@@ -523,7 +583,7 @@ function inspectPage(doc,href,playback,lists=new Map()){
       }
       return;
     }
-    const label=heightOf(hint),pixels=label||heightOf(url.pathname);
+    const label=heightOf(hint),pixels=label||(meta.inferPathHeight===false?0:heightOf(url.pathname));
     const width=Number(meta.width);
     const height=Number.isInteger(width) && width>0?Math.min(width,pixels):pixels;
     const old = variants.get(url.href);
@@ -611,6 +671,36 @@ function inspectPage(doc,href,playback,lists=new Map()){
       playerSettings(config,addSetting,addFiles,facts);
     if(el.localName!=="script") continue;
     const text=el.textContent;
+    const scriptType=el.getAttribute("type");
+    if(doc===document && (!scriptType || /^(?:module|(?:text|application)\/javascript)$/i.test(scriptType)) &&
+       !el.closest(".ad,.related")){
+      const setup=literalPlayerSetup(text);
+      if(setup){
+        const targets=doc.querySelectorAll(setup.selector);
+        if(targets.length===1 && !previewCard(targets[0]) && !targets[0].closest(".ad,.related")){
+          const target=targets[0];
+          const owned=players.filter(video=>video===target || target.contains(video));
+          if(owned.length===1 && !owned[0].closest(".ad,.related")){
+            const [video]=owned;
+            const urls=setup.urls.flatMap(src=>{
+              try{
+                const url=new URL(src);
+                return url.username || url.password || url.port?[]:[url.href];
+              }catch{return [];}
+            });
+            if(!/^https?:/i.test(video.currentSrc) || urls.includes(video.currentSrc)){
+              if(new Set(urls).size>1) typedPlayers.add(video);
+              for(const url of urls){
+                const current=url===video.currentSrc;
+                const height=current?video.videoHeight:0;
+                add(url,height,"video/mp4",video,"Player settings",!!height,null,
+                  {width:current?video.videoWidth:0,inferPathHeight:false});
+              }
+            }
+          }
+        }
+      }
+    }
     playerSettings(text,add,addFiles,facts);
     for (const m of text.matchAll(/\bstream_url_(\d{3,4}p?|4k|8k)\s*=\s*['"]([^'"]+)['"]/gi))
       add(m[2].replace(/\\\//g,"/"),m[1],"",null,"Page script");
@@ -668,7 +758,8 @@ function inspectPage(doc,href,playback,lists=new Map()){
     const rank=f=>f.via!=="Link"?2:f.codec?1:0;
     ranked(files,(a,b)=>group?.versions?rank(a)-rank(b):0);
     const heights=[...new Set(files.map(f=>f.height).filter(Boolean))];
-    const versions=!!group?.versions || files.filter(f=>f.height).length>heights.length;
+    const versions=!!group?.versions || (typedPlayers.has(group) && files.length>1) ||
+      files.filter(f=>f.height).length>heights.length;
     const row={info:{...info,heights},playerMax,best:files[0],versions,alias:files.find(f=>f.playerAlias)?.url,
       alternates:versions?files.slice(1):heights.slice(1).map(h=>files.find(f=>f.height===h))};
     // A page-wide metadata file can be the only evidence for an empty
@@ -920,14 +1011,16 @@ details{margin-top:10px}#pattern,#copyFallback{width:100%;background:var(--input
 #reviewFilterButton{text-align:left;color:var(--accent)}
 #reviewFilters button[aria-pressed=true]{color:var(--accent)}
 #reviewFilters button[aria-pressed=true]::before{content:"✓ "}
-#reviewActions{width:min(310px,calc(100vw - 12px));padding:5px 7px;max-height:55vh}
-#reviewActions>div+div{border-top:var(--outline);margin-top:5px;padding-top:4px}
-#reviewActions > div > strong{display:block;color:var(--accent);padding:3px 8px;font-size:var(--secondary)}
-#reviewActions small{padding:0 8px 5px}
-#reviewActions button + small{margin-block:3px 6px}
-#reviewActions button + small:last-child{margin-block-end:0}
-:is(#reviewActions,.queueMore) button{border:1px solid var(--action-edge);background:var(--control);color:var(--bright)}
-:is(#reviewActions,.queueMore) button:disabled{background:var(--well);color:var(--muted);border-style:dashed}
+#reviewToolbar #reviewActionButton{font-size:var(--body)}
+#reviewActions{width:min(310px,calc(100vw - 12px));padding:8px 10px;max-height:55vh}
+#reviewActions>div{display:grid;gap:var(--gap)}
+#reviewActions>div+div{border-top:var(--outline);margin-top:10px;padding-top:8px}
+#reviewActions h2{margin:0;padding:0 8px 2px;color:var(--accent);font-size:var(--heading);font-weight:700}
+#reviewActions small{padding:0 8px 4px}
+:is(#reviewActions,.queueMore) button{border:1px solid var(--action-edge);background:var(--control);
+  color:var(--bright);font-size:var(--body)}
+:is(#reviewActions,.queueMore) button:disabled{background:var(--well);color:var(--muted)}
+.actionFeedback .actionUnavailable{display:block;font-size:var(--secondary);font-weight:400;color:var(--muted)}
 :is(#reviewActions,.queueMore) button[data-action-state="required"]:enabled{border-color:var(--action-warning)}
 .actionFeedback .actionStatus{display:block;color:var(--muted);font-weight:700;letter-spacing:0;padding:0}
 .actionFeedback[data-action-state="required"] .actionStatus,
@@ -1237,20 +1330,20 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <button id="filterCurrent" aria-pressed="false">Up to date</button><button id="filterExceptions" aria-pressed="false">Needs attention</button>
 <button id="filterSelected" aria-pressed="false">Selected</button></div>
 <div id="reviewActions" popover role="group" aria-label="Review actions">
-<div><strong>Quality &amp; duplicates</strong>
+<div><h2>Quality &amp; duplicates</h2>
 <button id="checkDuplicates" aria-describedby="checkDuplicatesHelp">Check duplicate qualities</button><small id="checkDuplicatesHelp" hidden></small>
 <button id="reviewMatches" aria-describedby="reviewMatchesHelp">Review filename matches</button><small id="reviewMatchesHelp" hidden></small>
 <button id="bulkUpgrade" aria-describedby="bulkUpgradeHelp">Review upgrades</button><small id="bulkUpgradeHelp" hidden></small>
 </div>
-<div><strong>Selection</strong>
+<div><h2>Selection</h2>
 <button id="skipMatches" aria-describedby="skipMatchesHelp">Uncheck matches</button><small id="skipMatchesHelp" hidden></small>
 </div>
-<div><strong>Dismiss</strong>
+<div><h2>Dismiss</h2>
 <button id="dismissCurrent" aria-describedby="dismissCurrentHelp">Up-to-date</button><small id="dismissCurrentHelp" hidden></small>
 <button id="dismissLow" aria-describedby="dismissLowHelp">Below configured minimum</button><small id="dismissLowHelp" hidden></small>
 <button id="dismissQueued" aria-describedby="dismissQueuedHelp">Already queued</button><small id="dismissQueuedHelp" hidden></small>
 </div>
-<div><strong>Editing</strong>
+<div><h2>Editing</h2>
 <button id="editReviewTags" aria-describedby="editReviewTagsHelp">Edit review tags</button><small id="editReviewTagsHelp" hidden></small>
 <button id="editFilename" aria-describedby="editFilenameHelp">Filename pattern</button><small id="editFilenameHelp" hidden></small>
 <button id="resolveConflicts" aria-describedby="resolveConflictsHelp">Resolve destination conflicts</button><small id="resolveConflictsHelp" hidden></small>
@@ -1450,7 +1543,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <div id="poster" class="panelArt" aria-hidden="true"><canvas width="560" height="512" id="posterImage" hidden></canvas></div>
 </div>
 <div id="queue" hidden>
-<div class="line toolbar"><button id="pause">Pause queue</button><button id="reviewUnverified" hidden>Review unverified</button><button id="openFolder" hidden disabled aria-describedby="openFolderPath openFolderHelp">Open download folder</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button></div>
+<div class="line toolbar"><button id="pause">Pause queue</button><button id="reviewUnverified" hidden>Review unverified</button><button id="finishUpgrades" hidden>Finish upgrades</button><button id="openFolder" hidden disabled aria-describedby="openFolderPath openFolderHelp">Open download folder</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button></div>
 <small id="openFolderPath" hidden></small>
 <small id="openFolderHelp" role="status" hidden></small>
 <div id="queueSummary"><small id="queueState"></small><small id="recentText" hidden></small></div>
@@ -1671,7 +1764,7 @@ click($("clearDebug"),async()=>{
   }
 });
 const icons=/*__ART_ICONS__*/{};
-const artColors={professional:"#81edce",oohlala:"#ffacc2",lololol:"#ffda70"};
+const artColors={professional:"#81edce",oohlala:"#ffbfc4",lololol:"#ffda70"};
 const artLabels={professional:"Professional",oohlala:"Ooh la la",lololol:"LOL"};
 let artName,posterRequest=0,loadingArt;
 async function paint(canvas,png,stillCurrent=()=>true){
@@ -3471,19 +3564,27 @@ function reviewEditIssue(){
 function presentAction(button,feedback,issue,detail="",state){
   button.disabled=!!issue;
   const kind=state?.kind || (issue?"unavailable":"");
-  const status=[state?.label,issue && kind!=="running" && "Unavailable"].filter(Boolean).join(" · ");
+  const status=state?.label;
+  const unavailable=!!issue && kind!=="running";
   const description=kind==="running"?detail:issue || detail;
-  const stamp=JSON.stringify([kind,status,description]);
+  const stamp=JSON.stringify([kind,status,unavailable,description]);
   if(feedback.actionStamp===stamp) return;
   feedback.actionStamp=stamp;
   button.dataset.actionState=feedback.dataset.actionState=kind;
   feedback.className="actionFeedback";
+  const labels=[];
   if(status){
     const label=el("strong",status);
     label.className="actionStatus";
-    feedback.replaceChildren(label,description);
-  }else feedback.textContent=description;
-  feedback.hidden=!(status || description);
+    labels.push(label);
+  }
+  if(unavailable){
+    const label=el("span","(Unavailable)");
+    label.className="actionUnavailable";
+    labels.push(label);
+  }
+  feedback.replaceChildren(...labels,description);
+  feedback.hidden=!(status || unavailable || description);
 }
 function reviewAction(id,count,issue,help="",state){
   const button=$(id),base=button.dataset.label ||= button.textContent;
@@ -4035,12 +4136,17 @@ function showBulkActions(){
   const items=displayedRows(),running=!!active?.running;
   const lockReason=fileCheckIssue();
   const {issue,eligible,pending,needsSources}=upgradeAction();
-  const copies=duplicateWork(false).length;
+  const work=duplicateWork(false);
+  const checkIssue=lockReason || (!snapshot?.candidateInspection?"Connect the updated helper for duplicate quality checks.":
+    !work.length?"Add comparison folders in Settings → Duplicates & upgrades to find copies.":"");
+  const complete=!checkIssue && active?.total && active.done===active.total && !active.cancelled && !active.failures.length &&
+    work.every(({row,hit})=>{
+      const data=hit.token && candidateReview(row,hit).data;
+      return data && !data.blocked;
+    });
   const checkState=running?{kind:"running",label:"Checking duplicate qualities · "+active.done+" of "+active.total}:
-    active?.total && !active.cancelled && !active.failures.length?{kind:"completed",label:"✓ File checks complete"}:null;
-  reviewAction("checkDuplicates",copies,lockReason ||
-    (!snapshot?.candidateInspection?"Connect the updated helper for duplicate quality checks.":
-    !copies?"Add comparison folders in Settings → Duplicates & upgrades to find copies.":""),"",checkState);
+    complete?{kind:"completed",label:"✓ File checks complete"}:null;
+  reviewAction("checkDuplicates",work.length,checkIssue,"",checkState);
   reviewAction("reviewMatches",pending,lockReason ||
     (!pending?"Check duplicate qualities first. Confirm shared paths on the individual video cards.":""),
     "",pending?{kind:"required",label:"Action required · "+pending+" "+(pending===1?"match":"matches")}:null);
@@ -4057,9 +4163,10 @@ function showBulkActions(){
     $("batchSize").hidden=$("destination").hidden=true;
   }
   const incomplete=items.some(row=>row.folderOverflow || row.incompleteCoverage);
-  const progress=active?(active.cancelled?"Cancelled · ":"")+active.done+" of "+active.total+(active.total===1?" file check":" file checks")+
-    (!running && !active.cancelled?" complete":""):"";
   const issues=active?.failures.length||0;
+  const progress=running || complete || issues || active?.cancelled?
+    (active.cancelled?"Cancelled · ":"")+active.done+" of "+active.total+(active.total===1?" file check":" file checks")+
+      (complete?" complete":""):"";
   const text=[progress,issues && issues+(issues===1?" file check issue":" file check issues"),active && !running && eligible+" eligible",
     pending && pending+(pending===1?" needs":" need")+" identity confirmation",
     incomplete && "Folder coverage incomplete. See "+settingPath("compareFolders")+"."].filter(Boolean).join(" · ");
@@ -6943,8 +7050,14 @@ function manualButton(parent,label,request,message){
     finally{button.disabled=false;}
   });
 }
-async function manualDialog(items,individual=false){
-  const {dialog,body,footer}=reviewDialog(individual?"Complete upgrade":"Review unverified","manualDialog");
+function unfinishedUpgrade(item){
+  return item.unverifiedReason && !item.unverifiedPath && item.upgradePending!==false &&
+    item.cleanup?.some(copy=>copy.result!=="Removed after verified upgrade");
+}
+async function manualDialog(items,individual=false,finishing=false){
+  const batch=!!snapshot.finishUpgrades;
+  const finish=batch && finishing;
+  const {dialog,body,footer}=reviewDialog(finish?"Finish upgrades":individual && !batch?"Complete upgrade":"Review unverified","manualDialog");
   const message=el("small"),actions=el("div"),cancel=el("button","Cancel");
   const verify=el("button","Verify selected"),complete=el("button",individual?"Complete upgrade…":"Complete selected upgrades…");
   const all=el("button","Select all"),entries=[];
@@ -6952,10 +7065,15 @@ async function manualDialog(items,individual=false){
   actions.className="actionRow";
   message.setAttribute("role","status");
   if(!individual) body.append(all);
-  body.append(el("small","Verify keeps every original. To complete upgrades, select the older copies to remove and confirm any differences."));
+  if(batch){
+    body.append(el("small",finish?
+      "Exclude any copies you want to keep. Approving confirms the video identities and accepts the listed differences. Removal is permanent.":
+      "Verification permanently removes eligible copies you already approved. Review exceptions separately with Finish upgrades."));
+    complete.textContent="Finish upgrades…";
+  }else body.append(el("small","Verify keeps every original. To complete upgrades, select the older copies to remove and confirm any differences."));
   actions.append(cancel);
-  if(!individual) actions.append(verify);
-  actions.append(complete);
+  if(batch?!finish:!individual) actions.append(verify);
+  if(!batch || finish) actions.append(complete);
   footer.append(message,actions);
   const selected=()=>entries.filter(entry=>entry.check.checked);
   function update(){
@@ -6976,7 +7094,7 @@ async function manualDialog(items,individual=false){
       }
     }
     all.disabled=loading || saving || !entries.length;
-    verify.disabled=loading || saving || !chosen.length;
+    verify.disabled=loading || saving || !chosen.length || batch && (duplicate || collision);
     complete.disabled=verify.disabled || !count || !!missing || duplicate || collision;
     if(!loading && !saving) message.textContent=collision?"A selected original is also a selected replacement. Exclude it from removal.":
       duplicate?"Choose each original only once.":
@@ -7003,10 +7121,10 @@ async function manualDialog(items,individual=false){
       if(issue) throw new Error(issue);
       const {token,replacement,replacementPath,copies}=await send({op:"reviewUnverified",ticket:item.ticket});
       if(!dialog.open) return;
-      const check=bulkCheckbox(box,"Accept this video",individual,"manualVideo");
+      const check=bulkCheckbox(box,item.manualVerified?"Include this upgrade":"Accept this video",individual || finish,"manualVideo");
       box.append(el("small",mediaSummary(replacement)));
       manualButton(box,"Open file",{op:"openCompletedFile",ticket:item.ticket},message);
-      const entry={check,token,replacementPath,copies:[],box};
+      const entry={check,token,replacementPath,copies:[],box,item};
       entries.push(entry);
       for(const copy of copies){
         const section=el("div");
@@ -7019,6 +7137,16 @@ async function manualDialog(items,individual=false){
           continue;
         }
         manualButton(section,"Open original",{op:"openOriginal",token,index:copy.index},message);
+        if(batch){
+          if(copy.automatic || finish){
+            const include=bulkCheckbox(section,copy.automatic?"Approved permanent removal":"Remove this copy permanently",true,"manualCopy");
+            entry.copies.push({include,copy});
+            if(copy.automatic) continue;
+          }else section.append(el("small","Kept for review · Finish upgrades"));
+          if(copy.confirmIdentity) section.append(el("small","Check that this original is the same video."));
+          for(const difference of copy.differences) section.append(el("small","⚠ "+difference));
+          continue;
+        }
         const include=bulkCheckbox(section,"Remove this copy permanently",false,"manualCopy");
         const identity=copy.confirmIdentity && bulkCheckbox(section,"I confirm this is the same video",false,"manualIdentity");
         for(const difference of copy.differences) section.append(el("small","⚠ "+difference));
@@ -7033,7 +7161,10 @@ async function manualDialog(items,individual=false){
     const count=update();
     if((remove?complete:verify).disabled || saving) return;
     const chosen=selected();
-    if(remove && !confirm("Accept "+chosen.length+" saved videos and permanently remove "+count+
+    const exceptions=chosen.some(entry=>entry.copies.some(c=>c.include.checked && !c.copy.automatic));
+    if(batch && remove && exceptions && !confirm("Confirm the selected identities and accept the listed differences for "+
+      chosen.length+" videos? This permanently removes "+count+" older "+(count===1?"copy.":"copies.")+" This cannot be undone.")) return;
+    if(!batch && remove && !confirm("Accept "+chosen.length+" saved videos and permanently remove "+count+
       (count===1?" older copy?":" older copies?")+" This cannot be undone.")) return;
     saving=true;
     cancel.disabled=true;
@@ -7041,6 +7172,21 @@ async function manualDialog(items,individual=false){
     update();
     let accepted=0,removed=0;
     try{
+      if(batch){
+        message.textContent="Verifying "+chosen.length+" saved videos…";
+        const entries=chosen.map(({token,copies})=>{
+          const selected=copies.filter(c=>c.include.checked);
+          return {token,automatic:selected.filter(c=>c.copy.automatic).map(c=>c.copy.index),
+            remove:selected.filter(c=>!c.copy.automatic).map(c=>c.copy.index)};
+        });
+        const result=await send({op:"finishUpgrades",approved:true,entries});
+        const failures=result.results.filter(row=>row.error);
+        const remaining=result.results.some(row=>row.cleanup?.some(c=>c.result!=="Removed after verified upgrade" &&
+          c.result!=="Kept · Removal disabled"));
+        note("Verified by you · "+result.results.filter(row=>row.accepted).length+" · "+result.removed+" of "+count+" removed."+
+          (failures.length?" "+failures[0].error:"")+(remaining?" Check Upgrade results and Finish upgrades.":""),"completed");
+        return;
+      }
       for(const {token,copies} of chosen){
         message.textContent="Verifying "+(accepted+1)+" of "+chosen.length;
         const selections=remove?copies.filter(c=>c.include.checked).map(({copy,identity})=>({
@@ -7063,14 +7209,17 @@ async function manualDialog(items,individual=false){
   click(complete,()=>accept(true));
 }
 click($("reviewUnverified"),()=>manualDialog(snapshot.completed.filter(needsVerification)));
+click($("finishUpgrades"),()=>manualDialog(snapshot.completed.filter(unfinishedUpgrade),false,true));
 function manualControls(controls,item){
   if(!item.unverifiedReason || item.unverifiedPath || !snapshot.manualVerification) return;
   if(!item.manualVerified){
     const mark=el("button","Mark as verified");
     mark.className="markVerified";
     const help=completedAction(controls,item,mark,"markVerified");
-    presentAction(mark,help,manualIssue(item),"Accept this video and keep all older copies.");
+    const review=snapshot.finishUpgrades && unfinishedUpgrade(item);
+    presentAction(mark,help,manualIssue(item),review?"Check the permanent removal count before verifying.":"Accept this video and keep all older copies.");
     click(mark,async()=>{
+      if(review) return manualDialog([item],true);
       presentAction(mark,help,"Checking…","",{kind:"running",label:"Verifying saved video…"});
       try{
         const {token}=await send({op:"reviewUnverified",ticket:item.ticket});
@@ -7082,13 +7231,13 @@ function manualControls(controls,item){
       }finally{await status();}
     });
   }
-  if(item.cleanup?.some(copy=>copy.result!=="Removed after verified upgrade")){
+  if(unfinishedUpgrade(item)){
     const complete=el("button","Complete upgrade…");
     complete.className="completeUpgrade";
     const help=completedAction(controls,item,complete,"completeUpgrade");
     presentAction(complete,help,manualIssue(item),"Review each original before permanent removal.",
       {kind:"destructive",label:"⚠ Review removal"});
-    click(complete,()=>manualDialog([item],true));
+    click(complete,()=>manualDialog([item],true,true));
   }
 }
 function renderUnverifiedNotices(){
@@ -7152,6 +7301,9 @@ function renderQueue(){
   if(!snapshot) return;
   const {jobs:work,completed,events}=snapshot;
   renderUnverifiedNotices();
+  const upgrades=completed.filter(unfinishedUpgrade).length;
+  $("finishUpgrades").hidden=page!=="completed" || !snapshot.finishUpgrades || !upgrades;
+  $("finishUpgrades").textContent="Finish upgrades ("+upgrades+")";
   const outstanding=completed.filter(needsVerification).length;
   $("reviewUnverified").hidden=page!=="completed" || !snapshot.manualVerification || !outstanding;
   $("reviewUnverified").textContent="Review unverified ("+outstanding+")";
@@ -7252,7 +7404,7 @@ function renderQueue(){
     const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
       selectingTags,waitingTagTickets.has(item.ticket),selectingTags?JSON.stringify(item.tags):""].join("/"):null;
     const {received,total,segmentsDone,bps,idle,...transferFields}=item;
-    const completedStamp=page==="completed"?JSON.stringify([item,online,snapshot.settings.rights,snapshot.manualVerification]):null;
+    const completedStamp=page==="completed"?JSON.stringify([item,online,snapshot.settings.rights,snapshot.manualVerification,snapshot.finishUpgrades]):null;
     // Resizing changes the figures, which can update without moving a focused action.
     const transferStamp=!queued && !item.retry && page==="jobs"?
       JSON.stringify([transferFields,online,snapshot.browserHold,snapshot.solo]):null;
@@ -7272,7 +7424,10 @@ function renderQueue(){
     heading.title=heading.textContent;
     title.append(heading);
     const unverified=needsVerification(item) || item.unverifiedPath;
-    const state=unverified?"Unverified":nextUp?"Next up":item.state;
+    const recoveryStatus=page==="jobs" && !item.retry && item.state!=="Paused" && item.recoveryStatus;
+    const state=recoveryStatus || (unverified?"Unverified":nextUp?"Next up":item.state);
+    const hideMetrics=["waiting","checking","retaining"].includes(item.recoveryStage) ||
+      !item.recoveryStage && item.state==="Checking alternatives";
     let quality=item.height?item.height+"p":"Unknown height";
     if(item.measuredWidth && item.measuredHeight!==item.height)
       quality+=" · "+item.measuredWidth+"×"+item.measuredHeight;
@@ -7317,7 +7472,7 @@ function renderQueue(){
     }
     if(item.upgradeCount) title.append(el("small","Upgrade · "+item.upgradeCount+" selected · "+
       (item.removeCopies?"Remove after verification":"Keep originals")));
-    if(item.recovery && !item.filename) details.append(el("small",item.recovery));
+    if(item.recovery && !item.filename && !item.recoveryStatus) details.append(el("small",item.recovery));
     if(item.lateMatch) title.append(el("small","Folder check found a "+item.lateMatch+"p copy after approval"));
     if(item.destination){
       const path=el("small","Save to "+item.destination);
@@ -7342,7 +7497,7 @@ function renderQueue(){
       tags.className="effectiveTags";
       title.append(label,tags);
     }
-    if((item.segments || item.total) && !item.filename && (!item.retry || item.resumable)){
+    if(!hideMetrics && (item.segments || item.total) && !item.filename && (!item.retry || item.resumable)){
       const pct=Math.min(100,100*(item.segments?item.segmentsDone/item.segments:item.received/item.total));
       const text=pct>0 && pct<0.1?"<0.1%":pct<100&&pct>99.9?">99.9%":pct.toFixed(1)+"%";
       const wrap=el("div"); wrap.className="transfer";
@@ -7355,7 +7510,7 @@ function renderQueue(){
       const number=el("span",text); number.className="percent";
       bar.append(fill); wrap.append(bar,number); title.append(wrap);
     }
-    const stats=progress(item,compact);
+    const stats=hideMetrics?[]:progress(item,compact);
     if(stats.length){
       const figures=el("small");
       figures.className="figures"+(item.filename?" elapsed":"");

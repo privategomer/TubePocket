@@ -10,14 +10,17 @@ import time
 import weakref
 
 
-def nfs_mount(fd, path):
-    """Resolve the actual open mount, including nested mounts and bind-mounted exports."""
-    mount_id = None
+def mount_number(fd):
     with open(f'/proc/self/fdinfo/{fd}', encoding='ascii') as fields:
         for line in fields:
             if line.startswith('mnt_id:'):
-                mount_id = line.split()[1]
-                break
+                return line.split()[1]
+    raise OSError('Cannot identify the open mount')
+
+
+def nfs_mount(fd, path):
+    """Resolve the actual open mount, including nested mounts and bind-mounted exports."""
+    mount_id = mount_number(fd)
     with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as mounts:
         for line in mounts:
             before, _, after = line.rstrip('\n').partition(' - ')

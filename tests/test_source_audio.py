@@ -4,12 +4,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import hls
 import pocket
 from discovery import HOSTS
-from test_hls import FakeHTTPS
+from test_hls import FakeHTTPS, Response
 from test_reliability import row
 
 
@@ -47,13 +47,13 @@ class SourceAudio(unittest.TestCase):
         self.streams.append(dict(url=url+'.m3u8',height=height))
         return url+'.m3u8'
 
-    def queue_job(self,url,fixed=True):
+    def queue_job(self,url,fixed=True,**review_options):
         item = row(page=self.page,height=120,fixed=fixed)
         option, = self.queue.action(dict(op='reviewHls',version=3,approved=True,id=item['info']['id'],
-                                         url=url,height=120))['options']
+                                         url=url,height=120,**review_options))['options']
         if not option['segments']:
             option, = self.queue.action(dict(op='reviewHls',version=3,approved=True,id=item['info']['id'],
-                                             choice=option['choice']))['options']
+                                             choice=option['choice'],**review_options))['options']
         item['best'] = dict(kind='hls',ext='mp4',height=120,choice=option['choice'])
         ticket, = self.queue.action(dict(op='submit',version=3,approved=True,
                                          destination=str(self.library),rows=[item]))['added']
@@ -62,6 +62,154 @@ class SourceAudio(unittest.TestCase):
         self.queue.run(job)
         self.assertEqual(job['ticket'],ticket)
         return job
+
+    def split_recovery_streams(self, replacement_height=120, replacement_audio='English', missing=0,
+                               audio_seconds=3.75):
+        base = 'https://cdn.example.org/'
+        old = self.stream('split-bad',1,audio_seconds=audio_seconds)
+        new = self.stream('split-new',missing,audio_seconds=audio_seconds)
+        self.streams.clear()
+        for name,source,selector in (('shared-video',old,'0:v:0'),('bad-audio',old,'0:a:0'),
+                                     ('new-audio',new,'0:a:0')):
+            original = self.root/(name+'-source.ts')
+            original.write_bytes(self.net.files[source.replace('.m3u8','.ts')])
+            self.net.files[base+name+'.ts'] = subprocess.check_output([
+                '/usr/bin/ffmpeg','-v','error','-copyts','-i',original,'-map',selector,'-c','copy',
+                '-mpegts_copyts','1','-f','mpegts','pipe:1'])
+            duration = 4.125 if selector=='0:v:0' else audio_seconds
+            self.net.files[base+name+'.m3u8'] = (
+                f'#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:{duration},\n{name}.ts\n#EXT-X-ENDLIST\n').encode()
+        for name,audio,language,height in (('old','bad-audio','English',120),
+                                            ('new','new-audio',replacement_audio,replacement_height)):
+            master = base+name+'.m3u8'
+            self.net.files[master] = (
+                f'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="{language}",DEFAULT=YES,'
+                f'URI="{audio}.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=100000,RESOLUTION=160x{height},'
+                'AUDIO="a"\nshared-video.m3u8\n').encode()
+            self.streams.append(dict(url=master,height=height))
+        return base+'old.m3u8',base+'shared-video.ts'
+
+    def test_split_audio_recovery_fetches_shared_video_once(self):
+        old,video = self.split_recovery_streams()
+        audio = video.replace('shared-video','new-audio')
+        payload = self.net.files[audio]
+        snapshots = []
+        def new_audio():
+            job, = self.queue.active.values()
+            snapshots.append(self.queue.summary(job))
+            return Response(payload)
+        self.net.files[audio] = new_audio
+        job = self.queue_job(old)
+        self.assertIn('verified alternative source at 120p',job['state'])
+        self.assertEqual(job['audioEvidence']['audioFrames'],177)
+        self.assertEqual([Path(u).name for u in self.net.requests if u.endswith('.ts')],
+                         ['shared-video.ts','bad-audio.ts','new-audio.ts'])
+        progress, = snapshots
+        self.assertEqual((progress['segments'],progress['segmentsDone'],progress['received']),
+                         (2,1,len(self.net.files[video])))
+        self.assertEqual(progress['recoveryStage'],'reuse')
+        self.assertEqual(progress['recoveryStatus'],'Reusing downloaded video · Downloading replacement audio')
+        self.assertEqual(job['received'],len(self.net.files[video])+len(payload))
+        self.assertNotIn('recoveryStatus',self.queue.summary(job))
+
+    def change_staged_video(self):
+        job, = self.queue.active.values()
+        path = Path(job['partial'].name)/'track0'
+        before = path.read_bytes()
+        path.write_bytes(before[:-1]+bytes([before[-1]^1]))
+
+    def test_split_audio_recovery_redownloads_changed_manifest_or_staged_bytes(self):
+        for change in ('manifest','bytes'):
+            with self.subTest(change=change):
+                self.net.requests.clear()
+                old,video = self.split_recovery_streams()
+                result = self.queue.discover.return_value
+                def discover(*args,**kwargs):
+                    if change=='manifest':
+                        self.net.files[video.replace('.ts','.m3u8')] += b'# A changed video playlist\n'
+                    else:
+                        self.change_staged_video()
+                    return result
+                with patch.object(self.queue,'discover',side_effect=discover):
+                    job = self.queue_job(old)
+                self.assertIn('verified alternative source',job['state'])
+                self.assertEqual(self.net.requests.count(video),2)
+                self.queue.clear_history('all')
+
+    def test_split_audio_fetch_failure_can_keep_complete_video(self):
+        old,video = self.split_recovery_streams(audio_seconds=4)
+        audio = video.replace('shared-video','bad-audio')
+        self.net.files[audio] = lambda:Response(b'fixture missing',status=404)
+        job = self.queue_job(old)
+        self.assertIn('filename',job,job['state'])
+        self.assertEqual(self.net.requests.count(video),1)
+        self.assertEqual(job['audioEvidence']['audioFrames'],189)
+        self.assertEqual(self.net.requests.count(audio),1)
+        # The existing 404 recovery probes the corresponding replacement segment.
+        self.assertEqual(self.net.requests.count(audio.replace('bad-audio','new-audio')),2)
+
+    def test_split_audio_recovery_checks_effective_video_request_permissions(self):
+        old,video = self.split_recovery_streams()
+        site = self.page.partition('/videos/')[0]
+        payload = self.net.files[video]
+        old_audio = video.replace('shared-video','bad-audio')
+        self.net.origin = lambda url: site if (url==video and self.net.requests.count(video)==1
+                                              or url==old_audio) else None
+        def segment():
+            return Response(payload,status=410 if self.net.requests.count(video)==1 else 200)
+        self.net.files[video] = segment
+        job = self.queue_job(old,retryOrigin=site,retry410=True)
+        self.assertIn('verified alternative source',job['state'])
+        self.assertEqual([origin for url,origin in self.net.sent if url==video],[None,site,None])
+        self.assertTrue(all(origin is None for url,origin in self.net.sent if url.endswith('.m3u8')))
+
+    def test_split_audio_recovery_rejects_changed_video_after_validation(self):
+        old,video = self.split_recovery_streams()
+        audio = video.replace('shared-video','new-audio')
+        payload = self.net.files[audio]
+        def change_during_audio():
+            self.change_staged_video()
+            return Response(payload)
+        self.net.files[audio] = change_during_audio
+        job = self.queue_job(old)
+        self.assertIn('Reused video changed during download',job['state'])
+        self.assertFalse(self.queue.history or list(self.library.glob('*.mp4')))
+
+    def test_split_audio_recovery_cancels_while_hashing_reuse(self):
+        old,video = self.split_recovery_streams()
+        original = hls.check_prefix
+        def cancel(client,output,pieces):
+            job, = self.queue.active.values()
+            job['cancel'].set()
+            read_guard = Mock(wraps=output)
+            read_guard.read.side_effect = AssertionError('Read the staged video after cancellation')
+            return original(client,read_guard,pieces)
+        with patch.object(hls,'check_prefix',side_effect=cancel):
+            job = self.queue_job(old)
+        self.assertEqual(job['state'],'Cancelled')
+        self.assertEqual(self.net.requests.count(video),1)
+        self.assertNotIn(video.replace('shared-video','new-audio'),self.net.requests)
+        self.assertFalse(self.queue.history or list(self.library.glob('*.mp4')))
+        self.assertNotIn('partial',job)
+
+    def test_split_audio_recovery_keeps_fixed_quality_and_audio_limits(self):
+        for options in (dict(replacement_height=144),dict(replacement_audio='Spanish')):
+            with self.subTest(**options):
+                self.net.requests.clear()
+                old,video = self.split_recovery_streams(**options)
+                job = self.queue_job(old)
+                self.assertIn('No other source for explicit quality or audio',job['state'])
+                self.assertEqual(self.net.requests.count(video),1)
+                self.assertNotIn(video.replace('shared-video','new-audio'),self.net.requests)
+                self.assertFalse(self.queue.history or list(self.library.glob('*.mp4')))
+
+    def test_reused_video_still_requires_replacement_audio_to_verify(self):
+        old,video = self.split_recovery_streams(missing=5)
+        job = self.queue_job(old)
+        self.assertEqual(self.queue.discover.call_count,2)
+        self.assertEqual(self.net.requests.count(video),1)
+        self.assertIn('Incomplete audio',job['state'])
+        self.assertFalse(self.queue.history or list(self.library.glob('*.mp4')))
 
     def test_short_source_survives_embedding_without_losing_frames(self):
         url = self.stream('continuous')

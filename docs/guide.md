@@ -45,6 +45,8 @@ Choose **Stop review** on a playlist, pasted links or collected tabs to work wit
 
 If both checks are in use, a video opened in another tab waits for a slot within its review time limit. TubePocket uses the public source page to identify the video when several players are present. If it cannot verify which player belongs to the page, tagging and upgrades stay disabled. **Redetect** checks the page again.
 
+Some players declare MP4 files without a video extension. Start playback and use **Redetect** so TubePocket can match the playing address to its decoded resolution. Other choices can remain unlabeled. Select a 480p video individually if your minimum is 720p.
+
 During a slow lookup, **Videos** shows the hostname, elapsed seconds and whether TubePocket is reading the page or checking quality. A transient lookup failure gets one automatic retry after a short wait. If it still fails, use **Retry** on the card. **Open source** takes you to the public page when Firefox interaction is needed. In a mixed collection, a refusal or rate limit skips the remaining requests to that site for this review. Other sites can finish. Skipped pages remain unchecked and available for manual review.
 
 After a playlist review, TubePocket rechecks each **Best** choice below your minimum once if discovery or quality checks were incomplete. You can stop this pass and keep the results so far. **Best confirmed** shows the highest verified choice. A higher listed quality may be unavailable. If the check remains incomplete, open the matching video tab and use **Recheck quality** on that card to include fresh tab information. An explicit resolution stays fixed.
@@ -79,6 +81,8 @@ Under **Actions → Dismiss**, **Up-to-date** hides confirmed duplicates. **Alre
 5. Check the matching **Completed** entry under **Upgrade results** for each selected path. Results stay with the saved entry across helper restarts. A failed transfer or a cancelled download leaves originals alone. A retry or helper restart drops permission to remove files. Start a new upgrade to grant it again
 
 **Settings → Duplicates & upgrades → Remove older copies after a verified upgrade** starts on. Uncheck it to keep both versions by default or change it for one upgrade. **Download** never removes an original. Removal is permanent. TubePocket creates no backup.
+
+TubePocket recognizes an approved NFS export when Linux assigns a new device number. It checks the export, folder and file identities again before removal. A different export, a nested mount or an unverifiable older selection can block cleanup. Reconnect the original share and check the comparison folder before trying again.
 
 The upgrade uses your normal format, filename pattern, reviewed tags, route and collision numbering. It requires FFmpeg. An explicit upgrade embeds detailed identity and measured quality even if ordinary embedding is off. It preserves compatible descriptions and merges existing keywords with reviewed tags in the video. **Include source page URLs** still controls URL export. Local keywords do not change the selected route or filename.
 
@@ -194,17 +198,19 @@ Check recovered videos, tags and destinations, click **Download**, then **Resume
 | **Save separately** | Queue shows the reason and path in the **TubePocket Unverified** subfolder of the selected destination. This preserves the choice of users who previously enabled retention. Separate saves stay outside Completed and download history |
 | **Save normally with a warning** | Completed shows the filename and the reason for this individual save, including after a restart. The result counts as downloaded for future duplicate checks |
 
+**Queue** shows why a download is recovering, when it is waiting for capacity, which attempt is checking sources and when another transfer begins. Some defects appear only after the download. A different version may require another full transfer. With separate HLS audio and video, TubePocket can reuse the completed video for replacement audio after checking the manifest, request permissions and downloaded bytes again. Quality, audio choices and minimums still apply.
+
 Both save options use the ordinary filename pattern, measured resolution, length limit and collision numbering. They use your metadata and source URL preferences. If embedding cannot preserve the playable media, the helper keeps the decoded original. Existing separately saved files keep their names.
 
 For example, after a verified 720p save, an unverified 1080p save can appear in Completed with a warning while the highest verified quality stays 720p. The original survives, even if you approved removal for a verified upgrade. An unverified save never automatically closes its source tab. Expand the unverified notice for individual tickets. **Dismiss notice** hides the summary and leaves the results available.
 
 ### Accept a saved video after watching it
 
-In **Completed**, open the file and check the picture, sound and ending. **Actions → Mark as verified** accepts that save and keeps every older copy. **Verified by you** counts its measured resolution in later comparisons. The original warning stays in **Transfer details**. The helper records your decision in private history without changing the video or its JSON file. Clearing the Completed list keeps the decision.
+In **Completed**, open the file and check the picture, sound and ending. Choose **Actions → Mark as verified** for one save or **Review unverified** for several. Select the videos you watched. Check the permanent removal count and clear any copies you want to exclude before choosing **Verify selected**.
 
-To remove older copies, choose **Complete upgrade…**. Only copies selected in the original upgrade can appear. Open each original, confirm its identity when asked and review the duration, track and metadata differences. Select each copy to remove and explicitly accept any listed differences. Check the final count carefully. Removal is permanent.
+If you approved **Remove older copies**, verification automatically removes unchanged eligible originals, without another confirmation. **Keep originals** continues to keep them. An older helper or script may lack this automation. Update both together. **Verified by you** counts the measured resolution in later comparisons. The original warning stays in **Transfer details**. The helper saves your decision privately without rewriting the video or its JSON file. Clearing Completed preserves verification but removes access to unfinished upgrades on those cards.
 
-For several videos, choose **Review unverified**, select videos individually or use **Select all**, then choose **Verify selected** or **Complete selected upgrades…**. Selecting a video alone keeps its originals. Changed or inaccessible files stay protected. Check **Upgrade results** for each outcome. To retry a retained copy, reopen **Complete upgrade…** and review it again before clearing the card.
+Choose **Finish upgrades** for outstanding copies, including videos you already verified on older builds. **Complete upgrade…** opens the same review for one video. Check each identity and the listed differences in duration, tracks and metadata. Exclude uncertain originals, then approve the remaining differences and permanent removals together. A previous build may have recorded the selected paths without your removal decision. Those files require this explicit approval. Review each outcome under **Upgrade results** before clearing the cards. Changed files, ambiguous sources, inaccessible locations and unsafe replacements stay protected.
 
 ## Completed and history
 

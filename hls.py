@@ -677,20 +677,23 @@ def sample_segment(path, fmt):
 
 def check_prefix(client, output, pieces):
     # A same-size edit is enough to corrupt a remux. Verify each complete
-    # response, including initialization, before appending to this track.
+    # response, including initialization, before using the downloaded track.
+    def changed():
+        return Problem('Partial HLS track changed. Restart the download',reason='checkpoint_changed')
+
     info = os.fstat(output.fileno())
     if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size!=pieces[-1][0]:
-        raise Problem('Partial HLS track changed. Restart the download')
+        raise changed()
     for end,expected in pieces:
         digest = hashlib.sha256()
         while output.tell()<end:
             client.check()
             data = output.read(min(end-output.tell(),1024*1024))
             if not data:
-                raise Problem('Partial HLS track changed. Restart the download')
+                raise changed()
             digest.update(data)
         if digest.digest()!=expected:
-            raise Problem('Partial HLS track changed. Restart the download')
+            raise changed()
 
 
 def interrupted(issue):
@@ -1232,22 +1235,102 @@ def assemble(job, stage, inputs, tracks, check, timing):
     return repair or ClockRepair('packet')
 
 
-def transfer(client, job, stage, pacer, *, reserve):
+def track_manifest(choice, index):
+    return next((ref for ref in choice.manifests if ref[0]==choice.variant.urls[index]),None)
+
+
+def video_request_scope(choice, track, client, playlist_site):
+    # Only grants affecting the video belong in this key. In particular, a
+    # first-segment retry can change the effective media headers after review.
+    recipients = hosts(chain((track.init,) if track.init else (),track.segments))
+    return playlist_site,choice.segment_origin,tuple((host,client.site_for(host)) for host in recipients)
+
+
+@dataclass(frozen=True)
+class CompleteVideo:
+    manifest: tuple
+    audio_manifest: tuple
+    scope: tuple
+    dimensions: tuple
+    pieces: tuple
+
+    def matches(self, choice):
+        return (choice is not None and len(choice.variant.urls)==2
+                and self.manifest==track_manifest(choice,0)
+                and self.audio_manifest!=track_manifest(choice,1)
+                and self.dimensions==(choice.variant.height,choice.variant.width,choice.variant.codec))
+
+    def revalidate(self, path, client, track, scope):
+        if self.scope!=scope or len(self.pieces)!=len(track.segments)+bool(track.init):
+            return None
+        try:
+            stamp = SourceTiming.file_stamp(path)
+            with open(path,'rb',buffering=0,opener=lambda p,f:os.open(p,f|os.O_NOFOLLOW|os.O_NONBLOCK)) as video:
+                info = os.fstat(video.fileno())
+                if stamp[:2]!=(info.st_dev,info.st_ino):
+                    return None
+                check_prefix(client,video,self.pieces)
+            if SourceTiming.file_stamp(path)==stamp:
+                return stamp
+        except OSError:
+            return None
+        except Problem as exc:
+            if exc.issue.get('reason')!='checkpoint_changed':
+                raise
+        return None
+
+
+def transfer(client, job, stage, pacer, *, reserve, recovery_started=None):
     if not job.get('checkpoints'):
         job.update(received=0,segmentsDone=0)
-    tracks = client.recheck(job['hls'])
+    choice = job['hls']
+    tracks = client.recheck(choice)
+    video_path = stage.with_name('track0')
+    video_site = client.site_for(urlsplit(choice.variant.urls[0]).hostname)
+    reused_stamp = None
     if job.get('retried410'):
         # A retained prefix resumes with the same media scope. Playlist
         # rechecks above still use their original headers.
-        client.retry_origin = job['hls'].segment_origin
-        client.shared_hosts.add(urlsplit(job['hls'].variant.urls[0]).hostname)
+        client.retry_origin = choice.segment_origin
+        client.shared_hosts.add(urlsplit(choice.variant.urls[0]).hostname)
+    if job.pop('videoReusePending',False):
+        retained = job.pop('completeVideo')
+        if len(tracks)==2 and retained.matches(choice):
+            scope = video_request_scope(choice,tracks[0],client,video_site)
+            reused_stamp = retained.revalidate(video_path,client,tracks[0],scope)
+        if reused_stamp is None:
+            video_path.unlink(missing_ok=True)
+            job.pop('checkpoints',None)
+        else:
+            job.update(checkpoints={0:list(retained.pieces)},received=retained.pieces[-1][0],
+                       segmentsDone=len(tracks[0].segments))
     job['state'] = 'Downloading'
     job['meter'].begin(job['received'])
+    if recovery_started:
+        recovery_started(reused_stamp is not None)
+
+    def check_reused_video():
+        if reused_stamp is not None:
+            try:
+                if SourceTiming.file_stamp(video_path)==reused_stamp:
+                    return
+            except OSError:
+                pass
+            raise Problem('Reused video changed during download. Retry from the beginning',
+                          reason='checkpoint_changed')
 
     inputs, formats = [], {}
     for index, track in enumerate(tracks):
         path = stage.with_name('track'+str(index))
-        download_track(client,job,stage,pacer,reserve,track,path,index)
+        if index or reused_stamp is None:
+            download_track(client,job,stage,pacer,reserve,track,path,index)
+        if index==0 and len(tracks)==2:
+            parts = job['checkpoints'][0]
+            if len(parts)==len(track.segments)+bool(track.init):
+                job['completeVideo'] = CompleteVideo(
+                    track_manifest(choice,0),track_manifest(choice,1),
+                    video_request_scope(choice,track,client,video_site),
+                    (choice.variant.height,choice.variant.width,choice.variant.codec),tuple(parts))
         if index==len(tracks)-1 and job['segmentsDone']==job['hls'].segments:
             if complete:=job.get('transferComplete'):
                 complete()
@@ -1261,8 +1344,11 @@ def transfer(client, job, stage, pacer, *, reserve):
     job['state'] = 'Assembling'
     timing = {}
     try:
+        check_reused_video()
         repair = assemble(job,stage,inputs,tracks,client.check,timing)
+        check_reused_video()
     except (OSError,subprocess.SubprocessError) as exc:
+        check_reused_video()
         if isinstance(exc,subprocess.CalledProcessError):
             kind = assembly_error(exc.stderr)
             formats['ffmpegExit'] = exc.returncode
@@ -1285,7 +1371,8 @@ def transfer(client, job, stage, pacer, *, reserve):
             message += f" · {timing['track']} segment {timing['segment']}"
         raise Problem('Could not assemble HLS · '+message,
                       reason='assembly_failed',stage='assembly',assembly=kind,**formats) from None
-    return SourceTiming(stage,tracks,formats,job['checkpoints'],client.check,job.get('mediaRecovery',False),repair)
+    require_audio_proof = reused_stamp is not None or job.get('mediaRecovery',False)
+    return SourceTiming(stage,tracks,formats,job['checkpoints'],client.check,require_audio_proof,repair)
 
 
 def flagged_fragment_copy(stage,track,client,job):

@@ -14,6 +14,31 @@ XV=f'https://www.{HOSTS["xv"]}/video.abc123/fixture'
 
 
 class Discovery(unittest.TestCase):
+    def test_extensionless_mp4_belongs_to_declared_player(self):
+        page = 'https://example.org/watch/demo'
+        url = 'https://cdn.example.org/720p/opaque.480'
+        script = """<div id="player6"></div><script>
+            var sources = [];
+            sources.push({type:'video/mp4',src:'MEDIA',engine:'html5'});
+            $_Player = new VideoPlayer({key:'fixture',relatedSelector:'#related',
+                splash:true,sources: sources,timelineUrl:'poster.jpg',
+                playerContainerSelector:'.embed',playerSelector:'#player6',autoplay:false});
+            </script>""".replace('MEDIA',url)
+        def files(markup):
+            return discovery.extract(page,markup,self.fail)['files']
+        self.assertEqual(files(script),[dict(url=url,ext='mp4',height=None)])
+        for invalid in (script.replace('video/mp4','image/jpeg'),script.replace('sources: sources','sources: ad'),
+                        script.replace('player6','ad',1),script.replace('https:','http:'),
+                        script.replace('opaque.480','preview.mp4'),script.replace('720p','ads'),
+                        script.replace('$_Player','sources.length=0; $_Player'),
+                        script.replace('var sources','// var sources'),'<aside class="related">'+script+'</aside>',
+                        script.replace('<script>','<script type="text/plain">'),
+                        script.replace('<script>','<script>/*').replace('</script>','*/</script>'),
+                        script.replace('<script>','<script>const raw=\x60').replace('</script>','\x60</script>'),
+                        script+script,script.replace('src:',"src:prefix+")):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(files(invalid))
+
     def test_provider_boundaries_and_optional_parser_scope(self):
         for key,page in [('ph',PAGE),('xh',XH),('sb',SB),('xv',XV)]:
             domain=HOSTS[key]
