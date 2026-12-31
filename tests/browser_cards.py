@@ -263,10 +263,157 @@ def check_review_cards(js,click,click_node,web,net,request,url,tmp,capture,until
         assert js("""history.replaceState(null,'','/a/video/title?video=2');window.viewSignal();
                        return window.focusCalls""")==1
         print('PASS · Firefox review cards, thumbnail privacy and sizing, tab choice and stale focus rejection')
+        check_manual_verification(js,click,click_node,request,queue,visit,layout,capture,until)
     finally:
         web.queue=previous
         del net.requests[before[0]:]
         del net.probes[before[1]:]
         del net.sent[before[2]:]
         js("localStorage.removeItem('panelPixels')" if prior is None else f"GM_setValue('panelPixels',{json.dumps(prior)})")
+        request('/url',{'url':url+'/finished'})
         request('/window/rect',rect)
+
+
+def check_manual_verification(js,click,click_node,request,queue,visit,layout,capture,until):
+    # Only synthetic inspection replies and opening requests cross this boundary.
+    warning = 'Audio ended early'
+    differences = ['Duration differs by more than 250 ms','File or track metadata differs',
+                   'Tracks, flags or chapters differ']
+    tracks = ['video h264','audio aac']
+    replacement = dict(width=1920,height=1080,quality=1080,durationSeconds=67,tracks=tracks)
+    old = dict(width=1280,height=720,quality=720,durationSeconds=63,tracks=tracks)
+    copies = [dict(old,index=2,path='/Archive/Original.mp4',differences=differences,confirmIdentity=True),
+              dict(old,index=4,path='/Archive/Excluded.mp4',differences=[],confirmIdentity=False),
+              dict(index=5,path='/Archive/Protected.mp4',blocked='Original changed since selection')]
+    cards = [dict(id=f'manual{i}',ticket=f'{i:016x}',number=i,filename=f'Clip {i}.mp4',
+                  height=1080,measuredWidth=1920,measuredHeight=1080,received=1024,
+                  state='Unverified',unverifiedReason=warning,canOpenFile=True)
+             for i in range(1,5)]
+    originals = {1:copies,3:[dict(copies[1],index=7,path='/Archive/Retained.mp4')]}
+    for saved in cards:
+        saved['cleanup'] = [dict(path=copy['path'],result='Kept · Upgrade did not complete')
+                           for copy in originals.get(saved['number'],[])]
+    opened,accepted,reviews = [],[],{}
+    action = queue.action
+
+    def manual(data):
+        op = data['op']
+        if op=='reviewUnverified':
+            assert set(data)=={'op','ticket'}
+            item = next(card for card in cards if card['ticket']==data['ticket'])
+            token = f'{len(reviews)+1:032x}'
+            reviews[token] = item
+            saved_path = '/Archive/Retained.mp4' if item is cards[3] else '/Saved/'+item['filename']
+            return dict(token=token,replacement=replacement,replacementPath=saved_path,copies=originals.get(item['number'],[]))
+        if op in ('openOriginal','openCompletedFile'):
+            opened.append(data)
+            return dict(note='Opening requested')
+        if op=='verifyCompleted':
+            item = reviews[data['token']]
+            accepted.append(data)
+            removed = {choice['index'] for choice in data['remove']}
+            cleanup = [dict(path=copy['path'],result='Removed after verified upgrade'
+                            if copy['index'] in removed else 'Kept · Not selected')
+                       for copy in originals.get(item['number'],[])]
+            item.update(state='Verified by you',manualVerified=True,cleanup=cleanup)
+            return dict(accepted=True,cleanup=cleanup)
+        reply = action(data)
+        if 'completed' in reply:
+            reply.update(manualVerification=True,completed=cards)
+        return reply
+
+    def press(element):
+        assert element and not element.get('error'),element
+        request('/element/'+next(iter(element.values()))+'/click',{})
+
+    def button(label):
+        return js(f"""return [...root.querySelectorAll('.manualDialog button')].find(
+            button=>button.textContent.startsWith({json.dumps(label)}));""")
+
+    def toggle(selector,index=0):
+        press(js(f"return root.querySelectorAll('.manualDialog .{selector} input')[{index}]"))
+
+    def pending(count):
+        until(lambda:js(f"return $('reviewUnverified').textContent.includes('({count})') && !$('reviewUnverified').disabled"))
+
+    def card(index):
+        return f'.completedRecord[data-ticket="{cards[index]["ticket"]}"]'
+
+    with patch.object(queue,'action',manual):
+        visit('https://example.org/manual','manual',card=False)
+        layout('float',431)
+        click('done')
+        pending(4)
+        js("""window.prompts=[];window.confirm=message=>{window.prompts.push(message);return !!window.allowRemoval}""")
+        click_node(card(0)+' .queueMore summary')
+        click_node(card(0)+' .completeUpgrade')
+        until(lambda:js("return !!root.querySelector('.manualDialog .manualIdentity')"))
+        assert js("""return root.querySelector('.manualVideo input').checked &&
+            !root.querySelector('.manualCopy input').checked""")
+        press(button('Cancel'))
+        until(lambda:js("return !root.querySelector('.manualDialog')"))
+        assert not accepted
+
+        click('reviewUnverified')
+        until(lambda:js("return root.querySelectorAll('.manualVideo input').length===4"))
+        body = js("return root.querySelector('.manualDialog').innerText")
+        assert all(value in body for value in (*differences,warning,'1920×1080','1280×720','67.000 s',
+            '63.000 s','video h264','Clip 1.mp4','Original.mp4','Protected · Original changed since selection')),body
+        assert js("""return root.querySelectorAll('.manualCopy input').length===3 &&
+            !root.querySelector('.manualDialog input:checked')""")
+        press(button('Open file'))
+        until(lambda:len(opened)==1)
+        press(button('Open original'))
+        until(lambda:len(opened)==2)
+        token = next(key for key in reversed(reviews) if reviews[key] is cards[0])
+        assert opened==[dict(op='openCompletedFile',ticket=cards[0]['ticket']),
+                        dict(op='openOriginal',token=token,index=2)]
+        press(button('Select all'))
+        assert js("return root.querySelectorAll('.manualVideo input:checked').length===4")
+        toggle('manualCopy',2)
+        assert js("""return root.querySelector('.manualDialog footer button:last-child').disabled &&
+            root.querySelector('.manualDialog footer').textContent.includes('also a selected replacement')""")
+        toggle('manualVideo',3)
+        assert js("return !root.querySelector('.manualDialog footer button:last-child').disabled")
+        toggle('manualVideo',2)
+        assert js("return root.querySelectorAll('.manualCopy input')[2].disabled")
+        toggle('manualCopy')
+        assert js("return root.querySelector('.manualDialog footer button:last-child').disabled")
+        toggle('manualIdentity')
+        assert js("return root.querySelector('.manualDialog footer button:last-child').disabled")
+        toggle('manualOverride')
+        toggle('manualIdentity')
+        assert js("return root.querySelector('.manualDialog footer button:last-child').disabled")
+        toggle('manualIdentity')
+        toggle('manualCopy',1)
+        assert js("return root.querySelector('.manualDialog footer').innerText.includes('2 permanent removals')")
+        toggle('manualCopy',1)
+        capture('manual-review','.manualDialog')
+        press(button('Complete selected upgrades'))
+        assert not accepted and js("return prompts.length===1 && prompts[0].includes('permanently remove 1 older copy')")
+        js("window.allowRemoval=true")
+        press(button('Complete selected upgrades'))
+        pending(2)
+        assert len(accepted)==2 and [reviews[data['token']] for data in accepted]==cards[:2]
+        assert accepted[0]==dict(op='verifyCompleted',approved=True,token=token,remove=[
+            dict(index=2,identity=True,confirmed=True,differences=differences)])
+        assert accepted[1]['remove']==[]
+        assert js("""const row=root.querySelector('.completedRecord');
+            return row.innerText.includes('Verified by you') && !row.querySelector('.markVerified') &&
+                row.querySelector('.queueTechnical').textContent.includes('Original warning · Audio ended early') &&
+                row.querySelector('.completedUpgradeResults').innerText.includes('1 removed · 2 kept');""")
+
+        click('reviewUnverified')
+        until(lambda:js("return root.querySelectorAll('.manualVideo input').length===2"))
+        toggle('manualVideo')
+        toggle('manualCopy')
+        assert js("return root.querySelector('.manualCopy input').checked")
+        press(button('Verify selected'))
+        pending(1)
+        click_node(card(3)+' .queueMore summary')
+        click_node(card(3)+' .markVerified')
+        until(lambda:js("return $('reviewUnverified').hidden && $('unverifiedNotice').hidden"))
+        assert [reviews[data['token']] for data in accepted]==cards
+        assert all(data['approved'] is True and data['remove']==[] for data in accepted[1:])
+        assert js("return prompts.length===2 && !root.querySelector('.unverifiedWarning')")
+        print('PASS · Firefox manual verification, protected and excluded copies, explicit overrides and permanent count')

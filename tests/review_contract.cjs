@@ -313,11 +313,11 @@ async function bulkReview(){
   assert.equal(view.bulkCopies(row)[0].linked,true);
   let expire;
   const buttons={rights:{checked:true},pattern:{checkValidity:()=>true}};
-  Object.assign(view,{upgradeBatch:null,routing:()=>false,settingErrors:new Map(),controlHelp(){}});
-  vm.runInNewContext(section("function reviewAction(","function visibleBulkRows("),view);
+  Object.assign(view,{el:()=>({}),scheduleProgress(){},upgradeBatch:null,routing:()=>false,settingErrors:new Map(),controlHelp(){}});
+  vm.runInNewContext(section("function presentAction(","function visibleBulkRows("),view);
   Object.assign(view,{online:true,current:"page",location:{href:"page"},busy:false,inspectingCopies:0,
     reviewTags:{},displayedRows:()=>[row],matchLabel:()=>{},renderFolderCandidates:()=>{},
-    shadow:{querySelector:()=>null},$:key=>buttons[key]??={dataset:{}},clearTimeout:()=>{},
+    shadow:{querySelector:()=>null},$:key=>buttons[key]??={dataset:{},replaceChildren(){}},clearTimeout:()=>{},
     setTimeout:(callback,ms)=>{assert.equal(ms,1000);expire=callback;}});
   Object.assign(view.snapshot,{candidateInspection:true,candidateUpgrade:true,destination:{path:"/test"},settings:{rights:true}});
   view.bulkCheck={review:view.reviewTags,href:"page",version:"one",total:2,done:2,failures:[]};
@@ -715,13 +715,13 @@ async function run(){
   console.log("PASS: review identity, cleanup at both tabs, unknown resolution, bounded retry, refusal and permission");
 }
 function compactReview(){
-  const nodes={},get=id=>nodes[id]??={dataset:{},setAttribute(name,value){this[name]=value;}};
+  const nodes={},get=id=>nodes[id]??={dataset:{},replaceChildren(){},setAttribute(name,value){this[name]=value;}};
   get("dismissCurrent").textContent="Up-to-date";
   get("dismissLow").textContent="Below configured minimum";
   get("dismissQueued").textContent="Already queued";
   const rows=Array.from({length:359},(_,i)=>({key:i,kind:i<73?"current":i<352?"attention":"new",
     check:{checked:i>=73 && (i<320 || i>=352)},card:{remove(){}}}));
-  const view={rows,$:get,click:(button,fn)=>button.click=fn,shadow:{},hlsRow:null,
+  const view={rows,$:get,el:()=>({}),click:(button,fn)=>button.click=fn,shadow:{},hlsRow:null,
     inQueue:new Map(),controlHelp:(id,text)=>get(id).textContent=text,bulkReady:()=>true,
     checkedFolderMatches:()=>[],reviewAccessIssue:()=>"",
     tagKey:r=>r.key,reviewIssue:()=>null,reviewClassification:r=>r.kind,duplicateEvidence:r=>r,
@@ -824,7 +824,7 @@ async function waitingEditor(){
     page:"jobs",online:true,snapshot:{tagEditing:true,jobs:[{ticket:"one",state:"Queued",canResetTags:true}]},
     command:data=>new Promise(resolve=>{sent=data;finish=resolve;})};
   vm.runInNewContext(section("let tagFieldId=","const emptyReviewTags=")+
-    section("const waitingTagTickets=",'$("waitingTags").ontoggle=')+
+    section("const waitingTagTickets=",'foldToggleCallbacks.set($("waitingTags"),')+
     'waitingTagTickets.add("one");globalThis.editor=waitingTagEditor;waitingTagControls();',view);
   const {mode,input,button,clear}=view.editor;
   assert.deepEqual(mode.options.map(o=>o.text),["Merge","Replace","Remove"]);
@@ -1063,7 +1063,7 @@ async function transferControls(){
     snapshot:{jobs:[job],completed:[],events:[],seen:{},settings:{rights:true}},
     waitingTagTickets:new Set(),inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},
     send:async data=>{sent.push(data);return {note:"ok"};},note(){}};
-  vm.runInNewContext(section("function units(","function reveal(ticket)")+
+  vm.runInNewContext(section("function presentAction(","function reviewAction(")+section("function units(","function reveal(ticket)")+
     section("function audioMeasurements(",'for(const [id,name] of Object.entries({videos:'),view);
   const find=selector=>get("entries").querySelector(selector);
   view.renderQueue();
@@ -1094,10 +1094,10 @@ async function transferControls(){
   const saved={ticket:job.ticket,filename:"Example.mp4",state:"Saved",number:13,canDelete:true};
   view.snapshot.completed=[saved];
   view.renderQueue();
-  assert(!find(".openCompletedFolder"));
+  assert(find(".openCompletedFolder").disabled);
   saved.canOpenFolder=true;
   view.renderQueue();
-  assert.deepEqual(find(".queueActions").children.map(n=>n.textContent),["Open folder","Remove from list","Delete from disk…"]);
+  assert.deepEqual(find(".queueActions").children.map(n=>n.children[0].textContent),["Open file","Open folder","Remove from list","Delete from disk…"]);
   saved.unverifiedReason="Duration mismatch";
   view.renderQueue();
   assert.equal(get("unverifiedNotice").hidden,false);
@@ -1418,7 +1418,7 @@ async function checkpointScale(){
     performance:{now:()=>0},inspectingCopies:0,hlsRequest:null,panel:{hidden:false},bulkCheck:null,bulkScope:()=>true,
     showBulkActions(){},renderFolderCandidates(){},matchLabel(){},selection(){},recordDebug(){},debugSession:null
   };
-  vm.runInNewContext(section("function needsUpgradeSource(","let upgradeReviewRun=")+
+  vm.runInNewContext(section("function needsUpgradeSource(","function finishDecision(")+
     section("function safeRecoveryPage(","function pastedPage(")+
     section("const providerRefusalStatuses=","function approvedFile(")+
     section("function acceptedRows(","function acceptedFromQueue("),view);
@@ -1589,11 +1589,50 @@ async function checkpointScale(){
   console.log("PASS: 359 of 380 draft, 164 upgrades, 182 copies, restart receipts, 292 cold checks, one probe on selective and warm runs");
 }
 
+function downloadIntents(){
+  const first={checked:true,info:{id:"a",sourcePage:"page"},best:file(1080)};
+  const view={
+    rows:[first,{checked:false}],snapshot:{settings:{rights:true},reviewRecovery:true,candidateInspection:true,
+      folderVersion:"v1",routeVersion:"routes",destination:{path:"target"}},
+    current:"page",location:{href:"page"},reviewTags:{},suspended:false,submitting:false,
+    permittedReview:()=>true,reviewAccessIssue:()=>!view.snapshot.settings.rights,
+    streamPicked:()=>false,hlsRow:null,tagKey:r=>r.info.id,chosenFile:r=>r.best,editedTags:r=>r.tags,
+    config:()=>view.snapshot.settings,autoEnabled:()=>true,queueMicrotask:fn=>calls.push(fn)
+  };
+  const calls=[];
+  vm.runInNewContext(section("let downloadRequest,upgradeRequest,","function comparisonReady(")+
+    "this.intent=()=>downloadRequest;",view);
+  view.requestDownload();
+  const pending=view.intent();
+  assert(pending && view.validRequest(pending));
+  view.rows.push({checked:true,info:{id:"b"},best:file(720)});
+  view.requestDownload();
+  assert.equal(view.intent(),pending);
+  assert.equal(pending.cards.length,1);
+  view.scheduleProgress();
+  assert.equal(calls.length,1);
+  first.route={selected:{path:"one"}};
+  assert(view.validRequest(pending));
+  for(const [owner,key,value] of [[first.route.selected,"path","two"],[view.rows[1],"checked",true],[first,"checked",false],
+      [first,"queued",true],[first,"conflict",true],[first,"best",file(720)],
+      [first,"tags",["changed"]],[view,"reviewTags",{}],[view.snapshot,"folderVersion","v2"],
+      [view.snapshot.settings,"rights",false],[view.location,"href","other"],[view,"suspended",true]]){
+    const before=owner[key];
+    owner[key]=value;
+    assert(!view.validRequest(pending),key);
+    owner[key]=before;
+    assert(view.validRequest(pending),key);
+  }
+  view.cancelRequest();
+  assert(!view.intent());
+  console.log("PASS: request coalescing, frozen membership and invalidation on changed source, destination, selection or access");
+}
+
 let complete=false;
 process.on("beforeExit",()=>{
   if(!complete && !process.exitCode) assert.fail("Review contract sequence stopped before completing");
 });
-run().then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
+run().then(downloadIntents).then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
   .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(transferControls)
   .then(require("./scheduler_contract.cjs")).then(()=>{require("./tab_contract.cjs");complete=true;})
   .catch(error=>{console.error(error);process.exitCode=1});

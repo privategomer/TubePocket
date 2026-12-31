@@ -6,7 +6,7 @@ from pathlib import Path
 REVIEW_LIMIT_PATH = "Settings → Video quality & review → Maximum videos per review"
 
 
-SECTIONS = ('settingsDownloads', 'settingsFolders', 'settingsDuplicates', 'settingsTags',
+SECTIONS = ('connection', 'settingsDownloads', 'settingsFolders', 'settingsDuplicates', 'settingsTags',
             'settingsAppearance', 'settingsPerformance', 'settingsPrivacy')
 
 
@@ -24,7 +24,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
     def check_control_group():
         geometry=js("""
             const fixed=$('settingsStatus'), list=$('preferences'), connection=$('connection');
-            const style=getComputedStyle(connection), tokens=getComputedStyle(root.host);
+            const style=getComputedStyle(fixed), tokens=getComputedStyle(root.host);
             const sample=document.createElement('span');
             sample.style.backgroundColor='var(--card)';
             fixed.append(sample);
@@ -35,7 +35,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
                 border:style.borderColor, listBorder:getComputedStyle($('settingsDownloads')).borderColor,
                 gap:list.getBoundingClientRect().top-fixed.getBoundingClientRect().bottom,
                 gapToken:parseFloat(tokens.getPropertyValue('--gap')),
-                separate:!fixed.contains(list)};
+                separate:!fixed.contains(list) && list.contains(connection) && fixed.contains($('online'))};
         """)
         assert geometry['background']==geometry['card']!=geometry['listBackground'],geometry
         assert geometry['border']==geometry['listBorder'] and abs(geometry['gap']-geometry['gapToken'])<0.1,geometry
@@ -49,7 +49,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         return r.width>0 && r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight;"""))
     click('settings')
     try:
-        assert js("return $('settingsGroups').children.length")==len(SECTIONS)
+        assert set(SECTIONS)<=set(js("return [...$('settingsGroups').children].map(group=>group.id)"))
         assert js("return !$('settingsStatus').hidden && !$('permission').hidden")
         assert js("return !$('settingsPerformance').open && !$('settingsAppearance').open")
         assert js("return $('connection').open") is not original['rights']
@@ -115,13 +115,14 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         type_value('reviewDelayMs','1')
         until(lambda:js("return $('reviewDelayMsError').hidden && $('saved').textContent==='Saved'"))
         click_node('#settingsFolders > summary')
+        click_node('#options > summary')
         field=js("return $('pattern')")
         click('videos')
         click('editFilename')
         assert js("return $('options').parentNode.id==='reviewDefaults' && $('options').open")
         assert js("return $('pattern')")==field
         click('settings')
-        assert js("return $('options').parentNode.id==='filenameSettings' && $('settingsFolders').open")
+        assert js("return $('options').parentNode.id==='filenameSettings' && $('settingsFolders').open && !$('options').open")
         assert js("return $('pattern')")==field
         type_value('minimum', '8641')
         until(lambda:js("return $('minimum').getAttribute('aria-invalid')==='true' && "
@@ -182,12 +183,38 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         """)
         assert not unreadable,set(unreadable)
         print('PASS · dark dropdowns and options with readable text on a light host page')
+        js("""const group=$('settingsGroups');
+            group.insertAdjacentHTML('beforeend','<details id="dynamicFold"><summary>Temporary fixture</summary>' +
+                '<details id="nestedFold"><summary>Nested fixture</summary><button>Fixture button</button></details>' +
+                '<div hidden><details id="hiddenFold" open><summary>Hidden fixture</summary></details></div></details>')""")
         click('expandSettings')
         assert js("""return $('expandSettings').textContent==='Collapse all settings' &&
-            [...$('settingsGroups').children].every(fold=>fold.open)""")
+            [...$('settingsGroups').children].every(fold=>fold.open) && $('nestedFold').open &&
+            getComputedStyle($('nestedFold').firstElementChild,'::before').borderTopWidth==='2px'""")
+        sticky=js("""const list=$('preferences'), group=$('settingsDownloads'), next=$('settingsFolders');
+            const title=group.firstElementChild, nextTitle=next.firstElementChild, minimum=$('minimum');
+            list.scrollTop=0;
+            const top=list.getBoundingClientRect().top;
+            list.scrollTop=minimum.getBoundingClientRect().top-top+3;
+            const pinPosition=title.getBoundingClientRect().top-top;
+            const covered=minimum.getBoundingClientRect().top<title.getBoundingClientRect().bottom;
+            minimum.focus();
+            const clearance=minimum.getBoundingClientRect().top-title.getBoundingClientRect().bottom;
+            list.scrollTop+=next.getBoundingClientRect().top-top+9;
+            const nextPosition=nextTitle.getBoundingClientRect().top-top;
+            const previousBottom=title.getBoundingClientRect().bottom-top;
+            list.scrollTop=0;
+            return {pinPosition,covered,clearance,nextPosition,previousBottom};
+        """)
+        assert abs(sticky['pinPosition'])<1 and sticky['covered'] and sticky['clearance']>=0,sticky
+        assert abs(sticky['nextPosition'])<1 and sticky['previousBottom']<=0,sticky
+        click_node('#dynamicFold > summary')
+        until(lambda:js("return $('expandSettings').textContent==='Expand all settings'"))
+        click('expandSettings')
         click('expandSettings')
         assert js("""return $('expandSettings').textContent==='Expand all settings' &&
-            [...$('settingsGroups').children].every(fold=>!fold.open)""")
+            [...$('settingsGroups').children].every(fold=>!fold.open) && !$('nestedFold').open && $('hiddenFold').open""")
+        js("$('dynamicFold').remove()")
         click_node('#settingsPrivacy > summary')
         for field,on,off in [('diagnostics','Private events on','Private events off'),
                              ('retryHls','Site-name retry on','Site-name retry off')]:
@@ -203,13 +230,13 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
             click(tab)
             if tab=='videos' and js("return $('options').open"):
                 click_node('#options > summary')
-            if js("return $('wide').checked"):
+            if js("return $('sizing').textContent==='Hide details'"):
                 click('sizing')
             for expanded in (True,False):
                 click('sizing')
                 until(lambda:queue.config['wide']==expanded)
                 states=js("""return [...root.querySelectorAll('details:not([name="reviewEditor"])')]
-                    .filter(d=>!d.closest('[hidden]'))
+                    .filter(d=>!d.closest('[hidden],.reviewFiltered,[data-temporary-fold],dialog,[popover]'))
                     .map(d=>[d.id||d.className,d.open])""")
                 assert states and all(value==expanded for _,value in states),(tab,states)
                 if tab=='done':
@@ -285,4 +312,5 @@ if __name__ == '__main__':
     source = (Path(__file__).resolve().parents[1]/'pocket.template.js').read_text()
     for name in SECTIONS:
         assert f'<details id="{name}"' in source, name
-        assert f'id="{name}Summary"' in source, name
+        if name != 'connection':
+            assert f'id="{name}Summary"' in source, name

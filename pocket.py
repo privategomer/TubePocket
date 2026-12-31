@@ -171,6 +171,9 @@ CANDIDATE_TOKENS = 4096
 UNVERIFIED_FOLDER = 'TubePocket Unverified'
 DISCOVERY_ATTEMPTS = 2
 DISCOVERY_SECONDS = 90
+# Leave room for the last 40 s probe and response before the panel timeout.
+MANUAL_OPERATION_SECONDS = 120
+MANUAL_REVIEW_SECONDS = 600
 DIRECTORY_FLAGS = os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
 FOLDER_SECONDS = 2
 MOUNT_RETRY_SECONDS = .3
@@ -1451,6 +1454,8 @@ class Meter:
 
     def begin(self, offset=0):
         with self.lock:
+            self.average = None
+            self.samples.clear()
             self.started = self.last = self.clock()
             self.offset = offset
             self.samples.append((self.started, offset))
@@ -1672,7 +1677,7 @@ def candidate_media(fd,ext):
     return streams,duration,media_tags(doc['format'].get('tags',{})),video
 
 
-def inspect_media(fd,ext,info):
+def inspect_media(fd,ext,info,*,manual=False):
     doc = media_headers(fd)
     streams = doc['streams']
     videos = [s for s in streams if s['codec_type']=='video' and not s['disposition']['attached_pic']]
@@ -1706,7 +1711,8 @@ def inspect_media(fd,ext,info):
                            'Extra tracks or chapters' if unsupported else '')
     return dict(quality=quality,height=video['height'],width=video['width'],durationSeconds=duration,
                 tracks=[s['codec_type']+' '+s.get('codec_name','unknown') for s in streams],
-                chapters=len(doc.get('chapters',[])),container=container if not mismatch else doc['format']['format_name'],
+                chapters=len(doc.get('chapters',[])),**({'chapterInfo':doc.get('chapters',[])} if manual else {}),
+                container=container if not mismatch else doc['format']['format_name'],
                 exact=exact,blocked=reason,tagIssue=tag_issue),streams,tags
 
 
@@ -1839,6 +1845,224 @@ def upgrade_track_tags(stream):
         for key in (*counts,'_statistics_tags','_statistics_writing_app','_statistics_writing_date_utc'):
             del tags[key]
     return tags
+
+
+def copy_record(original,result='Kept · Awaiting manual review'):
+    return dict(path=original.path,stamp=list(original.hit.stamp),quality=original.quality,
+                folders=list(original.hit.directory.location()[1]),hadSidecar=bool(original.hit.sidecar),result=result)
+
+
+def manual_quality(slot):
+    height = slot['measuredHeight']
+    width = slot['measuredWidth']
+    return width if 0<width<height and width==slot.get('selectedHeight') else height
+
+
+def restore_manual(slot,record):
+    # Never turn malformed new evidence into a legacy path-only selection.
+    if not isinstance(record,dict) or record.get('version')!=1 or type(record.get('accepted')) is not bool:
+        return
+    originals = record.get('originals')
+    if not isinstance(originals,list) or len(originals)>2*CANDIDATES_PER_ROW:
+        return
+    paths = set()
+    for copy in originals:
+        if not isinstance(copy,dict):
+            return
+        path,result = copy.get('path'),copy.get('result')
+        if (not isinstance(path,str) or not path.startswith('/') or '\0' in path or '..' in Path(path).parts
+                or str(Path(path))!=path or path in paths or not isinstance(result,str)
+                or not (result=='Removed after verified upgrade' or result.startswith(('Kept · ','Removal pending · ')))):
+            return
+        paths.add(path)
+        if set(copy)=={'path','result'}:
+            continue
+        stamp,folders = copy.get('stamp'),copy.get('folders')
+        if (not isinstance(stamp,list) or len(stamp)!=5 or any(type(n) is not int for n in stamp)
+                or not isinstance(folders,list) or not folders
+                or not all(isinstance(f,str) and re.fullmatch(r'[0-9]+:[0-9]+',f) for f in folders)
+                or type(copy.get('quality')) is not int or not 1<=copy['quality']<=8640):
+            return
+    slot['manual'] = record
+    if record['accepted'] and slot.get('measuredHeight') and slot.get('measuredWidth'):
+        slot['verifiedQuality'] = manual_quality(slot)
+
+
+def manual_display(row,slot):
+    record = slot.get('manual') or {}
+    if record.get('originals'):
+        row['cleanup'] = [dict(path=c['path'],result=c['result']) for c in record['originals']]
+    if record.get('accepted'):
+        row['manualVerified'] = True
+        row['state'] = 'Verified by you'
+    elif slot.get('unverifiedReason'):
+        row['state'] = 'Unverified · '+row['state']
+
+
+def reviewed_original(path,cfg):
+    target = Path(path)
+    if (not target.is_absolute() or '..' in target.parts or str(target)!=path
+            or UNVERIFIED_FOLDER in target.parts or target.suffix.lower() not in
+            ('.mp4','.m4v','.webm','.mkv','.mov','.avi')):
+        raise Problem('Invalid original path')
+    roots = [r for r in cfg['compareFolders'] if target.parent.is_relative_to(r['path'])]
+    if len(roots)!=1:
+        raise Problem('Original needs one approved comparison folder')
+    root, = roots
+    sub = target.parent.relative_to(root['path']).parts
+    if (len(sub)>cfg['scanDepth'] or any(part.startswith('.') for part in (*sub,target.name))
+            or sub and not cfg['compareOptions'].get(root['path'],{}).get('subfolders')):
+        raise Problem('Outside the approved folder scope')
+    parent = None
+    fd = open_directory_chain(Path(root['path']),lambda:None)
+    try:
+        for name in (root['path'],*sub):
+            if parent:
+                child = os.open(name,DIRECTORY_FLAGS,dir_fd=fd)
+                os.close(fd)
+                fd = child
+            info = os.fstat(fd)
+            if info.st_dev!=root['dev']:
+                raise Problem('Original mount changed')
+            parent = ComparisonDirectory(name,folder_identity(info),parent)
+        info = os.stat(target.name,dir_fd=fd,follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_dev!=root['dev'] or info.st_nlink!=1:
+            raise Problem('Original is linked or unavailable')
+        check_removal_path(fd,target.name,file_stamp(info))
+        return root,ComparisonFile(parent,target.name,file_stamp(info))
+    finally:
+        os.close(fd)
+
+
+def check_adjacent_json(parent,name):
+    try:
+        os.stat(Path(name).with_suffix('.json'),dir_fd=parent,follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise Problem('Adjacent JSON may contain additional metadata')
+
+
+def check_removal_path(parent,name,stamp):
+    if not os.access(name,os.R_OK|os.W_OK,dir_fd=parent,follow_symlinks=False):
+        raise Problem('File permission changed')
+    check_adjacent_json(parent,name)
+    current = os.stat(name,dir_fd=parent,follow_symlinks=False)
+    if file_stamp(current)!=stamp or current.st_mode & 0o7000 or current.st_nlink!=1:
+        raise Problem('File changed or uses special permissions')
+
+
+def manual_differences(old,new):
+    data,streams,tags = old
+    saved,tracks,written = new
+    if (data['blocked'] or data['quality']>=saved['quality'] or data['width']>saved['width']
+            or data['height']>saved['height']):
+        raise Problem(data['blocked'] or 'Replacement is not a higher resolution')
+    differences = []
+    if abs(data['durationSeconds']-saved['durationSeconds'])>.25:
+        differences.append('Duration differs by more than 250 ms')
+    def layout(stream):
+        return (stream['codec_type'],stream.get('codec_name'),stream.get('channels'),
+                stream.get('sample_rate'),stream.get('disposition'))
+    if data['chapterInfo']!=saved['chapterInfo']:
+        differences.append(f"Chapters differ · {data['chapters']} original, {saved['chapters']} replacement")
+    def describe(stream):
+        flags = ', '.join(k for k,v in stream['disposition'].items() if v)
+        audio = (f" · {stream['channels']} channels · {stream['sample_rate']} Hz"
+                 if stream['codec_type']=='audio' else '')
+        return stream['codec_type']+' '+stream.get('codec_name','unknown')+audio+(' · '+flags if flags else '')
+    if list(map(layout,streams))!=list(map(layout,tracks)):
+        differences.append('Tracks · '+', '.join(map(describe,streams))+' → '+', '.join(map(describe,tracks)))
+    def fields(label,before,after):
+        changed = sorted(k for k in before.keys()|after.keys() if before.get(k)!=after.get(k))
+        if changed:
+            differences.append(label+' metadata differs · '+', '.join(changed))
+    def descriptive(tags):
+        values = tags.copy()
+        if STRUCTURED_TAG in values:
+            structured = json.loads(values.pop(STRUCTURED_TAG),object_pairs_hook=unique_fields)
+            for key,value in structured.items():
+                if key not in ('selectedHeight','measuredWidth','measuredHeight','verifiedQuality','unverifiedReason'):
+                    values['embedded '+key] = value
+        return values
+    fields('File',descriptive(tags),descriptive(written))
+    for i,(before,after) in enumerate(itertools.zip_longest(streams,tracks),1):
+        fields(f'Track {i}',upgrade_track_tags(before) if before else {},upgrade_track_tags(after) if after else {})
+    if sum(map(len,differences))>8192:
+        raise Problem('Too many differences to review safely')
+    return differences
+
+
+def sync_directory(path,*,parent=None):
+    # open_directory_chain returns O_PATH handles. Reopen the pinned directory
+    # for reading so fsync covers its entries as well as the files we synced.
+    fd = os.open(path,DIRECTORY_FLAGS,dir_fd=parent)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def replacement_file(slot,*,inspect=False):
+    path,name = Path(slot['savedFolder']),slot['filename']
+    parent = open_directory_chain(path,lambda:None,[slot['savedFolderId']])
+    try:
+        fd = os.open(name,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW,dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or list(file_stamp(info))!=slot['savedFileId']
+                    or not os.access(name,os.R_OK,dir_fd=parent,follow_symlinks=False)):
+                raise Problem('Saved video changed')
+            if inspect:
+                media = inspect_media(fd,Path(name).suffix.lower()[1:],slot,manual=True)
+                data,streams,tags = media
+                if ((data['height'],data['width'])!=(slot['measuredHeight'],slot['measuredWidth'])
+                        or len(streams)!=2 or sorted(s['codec_type'] for s in streams)!=['audio','video']
+                        or data['container']!='mp4'):
+                    raise Problem('Saved media no longer matches its measurements')
+                # An unverified tag intentionally lacks automatic verifiedQuality.
+                # The private occurrence and stamp are the identity anchor here.
+                if STRUCTURED_TAG in tags:
+                    tag = json.loads(tags[STRUCTURED_TAG],object_pairs_hook=unique_fields)
+                    if not isinstance(tag,dict) or any(tag.get(k)!=slot.get(k) for k in
+                            ('id','sourceId','measuredHeight','measuredWidth','unverifiedReason')):
+                        raise Problem('Conflicting saved video identity')
+                elif data['blocked']:
+                    raise Problem(data['blocked'])
+                data['quality'] = manual_quality(slot)
+                if file_stamp(os.fstat(fd))!=file_stamp(info):
+                    raise Problem('Replacement changed during inspection')
+                return media
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        sidecar = Path(name).with_suffix('.json').name
+        try:
+            side = os.open(sidecar,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent)
+        except FileNotFoundError:
+            sync_directory('.',parent=parent)
+            if file_stamp(os.stat(name,dir_fd=parent,follow_symlinks=False))!=file_stamp(info):
+                raise Problem('Replacement changed')
+            return None
+        try:
+            meta = os.fstat(side)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_size>1024*1024:
+                raise Problem('Replacement sidecar cannot be checked')
+            doc = json.loads(os.read(side,meta.st_size),object_pairs_hook=unique_fields)
+            if (not isinstance(doc,dict) or any(doc.get(k)!=slot.get(k) for k in
+                    ('id','sourceId','filename','savedAt','measuredHeight','measuredWidth','unverifiedReason'))
+                    or file_stamp(os.fstat(side))!=file_stamp(meta)):
+                raise Problem('Replacement sidecar does not match')
+            os.fsync(side)
+            sync_directory('.',parent=parent)
+            if (file_stamp(os.stat(sidecar,dir_fd=parent,follow_symlinks=False))!=file_stamp(meta)
+                    or file_stamp(os.stat(name,dir_fd=parent,follow_symlinks=False))!=file_stamp(info)):
+                raise Problem('Replacement or sidecar changed')
+            return file_stamp(meta)
+        finally:
+            os.close(side)
+    finally:
+        os.close(parent)
 
 
 def retention_reason(old,new):
@@ -2227,6 +2451,8 @@ def transfer(job, path, pacer):
                         raise Problem('Incomplete disk write')
                     job['received'] += len(part)
                     job['meter'].record(job['received'])
+                if complete:=job.get('transferComplete'):
+                    complete()
                 os.fsync(dest.fileno())
             finally:
                 # A retry trusts the actual file length. Never retain unwritten
@@ -2311,6 +2537,9 @@ def restored_details(item,video_id,stamp):
         if (isinstance(saved,list) and len(saved)==5 and all(type(n) is int for n in saved)
                 and result.get('filename','').lower().endswith(('.mp4','.m4v','.webm'))):
             result['savedFileId'] = saved
+    if result.get('unverifiedReason') and 'manual' in item:
+        result['manual'] = None
+        restore_manual(result,item['manual'])
     return result
 
 
@@ -2371,13 +2600,14 @@ def file_identity(info):
     return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns
 
 
-def remove_publication(publication, commit, *, before_move=None):
+def remove_publication(publication, commit, *, before_move=None, effects=None):
     # Work inside the original directory. Move the exact files aside before
     # committing history so a racing replacement is never blindly unlinked.
     library,folder,files = publication
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = open_directory_chain(library,lambda:None) if before_move else os.open(library,flags)
-    temp = '.tube-delete-'+secrets.token_hex(12)
+    effects = {} if effects is None else effects
+    temp = effects.get('stage') or '.tube-delete-'+secrets.token_hex(12)
     def check(directory,name):
         info = os.stat(name,dir_fd=directory,follow_symlinks=False)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or file_identity(info)!=files[name]:
@@ -2398,12 +2628,37 @@ def remove_publication(publication, commit, *, before_move=None):
                 os.rename(name,name,src_dir_fd=parent,dst_dir_fd=staged)
                 moved.append(name)
                 check(staged,name)
-            commit()
-            if before_move:
+            if not before_move:
+                commit()
+            else:
                 # A single upgrade copy can still be restored if unlink fails.
-                check(staged,moved[0])
-                os.unlink(moved[0],dir_fd=staged)
-                moved.clear()
+                name = moved[0]
+                check(staged,name)
+                with os.fdopen(os.open(name,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW,dir_fd=staged),'rb') as file:
+                    stamp = file_stamp(os.fstat(file.fileno()))
+                    if stamp[:4]!=files[name] or os.listxattr(file.fileno()):
+                        raise Problem('Original changed during removal')
+                    commit()
+                    check_removal_path(staged,name,stamp)
+                    check_adjacent_json(parent,name)
+                    check(staged,name)
+                    try:
+                        os.unlink(name,dir_fd=staged)
+                    except OSError:
+                        # Own the rollback while the inspected inode is pinned.
+                        # Restore without overwriting, and only refresh ctime for
+                        # the very file that survived the failed unlink.
+                        if file_stamp(os.fstat(file.fileno()))==stamp:
+                            os.link(name,name,src_dir_fd=staged,dst_dir_fd=parent,follow_symlinks=False)
+                            moved.clear()
+                            os.unlink(name,dir_fd=staged)
+                            restored = file_stamp(os.fstat(file.fileno()))
+                            if restored[:4]==files[name]:
+                                check_removal_path(parent,name,restored)
+                                effects['restored'] = list(restored)
+                        raise
+                    moved.clear()
+                    effects['removed'] = True
         except (OSError,Problem):
             # Never overwrite a new file that arrived during rollback.
             for name in moved:
@@ -2629,7 +2884,7 @@ def session_row(item, completed=False):
                 row['cleanup'] = clean
         if type(item['number']) is not int or item['number']<1:
             raise ValueError('Invalid saved queue number')
-        for field in ('number','received','total','elapsedMs','measuredWidth','measuredHeight','segments','bps'):
+        for field in ('number','received','total','elapsedMs','transferMs','processingMs','recoveryMs','measuredWidth','measuredHeight','segments','bps'):
             value = item.get(field)
             if value is not None:
                 if type(value) is not int or value<0:
@@ -2814,6 +3069,7 @@ class Queue:
         self.delivery_checks = FolderChecks()
         self.name_cache = None
         self.candidate_reviews = {}
+        self.manual_reviews = {}
         self.candidate_inspections = 0
         self.file_reviews = InspectionStore(prefs.with_name('file-reviews.sqlite3') if prefs else None)
         self.legacy_panel = False
@@ -2860,6 +3116,8 @@ class Queue:
         self.solo = None
         self.recent = set()
         self.active = {}
+        self.capacity = threading.Condition(self.guard)
+        self.recoveries = deque()
         self.waiting = deque()
         self.history = deque(maxlen=100)
         self.publications = {}
@@ -3063,7 +3321,7 @@ class Queue:
                 slot = (slots[surviving] or {}) if surviving<len(slots) else {}
                 if slot.get('unverifiedReason'):
                     row['unverifiedReason'] = slot['unverifiedReason']
-                    row['state'] = 'Unverified · '+row['state']
+                    manual_display(row,slot)
                 if slot.get('savedFolder'):
                     row['canOpenFolder'] = True
                     if slot.get('savedFileId') and slot.get('filename')==row['filename']:
@@ -3079,7 +3337,7 @@ class Queue:
         self.pending_preferences = preferences
         self.paused = data['paused'] and bool(self.pending)
 
-    def checkpoint(self,*,admitting=(),receipts=None):
+    def checkpoint(self,*,admitting=(),receipts=None,force=False):
         if not self.session_path or self.stopping:
             return
         incoming = {job['id'] for job in admitting}
@@ -3099,19 +3357,12 @@ class Queue:
             saved = self.review_receipts if receipts is None else receipts
             if saved:
                 data['reviewReceipts'] = saved
-            if data!=self.last_session or self.session_error:
+            if force or data!=self.last_session or self.session_error:
                 save_json(self.session_path,data)
                 self.last_session = data
             self.session_error = False
         except (OSError,ValueError):
             self.session_error = True
-
-    def retry_checkpoint(self):
-        # A transient disk error must not turn an orderly exit into lost or resurrected rows.
-        if self.session_error and self.session_path:
-            self.checkpoint()
-            if self.session_error:
-                raise Problem('Session not saved. Check free space and private/session.json before stopping')
 
     def check_destination(self,path,source,scope=None):
         if self.library and source=='Test folder':
@@ -3330,6 +3581,17 @@ class Queue:
             raise Problem('File review expired. Refresh matches and confirm the file again.',reason='file_review_expired')
         return self.config['compareFolders'][review.index],review.hit,self.permission_epoch
 
+    def accepted_candidate(self,ident,source,hit):
+        # The unchanged embedded warning travels with copies. Private acceptance
+        # applies only to the exact saved file and never enters the shared probe cache.
+        folder = str(hit.directory.location()[0])
+        for slot in self.details.get(ident,()):
+            if (slot and (slot.get('manual') or {}).get('accepted') and slot.get('verifiedQuality')
+                    and not slot.get('multiple') and slot.get('sourceId')==source.get('sourceId')
+                    and slot.get('savedFolder')==folder and slot.get('savedFolderId')==hit.directory.identity
+                    and slot.get('filename')==hit.name and slot.get('savedFileId')==list(hit.stamp)):
+                return slot['verifiedQuality']
+
     def inspect_candidate(self,data):
         info = data.get('info')
         if (set(data)!={'op','token','info','version','folderVersion'} or data['version']!=3
@@ -3356,6 +3618,9 @@ class Queue:
                 address = result.pop('_reviewAddress',None)
                 if address and not result['blocked']:
                     self.file_reviews.write(address,[(now,json.dumps(result))],lambda:None)
+                if not result['blocked'] or result['blocked']=='Different or incomplete embedded identity':
+                    if quality:=self.accepted_candidate(ident,source,review.hit):
+                        result.update(exact=True,quality=quality,blocked='',tagIssue='Verified by you')
                 completed = result.pop('checkedAt',now)
                 remaining = lifetime-max(0,now-completed)
                 if remaining<=0:
@@ -3391,6 +3656,222 @@ class Queue:
         except OSError as exc:
             raise Problem('An approved file changed or is unavailable. Refresh matches and review it again.') from exc
 
+    def manual_slot(self,ticket):
+        row = next((r for r in self.history if r['ticket']==ticket),None)
+        if row and row.get('unverifiedReason') and row.get('canOpenFile'):
+            slots = [s for s in self.details.get(row['id'],()) if s and
+                     s.get('occurrence')==row.get('occurrence') and s['savedAt']==row['savedAt']
+                     and s.get('filename')==row['filename'] and s.get('savedFileId') and s.get('unverifiedReason')]
+            if len(slots)==1:
+                return row,slots[0]
+        raise Problem('Refresh Completed and choose a saved unverified video.')
+
+    def review_manual(self,ticket):
+        deadline = self.monotonic()+MANUAL_OPERATION_SECONDS
+        with self.guard:
+            version = self.folder_version
+            self.check_review_scope(version)
+            row,slot = self.manual_slot(ticket)
+            cfg = self.config
+            record = slot.get('manual')
+            if 'manual' in slot and not record:
+                raise Problem('Check the private manual verification record')
+            # Dev be0d0ce1 stored the exact selected paths as display-only outcomes.
+            originals = record['originals'] if record else [c for c in row.get('cleanup',[])
+                if c['result']=='Kept · Upgrade did not complete']
+        replacement = replacement_file(slot,inspect=True)
+        blocked = ''
+        side = None
+        if originals:
+            try:
+                side = replacement_file(slot)
+                if record and 'sidecar' in record and record['sidecar']!=(list(side) if side else None):
+                    raise Problem('Replacement sidecar changed or could not be saved')
+                if not slot.get('sourceId') or slot.get('multiple'):
+                    raise Problem('Ambiguous replacement identity')
+            except MEDIA_ERRORS as exc:
+                blocked = str(exc) if isinstance(exc,Problem) else 'Check the replacement and sidecar'
+        choices,display = {},[]
+        for i,old in enumerate(originals):
+            if self.monotonic()>=deadline:
+                raise Problem('File review timed out. Check the comparison folders and retry.')
+            if old['result']=='Removed after verified upgrade':
+                continue
+            item = dict(index=i,path=old['path'])
+            display.append(item)
+            try:
+                if blocked:
+                    raise Problem(blocked)
+                if old.get('hadSidecar'):
+                    raise Problem('Original selection included an adjacent JSON file')
+                root,hit = reviewed_original(old['path'],cfg)
+                if 'stamp' in old and (list(hit.stamp)!=old['stamp'] or
+                        list(hit.directory.location()[1])!=old['folders']):
+                    raise Problem('Original changed since selection')
+                with candidate_reader(root,hit) as fd:
+                    media = inspect_media(fd,Path(hit.name).suffix.lower()[1:],slot,manual=True)
+                    if os.listxattr(fd):
+                        raise Problem('Extended file attributes may contain additional metadata')
+                item.update({k:v for k,v in media[0].items() if k!='chapterInfo'})
+                copy = UpgradeCopy(root,hit,media[0]['quality'])
+                if old.get('quality',copy.quality)!=copy.quality:
+                    raise Problem('Original resolution changed')
+                differences = manual_differences(media,replacement)
+                item.update(differences=differences,confirmIdentity='stamp' not in old or not media[0]['exact'])
+                choices[i] = (copy,item)
+            except MEDIA_ERRORS as exc:
+                item['blocked'] = str(exc) if isinstance(exc,Problem) else 'File changed, inaccessible or not measurable'
+        with self.guard:
+            self.check_review_scope(version)
+            if self.manual_slot(ticket)[1] is not slot or slot.get('manual') is not record:
+                raise Problem('Completed changed. Review again.')
+            now = self.monotonic()
+            self.manual_reviews = {k:v for k,v in self.manual_reviews.items() if v['expires']>now}
+            if len(self.manual_reviews)>=200:
+                del self.manual_reviews[next(iter(self.manual_reviews))]
+            token = secrets.token_hex(16)
+            self.manual_reviews[token] = dict(ticket=ticket,slot=slot,record=record,version=version,
+                originals=originals,side=side,choices=choices,
+                expires=now+min(MANUAL_REVIEW_SECONDS,cfg['fileReviewMinutes']*60))
+            return dict(token=token,replacementPath=str(Path(slot['savedFolder'])/slot['filename']),
+                        replacement={k:v for k,v in replacement[0].items() if k!='chapterInfo'},copies=display)
+
+    def check_manual(self,review):
+        self.check_review_scope(review['version'])
+        row,slot = self.manual_slot(review['ticket'])
+        if (self.monotonic()>=review['expires'] or slot is not review['slot']
+                or slot.get('manual') is not review['record']):
+            raise Problem('Review expired or changed. Check these files again.')
+        return row,slot
+
+    def save_manual(self,review,originals,*,removed=False):
+        # A completed unlink must be recorded even if the grant just expired.
+        # The caller holds the same guard through the move and this checkpoint.
+        row,slot = self.manual_slot(review['ticket']) if removed else self.check_manual(review)
+        record = dict(review['record'] or {},version=1,accepted=True,originals=originals)
+        prior = slot.copy()
+        slot.update(manual=record,verifiedQuality=manual_quality(slot))
+        try:
+            save_history(self.records_path,self.records,self.details)
+        except OSError:
+            if not removed:
+                slot.clear()
+                slot.update(prior)
+                raise Problem('Could not save acceptance. Check private history and available space.') from None
+            self.history_error = True
+        review['record'] = record
+        self.seen_version = secrets.token_hex(16)
+        manual_display(row,slot)
+        self.checkpoint()
+        if self.history_error:
+            raise Problem('Cleanup changed. Check private history before continuing.')
+
+    @staticmethod
+    def check_saved_stamp(slot,review=None):
+        parent = open_directory_chain(Path(slot['savedFolder']),lambda:None,[slot['savedFolderId']])
+        try:
+            current = os.stat(slot['filename'],dir_fd=parent,follow_symlinks=False)
+            if (list(file_stamp(current))!=slot['savedFileId'] or not stat.S_ISREG(current.st_mode)
+                    or not os.access(slot['filename'],os.R_OK,dir_fd=parent,follow_symlinks=False)):
+                raise Problem('Replacement changed. Review again.')
+            if review is not None:
+                name = Path(slot['filename']).with_suffix('.json').name
+                try:
+                    side = file_stamp(os.stat(name,dir_fd=parent,follow_symlinks=False))
+                except FileNotFoundError:
+                    side = None
+                if side!=review['side']:
+                    raise Problem('Replacement sidecar changed')
+        finally:
+            os.close(parent)
+
+    def complete_manual(self,review,selections):
+        choices = review['choices']
+        selected = {}
+        if not isinstance(selections,list):
+            raise Problem('Select the exact copies to remove')
+        for choice in selections:
+            i = choice.get('index') if isinstance(choice,dict) else None
+            if type(i) is not int or i not in choices or i in selected:
+                raise Problem('Choose each available original only once')
+            original,item = choices[i]
+            if (choice.get('confirmed') is not True or choice.get('differences')!=item['differences']
+                    or item['confirmIdentity'] and choice.get('identity') is not True):
+                raise Problem('Confirm the identity and all listed differences for each copy')
+            selected[i] = original
+        slot = review['slot']
+        replacement = replacement_file(slot,inspect=True)
+        originals = list(review['originals'])
+        # Pin legacy paths before any move. A later retry cannot adopt a
+        # different inode under the same name, even after a partial failure.
+        stages = {i:'.tube-delete-'+secrets.token_hex(12) for i in selected}
+        for i,original in selected.items():
+            originals[i] = copy_record(original,
+                f'Removal pending · Outcome uncertain. Check {stages[i]} beside the original before retrying')
+        with self.guard:
+            self.check_manual(review)
+            if self.history_error:
+                raise Problem('Check private history before continuing')
+            self.check_saved_stamp(slot)
+            self.save_manual(review,originals)
+        def outcome(index,result,**updates):
+            nonlocal originals
+            originals = originals.copy()
+            originals[index] = dict(originals[index],result=result,**updates)
+            self.save_manual(review,originals,removed=result.startswith('Removed'))
+
+        for i,original in selected.items():
+            job = dict(manualReview=review,info=slot,differences=choices[i][1]['differences'],
+                       effects=dict(stage=stages[i]),removed=partial(outcome,i,'Removed after verified upgrade'))
+            try:
+                self.remove_older(job,original,replacement)
+            except MEDIA_ERRORS as exc:
+                if originals[i]['result'].startswith('Removed'):
+                    raise
+                with self.guard:
+                    stamp = job['effects'].get('restored',originals[i]['stamp'])
+                    reason = str(exc) if isinstance(exc,Problem) else 'File changed, inaccessible or unavailable'
+                    outcome(i,'Kept · '+reason,stamp=stamp)
+        return dict(accepted=True,cleanup=[dict(path=c['path'],result=c['result']) for c in originals])
+
+    def manual_action(self,data):
+        op = data['op']
+        with self.guard:
+            if self.reviewing>=2:
+                raise Problem('Two reviews are running. Try again when one finishes.')
+            self.reviewing += 1
+        try:
+            if op=='reviewUnverified' and set(data)=={'op','ticket'}:
+                return self.review_manual(data['ticket'])
+            token = data.get('token')
+            with self.guard:
+                review = self.manual_reviews.get(token) if isinstance(token,str) else None
+                if not review:
+                    raise Problem('Refresh the review before continuing.')
+                self.check_manual(review)
+                if op=='verifyCompleted' and set(data)=={'op','token','approved','remove'} and data['approved'] is True:
+                    del self.manual_reviews[token]
+                    review['expires'] = min(review['expires'],self.monotonic()+MANUAL_OPERATION_SECONDS)
+                elif (op=='openOriginal' and set(data)=={'op','token','index'}
+                      and type(data['index']) is int and data['index'] in review['choices']):
+                    original,_ = review['choices'][data['index']]
+                else:
+                    raise Problem('Confirm an exact saved video and selected originals.')
+            if op=='openOriginal':
+                with candidate_reader(original.root,original.hit):
+                    with self.guard:
+                        self.check_manual(review)
+                        process = self.start_file_opener(original.path)
+                return self.folder_opened(process,'original video')
+            return self.complete_manual(review,data['remove'])
+        except Problem:
+            raise
+        except MEDIA_ERRORS:
+            raise Problem('File changed or inaccessible. Refresh Completed and review again.') from None
+        finally:
+            with self.guard:
+                self.reviewing -= 1
+
     def approve_upgrade(self,job,request):
         approval = request.get('upgrade')
         info = job['info']
@@ -3418,12 +3899,19 @@ class Queue:
                    upgradeSource=info['sourceId'],upgradeHeight=job['height'])
 
     def check_upgrade(self,job):
+        if 'manualReview' in job:
+            self.check_manual(job['manualReview'])
+            return
         self.authorized(job)
         if (job['upgradeVersion']!=self.folder_version or job['height']!=job['upgradeHeight']
                 or job_source(job).get('sourceId')!=job['upgradeSource'] or job['info'].get('multiple')):
             raise Problem('Approved folders or video changed')
 
     def verify_publication(self,job):
+        if 'manualReview' in job:
+            review = job['manualReview']
+            self.check_saved_stamp(review['slot'],review)
+            return
         library,folder,files = job['publication']
         parent = open_directory_chain(library,lambda:None)
         try:
@@ -3469,35 +3957,48 @@ class Queue:
         with self.guard:
             self.check_upgrade(job)
         with candidate_reader(root,hit) as fd:
-            old = inspect_media(fd,Path(hit.name).suffix.lower()[1:],job['info'])
+            old = inspect_media(fd,Path(hit.name).suffix.lower()[1:],job['info'],
+                                **({'manual':True} if 'manualReview' in job else {}))
             if old[0]['quality']!=original.quality:
                 raise Problem('Measured quality changed')
-            reason = retention_reason(old,published)
-            if reason:
-                raise Problem(reason)
+            if 'manualReview' in job:
+                if manual_differences(old,published)!=job['differences']:
+                    raise Problem('Comparison changed. Review differences again.')
+            else:
+                reason = retention_reason(old,published)
+                if reason:
+                    raise Problem(reason)
             if os.listxattr(fd):
                 raise Problem('Extended file attributes may contain additional metadata')
+        # Probe and sync outside the queue lock. Compare both pinned stamps
+        # again on either side of the move, while the grant is still live.
+        if 'manualReview' in job:
+            review = job['manualReview']
+            if replacement_file(review['slot'])!=review['side']:
+                raise Problem('Replacement sidecar changed')
         def check_before_move(parent):
             verified_candidate_parent(root,hit,time.monotonic()+FOLDER_SECONDS,read_media=True)
             self.check_upgrade(job)
             self.verify_publication(job)
-            if not os.access(hit.name,os.R_OK|os.W_OK,dir_fd=parent,follow_symlinks=False):
-                raise Problem('File permission changed')
-            try:
-                os.stat(Path(hit.name).with_suffix('.json'),dir_fd=parent,follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise Problem('Adjacent JSON may contain additional metadata')
-            current = os.stat(hit.name,dir_fd=parent,follow_symlinks=False)
-            if file_stamp(current)!=hit.stamp or current.st_mode & 0o7000:
-                raise Problem('File changed or uses special permissions')
+            check_removal_path(parent,hit.name,hit.stamp)
         def commit():
             self.check_upgrade(job)
             self.verify_publication(job)
         with self.guard:
+            if 'manualReview' in job:
+                # The pending recovery record was atomically renamed. Persist
+                # that name before removing a copy on another filesystem.
+                if not self.records_path:
+                    raise Problem('Private history unavailable')
+                sync_directory(self.records_path.parent)
             publication = path,hit.directory.identity,{hit.name:hit.stamp[:4]}
-            remove_publication(publication,commit,before_move=check_before_move)
+            effects = job.setdefault('effects',{})
+            try:
+                remove_publication(publication,commit,before_move=check_before_move,effects=effects)
+            finally:
+                # An empty staging directory can outlive a successful unlink.
+                if effects.get('removed') and 'manualReview' in job:
+                    job['removed']()
             # Removing a link changes the inode stamp for every alias. Other files keep their reviews.
             for token,review in list(self.candidate_reviews.items()):
                 if review.hit.stamp[:2]==hit.stamp[:2]:
@@ -3530,6 +4031,9 @@ class Queue:
                     message = 'Kept · '+str(exc)
                 except MEDIA_ERRORS:
                     message = 'Kept · File changed, inaccessible or could not be verified'
+                if job.pop('effects',{}).get('removed') and message.startswith('Kept'):
+                    self.event(job,message.removeprefix('Kept · '))
+                    message = 'Removed after verified upgrade'
             outcomes.append(dict(path=original.path,result=message))
         with self.guard:
             job['cleanup'] = outcomes
@@ -3887,7 +4391,20 @@ class Queue:
             except OSError:
                 pass
 
-    def control(self, command):
+    def running_transfers(self):
+        return any(not self.pausable(job) or job['ready'].is_set() for job in self.active.values())
+
+    def finish_stop(self):
+        # The durable choices must be in place before workers can discard partial data.
+        self.stopping = True
+        self.scan_revoked.set()
+        for job in [*self.waiting,*self.failed.values()]:
+            self.discard_partial(job)
+        for job in self.active.values():
+            job['discard'] = True
+            job['cancel'].set()
+
+    def control(self, command, *, local=True):
         with self.guard:
             if command == b'status':
                 return dict(self.badge(), pending=len(self.pending), completed=len(self.history),
@@ -3897,19 +4414,23 @@ class Queue:
                             reviewing=self.reviewing)
             if command not in (b'stop', b'update'):
                 return dict(error='Unknown engine command')
-            if self.active or self.waiting or self.reviewing or (command == b'update' and self.failed):
-                return dict(error='Finish or cancel jobs, retries and reviews before stopping')
-            try:
-                self.retry_checkpoint()
-            except Problem as exc:
-                return dict(error=str(exc))
+            if self.reviewing or self.admission.locked():
+                return dict(error='Wait for the current review or submission to finish before stopping')
+            if command == b'update' and (self.active or self.waiting or self.failed):
+                return dict(error='Finish jobs and retries or pause the queue and run stop before updating')
+            if self.active or self.waiting:
+                if not local or not self.paused or self.running_transfers():
+                    return dict(error='Pause the queue and wait for active work to settle before running stop locally')
+                if not self.session_path:
+                    return dict(error='Session not saved. Check private/session.json before stopping')
+            # Rebuild the full session from held, waiting, failed and saved choices.
+            # Never retire a ticket on the strength of a cached write alone.
+            if self.active or self.waiting or self.failed or self.session_error:
+                self.checkpoint(force=True)
             self.retry_history()
             if self.session_error or self.pending_error or self.history_error:
                 return dict(error='Queue or history changes not saved. Check private/ and available space')
-            self.stopping = True
-            self.scan_revoked.set()
-            for job in self.failed.values():
-                self.discard_partial(job)
+            self.finish_stop()
             return dict(note='Stopping')
 
     def tick(self, now=None):
@@ -3923,7 +4444,7 @@ class Queue:
                 self.checkpoint()
             # Paused sockets can close only after saving their review choices. A read,
             # verification, tag operation or publication must finish on its own.
-            running = any(not self.pausable(j) or j['ready'].is_set() for j in self.active.values())
+            running = self.running_transfers()
             unfinished = bool(self.active or self.waiting or self.failed)
             # A layout lookup can activate an empty helper. Let it sleep again,
             # but never lose a manual pause before the user submits work.
@@ -3948,13 +4469,7 @@ class Queue:
                 self.replace_pending({**pending,**self.pending})
             except Problem:
                 return  # Keep attempts recoverable if private storage is full.
-            self.stopping = True
-            self.scan_revoked.set()
-            for job in [*self.waiting,*self.failed.values()]:
-                self.discard_partial(job)
-            for job in self.active.values():
-                job['discard'] = True
-                job['cancel'].set()
+            self.finish_stop()
 
     def pause_queue(self, paused, *, force=False):
         if self.paused==paused and not force:
@@ -4874,6 +5389,8 @@ class Queue:
             return dict(png=artwork(data.get('name'),poster=True))
         if op == 'openFolder':
             return self.open_download_folder(data)
+        if op in ('reviewUnverified','verifyCompleted','openOriginal'):
+            return self.manual_action(data)
         if op in ('openCompletedFolder','openCompletedFile'):
             return self.open_completed_folder(data)
         if op == 'openCandidateFolder':
@@ -5360,9 +5877,10 @@ class Queue:
                 except Problem as exc:
                     location = dict(error=str(exc))
             pending = list(self.active.values()) + list(self.waiting)
+            snapshot_time = self.monotonic()
             unchanged = op=='status' and data.get('seenVersion')==self.seen_version
             return dict(settings=self.config, discovery=True, scanBounds=SCAN_BOUNDS, embeddedComparison=True,
-                        reviewRecovery=True,reviewDraftAvailable=self.draft is not None or self.draft_error,
+                        manualVerification=True,reviewRecovery=True,reviewDraftAvailable=self.draft is not None or self.draft_error,
                         indexProgress=self.index_progress(),folderVersion=self.folder_version, helperVersion=VERSION, helperBuild=BUILD,
                         destination=location,
                         onDemand=self.on_demand, note=note, events=list(self.events), watch=signals,
@@ -5379,7 +5897,7 @@ class Queue:
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
                         troubleshooting=self.debug_path is not None, hlsRetry=True, hlsRetry410=True,
                         hlsOutcomes=True, tabDiagnostics=True, reviewDiagnostics=True,
-                        jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
+                        jobs=[dict(self.summary(j,snapshot_time),recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
                              [self.summary(j) for j in reversed(self.failed.values())],
                         completed=list(self.history), seenVersion=self.seen_version, seenCount=len(self.records),
@@ -5391,15 +5909,20 @@ class Queue:
     @staticmethod
     def pausable(job):
         return ('ready' in job and not job['cancel'].is_set() and job['state'] in (
-            'Refreshing expired link','Checking another quality','Checking available qualities','Connecting','Preparing','Downloading','Resuming','Restarting · server sent the full file'))
+            'Checking alternatives','Refreshing expired link','Checking another quality','Checking available qualities','Connecting','Preparing','Downloading','Resuming','Restarting · server sent the full file'))
 
     @staticmethod
-    def summary(job):
+    def summary(job,now=None):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
         if 'initialHeight' in job:
             data.update(initialHeight=job['initialHeight'],fixedQuality=job['fixedQuality'])
             if job['info'].get('heights'):
                 data['listedHeights'] = job['info']['heights']
+        for field in ('transferMs','processingMs','recoveryMs'):
+            if field in job:
+                data[field] = job[field]
+                if now is not None and job.get('phase')==field:
+                    data[field] += max(0,round((now-job['phaseStart'])*1000))
         if job.get('unverifiedReason'):
             data['unverifiedReason'] = job['unverifiedReason']
         if job.get('unverifiedPath'):
@@ -5465,8 +5988,8 @@ class Queue:
     def finish(self, job, state):
         if job.get('hls') and not job.get('filename'):
             issue = job.setdefault('hlsFailure',{})
-            stage = {'Queued':'queue','Connecting':'recheck','Downloading':'media','Assembling HLS':'assembly',
-                     'Checking':'verification','Publishing':'publication'}.get(job['state'],'preparation')
+            stage = {'Queued':'queue','Connecting':'recheck','Downloading':'media','Assembling':'assembly',
+                     'Verifying':'verification','Saving':'publication'}.get(job['state'],'preparation')
             issue.setdefault('stage',stage)
             issue.setdefault('reason','cancelled' if job['cancel'].is_set() else 'transfer_failed')
         if 'upgradeCopies' in job:
@@ -5534,11 +6057,61 @@ class Queue:
         self.event(job,'Started alone by user' if self.solo else
                    'Started now by user' if immediate else 'Preparing temporary folder')
 
+    def transfer_space(self):
+        # Explicit Now and Solo jobs retain their separate, user-requested lane.
+        return self.config['parallel']-sum(not j.get('immediate') and
+            j.get('lane','transfer')=='transfer' for j in self.active.values())
+
+    def phase(self,job,phase):
+        now = self.monotonic()
+        previous = job.get('phase')
+        if previous:
+            job[previous] += max(0,round((now-job['phaseStart'])*1000))
+        job.update(phase=phase,phaseStart=now)
+
+    def processing(self,job):
+        if job.get('lane')=='processing':
+            return
+        job['meter'].end(job['received'])
+        with self.capacity:
+            job.update(lane='waiting',state='Waiting to process')
+            self.phase(job,'processingMs')
+            self.capacity.notify_all()
+            self.pump()
+            while sum(j.get('lane')=='processing' for j in self.active.values())>=min(2,self.config['parallel']):
+                self.authorized(job)
+                self.capacity.wait(.2)
+            self.authorized(job)
+            job['lane'] = 'processing'
+
+    def recover_transfer(self,job):
+        with self.capacity:
+            self.phase(job,'recoveryMs')
+            job['state'] = 'Checking alternatives'
+            if job.get('lane','transfer')=='transfer':
+                return
+            job['lane'] = 'recovery'
+            self.recoveries.append(job)
+            self.capacity.notify_all()
+            try:
+                while True:
+                    self.authorized(job)
+                    first = next((j for j in self.recoveries if 'ready' not in j or j['ready'].is_set()),None)
+                    if job.get('immediate') or (first is job and self.transfer_space()>0):
+                        job['lane'] = 'transfer'
+                        return
+                    self.capacity.wait(.2)
+            finally:
+                self.recoveries.remove(job)
+                self.capacity.notify_all()
+
     def pump(self, checked=False):
         if self.stopping or self.paused or self.solo or not self.waiting:
             return
-        # Explicit Now attempts do not consume a regular worker slot.
-        available = self.config['parallel']-sum(not j.get('immediate') for j in self.active.values())
+        limit = self.config['parallel']
+        reserved = sum(('ready' not in j or j['ready'].is_set()) and not j.get('immediate') for j in self.recoveries)
+        regular = sum(not j.get('immediate') for j in self.active.values())
+        available = min(self.transfer_space()-reserved,limit+min(2,limit)-regular)
         if available<=0:
             return
         if not checked:
@@ -5617,8 +6190,7 @@ class Queue:
             job['savedAt'] = self.clock()
             if 'started' in job:
                 job['elapsedMs'] = max(0,round(1000*(self.monotonic()-job['started'])))
-            if completed:
-                self.record_publication(job,stage,measured,library,folder,video)
+            status = 'Saved'
             if job['metadata']:
                 try:
                     export = job.get('exportSource') is True and self.config.get('exportSource') is True
@@ -5626,11 +6198,14 @@ class Queue:
                     with open(f'{stem}.json','x',encoding='utf8',opener=lambda name,flags:os.open(name,flags,dir_fd=fd)) as out:
                         out.write(content)
                         out.flush()
-                        identity = file_identity(os.fstat(out.fileno()))
-                    files[f'{stem}.json'] = identity
+                        stamp = file_stamp(os.fstat(out.fileno()))
+                    files[f'{stem}.json'] = stamp[:4]
+                    job['sidecarStamp'] = list(stamp)
                 except OSError:
-                    return 'Saved video · metadata failed'
-            return 'Saved'
+                    status = 'Saved video · metadata failed'
+            if completed:
+                self.record_publication(job,stage,measured,library,folder,video)
+            return status
         raise Problem('Too many matching filenames')
 
     def record_publication(self,job,stage,measured,library,folder,video):
@@ -5639,6 +6214,9 @@ class Queue:
         job['occurrence'] = secrets.token_hex(8)
         slot = dict(save_details(job,measured),savedFolder=str(library),
                     savedFolderId=f'{folder[0]}:{folder[1]}')
+        if slot.get('unverifiedReason'):
+            slot['manual'] = dict(version=1,accepted=False,originals=job.get('originalSelections',[]),
+                                  sidecar=job.get('sidecarStamp','failed' if job['metadata'] else None))
         slots.append(slot)
         # Unlinking the staging name changes ctime. Pin the published inode
         # across that unlink so later same-size edits also invalidate Open file.
@@ -5724,7 +6302,7 @@ class Queue:
         result=self.discover(client,page,fallback=True) if fallback else self.discover(client,page)
         if result.get('page',page)!=page or result.get('identified') is False:
             raise Problem('Source video identity changed',reason='identity')
-        job['state']='Checking available qualities'
+        job['state']='Checking alternatives'
         language=job['info'].get('language','').lower().split('-')[0]
         options=[]
         reviewed={}
@@ -5918,11 +6496,14 @@ class Queue:
 
     def download(self,job,library,stage,failed_tracks,*,verification=None):
         def gate():
-            wait_for_transfer(job)
+            if job.get('lane')!='processing':
+                wait_for_transfer(job)
             self.authorized(job)
 
         def attempt():
             gate()
+            if job.get('phase')=='recoveryMs':
+                self.phase(job,'transferMs')
             choice = job.get('hls')
             if choice:
                 connect=partial(DirectConnection,context=tls_context())
@@ -5939,6 +6520,8 @@ class Queue:
                     failed_tracks.add(self.track_identity(job['hls']))
                     raise
             self.fetch(job,stage,self.pacer)
+            if complete:=job.get('transferComplete'):
+                complete()
 
         def stale():
             urls=[ref[0] for ref in job['hls'].manifests] if job.get('hls') else [job['url']]
@@ -5970,6 +6553,8 @@ class Queue:
         # conditional retry approved for this exact public site may carry over.
         policy=job['hls'].refresh_policy if job.get('hls') else ()
         site,retry410=policy if policy and policy[0]=='https://'+urlsplit(page).netloc else (None,False)
+        if 'transferComplete' in job:
+            self.recover_transfer(job)
         deadline=job.setdefault('recoveryDeadline',self.monotonic()+DISCOVERY_SECONDS)
         action=('Checking available qualities' if refresh else
                 'Checking another quality' if failure and failure.issue.get('status') not in (404,410) else 'Refreshing expired link')
@@ -5984,7 +6569,9 @@ class Queue:
                 self.source_check(job,'Transfer failed',job['height'],failure)
                 if not job.get('hls'):
                     failed_tracks.add(('direct',job['url']))
-            job['state']=action
+            if job.get('lane')=='processing' or job.get('phase')=='transferMs':
+                self.recover_transfer(job)
+            job['state']='Checking alternatives'
             delay=random.uniform(0,.5*2**number)
             with self.guard:
                 self.event(job,f"{action} · attempt {number+1} after {delay:.2f}s")
@@ -6075,8 +6662,9 @@ class Queue:
                 failure.issue.get('reason') in ('playlist_changed','request_failed','request_timeout','incomplete_segment'))
 
     def verify_download(self,job,stage,duration):
-        job['meter'].end(job['received'])
-        job['state'] = 'Checking'
+        if complete:=job.get('transferComplete'):
+            complete()
+        job['state'] = 'Verifying'
         with self.guard:
             self.event(job, 'Verifying file')
         measured = verify(stage, job['minimum'], ext=job['ext'])
@@ -6114,7 +6702,7 @@ class Queue:
             if hasattr(error,'media'):
                 job['goneMedia']=error.media
             return
-        phase={'Checking':'verification','Publishing':'publication','Checking available qualities':'media',
+        phase={'Verifying':'verification','Saving':'publication','Checking alternatives':'media',
                'Refreshing expired link':'page','Checking another quality':'page'}
         stage=error.issue.get('stage',phase.get(job['state'],'direct_file'))
         status=error.issue.get('status')
@@ -6128,6 +6716,8 @@ class Queue:
         job['directFailure']=issue
 
     def keep_unverified(self,job,library,candidate):
+        if complete:=job.get('transferComplete'):
+            complete()
         path,stamp,saved,media = candidate
         with self.guard:
             self.authorized(job)
@@ -6139,6 +6729,7 @@ class Queue:
             saved['exportSource'] = export
         stage,measured = path,media
         note = ''
+        job['state'] = 'Embedding tags'
         tags = embedding_tags(saved,media,mode,export)
         if tags:
             try:
@@ -6152,6 +6743,7 @@ class Queue:
             except (Problem,OSError,subprocess.SubprocessError,ValueError,KeyError):
                 note = ' · tag embedding failed, original kept'
         version = self.folder_version
+        job['state'] = 'Saving'
         evidence = version,self.index_quality(saved)
         with self.guard:
             self.authorized(job)
@@ -6223,7 +6815,7 @@ class Queue:
                     raise
                 except Problem as exc:
                     self.authorized(job)
-                    direct = (not job['hls'] and job['state']=='Checking' and exc.issue.get('reason') in
+                    direct = (not job['hls'] and job['state']=='Verifying' and exc.issue.get('reason') in
                               ('verification_failed','height_mismatch','below_minimum'))
                     timing = job['hls'] and self.media_failure(exc)
                     exhausted = (isinstance(exc,NoReplacement) or
@@ -6261,7 +6853,7 @@ class Queue:
                                         reason += ' · Copy may have adjusted timestamps'
                                     saved = dict(job,info=dict(job['info']),partial=held,unverifiedReason=reason,
                                                  exportEpoch=self.source_export_epoch,playableCodecs=codecs)
-                                    saved.pop('upgradeCopies',None)
+                                    saved['originalSelections'] = [copy_record(c) for c in saved.pop('upgradeCopies',())]
                                     candidate = path,stamp,saved,media
                             except (Problem,OSError,subprocess.SubprocessError):
                                 self.authorized(job)
@@ -6281,6 +6873,9 @@ class Queue:
 
     def run(self, job):
         job['started'] = self.monotonic()
+        job.update(lane='transfer',phase='transferMs',phaseStart=job['started'],
+                   transferMs=0,processingMs=0,recoveryMs=0)
+        job['transferComplete'] = lambda:self.processing(job)
         job.pop('recoveryDeadline',None)
         job.pop('discoveryAttempts',None)
         job['resuming'] = bool(job['received'])
@@ -6359,7 +6954,7 @@ class Queue:
                     if stage!=original:
                         stage, measured = original, original_measured
                         tag_note = ' · source export revoked, original kept'
-                job['state'] = 'Publishing'
+                job['state'] = 'Saving'
                 self.event(job, 'Publishing verified file')
                 published = self.publish(job, stage, measured)
                 state = published + tag_note
@@ -6417,7 +7012,10 @@ class Queue:
                     self.event(job,f"Retained {job['segmentsDone']} complete segments for Resume")
                 elif not (job.get('etag') and 0 < job['received'] < job['total']):
                     self.discard_partial(job)
+                self.phase(job,None)
+                job.pop('transferComplete',None)
                 self.active.pop(job['id'])
+                self.capacity.notify_all()
                 if reservation_failed and not job['cancel'].is_set() and not job.get('discard'):
                     self.pause_queue(True,force=True)
                     job.pop('sample',None)
@@ -6459,7 +7057,7 @@ class LocalHandler(BaseHTTPRequestHandler):
                 raise Problem('Batch too large. Use a smaller selection')
             data = json.loads(self.rfile.read(size))
             if data == {'op':'stop'}:
-                result = self.server.queue.control(b'stop')
+                result = self.server.queue.control(b'stop', local=False)
                 self.send_json(400 if 'error' in result else 200, result)
                 return
             self.send_json(200, self.server.queue.action(data))
@@ -6624,6 +7222,10 @@ def engine_status(state, reply):
               f"· {reply['active']} active · {reply.get('held',0)} held · {reply['waiting']} waiting "
               f"· {reply.get('failed',0)} failed · {reply['pending']} awaiting review "
               f"· {reply['completed']} completed")
+        if reply.get('reviewing'):
+            print(f"Reviews in progress · {reply['reviewing']} · wait for these before stopping")
+        if reply['paused'] and any(reply.get(k) for k in ('held','waiting','failed')):
+            print('Stop saves choices for review. Partial transfers and retry tickets will be lost.')
         policy = dict(keep='keep downloading', pause='pause', finish='finish active downloads')
         print('When Firefox closes ·', policy[reply['policy']])
         if reply['sessionError']:
@@ -6666,6 +7268,8 @@ def main(cmd):
             with controller.stopped(state):
                 if cmd == 'stop':
                     print('Stopped · port released · automatic startup suspended')
+                    if reply and any(reply.get(k) for k in ('waiting','active','held','failed')):
+                        print('Review saved choices in Queue → Saved queue after starting. Transfers start over.')
                     return
         prepare()
         desired = engine.Startup(state.managed, state.managed, state.managed, True)

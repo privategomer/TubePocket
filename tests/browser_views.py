@@ -55,6 +55,92 @@ def check_dialog_layout(js,selector,expected_width,overflow=False):
         assert sizes['scroll']>0,sizes
 
 
+# Full deuteranopia matrix for linear sRGB (Machado et al.).
+DEUTERANOPIA = ((.367322, .860646, -.227968),
+                (.280085, .672501, .047413),
+                (-.011820, .042940, .968881))
+LUMINANCE = (.2126, .7152, .0722)
+
+
+def contrast(rgb_a, rgb_b, simulation):
+    def luminance(rgb):
+        encoded = [value / 255 for value in rgb]
+        linear = [value / 12.92 if value <= .04045 else ((value + .055) / 1.055) ** 2.4
+                  for value in encoded]
+        if simulation == 'deuteranopia':
+            linear = [min(1, max(0, sum(a * b for a, b in zip(row, linear)))) for row in DEUTERANOPIA]
+        # A luminance-preserving grayscale transform retains this same value.
+        return sum(a * b for a, b in zip(LUMINANCE, linear))
+    low, high = sorted(luminance(rgb) for rgb in (rgb_a, rgb_b))
+    return (high + .05) / (low + .05)
+
+
+def check_action_accessibility(js, click, click_node, layout, request):
+    results = []
+    artwork = ('professional', 'oohlala', 'lololol')
+    previous = js("return root.querySelector('[data-art][aria-pressed=true]').dataset.art")
+    try:
+        for theme in artwork:
+            click('settings')
+            click_node(f'[data-art="{theme}"]')
+            for width in (332, 431, 560):
+                layout(width, 460)
+                click('videos')
+                trigger=js("const button=$('reviewActionButton');button.focus();return button")
+                request('/element/'+next(iter(trigger.values()))+'/value',dict(text='\ue007'))
+                request('/actions',dict(actions=[dict(type='key',id='review-keyboard',actions=[
+                    dict(type='keyDown',value='\ue004'),dict(type='keyUp',value='\ue004')])]))
+                review = js("""const menu=$('reviewActions'),bounds=menu.getBoundingClientRect();
+                    const disabled=$('skipMatches'),available=$('dismissQueued');
+                    const keyboardVisible=root.activeElement?.matches(':focus-visible') &&
+                        menu.contains(root.activeElement);
+                    available.focus({focusVisible:true});
+                    return {keyboardVisible, entries:[disabled,available].map(button=>[
+                        getComputedStyle(button).color, getComputedStyle(button).backgroundColor,
+                        getComputedStyle(button).borderColor, getComputedStyle(button.parentElement.closest('[popover]')).backgroundColor,
+                        getComputedStyle(button).outlineColor]),
+                        help:getComputedStyle($('skipMatchesHelp').querySelector('strong')).color,
+                        visible:bounds.width>0 && bounds.left>=0 && bounds.right<=innerWidth &&
+                            bounds.top>=0 && bounds.bottom<=innerHeight,
+                        available:!available.disabled, unavailable:disabled.disabled &&
+                            $('skipMatchesHelp').innerText.startsWith('Unavailable'),
+                        outline:parseFloat(getComputedStyle(available).outlineWidth)>0 &&
+                            getComputedStyle(available).outlineStyle!=='none'};
+                """)
+                assert all(review[key] for key in ('visible','unavailable','available','outline','keyboardVisible')),(theme,width,review)
+                click('done')
+                click_node('#entries .queueMore > summary')
+                completed = js("""const row=$('entries').firstElementChild;
+                    const erase=row.querySelector('.deleteSaved'),feedback=erase.nextElementSibling;
+                    const card=getComputedStyle(row).backgroundColor;
+                    return {entries:[[getComputedStyle(erase).color,getComputedStyle(erase).backgroundColor,
+                        getComputedStyle(erase).borderColor,card,getComputedStyle(erase).outlineColor]],
+                        help:getComputedStyle(feedback.querySelector('strong')).color,
+                        warning:feedback.innerText.includes('⚠ Permanent deletion'),
+                        visible:erase.getBoundingClientRect().width>0 && row.scrollWidth<=row.clientWidth+1};
+                """)
+                assert completed['warning'] and completed['visible'],(theme,width,completed)
+                click_node('#entries .queueMore > summary')
+                for simulation in ('standard', 'grayscale', 'deuteranopia'):
+                    values = []
+                    for state in (review, completed):
+                        for colors in state['entries']:
+                            foreground, background, edge, surface, focus = [
+                                tuple(map(int, value.strip('rgb()').split(','))) for value in colors]
+                            help_color = tuple(map(int, state['help'].strip('rgb()').split(',')))
+                            text = min(contrast(foreground,background,simulation),contrast(help_color,surface,simulation))
+                            boundary = min(contrast(edge,surface,simulation),contrast(focus,surface,simulation))
+                            assert text>=4.5 and boundary>=3,(theme,width,simulation,text,boundary)
+                            values.append((text,boundary))
+                    results.append((min(t for t,_ in values),min(b for _,b in values)))
+    finally:
+        click('settings')
+        click_node(f'[data-art="{previous}"]')
+        click('videos')
+    print(f'PASS · Actions at 3 themes × 3 widths × 3 vision modes, minimum '
+          f'{min(t for t,_ in results):.2f}:1 text and {min(b for _,b in results):.2f}:1 boundaries and focus')
+
+
 def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
     previous=web.queue
     area=tmp/'demo-views'
@@ -204,10 +290,10 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                         const top=fixed.getBoundingClientRect().top;
                         list.scrollTop=list.scrollHeight;
                         const folds=[...$('settingsGroups').children];
-                        return {open:folds.filter(fold=>fold.open).length,height:list.clientHeight,
+                        return {open:$('connection').open && folds.every(fold=>fold.hidden || fold.open),height:list.clientHeight,
                             scroll:list.scrollTop,overflow:list.scrollWidth-list.clientWidth,
                             pinned:top===fixed.getBoundingClientRect().top}""")
-                    assert geometry['open']==7 and geometry['height']>0 and geometry['scroll']>0 and \
+                    assert geometry['open'] and geometry['height']>0 and geometry['scroll']>0 and \
                         geometry['overflow']<=1 and geometry['pinned'],(width,dock,geometry)
             click('expandSettings')
             click('videos')
@@ -265,12 +351,36 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                     if view=='saved':
                         assert js("""const {firstElementChild: first,lastElementChild: last}=$('entries');
                             return first.querySelector('.completedUpgradeResults summary').textContent.includes('1 removed · 1 kept') &&
-                                !last.querySelector('.completedUpgradeResults,.openCompletedFile,.openCompletedFolder') &&
+                                !last.querySelector('.completedUpgradeResults') &&
+                                last.querySelector('.openCompletedFile').disabled && last.querySelector('.openCompletedFolder').disabled &&
                                 last.querySelector('.unverifiedWarning').textContent.includes('Audio ended early') &&
                                 !last.querySelector('.queueTechnical').textContent.includes('Verified file')""")
+                        def header_geometry():
+                            return js("""const row=$('entries').firstElementChild;
+                                return ['.queueTitle','.queueMore > summary'].map(selector=>{
+                                    const box=row.querySelector(selector).getBoundingClientRect();
+                                    return [box.left,box.width];
+                                })""")
+                        before=header_geometry()
                         clickNode('#entries .queueMore > summary')
+                        assert header_geometry()==before,(width,before,header_geometry())
+                        assert js("""const row=$('entries').firstElementChild, actions=row.querySelector('.queueActions');
+                            const header=row.querySelector('.queueTitle');
+                            return actions.getBoundingClientRect().width===header.getBoundingClientRect().width &&
+                                actions.getBoundingClientRect().top>=header.getBoundingClientRect().bottom""")
                         assert js("""return [...$('entries').firstElementChild.querySelectorAll('button')].map(b=>b.textContent)""")==[
                             'Open file','Open folder','Remove from list','Delete from disk…']
+                        js("""const list=$('jobs'),row=$('entries').firstElementChild;
+                            row.querySelector('.openCompletedFile').focus({preventScroll:true});
+                            list.scrollTop=25;
+                            window.savedScroll=list.scrollTop""")
+                        completed[0]['state']='Saved · fixture updated'
+                        until(lambda:js("return $('entries').firstElementChild.innerText.includes('fixture updated')"))
+                        assert js("""const row=$('entries').firstElementChild;
+                            return row.querySelector('.queueMore').open &&
+                                root.activeElement===row.querySelector('.openCompletedFile') &&
+                                $('jobs').scrollTop===window.savedScroll""")
+                        completed[0]['state']='Saved · tags embedded'
                         clickNode('#entries .openCompletedFile')
                         until(lambda:bool(opened))
                         assert opened.pop()==dict(op='openCompletedFile',ticket=completed[0]['ticket'])
@@ -333,6 +443,9 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             assert js("""return $('skipMatches').disabled && $('skipMatchesHelp').checkVisibility() &&
                 $('dismissQueued').checkVisibility() && !$('dismissQueued').disabled &&
                 $('results').querySelectorAll('article:not([hidden])').length===0""")
+            click('reviewActionButton')
+            check_action_accessibility(js,click,clickNode,layout,request)
+            click('reviewActionButton')
             clickNode('#dismissQueued')
             assert js("""return !$('results').children.length && $('dismissalStatus').textContent==='Dismissed 2 videos.' &&
                 root.activeElement===$('undoDismissal') && $('work').textContent.includes('(3)')""")
@@ -361,7 +474,7 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                 js("localStorage.removeItem('panelPixels')")
         finally:
             request('/window/rect',rect)
-    print('PASS · hidden selections, fixed Download controls and seven Settings folds across four widths in floating and pinned short panels')
+    print('PASS · hidden selections, fixed Download controls and Settings folds including Connection & permissions across four widths in floating and pinned short panels')
     print('PASS · queue focus across polls, dismiss and Undo across filters, and persistent unverified warnings')
     print('PASS · four synthetic panel views, completed upgrades, saved queue folding and restart dialog across four widths')
 
@@ -388,7 +501,7 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
         request('/url',{'url':landing})
         until(lambda:js("return typeof window.openPocket==='function'"))
         js('window.openPocket()')
-        until(lambda:js("return root && $('rights').checked"))
+        until(lambda:js("return root && $('rights')?.checked"))
 
     queue=web.queue=pocket.Queue(library,prefs=prefs)
     queue.action(dict(op='settings',rights=True,dock='float'))
@@ -424,13 +537,9 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
             assert js("return !$('reviewPending').disabled && $('reviewPending').textContent==='Resume review'")
             assert js("return $('pendingHelp').textContent.includes('already queued')")
             click('reviewPending')
-            until(lambda:js("return $('results').children.length===2 && $('note').textContent.includes('Review restored')"))
+            until(lambda:js("return $('results').children.length===2 && !$('save').disabled"))
             assert not queue.waiting and list(queue.pending)==saved_ids
-            assert js("return !$('reviewPanel').hidden && $('save').disabled && !$('refreshDraftSources').hidden")
-            assert reads==list(pages),reads
-
-            click('refreshDraftSources')
-            until(lambda:js("return !$('save').disabled && $('note').textContent.includes('1 of 1')"))
+            assert js("return !$('reviewPanel').hidden && $('refreshDraftSources').hidden")
             assert reads==[*pages,next(iter(pages))],reads
             click('save')
             until(lambda:len(queue.waiting)==1)

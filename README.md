@@ -52,11 +52,15 @@ Run these commands from the installation folder. The browser uses the same loopb
 | `python3 pocket.py start` | Starts the helper and restores on-demand startup if you previously used `enable` |
 | `python3 pocket.py restart` | Checks shutdown and port release before starting again |
 
-During normal on-demand use the helper can exit when idle and the socket stays available. After an explicit stop, opening a panel cannot restart it. A manual installation stays manual. Let active jobs and reviews finish and resolve any unsaved queue changes before stopping.
+During normal on-demand use the helper can exit when idle and the socket stays available. After an explicit stop, opening a panel cannot restart it. A manual installation stays manual.
+
+To stop or restart with unfinished downloads, choose **Pause queue**. Wait for reviews, submissions, verification and saving to finish. Check that `python3 pocket.py status` shows **Queue paused**, **0 active** and no save warning. Waiting, held and failed jobs can stay in the queue.
+
+**Stopping discards partial downloads and retry tickets.** Finish any transfers whose progress you need first. TubePocket saves [one choice per video ID](docs/guide.md#queue-and-recovery) separately from your review draft. Recovered downloads start over after you check destinations and approve them again.
 
 ## Update
 
-1. Let the queue finish. When idle, close the panels and run `/usr/bin/python3 pocket.py stop` from the installation folder
+1. Finish or [pause the queue](#engine-controls), close the panels and run `/usr/bin/python3 pocket.py stop` from the installation folder. If [an older helper refuses to stop](docs/troubleshooting.md#stopping-with-a-paused-queue), leave the files in place until shutdown succeeds
 2. Replace the program files in the same folder, **keeping `private/` intact**
 3. Run `/usr/bin/python3 pocket.py prepare`. Open the file at the full path printed by the command, copy its contents into the existing Tampermonkey entry and save
 4. Run `/usr/bin/python3 pocket.py start` to resume. Reload the tabs and open TubePocket. Check the version, connection and folder. [Review any unfinished choices](docs/guide.md#queue-and-recovery) and resume the queue when ready
@@ -65,7 +69,7 @@ During normal on-demand use the helper can exit when idle and the socket stays a
 
 Ask the lead agent for a [verified test kit](docs/development.md) or prepare one yourself. Keep the same installation and Tampermonkey entry. The kit handles shutdown, replacement and startup for you. The only file you copy is the generated userscript, after deployment.
 
-Keep the trusted build kit outside the installation. Finish jobs and retries, close the panels and run this command **from the existing paired TubePocket folder**. Substitute the path to the kit.
+Keep the trusted build kit outside the installation. Finish jobs and retries or [stop with a paused queue](docs/troubleshooting.md#stopping-with-a-paused-queue) first. Close the panels and run this command **from the existing paired TubePocket folder**. Substitute the path to the kit.
 
 ```bash
 python3 -I /path/to/kit/deploy.py
@@ -73,7 +77,7 @@ python3 -I /path/to/kit/deploy.py
 
 The script checks the kit checksums, pairing and systemd registration. It also works with older paired installations that have no updater. It leaves the service registration and pairing key in place. Add `--check` for a read-only preview.
 
-The updater verifies the package, checks for unfinished work, stops the engine, protects the original runtime and all of `private/`, and prepares the paired script. It verifies the installed files and restores the previous engine mode. A stopped engine stays stopped. The panel and `python3 pocket.py status` show a short development ID alongside the release number.
+The updater verifies the package, checks for unfinished work, stops the engine, protects the original runtime and all of `private/`, and prepares the paired script. It verifies the installed files and restores the previous engine mode. If the helper stayed stopped, run `/usr/bin/python3 pocket.py start` after deployment. The panel and `python3 pocket.py status` show a short development ID alongside the release number.
 
 Open the full userscript path printed by the deployment command. Copy the file’s contents into the **existing** Tampermonkey entry, save and reload the tabs. You can find the path again with `python3 pocket.py status`. Check the version, destination and history. Keep using this folder and entry for subsequent builds. Each application keeps the same original backup.
 
