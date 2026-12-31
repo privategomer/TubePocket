@@ -1597,7 +1597,7 @@ def stream_layout(path):
     return data['streams']
 
 
-def embed_tags(stage, job, tags, measured, *, timing=None):
+def embed_tags(stage, job, tags, measured, *, timing=None, playable_check=None):
     target = stage.with_name('tagged')
     if STRUCTURED_TAG in tags:
         # Retain meaningful existing conventional descriptions. The structured
@@ -1623,6 +1623,8 @@ def embed_tags(stage, job, tags, measured, *, timing=None):
         '-movflags', 'use_metadata_tags', '-f', 'mp4']
     metadata = [arg for k,v in tags.items() for arg in ('-metadata',k+'='+v)]
     filters = timing.embedding_filters() if timing else []
+    if playable_check:
+        filters = hls.playable_embedding_filters(stage,playable_check)
     timestamps = ['-copyts'] if filters else []
     subprocess.run(['/usr/bin/ffmpeg', '-nostdin', '-v', 'error', '-n', *timestamps,
                     '-protocol_whitelist', 'file', '-format_whitelist', 'mov,matroska,webm',
@@ -6142,7 +6144,7 @@ class Queue:
             try:
                 if file_stamp(path.lstat())!=stamp:
                     raise Problem('Unverified file changed before embedding')
-                tagged,result = embed_tags(path,saved,tags,media)
+                tagged,result = embed_tags(path,saved,tags,media,playable_check=lambda:self.authorized(job))
                 tagged_stamp = file_stamp(tagged.lstat())
                 hls.verify_playable_remux(path,tagged,saved['playableCodecs'],lambda:self.authorized(job))
                 stage,measured = tagged,result

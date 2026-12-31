@@ -187,6 +187,47 @@ class FragmentProof(unittest.TestCase):
                 with self.assertRaisesRegex(hls.Problem,'differs from the source'):
                     proof.verify_playable(self.stage)
 
+    def test_tagged_playable_mp4_keeps_its_actual_final_sample_and_start_offset(self):
+        proof = self.fixture(4,1)
+        codecs = proof.verify_playable(self.stage)
+        measured = pocket.verify(self.stage,1)
+        tagged,_ = pocket.embed_tags(self.stage,dict(ext='mp4',minimum=1),{'title':'Example'},
+                                     measured,playable_check=lambda:None)
+        hls.verify_playable_remux(self.stage,tagged,codecs,lambda:None)
+        def bounds(path,raw):
+            packets = list(hls.packet_rows(path,'mov','V:0',lambda:None,ignore_editlist=raw))
+            return packets[0][1],packets[-1][2],len(packets)
+        self.assertGreater(bounds(self.stage,False)[0],.01)
+        self.assertEqual(bounds(self.stage,False),bounds(tagged,False))
+        self.assertEqual(bounds(self.stage,True),bounds(tagged,True))
+
+    def test_playable_tagging_preserves_only_independently_measured_final_samples(self):
+        for change in ('offset','raw shortened','different count','raw origin','different DTS','different PTS','unrelated offset','unmeasurable'):
+            with self.subTest(change=change):
+                def packets(path,fmt,selector,check,*,ignore_editlist=False):
+                    if selector=='a:0':
+                        yield 0,0,.024,0
+                        return
+                    if change=='unmeasurable' and not ignore_editlist:
+                        raise hls.Problem('First packet duration unmeasurable')
+                    start = 0 if ignore_editlist else .021
+                    first_dts = -.01 if ignore_editlist and change=='raw origin' else start
+                    yield start,first_dts,.04,0
+                    if ignore_editlist and change=='different count':
+                        yield .02,.02,.02,0
+                    raw_span = .019 if change=='raw shortened' else .04
+                    span = raw_span if ignore_editlist else (.01 if change=='unrelated offset' else .019)
+                    pts = .08 if ignore_editlist and change=='different PTS' else .04
+                    dts = .08 if ignore_editlist and change=='different DTS' else .04
+                    yield start+pts,start+dts,span,0
+                with patch.object(hls,'packet_rows',packets):
+                    if change=='unmeasurable':
+                        with self.assertRaisesRegex(hls.Problem,'unmeasurable'):
+                            hls.playable_embedding_filters(self.stage,lambda:None)
+                    else:
+                        filters = hls.playable_embedding_filters(self.stage,lambda:None)
+                        self.assertEqual(filters,hls.last_sample_filter('v',2,.04) if change=='offset' else [])
+
     def test_playable_remux_rejects_changed_audio_timing_payload_count_or_decode(self):
         original,tagged = self.root/'original',self.root/'tagged'
         for change in ('timing','payload','count','decode','none'):

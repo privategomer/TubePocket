@@ -1567,6 +1567,39 @@ def playable_codecs(path):
     return {stream['codec_type']:stream['codec_name'] for stream in streams}
 
 
+def last_sample_filter(track,count,span):
+    # Preserve presentation order for streams with reordered frames.
+    duration = rf'if(eq(N\,{count-1})\,round({span:.9f}/TB)\,DURATION)'
+    return ['-bsf:'+track,'setts=pts=PTS:dts=DTS:duration='+duration]
+
+
+def playable_embedding_filters(path,check):
+    # Older MP4 demuxers may subtract a positive edit-list offset from the
+    # last sample. Use the retained file's unedited sample only when that
+    # offset accounts for the entire difference on the same final packet.
+    filters = []
+    for selector,track in (('V:0','v'),('a:0','a')):
+        with closing(packet_rows(path,'mov',selector,check)) as rows:
+            first = next(rows)
+            start = first[1]
+            if start<=CLOCK_ROUNDING:
+                continue
+            count,last = 1,first
+            for count,last in enumerate(rows,2):
+                pass
+        with closing(packet_rows(path,'mov',selector,check,ignore_editlist=True)) as rows:
+            raw_first = next(rows)
+            raw_count,raw_last = 1,raw_first
+            for raw_count,raw_last in enumerate(rows,2):
+                pass
+        if (raw_count==count and abs(raw_first[1])<=CLOCK_ROUNDING
+                and abs(last[1]-raw_last[1]-start)<=CLOCK_ROUNDING
+                and abs(last[0]-raw_last[0]-start)<=CLOCK_ROUNDING
+                and abs(raw_last[2]-last[2]-start)<=CLOCK_ROUNDING):
+            filters.extend(last_sample_filter(track,count,raw_last[2]))
+    return filters
+
+
 def verify_playable_remux(original,tagged,codecs,check):
     # Both tracks may move by the same offset. Preserve each packet and the
     # relative audio/video clock of the independently decoded original.
@@ -1735,10 +1768,7 @@ class SourceTiming:
         # any trimmed AAC padding, without changing timestamps or content.
         filters = []
         for selector,track in zip(('v','a'),self.original[:2]):
-            duration = rf'if(eq(N\,{track.frames-1})\,round({track.last_span:.9f}/TB)\,DURATION)'
-            # Without explicit PTS and DTS, setts collapses presentation
-            # timestamps onto decode order for streams with B-frames.
-            filters.extend(['-bsf:'+selector,'setts=pts=PTS:dts=DTS:duration='+duration])
+            filters.extend(last_sample_filter(selector,track.frames,track.last_span))
         return filters
 
     def inspect(self,rate):
