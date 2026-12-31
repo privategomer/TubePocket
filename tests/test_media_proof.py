@@ -43,6 +43,57 @@ class FragmentProof(unittest.TestCase):
                         '-map','0:a','-c','copy','-avoid_negative_ts','make_zero',self.stage],check=True)
         return hls.SourceTiming(self.stage,[track],{'videoFormat':'mov'},{0:checkpoints},lambda:None,False)
 
+    def test_missing_first_audio_span_requires_a_measured_next_decode_time(self):
+        # FFprobe 6 omits the first fragmented AAC duration and reports nominal
+        # frame lengths even when the decode clock advances by a larger amount.
+        def rows(data):
+            with patch.object(subprocess,'check_output',return_value=b'1/48000\n'), \
+                 patch.object(subprocess,'Popen') as spawn:
+                process = spawn.return_value.__enter__.return_value
+                process.stdout = data
+                process.wait.return_value = 0
+                return list(hls.packet_rows(self.stage,'mov','a:0',lambda:None,ends=(100,),phase='original'))
+        first = b'-1024,-1024,N/A,10'
+        second = b'0,0,1024,30'
+        self.assertAlmostEqual(rows([first,second])[0][2],1024/48000)
+        with self.assertRaisesRegex(hls.Problem,'packet 1 · duration unmeasurable'):
+            rows([first])
+        with self.assertRaisesRegex(hls.Problem,'packet 2 · duration 1.490521 s outside packet limits'):
+            rows([first,second,b'71545,71545,1024,50'])
+        with self.assertRaisesRegex(hls.Problem,'nonmonotonic'):
+            rows([first,b'-1024,-1024,1024,30'])
+
+    def test_real_last_video_sample_loss_cannot_match_an_edit_list_offset(self):
+        proof = self.fixture(4,2)
+        hls.verify(self.stage,48,proof)
+        # A shifted MP4 can report a shorter last packet. Its raw sample must
+        # still match the original even if the duration difference equals the shift.
+        damaged = self.root/'short.mp4'
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-copyts','-i',self.stage,'-map','0','-c','copy',
+                        '-bsf:v',r'setts=pts=PTS:dts=DTS:duration=if(eq(N\,99)\,243\,DURATION)',damaged],
+                       check=True)
+        # FFprobe 6 may infer a nominal duration once subtraction would
+        # produce a negative span. Both the sample table and total must agree.
+        self.assertTrue(proof.raw_video_tail_matches(self.stage))
+        self.assertFalse(proof.raw_video_tail_matches(damaged))
+        with self.assertRaisesRegex(hls.Problem,'Original and assembled video timeline did not verify'):
+            hls.verify(damaged,48,proof)
+
+    def test_apparent_edit_list_shortening_requires_independent_raw_proof(self):
+        proof = self.fixture(4,2)
+        hls.verify(self.stage,48,proof)
+        original = hls.packet_rows
+        def shortened(path,fmt,selector,check,**options):
+            for number,(pts,dts,span,segment) in enumerate(original(path,fmt,selector,check,**options),1):
+                if number==1:
+                    first_dts = dts
+                if path==self.stage and number==100 and not options.get('ignore_editlist'):
+                    span = proof.original[0].last_span-first_dts
+                yield pts,dts,span,segment
+        with patch.object(hls,'packet_rows',shortened), patch.object(proof,'raw_video_tail_matches',return_value=False):
+            with self.assertRaisesRegex(hls.Problem,'Video packet 100 timing changed'):
+                proof.verify_picture(self.stage,'h264',True)
+
     def test_tagging_preserves_reordered_picture_timestamps(self):
         proof = self.fixture(4,3.6,bframes=2)
         hls.verify(self.stage,48,proof)

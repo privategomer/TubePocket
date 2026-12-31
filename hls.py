@@ -1337,22 +1337,42 @@ class PacketTimeline:
 
 
 def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,phase='assembled',
-                allow_missing_span=False):
+                allow_missing_span=False,ignore_editlist=False):
     """Stream packet measurements. Only source byte offsets can identify an HLS segment."""
     args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist',fmt,
-            '-f',fmt,'-select_streams',selector,'-show_entries','packet=pts_time,dts_time,duration_time,pos',
-            '-of','csv=p=0',path]
+            '-f',fmt,'-select_streams',selector]
+    if ignore_editlist:
+        args.extend(['-ignore_editlist','1'])
     track = 'video' if selector=='V:0' else 'audio'
+    fragment_audio = phase=='original' and fmt=='mov' and track=='audio'
+    fields = 'packet=pts_time,dts_time,duration_time,pos'
+    if fragment_audio:
+        # FFprobe 6 can omit the first AAC span and substitute nominal frame
+        # lengths for later ones. Compare consecutive DTS in the container clock.
+        base = subprocess.check_output([*args,'-show_entries','stream=time_base','-of','csv=p=0',path],
+                                       timeout=40,stderr=subprocess.DEVNULL)
+        try:
+            numerator,denominator = map(int,base.strip().split(b'/'))
+            if min(numerator,denominator)<=0:
+                raise ValueError
+            tick = numerator/denominator
+        except (ValueError,OverflowError):
+            raise Problem('Invalid audio time base',reason='packet_timing',track=track) from None
+        fields = 'packet=pts,dts,duration,pos'
+    args.extend(['-show_entries',fields,'-of','csv=p=0',path])
+    pending = None
     segment = 0
     packet = 0
     prior = None
 
-    def failed(field,value,rule):
-        where = f' segment {segment+1}' if ends else ''
+    def failed(field,value,rule,*,previous=False):
+        index = prior_segment if previous else segment
+        number = packet-1 if previous else packet
+        where = f' segment {index+1}' if ends else ''
         issue = dict(reason='packet_timing',track=track)
         if ends:
-            issue['segment'] = segment+1
-        error = Problem(f'{track.title()}{where} packet {packet} · {field} {rule}',**issue)
+            issue['segment'] = index+1
+        error = Problem(f'{track.title()}{where} packet {number} · {field} {rule}',**issue)
         error.bad_fragment = (phase=='original' and fmt=='mov' and bool(ends) and field in ('dts','duration')
                               and value is not None)
         return error
@@ -1385,12 +1405,12 @@ def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,phase='asse
                     dts = pts
                 values = []
                 for name,raw in (('pts',pts),('dts',dts),('duration',span)):
-                    if allow_missing_span and name=='duration' and raw==b'N/A':
+                    if (allow_missing_span or (fragment_audio and packet==1)) and name=='duration' and raw==b'N/A':
                         values.append(None)
                         continue
                     try:
-                        value = float(raw)
-                    except ValueError:
+                        value = int(raw)*tick if fragment_audio else float(raw)
+                    except (ValueError,OverflowError):
                         raise failed(name,None,'unmeasurable') from None
                     if not math.isfinite(value):
                         raise failed(name,None,'invalid')
@@ -1402,8 +1422,20 @@ def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,phase='asse
                     error = failed('dts',dts,f'nonmonotonic ({dts-prior:+.6f} s)')
                     error.backward_dts = True
                     raise error
-                prior = dts
-                yield pts,dts,span,segment
+                if fragment_audio and prior is not None:
+                    step = dts-prior
+                    if step>MAX_PACKET_SECONDS:
+                        raise failed('duration',step,f'{step:.6f} s outside packet limits',previous=True)
+                    if pending is not None:
+                        yield pending,prior,step,prior_segment
+                        pending = None
+                prior,prior_segment = dts,segment
+                if fragment_audio and span is None:
+                    pending = pts
+                else:
+                    yield pts,dts,span,segment
+            if pending is not None:
+                raise failed('duration',None,'unmeasurable')
             if proc.wait(timeout=10) or not packet or (all_segments and segment!=len(ends)-1):
                 raise failed('packets',packet,'incomplete')
         finally:
@@ -1586,6 +1618,16 @@ class SourceTiming:
                           **({'segment':result.segment} if result.segment else {}))
         self.checked_fragment_clocks = True
 
+    def raw_video_tail_matches(self,path):
+        # FFprobe 6 may subtract a positive MP4 start offset from only the
+        # final duration. Confirm the actual sample table independently.
+        expected = self.original[0]
+        count = 0
+        with closing(packet_rows(path,'mov','V:0',self.check,ignore_editlist=True)) as rows:
+            for _,_,span,_ in rows:
+                count += 1
+        return count==expected.frames and abs(span-expected.last_span)<=CLOCK_ROUNDING
+
     def verify_picture(self,path,codec,exception):
         source,fmt,ends = self.sources[0]
         if self.video_digest is None:
@@ -1618,6 +1660,7 @@ class SourceTiming:
                     raise Problem('Assembly changed video frame count',reason='verification_failed',track='video')
                 if origin is None:
                     origin = before[1]-after[1]
+                    first_dts = after[1]
                     cadence = before[2]
                 if exception:
                     # Decode order can differ from presentation order. A bounded window
@@ -1625,8 +1668,13 @@ class SourceTiming:
                     heapq.heappush(presentation,(before[0],before[3]))
                     if len(presentation)>128:
                         previous_pts = next_presentation_time()
+                span_delta = before[2]-after[2]
+                if (not self.repair and number==self.original[0].frames and first_dts>0
+                        and span_delta>CLOCK_ROUNDING and abs(span_delta-first_dts)<=CLOCK_ROUNDING
+                        and self.raw_video_tail_matches(path)):
+                    span_delta = 0
                 if (not self.repair and max(abs(before[0]-after[0]-origin),abs(before[1]-after[1]-origin),
-                                            abs(before[2]-after[2]))>CLOCK_ROUNDING):
+                                            abs(span_delta))>CLOCK_ROUNDING):
                     raise Problem(f'Video packet {number} timing changed',reason='packet_timing',track='video',
                                   segment=before[3]+1)
                 if (exception and abs(before[2]-cadence)>CLOCK_ROUNDING
