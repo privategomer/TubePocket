@@ -10,6 +10,48 @@ ARTIST = 'Pink Floyd'
 ALBUM = 'The Dark Side of the Moon'
 FOLDER = '/Downloads/Pink Floyd'
 MIB = 1024 * 1024
+REVIEW_WIDTHS = (332,431,560,740)
+
+
+def start_independent_review(js,click,until):
+    def can_discard():
+        return js("return !$('savedReviewDraft').hidden && !$('discardReviewDraft').hidden && !$('discardReviewDraft').disabled")
+    until(lambda:js("return !$('pasteGroup').disabled") or can_discard())
+    if can_discard():
+        js("const confirm=window.confirm;window.confirm=()=>{window.confirm=confirm;return true}")
+        click('discardReviewDraft')
+        until(lambda:js("return $('savedReviewDraft').hidden && !$('pasteGroup').disabled"))
+
+
+def layout_panel(js,width,height,dock='float'):
+    js(f"""const key='panelPixels',value={{dock:{json.dumps(dock)},floating:{width},pinned:{width},
+            height:{height},x:20,y:20}};
+        GM_setValue(key,value);
+        dispatchEvent(new StorageEvent('storage',{{key,newValue:JSON.stringify(value)}}));""")
+    assert js("""const panel=root.querySelector('section');
+        return [Math.round(panel.getBoundingClientRect().width),panel.classList.contains('pinned')]""")==[
+            width,dock!='float']
+
+
+def check_dialog_layout(js,selector,expected_width,overflow=False):
+    sizes=js(f"""const dialog=root.querySelector({json.dumps(selector)}),body=dialog.querySelector('.dialogBody'),
+        footer=dialog.querySelector('.dialogFooter'),header=dialog.querySelector('.dialogHeader');
+        body.scrollTop=0;
+        const before=footer.getBoundingClientRect();
+        body.scrollTop=body.scrollHeight;
+        const after=footer.getBoundingClientRect(),bounds=dialog.getBoundingClientRect();
+        return {{scroll:body.scrollTop,overflow:body.scrollWidth-body.clientWidth,
+          width:Math.round(bounds.width),bodyHeight:body.clientHeight,headerTop:header.getBoundingClientRect().top,
+          footerTop:after.top,footerBottom:after.bottom,unchanged:before.top===after.top,
+          viewport:innerHeight,controls:[...footer.querySelectorAll('button:not([hidden])')].every(button=>{{
+            const rect=button.getBoundingClientRect();
+            return rect.top>=after.top && rect.bottom<=after.bottom && rect.width>0;
+          }})}}""")
+    assert sizes['overflow']<=1 and sizes['width']==min(expected_width-24,460),sizes
+    assert sizes['bodyHeight']>0 and sizes['controls'] and sizes['unchanged'],sizes
+    assert 0<=sizes['headerTop']<sizes['footerTop']<sizes['footerBottom']<=sizes['viewport'],sizes
+    if overflow:
+        assert sizes['scroll']>0,sizes
 
 
 def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
@@ -40,8 +82,11 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
     jobs[0].update(initialHeight=1080,listedHeights=[720,1080],fixedQuality=False,
                    recovery='Link refreshed · 1080p selected',sourceChecks=['Previous link expired · HTTP 410'],
                    destination='/Downloads/'+'collection-'*15+'last')
-    completed[0].update(canOpenFolder=True,canDelete=True)
+    completed[0].update(canOpenFolder=True,canOpenFile=True,canDelete=True,cleanup=[
+        dict(path='/Downloads/Archive/Original copy A [720p].mp4',result='Removed after verified upgrade'),
+        dict(path='/Downloads/Archive/Original copy B [480p].mp4',result='Kept · Audio track metadata differs')])
     opened=[]
+    recovered=[]
 
     def public_page(client,page,*args,**kwargs):
         title,qualities=pages[page]
@@ -63,9 +108,10 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
         return value
 
     def demo_action(data):
-        if data['op']=='openCompletedFolder':
+        if data['op'] in ('openCompletedFile','openCompletedFolder'):
             opened.append(data)
-            return dict(note='Requested opening the saved folder.')
+            target='file' if data['op']=='openCompletedFile' else 'folder'
+            return dict(note=f'Requested opening the saved {target}.')
         reply=public_paths(action(data))
         if data['op']=='discover':
             size=120*MIB if reply['title']=='Time' else 80*MIB
@@ -74,6 +120,8 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
         if 'destination' in reply and 'settings' in reply:
             reply.update(jobs=jobs,completed=completed,events=[])
             reply['destination']['source']='Downloads'
+            reply.update(pending=recovered,pendingTitles={item['id']:f"Fixture {item['id']}" for item in recovered})
+            reply['settings']['maxReview']=5
         return reply
 
     def animation_frames():
@@ -81,11 +129,8 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                 'requestAnimationFrame(()=>requestAnimationFrame(()=>done(true)));',args=[]))
 
     def layout(width,height):
-        js(f'''const key='panelPixels',value={{dock:'float',floating:{width},height:{height},x:20,y:20}};
-            GM_setValue(key,value);
-            dispatchEvent(new StorageEvent('storage',{{key,newValue:JSON.stringify(value)}}));''')
+        layout_panel(js,width,height)
         animation_frames()
-        assert js('return Math.round(root.querySelector("section").getBoundingClientRect().width)')==width
 
     web.queue=queue
     queue.action=demo_action
@@ -115,6 +160,11 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                       $('reviewFilterButton').innerText.includes('All (1)') && !$('resumeReview').disabled""")
                 capture(f'demo-stopped-{width}')
             click('startOver')
+            for dock in ('float','right'):
+                for width in REVIEW_WIDTHS:
+                    layout_panel(js,width,460,dock)
+                    check_dialog_layout(js,'.restartReview[open]',width)
+            assert js("return root.activeElement===root.querySelector('.restartReview .dialogFooter button:first-child')")
             clickNode('.restartReview button:first-child')
             click('resumeReview')
             until(lambda:js("return !$('save').disabled && $('save').textContent.includes('2') && "
@@ -166,14 +216,47 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                         clickNode('#entries .queueTechnical > summary')
                         clickNode('#entries .transferDetails > summary')
                     if view=='saved':
-                        assert js("""return !$('entries').lastElementChild.querySelector('.openCompletedFolder')""")
+                        assert js("""const {firstElementChild: first,lastElementChild: last}=$('entries');
+                            return first.querySelector('.completedUpgradeResults summary').textContent.includes('1 removed · 1 kept') &&
+                                !last.querySelector('.completedUpgradeResults,.openCompletedFile,.openCompletedFolder')""")
                         clickNode('#entries .queueMore > summary')
                         assert js("""return [...$('entries').firstElementChild.querySelectorAll('button')].map(b=>b.textContent)""")==[
-                            'Open folder','Remove','Delete…']
+                            'Open file','Open folder','Remove','Delete…']
+                        clickNode('#entries .openCompletedFile')
+                        until(lambda:bool(opened))
+                        assert opened.pop()==dict(op='openCompletedFile',ticket=completed[0]['ticket'])
                         clickNode('#entries .openCompletedFolder')
                         until(lambda:bool(opened))
                         assert opened.pop()==dict(op='openCompletedFolder',ticket=completed[0]['ticket'])
                         clickNode('#entries .queueMore > summary')
+            click('work')
+            assert js("return !$('jobs').querySelector('.completedUpgradeResults,.cleanupResult')")
+            flagged='/Downloads/TubePocket Unverified/'+'collection-'*16+'flagged.mp4'
+            jobs.append(dict(id='flagged',ticket='000000000000001a',number=3,title='Unverified fixture',
+                state=f'Unverified · Audio ended early · Kept at {flagged}',height=720,unverifiedPath=flagged,retry=True))
+            recovered.extend(dict(id=f'saved-{index}',height=720) for index in range(12))
+            until(lambda:js("return $('pendingSummary').textContent==='Saved queue (12)'"))
+            clickNode('#pendingPage option[value="5"]')
+            for dock in ('float','right'):
+                for width in REVIEW_WIDTHS:
+                    layout_panel(js,width,560,dock)
+                    target=js("const summary=$('pendingSummary');summary.focus();return summary")
+                    request('/element/'+next(iter(target.values()))+'/value',dict(text='\ue00d'))
+                    count=len(recovered)+1
+                    recovered.append(dict(id=f'saved-{count}',height=1080))
+                    until(lambda:js(f"return $('pendingSummary').textContent==='Saved queue ({count})'"))
+                    folded=js("""const fold=$('pendingLine'), summary=$('pendingSummary');
+                        return {open:fold.open,focused:root.activeElement?.id,
+                            overflow:fold.scrollWidth-fold.clientWidth,visible:fold.innerText.includes('Forget list')}""")
+                    assert folded==dict(open=False,focused='pendingSummary',overflow=0,visible=False),folded
+                    assert js(f'''const record=$('entries').querySelector('[data-ticket="000000000000001a"]');
+                        return record.innerText.includes({json.dumps(flagged)}) &&
+                            record.scrollWidth<=record.clientWidth+1 && $('jobs').scrollWidth<=$('jobs').clientWidth+1;''')
+                    click('pendingSummary')
+                    assert js("""return $('pendingLine').open && $('pendingPage').value==='5' &&
+                        $('pendingItems').firstElementChild.textContent.startsWith('6. ') &&
+                        $('pendingItems').scrollWidth<=$('pendingItems').clientWidth+1""")
+            recovered.clear()
             click('videos')
             layout(431,1125)
             click('editReviewTags')
@@ -191,4 +274,72 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                 js("localStorage.removeItem('panelPixels')")
         finally:
             request('/window/rect',rect)
-    print('PASS · four synthetic panel views at 332, 431 and 560 pixels')
+    print('PASS · four synthetic panel views, completed upgrades, saved queue folding and restart dialog across four widths')
+
+
+def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
+    previous=web.queue
+    area=tmp/'draft-restart'
+    library=area/'library'
+    library.mkdir(parents=True)
+    prefs=area/'settings.json'
+    pages={f'https://example.org/watch/fixture-{name}':f'Fixture {name}' for name in ('first','second')}
+    landing=url+'/web/provider-draft-restart#'+quote('https://example.org/draft',safe='')
+    reads=[]
+
+    def page(client,address,*args,**kwargs):
+        reads.append(address)
+        metadata={'@type':'VideoObject','url':address,'name':pages[address],'keywords':['fixture']}
+        media=dict(mediaDefinitions=[dict(videoUrl='https://media.example.org/'+address.rsplit('/',1)[1]+'.mp4',quality=720)])
+        return (f'<link rel="canonical" href="{address}">'
+                '<script type="application/ld+json">'+json.dumps(metadata)+'</script>'
+                '<script>var playerConfig='+json.dumps(media)+'</script>')
+
+    def open_draft_page():
+        request('/url',{'url':landing})
+        until(lambda:js("return typeof window.openPocket==='function'"))
+        js('window.openPocket()')
+        until(lambda:js("return root && $('rights').checked"))
+
+    queue=web.queue=pocket.Queue(library,prefs=prefs)
+    queue.action(dict(op='settings',rights=True,dock='float'))
+    queue.action(dict(op='pause',paused=True))
+    try:
+        with patch.object(pocket.discovery,'read',side_effect=page):
+            open_draft_page()
+            until(lambda:js("return !$('pasteGroup').disabled"))
+            js(f'window.prompt=()=>{json.dumps(chr(10).join(pages))};')
+            click('pasteGroup')
+            until(lambda:js("return $('results').children.length===2 && !$('save').disabled"))
+            click_node('#results article:nth-child(2) .item input')
+            click('editReviewTags')
+            js("$('reviewTagForm').querySelector('textarea').value='saved edit'")
+            click_node('#reviewTagForm .tagActions button:first-of-type')
+            until(lambda:queue.draft and queue.draft['batchTags'] and
+                [row['checked'] for row in queue.draft['rows']]==[True,False])
+            assert (area/'review-draft.json').exists()
+            assert reads==list(pages),reads
+
+            restart()
+            queue=web.queue=pocket.Queue(library,prefs=prefs)
+            queue.action(dict(op='pause',paused=True))
+            assert queue.draft and [row['checked'] for row in queue.draft['rows']]==[True,False]
+            open_draft_page()
+            until(lambda:js("return !$('savedReviewDraft').hidden && !$('resumeReviewDraft').disabled"))
+            click('resumeReviewDraft')
+            until(lambda:js("return $('results').children.length===2 && $('note').textContent.includes('Review restored')"))
+            assert js("return $('save').disabled && !$('refreshDraftSources').hidden")
+            assert reads==list(pages),reads
+
+            click('refreshDraftSources')
+            until(lambda:js("return !$('save').disabled && $('note').textContent.includes('1 of 1')"))
+            assert reads==[*pages,next(iter(pages))],reads
+            click('save')
+            until(lambda:len(queue.waiting)==1)
+            assert queue.waiting[0]['title']=='Fixture first'
+            assert 'saved edit' in queue.waiting[0]['info']['tags']
+            until(lambda:queue.draft and [row['info']['title'] for row in queue.draft['rows']]==['Fixture second'])
+            assert reads==[*pages,next(iter(pages))],reads
+    finally:
+        web.queue=previous
+    print('PASS · private review draft across Firefox and helper restart, selective recheck, edited tags and ordinary submission')

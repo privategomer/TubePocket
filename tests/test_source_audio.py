@@ -119,16 +119,15 @@ class SourceAudio(unittest.TestCase):
         self.assertEqual(job['info']['tags'],['edited'])
         self.assertEqual([Path(u).name for u in self.net.requests if u.endswith('.ts')],['bad.ts','same.ts'])
 
-    def test_failed_alternative_publishes_nothing_and_stops(self):
+    def test_failed_alternative_continues_to_third_healthy_source(self):
         old = self.stream('first',1)
         self.stream('second',5)
         self.stream('third')
         job = self.queue_job(old)
-        self.assertNotIn('filename',job)
-        self.assertEqual(self.queue.discover.call_count,1)
-        self.assertEqual(job['hlsFailure']['sourceGapMs'],107)
-        self.assertFalse(list(self.library.glob('*.mp4')) or self.queue.history or self.queue.records)
-        self.assertEqual([Path(u).name for u in self.net.requests if u.endswith('.ts')],['first.ts','second.ts'])
+        self.assertTrue((self.library/job['filename']).is_file())
+        self.assertEqual(self.queue.discover.call_count,2)
+        self.assertEqual([Path(u).name for u in self.net.requests if u.endswith('.ts')],
+                         ['first.ts','second.ts','third.ts'])
 
     def test_split_playlists_keep_their_independent_lengths_and_segment_evidence(self):
         url = self.stream('original')
@@ -250,7 +249,7 @@ class SourceBounds(unittest.TestCase):
         self.assertNotEqual(fingerprint('quality=720&token=a'),fingerprint('quality=1080&token=b'))
 
     def test_source_ending_and_alignment_inclusive_bounds(self):
-        for difference,start,accepted in ((.5,0,True),(.50001,0,False),(.349,.025,True),(.349,.02501,False)):
+        for difference,start,accepted in ((3,0,True),(3.00001,0,False),(.349,.1,True),(.349,.10001,False)):
             with self.subTest(difference=difference,start=start):
                 video = hls.PacketTimeline(frames=96,start=2.3,end=6.3)
                 audio = hls.PacketTimeline(frames=170,start=2.3+start,end=6.3-difference)

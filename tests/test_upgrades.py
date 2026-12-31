@@ -102,6 +102,53 @@ class VerifiedUpgrade(unittest.TestCase):
         self.assertEqual((data['sourceId'],data['verifiedQuality']),(self.info['sourceId'],1080))
         self.assertNotIn('sourcePage',data)
 
+    def test_completed_result_stays_with_its_save_after_restart(self):
+        self.q.action(self.request(remove=False))
+        job = self.execute()
+        self.assertIn('filename',job)
+        self.row['repeat'] = self.q.last_save(self.info['id'])
+        self.q.action(self.request(remove=True))
+        latest = self.execute()
+        self.assertNotEqual(latest['cleanup'],job['cleanup'])
+        restarted = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        new,completed = restarted.action(dict(op='status'))['completed']
+        self.assertEqual(new['cleanup'],latest['cleanup'])
+        self.assertEqual(new['occurrence'],latest['occurrence'])
+        with patch.object(restarted,'start_file_opener') as opener:
+            opener.return_value.wait.return_value = 0
+            for entry,save in ((new,latest),(completed,job)):
+                restarted.action(dict(op='openCompletedFile',ticket=entry['ticket']))
+                opener.assert_called_once_with(str(self.output/save['filename']))
+                opener.reset_mock()
+        self.assertEqual(completed['cleanup'],job['cleanup'])
+        self.assertEqual(completed['occurrence'],job['occurrence'])
+        self.assertNotIn('removeCopies',completed)
+        self.assertNotIn('upgradeCopies',completed)
+        self.assertNotIn('cleanup',json.loads((self.output/job['filename']).with_suffix('.json').read_text()))
+
+    def test_playable_but_unverified_upgrade_never_removes_approved_copy(self):
+        from test_source_audio import SourceAudio
+        source = SourceAudio()
+        source.setUp()
+        self.addCleanup(source.doCleanups)
+        url = source.stream('short',height=1080,audio_seconds=1)
+        q = self.q
+        q.action(dict(op='settings',keepUnverified=True))
+        data = dict(op='reviewHls',version=3,approved=True,id=self.info['id'],url=url,height=1080)
+        option, = q.action(data)['options']
+        if not option['segments']:
+            option, = q.action(dict(data,choice=option['choice']))['options']
+        self.row['best'] = dict(kind='hls',ext='mp4',height=1080,choice=option['choice'])
+        q.action(self.request(remove=True))
+        with patch.object(q,'discover',return_value=dict(files=[],streams=source.streams)):
+            job = self.execute()
+        self.assertIn('unverifiedPath',job,job['state'])
+        self.assertTrue(Path(job['unverifiedPath']).is_file())
+        self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+        self.assertIn('Kept',job['cleanup'][0]['result'])
+        self.assertFalse(q.records or q.history or q.batch_saved)
+        self.assertNotIn('upgradeCopies',job)
+
     def test_earlier_removal_preserves_another_videos_approval(self):
         q = self.q
         other = self.archive/'Other.mkv'

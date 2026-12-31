@@ -4,6 +4,7 @@ from urllib.parse import quote
 from unittest.mock import patch
 
 import pocket
+from browser_views import start_independent_review
 
 
 COVER = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNwWLCgYMICAAo3AyHoL7wOAAAAAElFTkSuQmCC'
@@ -43,6 +44,9 @@ def check_review_cards(js,click,click_node,web,net,request,url,tmp,capture,until
         until(lambda:js("return location.pathname==='/web/provider-card-"+case+"' && typeof window.openPocket==='function'"))
         js('return window.openPocket()')
         until(lambda:js("return root && $('rights').checked"))
+        # Each fixture page starts a separate review. Discard any checkpoint
+        # left by trusted edits to cards on the previous page.
+        start_independent_review(js,click,until)
         if card:
             until(lambda:js("return !!root.querySelector('#results .videoCard .item input')"))
 

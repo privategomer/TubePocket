@@ -12,7 +12,7 @@ SECTIONS = ('settingsDownloads', 'settingsFolders', 'settingsDuplicates', 'setti
 
 def check_settings(js, click, click_node, request, queue, until, capture, *, preview=False):
     """Run on an open, connected panel backed by a disposable queue."""
-    original = {key: queue.config[key] for key in ('minimum', 'showThumbnails', 'wide', 'removeOlderCopies', 'rights', 'dock')}
+    original = {key: queue.config[key] for key in ('minimum', 'showThumbnails', 'wide', 'removeOlderCopies', 'fileReviewMinutes', 'keepUnverified', 'rights', 'dock')}
 
     def type_value(name, value):
         field = js(f"return $('{name}');")
@@ -93,9 +93,17 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         click_node('#settingsDuplicates > summary')
         click('removeOlderCopies')
         until(lambda:queue.config['removeOlderCopies']!=original['removeOlderCopies'])
+        assert js("return !$('fileReviewMinutes').disabled && Number($('fileReviewMinutes').value)")==original['fileReviewMinutes']
+        minutes=60 if original['fileReviewMinutes']==45 else 45
+        type_value('fileReviewMinutes',str(minutes))
+        until(lambda:queue.config['fileReviewMinutes']==minutes)
         click_node('#settingsDuplicates > summary')
         assert js("return !$('connection').open && $('online').textContent==='Connected'")
         click_node('#settingsDownloads > summary')
+        assert js("return !$('keepUnverified').disabled")
+        assert js("return $('keepUnverified').checked")==original['keepUnverified']
+        click('keepUnverified')
+        until(lambda:queue.config['keepUnverified']!=original['keepUnverified'])
         type_value('minimum', '8641')
         until(lambda:js("return $('minimum').getAttribute('aria-invalid')==='true' && "
                         "$('minimumError').textContent.includes('1 to 8640')"))

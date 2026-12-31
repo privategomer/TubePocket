@@ -1545,7 +1545,7 @@ class Reviews(unittest.TestCase):
     def fixtures(self):
         for height in (720,1080):
             self.ffmpeg('-f','lavfi','-i',f'testsrc2=size={height*16//9}x{height}:rate=12:duration=4',
-                        '-f','lavfi','-i','sine=frequency=523:sample_rate=48000:duration=4',
+                        '-f','lavfi','-i','sine=frequency=523:sample_rate=48000:duration=4,afade=t=out:st=3.75:d=0.1',
                         '-c:v','libx264','-threads:v','2','-preset','ultrafast','-g','12','-bf','0',
                         '-sc_threshold','0','-pix_fmt','yuv420p','-c:a','aac',f'{height}.mp4')
         for name, height, maps, fmt in [('hi',1080,['-map','0'],'mpegts'),('mid',720,['-an'],'fmp4'),
@@ -1773,6 +1773,8 @@ class Reviews(unittest.TestCase):
                 return raw if params[-1]=='adts' else [s.split(b',')[-1] for s in raw.splitlines() if not s.startswith(b'#')]
             self.assertEqual(payload(saved),payload(self.directory/'1080.mp4'))
 
+    # The success fixtures fade to silence before the final picture. AAC padding
+    # and the deliberate offset in the repair cases can extend past it.
     def test_assembly(self):
         self.fixtures()
         high=self.mid.replace('mid.m3u8','hi.m3u8')
@@ -1830,7 +1832,7 @@ class Reviews(unittest.TestCase):
                 name=codec+'.m3u8'
                 width=height*16//9
                 self.ffmpeg('-f','lavfi','-i',f'color=c=blue:s={width}x{height}:r=8:duration=1',
-                            '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=1',
+                            '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=1,afade=t=out:st=0.75:d=0.1',
                             '-c:v',encoder,'-threads:v','2',*opts,'-bf','0','-c:a','aac','-f','hls',
                             '-hls_time','1','-hls_playlist_type','vod','-hls_segment_type','fmp4',
                             '-hls_fmp4_init_filename',codec+'-init.mp4',name)
@@ -1860,7 +1862,7 @@ class Reviews(unittest.TestCase):
 
     def video_segment(self,size):
         return self.ffmpeg('-f','lavfi','-i',f'testsrc2=size={size}:rate=25:duration=1',
-                           '-f','lavfi','-i','sine=duration=1:sample_rate=48000',
+                           '-f','lavfi','-i','sine=duration=1:sample_rate=48000,afade=t=out:st=0.75:d=0.1',
                            '-c:v','libx264','-threads:v','2','-preset','ultrafast','-g','25','-bf','0',
                            '-c:a','aac','-output_ts_offset','1','-f','mpegts','-')
 
@@ -1973,7 +1975,7 @@ class Reviews(unittest.TestCase):
         self.queue.action(dict(op='settings',hlsParallel=1))
         urls=self.segment_fixture(3)
         self.ffmpeg('-f','lavfi','-i','testsrc2=size=1280x720:rate=12:duration=3',
-                    '-itsoffset','0.075','-f','lavfi','-i','sine=sample_rate=48000:duration=3',
+                    '-itsoffset','0.075','-f','lavfi','-i','sine=sample_rate=48000:duration=3,afade=t=out:st=2.75:d=0.1',
                     '-c:v','libx264','-threads:v','2','-preset','ultrafast','-g','12','-bf','0',
                     '-sc_threshold','0','-c:a','aac','-f','hls','-hls_time','1',
                     '-hls_playlist_type','vod','start.m3u8')
@@ -2044,7 +2046,7 @@ class Reviews(unittest.TestCase):
         for rate in (44100,48000):
             name=f'audio-{rate}'
             self.ffmpeg('-f','lavfi','-i','testsrc2=size=160x90:rate=25:duration=10',
-                        '-f','lavfi','-i',f'sine=duration=10:sample_rate={rate}',
+                        '-f','lavfi','-i',f'sine=duration=10:sample_rate={rate},afade=t=out:st=9.75:d=0.1',
                         '-c:v','libx264','-threads:v','1','-preset','ultrafast','-g','25','-bf','0',
                         '-c:a','aac','-output_ts_offset','1','-f','hls','-hls_time','1',
                         '-hls_playlist_type','vod',name+'.m3u8')
@@ -2097,7 +2099,7 @@ class Reviews(unittest.TestCase):
         self.queue.action(dict(op='settings',minimum=1,hlsParallel=1,embedTags=True))
         urls=self.segment_fixture(20)
         self.source.update(height=90)
-        original=self.ffmpeg('-f','lavfi','-i','sine=duration=20:sample_rate=48000',
+        original=self.ffmpeg('-f','lavfi','-i','sine=duration=20:sample_rate=48000,afade=t=out:st=19.75:d=0.1',
                              '-ac','2','-c:a','aac','-b:a','128k','-f','adts','-')
         # Put a 44.1 kHz label on every 48 kHz frame without changing its payload.
         raw=bytearray(original)

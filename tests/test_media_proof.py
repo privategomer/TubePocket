@@ -1,0 +1,171 @@
+"""Source timing proofs use synthetic media and local tools only."""
+import json
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import unittest
+import threading
+
+import pocket
+
+import hls
+
+
+class FragmentProof(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.stage = self.root/'assembled.mp4'
+
+    def fixture(self, video_seconds, audio_seconds, *, sound='anullsrc=r=48000:cl=stereo', color='red',bframes=0):
+        original = self.root/'track0'
+        subprocess.run(['/usr/bin/ffmpeg','-nostdin','-y','-v','error','-f','lavfi','-i',
+                        f'color=c={color}:s=64x48:r=25:d={video_seconds}','-f','lavfi','-t',
+                        str(audio_seconds),'-i',sound,'-c:v','libx264','-threads:v','1','-bf',str(bframes),
+                        '-g','25','-c:a','aac','-movflags','delay_moov+frag_keyframe+default_base_moof',
+                        '-f','mp4',original],check=True)
+        raw = original.read_bytes()
+        ends = []
+        position = 0
+        while position<len(raw):
+            size,kind = struct.unpack_from('>I4s',raw,position)
+            if kind==b'moof':
+                ends.append(position)
+            position += size
+        ends.append(len(raw))
+        checkpoints = [(end,None) for end in ends]
+        segments = tuple(f'{n}.m4s' for n in range(len(ends)-1))
+        track = hls.Track('init.mp4',segments,max(video_seconds,audio_seconds))
+        subprocess.run(['/usr/bin/ffmpeg','-nostdin','-y','-v','error','-copyts','-i',original,'-map','0:V',
+                        '-map','0:a','-c','copy','-avoid_negative_ts','make_zero',self.stage],check=True)
+        return hls.SourceTiming(self.stage,[track],{'videoFormat':'mov'},{0:checkpoints},lambda:None,False)
+
+    def test_tagging_preserves_reordered_picture_timestamps(self):
+        proof = self.fixture(4,3.6,bframes=2)
+        hls.verify(self.stage,48,proof)
+        measured = pocket.verify(self.stage,1)
+        tagged,_ = pocket.embed_tags(self.stage,dict(ext='mp4',minimum=1),
+                                     {'title':'Example'},measured,timing=proof)
+        hls.verify(tagged,48,proof)
+        def times(path):
+            return subprocess.check_output(['/usr/bin/ffprobe','-v','error','-select_streams','v:0',
+                '-show_entries','packet=pts_time,dts_time','-of','csv=p=0',path])
+        self.assertEqual(times(tagged),times(self.stage))
+
+    def test_short_audible_tail_cannot_skip_quiet_check(self):
+        proof = self.fixture(2,2.15,sound='sine=frequency=440:sample_rate=48000')
+        with self.assertRaisesRegex(hls.Problem,'quiet'):
+            hls.verify(self.stage,48,proof)
+
+    def test_long_quiet_tail_requires_original_and_embedded_proof(self):
+        proof = self.fixture(2,2.54)
+        self.assertGreater(hls.verify(self.stage,48,proof),500)
+        copied = self.root/'embedded.mp4'
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-i',self.stage,'-map','0','-c','copy',
+                        *proof.embedding_filters(),copied],check=True)
+        self.assertGreater(hls.verify(copied,48,proof),500)
+        self.assertTrue(proof.timing_note)
+
+    def test_audible_early_part_of_tail_fails_even_when_final_half_second_is_quiet(self):
+        proof = self.fixture(2,3.5,sound="aevalsrc=if(between(t\\,2.1\\,2.4)\\,0.1\\,0):s=48000")
+        with self.assertRaisesRegex(hls.Problem,'quiet') as failure:
+            hls.verify(self.stage,48,proof)
+        # A longer video may cover this very same audio without an overhang.
+        self.assertNotIn('track',failure.exception.issue)
+
+    def test_large_source_end_difference_only_qualifies_as_playable(self):
+        proof = self.fixture(13,1.85)
+        with self.assertRaisesRegex(hls.Problem,'source-difference limits'):
+            hls.verify(self.stage,48,proof)
+        proof.verify_playable(self.stage)
+        self.stage.write_bytes(b'incomplete')
+        with self.assertRaises(hls.Problem):
+            proof.verify_playable(self.stage)
+        self.stage.unlink()
+        with self.assertRaises(hls.Problem):
+            proof.verify_playable(self.stage)
+
+    def test_equal_count_and_timing_do_not_authorize_substituted_picture(self):
+        proof = self.fixture(4,2)
+        hls.verify(self.stage,48,proof)
+        self.fixture(4,2,color='blue')
+        with self.assertRaisesRegex(hls.Problem,'video payload'):
+            hls.verify(self.stage,48,proof)
+
+    def test_fragment_packet_failure_identifies_track_segment_field_and_value(self):
+        for track,selector,packet,segment,field,expected in (
+            ('video','V:0',51,3,'dts',1.88),('audio','a:0',49,2,'duration',1.490521)):
+            with self.subTest(track=track):
+                proof = self.fixture(4,4)
+                source,fmt,ends = proof.sources[0]
+                raw = bytearray(source.read_bytes())
+                if track=='video':
+                    box = raw.index(b'tfdt',ends[1])
+                    timestamp, = struct.unpack_from('>Q',raw,box+8)
+                    struct.pack_into('>Q',raw,box+8,timestamp-1536)
+                else:
+                    video_header = raw.index(b'tfhd',ends[0])
+                    audio_header = raw.index(b'tfhd',video_header+4)
+                    struct.pack_into('>I',raw,audio_header+12,71545)
+                source.write_bytes(raw)
+                report = []
+                def diagnostic(event,**fields):
+                    report.append((event,fields))
+                with self.assertRaises(hls.Problem) as failure:
+                    hls.packet_timeline(source,fmt,selector,lambda:None,ends=ends,
+                                        diagnostic=diagnostic,phase='original')
+                self.assertEqual(failure.exception.issue,dict(reason='packet_timing',track=track,segment=segment))
+                self.assertTrue(failure.exception.bad_fragment)
+                event,detail = report[-1]
+                self.assertEqual(event,'hls_packet_failure')
+                self.assertEqual([detail[k] for k in ('phase','track','packet','segment','field')],
+                                 ['original',track,packet,segment,field])
+                self.assertAlmostEqual(detail['value'],expected,places=6)
+
+    def test_complete_packet_counts_do_not_qualify_undecodable_video(self):
+        original = self.fixture(4,2)
+        probe = subprocess.check_output(['/usr/bin/ffprobe','-v','error','-select_streams','V:0',
+                                         '-show_entries','packet=pos,size','-of','json',self.stage])
+        packet = json.loads(probe)['packets'][0]
+        data = bytearray(self.stage.read_bytes())
+        pos,size = int(packet['pos']),int(packet['size'])
+        data[pos:pos+size] = bytes(size)
+        self.stage.write_bytes(data)
+        ends = original.sources[0][2]
+        checkpoints = {0:[(0,None),*((end,None) for end in ends)]}
+        proof = hls.SourceTiming(self.stage,original.tracks,{'videoFormat':'mov'},checkpoints,lambda:None,False)
+        with self.assertRaisesRegex(hls.Problem,'decode completely'):
+            proof.verify_playable(self.stage)
+
+
+    def test_changed_addresses_cannot_repeat_the_same_broken_fragment(self):
+        from test_hls import FakeHTTPS
+        net = FakeHTTPS({})
+        client = hls.Client(net,'fixture')
+        job = dict(cancel=threading.Event(),meter=pocket.Meter(),height=720,hlsParallel=1)
+        def transfer(alias,init='init',parts='abcdef'):
+            net.requests.clear()
+            base = 'https://cdn.example.org/'+alias+'/'
+            variant = hls.Variant(720,'Included',(base+'playlist.m3u8',))
+            job.update(checkpoints={},received=0,segmentsDone=0,hls=hls.Choice('id',variant,(),()))
+            job['meter'].begin(0)
+            path = self.root/'candidate'
+            path.unlink(missing_ok=True)
+            track = hls.Track(base+'init',tuple(base+str(i) for i in range(6)),6)
+            net.files[track.init] = init.encode()
+            net.files.update((url,part.encode()) for url,part in zip(track.segments,parts))
+            hls.download_track(client,job,self.stage,pocket.Pacer(),None,track,path,0)
+            return track
+        track = transfer('first')
+        error = hls.Problem('Audio segment 2 packet duration',reason='packet_timing',segment=2,track='audio')
+        error.bad_fragment = True
+        hls.remember_rejected_prefix(job,[track],error)
+        with self.assertRaisesRegex(hls.Problem,'same rejected') as caught:
+            transfer('second')
+        self.assertEqual(len(net.requests),4)
+        self.assertEqual(caught.exception.issue,dict(error.issue,stage='verification'))
+        for options in (dict(init='different'),dict(parts='axcdef')):
+            transfer('third',**options)
+            self.assertEqual(len(net.requests),7)

@@ -275,6 +275,7 @@ async function bulkReview(){
     meetsMinimum:f=>f?.height>=720,goneFile:()=>false};
   vm.runInNewContext(section("const reviewToken=","function currentCandidate(")+
     section("function upgradeTarget(","function reviewIssue(")+
+    section("function reviewAccessIssue(","function selection(")+
     section("function bulkCopies(","async function checkDuplicates(")+
     section("function checkBulkApproval(","click($(\"bulkUpgrade\"),"),view);
   const makeRow=id=>({info:{id,sourceId:"s"+id},best:{height:1080},folderCandidates:[]});
@@ -383,7 +384,7 @@ async function reviewRetention(){
     selection:()=>view.rows.filter(row=>row.checked),chosenFile:row=>row.best,editedTags:row=>row.tags,
     qualityDecision:()=>undefined,priorFor:()=>undefined,autoClose:()=>true,routing:()=>false,
     config:()=>({rights:true}),flush:async()=>{},debugSession:null,debugFailure:()=>({}),
-    note:message=>notices.push(message),jobs:reply=>{view.snapshot=reply},draw:()=>{},
+    note:message=>notices.push(message),jobs:reply=>{view.snapshot=reply},draw:()=>{},performance:{now:()=>0},
     notifyAccepted:reply=>watch.push(reply.watch),trackTransfer:()=>{},recordDebug:()=>{},
     reveal:()=>{},switchPanel:page=>views.push(page),inspectSingle:()=>{},linkState:()=>"linked",
     status:async()=>assert.fail("Unexpected status poll")
@@ -916,7 +917,9 @@ async function reviewContinuity(){
     applyPlaylist(){},appendReview:row=>view.rows.push(row),excludedTabRow:()=>false,
     submittedTabs:new Set(),tagKey:row=>row.info.id,undo:[],inspectSingle(){}};
   get("rights").checked=true;
-  vm.runInNewContext(section('click($("scan"),','// Deferred saved rows')+
+  vm.runInNewContext(section("const providerRefusalStatuses=","function safeDraftSource(")+
+    section("function reviewDialog(","function removalWarning(")+
+    section('click($("scan"),','// Deferred saved rows')+
     section("async function review(list,group=", 'click($("save"),')+
     section("function removeAcceptedRows(","const unconfirmedReviews="),view);
   const entries=n=>Array.from({length:n},(_,i)=>({url:"https://example.org/watch/"+i}));
@@ -927,7 +930,7 @@ async function reviewContinuity(){
   const stop=()=>get("scan").click();
   const restart=confirm=>{
     get("startOver").click();
-    return dialog.parts.at(-1).parts[Number(confirm)].click();
+    return dialog.parts.at(-1).parts.at(-1).parts[Number(confirm)].click();
   };
   view.checkVideo=async item=>{
     reads.push([Number(item.id),now]);
@@ -998,6 +1001,37 @@ async function reviewContinuity(){
   await resume();
   assert.deepEqual(attempted,["0","1","1"]);
   assert.match(view.rows[2].error,/HTTP 429/);
+  const providerOnly=entries(2),providerGroup=group(providerOnly),heldLookups=[];
+  view.mode="group";
+  view.rows=[];
+  view.checkVideo=async item=>{heldLookups.push(item.id);return result(item);};
+  const held={href:"page",list:providerOnly,done:new Set(),pending:providerGroup.pendingLinks,nextRead:0,
+    heldSites:new Map([["example.org",429]]),issues:{streamOnly:0,multiple:0,noFile:0,missingPages:0},held:0,reused:0,skipped:0};
+  await view.review(providerOnly,providerGroup,held);
+  assert.deepEqual(heldLookups,[]);
+  assert.deepEqual(Array.from(view.rows,row=>row.error),[
+    "Skipped · example.org returned HTTP 429 earlier in this review",
+    "Skipped · example.org returned HTTP 429 earlier in this review"
+  ]);
+  view.mode="page";
+  view.publicVideoPage=()=>true;
+  const requests=[];
+  let release;
+  view.checkVideo=item=>{
+    requests.push(item.id);
+    if(item.id==="0") return new Promise(resolve=>release=()=>resolve(result(item)));
+    return result(item);
+  };
+  const concurrent=view.review(entries(3));
+  await new Promise(setImmediate);
+  try{
+    assert.deepEqual(requests,["0","1","2"],"the free slot must start item 2 while item 0 is pending");
+    assert.equal(view.rows.length,0);
+  }finally{
+    release();
+    await concurrent;
+  }
+  assert.deepEqual(Array.from(view.rows,row=>row.info.id),["0","1","2"]);
   // A later result arrives before the first request. It must survive the gap.
   for(const tabs of [false,true]){
     const list=entries(4),requests=[];
@@ -1005,7 +1039,10 @@ async function reviewContinuity(){
     view.checkVideo=async item=>{
       requests.push(item.id);
       if(item.id==="0" && requests.length===1) return new Promise(resolve=>late.push(()=>resolve(result(item))));
-      if(item.id==="1") setImmediate(stop);
+      if(item.id==="2" && requests.length===3){
+        stop();
+        return new Promise(()=>{});
+      }
       return result(item);
     };
     await view.review(list,group(list,tabs));
@@ -1017,9 +1054,9 @@ async function reviewContinuity(){
     await resume();
     late.at(-1)();
     await Promise.resolve();
-    assert.deepEqual(requests,["0","1","0","2","3"]);
-    assert.equal(view.rows[0],first);
-    assert.equal(view.rows.length,4);
+    assert.deepEqual(requests,["0","1","2","0","2","3"]);
+    assert.equal(view.rows[1],first);
+    assert.deepEqual(Array.from(view.rows,row=>row.info.id),["0","1","2","3"]);
     view.checkVideo=async()=>{stop();};
     await view.review(list,group(list,tabs));
     restart(true);
@@ -1081,6 +1118,191 @@ async function savedReviewCancellation(){
   console.log("PASS: inline saved review cancellation during tab lookup and discovery, stale source rejection");
 }
 
+async function fileReviewLifetime(){
+  let now=1000;
+  const wall=10000000;
+  const row={info:{id:"fixture"}};
+  const hit={token:"new",path:"/synthetic/copy.mp4",fileStamp:"stamp-a"};
+  const measurement={quality:720,exact:false,inspectionVersion:1,fileStamp:hit.fileStamp};
+  const view={Date:{now:()=>wall+now},performance:{now:()=>now},snapshot:{folderVersion:"version",
+    reviewSeconds:600,reviewRecovery:true},tagKey:r=>r.info.id,$:()=>({}),inspectingCopies:0,
+    currentCandidate:()=>true,metadata:r=>r.info,bulkCheck:null,showBulkActions(){},
+    send:async()=>{now+=50000;return {...measurement,expiresAt:wall+now+7200000};}};
+  vm.runInNewContext(section("const reviewToken=","function currentCandidate(")+
+    section("async function checkCandidate(","function sourceIssue("),view);
+  view.scheduleCandidateExpiry=()=>{};
+  await view.checkCandidate(row,hit,"version");
+  const state=view.candidateReview(row,hit);
+  assert.equal(state.expires,7251000,"deadline comes from the helper's completion time");
+  state.confirmed=true;
+  now=601000;
+  assert.equal(view.candidateReview(row,hit).data.quality,720);
+  assert.equal(view.candidateReview(row,{...hit,token:"renamed"}),state);
+  now=state.expires-1;
+  assert.equal(view.candidateReview(row,hit).data.quality,720);
+  now++;
+  assert.equal(view.candidateReview(row,hit).data,undefined);
+  assert.equal(state.stale.data.quality,720);
+  assert.equal(state.confirmed,false);
+  await view.checkCandidate(row,hit,"version");
+  assert.equal(state.confirmed,true);
+  now=state.expires;
+  view.candidateReview(row,hit);
+  measurement.inspectionVersion++;
+  await view.checkCandidate(row,hit,"version");
+  assert.equal(state.confirmed,false);
+  assert.notEqual(view.candidateReview(row,{...hit,fileStamp:"stamp-b"}),state);
+  console.log("PASS: authoritative file expiry, stable stamps, retained stale evidence and inspection version");
+}
+
+async function checkpointScale(){
+  const sourceId=index=>"src"+index.toString(16).padStart(61,"0");
+  const entries=Array.from({length:359},(_,index)=>({
+    id:"demo"+index,url:"https://fixture.example/watch/"+index,title:"Demo "+index
+  }));
+  entries.reported=380;
+  const original=entries.map((entry,index)=>({
+    info:{id:entry.id,sourceId:sourceId(index),sourcePage:entry.url,title:entry.title,tags:["local"]},
+    best:{url:"https://fixture.example/stream.m3u8?token=secret",height:1080,choice:"HLS_SECRET",rendition:"secret"},
+    checked:index<164,quality:index===1?1080:null,ignoreFolderMatches:index===200,
+    route:{selected:{path:"/synthetic/destination",choice:"ROUTE_SECRET"}},folderCandidates:[]
+  }));
+  const key=row=>JSON.stringify([row.info.id,row.info.sourceId]);
+  const upgradeChoices=new Map(original.slice(0,164).map((row,index)=>[key(row),{selected:true,
+    copies:Array.from({length:index<18?2:1},(_,copy)=>({path:"/synthetic/"+index+"-"+copy+".mp4",selected:true}))}]));
+  original[2].info.title="https://fixture.example/download?token=secret";
+  original[2].info.tags=["local","Authorization: Bearer secret"];
+  original[6].info.sourcePage="https://fixture.example/watch/6?token=secret";
+  const tagState={batch:new Map([[key(original[1]),{base:["original"],tags:["kept"],omitted:new Set(["hidden"])}]]),
+    items:new Map([[key(original[1]),{tags:["kept"],removed:new Set(["old="]),edit:{mode:"replace",tags:["kept"]}}]])};
+  const noEffects={addEventListener(){}};
+  const view={URL,reviewDraft:{write:Promise.resolve()},mode:"page",mergedReview:false,rows:original,
+    current:"https://fixture.example/list",location:{href:"https://fixture.example/list",origin:"https://fixture.example"},
+    providers:{ph:"fixture.example",xh:"other.example"},reviewUpgradeChoices:upgradeChoices,reviewTags:tagState,dismissedReviewKeys:new Set([key(original[200])]),
+    submittedTabs:new Set(),reviewDismissed:()=>false,privateWindow:()=>false,tagKey:key,
+    tidy:(value,n)=>value.trim().slice(0,n),videoPageURL:value=>new URL(value),providerPage:()=>false,xvId:()=>false,
+    displayedRows:()=>view.rows,shadow:noEffects,click(){},$:()=>({checked:true}),
+    setTimeout:()=>1,clearTimeout(){},draw(){},note(){},busy:false,online:true,suspended:false,
+    snapshot:{settings:{rights:true},reviewRecovery:true,reviewSeconds:600,folderVersion:"scope"},
+    resetReviewTags(){view.reviewTags={batch:new Map(),items:new Map()};},
+    performance:{now:()=>0},inspectingCopies:0,panel:{hidden:false},bulkCheck:null,bulkScope:()=>true,
+    showBulkActions(){},renderFolderCandidates(){},matchLabel(){},selection(){},recordDebug(){},debugSession:null
+  };
+  vm.runInNewContext(section("function safeRecoveryPage(","function pastedPage(")+
+    section("const providerRefusalStatuses=","function approvedFile(")+
+    section("function acceptedRows(","function acceptedFromQueue("),view);
+  const pendingId="a".repeat(32);
+  const state={list:entries,done:new Set(entries.slice(0,343)),playlist:{title:"Synthetic playlist",tags:["local"]},
+    heldSites:new Map([["fixture.example",429],["generic.example",403],["other.example",404]])};
+  const active={id:"b".repeat(32),href:view.current,sourcePage:view.current,state,
+    submissions:new Map([[pendingId,original.slice(0,5).map(key)]]),accepted:new Set()};
+  view.rows=original.slice(0,343);
+  const draft=JSON.parse(JSON.stringify(view.reviewDraftValue(active)));
+  assert.equal(draft.items.length,359);
+  assert.equal(draft.reported,380);
+  assert.deepEqual(draft.refused,[["ph",429]]);
+  assert.equal(JSON.stringify(draft).includes("generic.example"),false);
+  assert.equal(draft.items.filter(item=>!item.done).length,16);
+  assert.equal(draft.rows.filter(row=>row.checked).length,164);
+  assert.equal(draft.upgrades.length,164);
+  assert.equal(draft.upgrades.reduce((n,choice)=>n+choice.copies.length,0),182);
+  assert.equal(JSON.stringify(draft).includes("secret"),false);
+  assert.equal(JSON.stringify(draft).includes("SECRET"),false);
+  assert.equal(draft.rows[1].destination,"/synthetic/destination");
+  assert.equal(draft.rows[6].info.sourcePage,undefined);
+  const first={index:0,ticket:"1".repeat(16)},third={index:2,ticket:"3".repeat(16)};
+  for(const bad of [[first,first],[{...first,index:5}],[third,first],[first,{...third,ticket:first.ticket}]]){
+    assert.equal(view.draftReceiptKeys(draft.submissions,{[pendingId]:{accepted:bad}}).size,0);
+  }
+  assert.equal(view.draftReceiptKeys(draft.submissions,{}).size,0);
+  view.reviewDraft={write:Promise.resolve(),pending:draft,revision:"one"};
+  const writes=[];
+  view.send=async command=>{
+    if(command.op==="reviewReceipt") return {receipts:{[pendingId]:{accepted:[first,third]}}};
+    writes.push(command);
+    return {revision:"two"};
+  };
+  await view.resumeReviewDraft();
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].revision,"one");
+  assert(!view.rows.some(row=>["demo0","demo2","demo200"].includes(row.info.id)));
+  assert.equal(view.rows[0].info.id,"demo1");
+  assert.equal(view.rows[0].best,undefined);
+  assert.equal(view.rows[0].draftSelection,true);
+  assert.equal(view.rows[0].quality,1080);
+  assert.equal(view.rows[0].draftDestination,"/synthetic/destination");
+  assert(view.reviewTags.batch.get(key(original[1])).omitted.has("hidden"));
+  assert(view.reviewTags.items.get(key(original[1])).removed.has("old="));
+  assert.equal(view.stoppedReview.list.length-view.stoppedReview.done.size,16);
+  assert.equal(view.stoppedReview.heldSites.size,1);
+  assert.equal(view.stoppedReview.heldSites.get("fixture.example"),429);
+  const savedProgress=view.restoreDraftProgress({mode:"saved",items:[
+    {sourcePage:entries[1].url,id:entries[1].id,height:720,fixedQuality:false,done:false}
+  ]});
+  assert.equal(savedProgress.group.recovered,true);
+  assert.equal(savedProgress.list[0].height,720);
+  assert.equal(savedProgress.list[0].fixedQuality,false);
+  assert.equal(view.rows[0].reviewOrder,1);
+  assert.equal(writes[0].draft.submissions.length,0);
+  await view.checkpointReviewDraft(true);
+  assert.equal(writes.length,1,"unchanged checkpoint must not rewrite the draft");
+  view.reviewDraft={write:Promise.resolve()};
+  view.reviewTagBusy=false;
+  view.autoReview=()=>{};
+  view.send=async()=>{throw Object.assign(new Error("Temporary timeout"),{offline:true});};
+  view.loadReviewDraft();
+  await assert.rejects(view.reviewDraft.loading,/timeout/);
+  await new Promise(setImmediate);
+  assert.equal(view.reviewDraftBlocks(),true);
+  view.send=async()=>({draft,revision:"next"});
+  view.loadReviewDraft();
+  await view.reviewDraft.loading;
+  await new Promise(setImmediate);
+  assert.equal(view.reviewDraft.pending.id,draft.id);
+  view.reviewDraft={write:Promise.resolve()};
+  view.send=async()=>{throw new Error("Review draft is unreadable or newer.");};
+  view.loadReviewDraft();
+  await assert.rejects(view.reviewDraft.loading,/newer/);
+  await new Promise(setImmediate);
+  assert.equal(view.reviewDraftBlocks(),false);
+  view.beginReviewDraft(state);
+  assert.equal(view.reviewDraft.active,undefined);
+  assert.match(view.reviewDraft.error,/without draft saving/);
+
+  const nodes={bulkProblems:{lastElementChild:{replaceChildren(){}}}};
+  view.$=id=>nodes[id]??={checked:true};
+  for(const [index,row] of original.entries()){
+    if(index<292) row.folderCandidates=[{token:"file"+index,path:"/synthetic/file"+index}];
+    row.inspections=new Map();
+  }
+  view.rows=original;
+  vm.runInNewContext(section("const reviewToken=","function currentCandidate(")+
+    section("async function checkDuplicates(",'click($("checkDuplicates"),'),view);
+  let requests=0,warm=false;
+  view.checkCandidate=async(row,hit)=>{
+    requests++;
+    const state=view.candidateReview(row,hit);
+    state.expires=5000;
+    return state.data={quality:720,reused:warm && row.info.id!=="demo0"};
+  };
+  const cold=await view.checkDuplicates();
+  assert.deepEqual([cold.done,cold.probed,cold.reused,requests],[292,292,0,292]);
+  view.candidateReview(original[0],original[0].folderCandidates[0]).expires=0;
+  requests=0;
+  const selective=await view.checkDuplicates();
+  assert.deepEqual([selective.done,selective.probed,selective.reused,requests],[292,1,291,1]);
+  for(const row of original) row.inspections.clear();
+  warm=true;
+  requests=0;
+  const restarted=await view.checkDuplicates();
+  assert.deepEqual([restarted.done,restarted.probed,restarted.reused,requests],[292,1,291,292]);
+  console.log("PASS: 359 of 380 draft, 164 upgrades, 182 copies, restart receipts, 292 cold checks, one probe on selective and warm runs");
+}
+
+let complete=false;
+process.on("beforeExit",()=>{
+  if(!complete && !process.exitCode) assert.fail("Review contract sequence stopped before completing");
+});
 run().then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
-  .then(bulkReview).then(incompleteQuality).then(reviewContinuity).then(transferControls)
+  .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(transferControls).then(()=>{complete=true;})
   .catch(error=>{console.error(error);process.exitCode=1});
