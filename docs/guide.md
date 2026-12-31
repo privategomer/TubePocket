@@ -33,6 +33,10 @@ On a supported video page, open TubePocket, check the selected quality and click
 
 Each finished card appears immediately in source order. If the first page is slow, a later result can be the first card you see. **Download N ready** queues the selected videos that have passed their source, duplicate, permission and destination checks. The click fixes the selection for that submission. Later arrivals stay in Videos, where collection and editing can continue while the queue runs. Submissions are split into batches of up to 64.
 
+Choose **Request download** to wait for checks and decisions on the current selection. **Download requested** shows progress. Use the action above the review to resolve destinations, confirm matches or review upgrades. An upgrade needs your approval even if the video is already checked. Once the requested videos are ready, TubePocket queues them automatically. Later arrivals stay in the review. **Cancel** stops the pending request and leaves accepted jobs in Queue.
+
+Changing a requested selection, source or permission can cancel the request. A restored review can resume checks and reconcile receipts. It never restores permission to submit the remaining videos.
+
 The helper allows two media reviews at once across tabs. **Settings → Video quality & review → Same-site lookup delay (seconds)** controls the interval between new page lookups on the same provider, including retries and resumed reviews. It defaults to 1 second and accepts 0.25 to 30 seconds. Different providers can overlap. Direct media links and reusable results skip the page delay. A provider refusal or required wait takes precedence.
 
 Choose **Stop review** on a playlist, pasted links or collected tabs to work with the finished cards. The reviewed count includes cards you later download or dismiss. **Resume review** picks up unfinished entries in source order, including interrupted checks. You can switch panels or download all available results in the meantime. After a reload or restart, choose **Resume review** to recover the saved draft. TubePocket checks permission again before it resumes.
@@ -84,7 +88,7 @@ TubePocket checks the published file at the approved higher quality and rechecks
 
 ### Check and upgrade several duplicates
 
-1. When collection finishes or you stop it, choose **Videos → Actions → Review upgrades** to start missing checks. To inspect files separately, use **Actions → Check duplicate qualities**. It includes unchecked videos and collapsed cards. Follow progress and **File check issues**. **Cancel checks** stops new checks. Completed measurements remain available while valid
+1. When collection finishes or you stop it, TubePocket checks missing duplicate qualities automatically. Choose **Videos → Actions → Review upgrades** to retry missing checks and review offers. To inspect files separately, use **Actions → Check duplicate qualities**. It includes unchecked videos and collapsed cards. Follow progress and **File check issues**. **Cancel checks** stops new checks. Completed measurements remain available while valid
 2. Choose **Actions → Review filename matches** to review each measured source and path. Exclude any uncertain files and choose **Confirm selected matches**. When a path matches more than one video, decide individually on the correct card
 3. Choose **Upgrades → Review upgrades**. Each eligible video starts selected independently of its ordinary **Download** checkbox. Check the existing and target qualities, source, destination and filename. Clear any videos or copies you want to exclude
 4. Review **Remove older copies after a verified upgrade** and the permanent removal count. **Queue selected upgrades** submits each approved video separately. An upgrade based on history alone grants no removal permission
@@ -145,6 +149,8 @@ The removal survives later review edits, including changes to the value of a rem
 
 ## Queue and recovery
 
+After the last byte or stream segment arrives, the next waiting transfer can start during assembly, verification, tagging or saving. TubePocket allows up to two extra jobs for processing, or one with a single download slot. A replacement transfer gets priority when a slot opens. **Transfer details** shows transfer, processing and recovery times.
+
 **Resume review** restores the last private draft, including unfinished lookups, exclusions, selected qualities, edits, destinations and upgrade choices. **Discard review** clears that draft and leaves queued work, history and files in place. Private windows do not save drafts. Only one draft is available per helper. If another tab changes it, reopen the current draft before continuing.
 
 The helper keeps review data in its private folder. Drafts can include public page addresses, titles, tags and local paths. Treat them as private. Signed stream addresses, live file tokens and permission to replace files do not carry over. Review any changed source or destination before submitting again. On restart TubePocket checks recent submission receipts, so accepted items stay out of the remaining review. If a receipt is unavailable, check **Queue** and **Completed** before retrying.
@@ -192,6 +198,14 @@ Both save options use the ordinary filename pattern, measured resolution, length
 
 For example, after a verified 720p save, an unverified 1080p save can appear in Completed with a warning while the highest verified quality stays 720p. The original survives, even if you approved removal for a verified upgrade. An unverified save never automatically closes its source tab. Expand the unverified notice for individual tickets. **Dismiss notice** hides the summary and leaves the results available.
 
+### Accept a saved video after watching it
+
+In **Completed**, open the file and check the picture, sound and ending. **Actions → Mark as verified** accepts that save and keeps every older copy. **Verified by you** counts its measured resolution in later comparisons. The original warning stays in **Transfer details**. The helper records your decision in private history without changing the video or its JSON file. Clearing the Completed list keeps the decision.
+
+To remove older copies, choose **Complete upgrade…**. Only copies selected in the original upgrade can appear. Open each original, confirm its identity when asked and review the duration, track and metadata differences. Select each copy to remove and explicitly accept any listed differences. Check the final count carefully. Removal is permanent.
+
+For several videos, choose **Review unverified**, select videos individually or use **Select all**, then choose **Verify selected** or **Complete selected upgrades…**. Selecting a video alone keeps its originals. Changed or inaccessible files stay protected. Check **Upgrade results** for each outcome. To retry a retained copy, reopen **Complete upgrade…** and review it again before clearing the card.
+
 ## Completed and history
 
 **Completed** shows the latest 100 results. **Open download folder** opens the current normal folder. For a remembered page, expand **Full source URL** or choose **Open source page**. Right-click **Open source page** and choose **Copy URL** to copy the selected address.
@@ -204,7 +218,7 @@ Choose **Actions → Open file** to open the saved video in your default applica
 
 ## Settings
 
-[See the Settings panel](settings.png). Expand any group to edit it. **Connection & permissions** is shaded and stays above the scrolling settings list. It shows connection and save status even when collapsed. Expand it to review permission, helper mode, queue status and destination. It starts collapsed when connected with permission granted. For a first visit, you can also grant permission in **Videos**. If a field is invalid, use **Fix setting** to jump to it. Other valid changes can still save.
+[See the Settings panel](settings.png). Expand any group to edit it. The status strip keeps connection and save messages visible. The heading of the current open group stays just below it as you scroll. **Connection & permissions** scrolls and expands with the other groups. Expand it to review permission, helper mode, queue status and destination. It starts collapsed when connected with permission granted. For a first visit, you can also grant permission in **Videos**. If a field is invalid, use **Fix setting** to jump to it. Other valid changes can still save.
 
 **Expand all settings** opens the groups and their nested controls. **Collapse all settings** folds them again. Individual groups keep their expanded state through status updates.
 

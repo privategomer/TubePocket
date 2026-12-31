@@ -2434,7 +2434,8 @@ pocket.main('activated')
         data=path.read_bytes()
         split=len(data)//2
         done=threading.Event()
-        clock=iter([0,600,852])
+        # First attempt, failure, resume, transfer end, publication and cleanup.
+        clock=iter([0,5,600,850,852,853])
         q=app.Queue(self.lib,monotonic=lambda:next(clock))
         finish=q.finish
         def signal(j,state):
@@ -2471,6 +2472,8 @@ pocket.main('activated')
             self.assertEqual(q.history[0]['received'],len(data))
             self.assertTrue(q.history[0]['resumed'])
             self.assertEqual(q.history[0]['elapsedMs'],252000)
+            self.assertEqual(q.history[0]['transferMs'],250000)
+            self.assertEqual(q.history[0]['processingMs'],3000)
             self.assertFalse(list(self.base.glob('.tube-stage-*')))
 
     def test_resume_validation(self):

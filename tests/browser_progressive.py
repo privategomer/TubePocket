@@ -20,13 +20,14 @@ def check_progressive(js, click, click_node, web, request, url, tmp, until):
     queue.action(dict(op='pause',paused=True))
     pages = [f'https://example.org/watch/fixture-{i}' for i in range(3)]
     calls = []
+    tags = ['music']
 
     def lookup(client, address, *args, **kwargs):
         index = pages.index(address)
         calls.append(index)
         if index==2 and calls.count(index)<=2:
             raise pocket.Problem('Fixture timeout',reason='request_timeout')
-        info = {'@type':'VideoObject','url':address,'name':f'Fixture {index}','keywords':['music']}
+        info = {'@type':'VideoObject','url':address,'name':f'Fixture {index}','keywords':tags}
         files = [dict(videoUrl=f'https://media.example.org/demo-{index}-{height}p.mp4',quality=height)
                  for height in (1080,720)]
         return (f'<link rel="canonical" href="{address}">'
@@ -66,6 +67,49 @@ def check_progressive(js, click, click_node, web, request, url, tmp, until):
             assert calls.count(2)==3 and len(queue.waiting)==1
             assert js("return [...$('results').querySelectorAll('article .item input')].map(n=>n.checked)")==[True,False]
             print('PASS · early routed admission, one retry, late source order and receipt, explicit card retry')
+            # A delayed source joins the review, but cannot join an existing request.
+            tags.append('other')
+            (library/'Other').mkdir()
+            for cancel in (True, False):
+                request('/url',{'url':url+'/blank'})
+                web.queue = queue = pocket.Queue(library)
+                status = queue.action(dict(op='settings',rights=True,reviewDelayMs=250))
+                queue.action(dict(op='settings',routeVersion=status['routeVersion'],
+                    tagRoutes=[dict(tag='music',folder='Music'),dict(tag='other',folder='Other')]))
+                queue.action(dict(op='pause',paused=True))
+                request('/url',{'url':url+'/web/provider-progressive#'+quote('https://example.org/home',safe='')})
+                until(lambda:js("return typeof window.openPocket==='function'"))
+                js("window.openPocket()")
+                until(lambda:js("return root && $('rights').checked && !$('pasteGroup').disabled"))
+                js(f'window.prompt=()=>{json.dumps(chr(10).join(pages[:2]))};window.holdPage={json.dumps(pages[0])}')
+                click('pasteGroup')
+                until(lambda:js("""return !!window.finishPage && !$('requestDownload').hidden &&
+                    $('requestDownload').textContent==='Request download (1)'"""))
+                click('requestDownload')
+                until(lambda:js("return $('progressText').textContent.includes('Download requested')"))
+                if cancel:
+                    click('cancelRequest')
+                    until(lambda:js("return $('cancelRequest').hidden"))
+                js("window.finishPage()")
+                until(lambda:js("""return !$('pasteGroup').disabled && !$('progressAction').disabled &&
+                    $('results').querySelectorAll('article').length===2"""))
+                count = 2 if cancel else 1
+                assert js("return $('progressAction').textContent")==f'Resolve destinations ({count})'
+                click('progressAction')
+                click_node('.routeGroup option[value="0"]')
+                click('applyDestinations')
+                if cancel:
+                    until(lambda:js("return !$('save').disabled && $('progressNotice').hidden"))
+                    assert not queue.waiting
+                else:
+                    until(lambda:len(queue.waiting)==1)
+                    until(lambda:js("return !$('entries').hidden && $('entries').textContent.includes('Fixture 1')"))
+                    click('videos')
+                    until(lambda:js("return $('cancelRequest').hidden && $('results').querySelectorAll('article').length===1"))
+                    assert js("return $('results').textContent.includes('Fixture 0')")
+                    assert queue.waiting[0]['info']['title']=='Fixture 1'
+                    assert js("return submits")==1
+            print('PASS · cancelling pending downloads, scoped destination conflicts and exactly one frozen submission')
     finally:
         request('/url',{'url':url+'/blank'})
         web.queue = previous

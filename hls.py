@@ -1248,6 +1248,9 @@ def transfer(client, job, stage, pacer, *, reserve):
     for index, track in enumerate(tracks):
         path = stage.with_name('track'+str(index))
         download_track(client,job,stage,pacer,reserve,track,path,index)
+        if index==len(tracks)-1 and job['segmentsDone']==job['hls'].segments:
+            if complete:=job.get('transferComplete'):
+                complete()
         fmt = track_format(path,track)
         formats['audioFormat' if index else 'videoFormat'] = fmt
         inputs.extend(['-protocol_whitelist','file','-format_whitelist',fmt,'-f',fmt,'-i',path])
@@ -1255,7 +1258,7 @@ def transfer(client, job, stage, pacer, *, reserve):
     if not tracks or job['segmentsDone']!=job['hls'].segments:
         raise Problem('Incomplete HLS tracks')
     capacity(stage,job['received'])
-    job['state'] = 'Assembling HLS'
+    job['state'] = 'Assembling'
     timing = {}
     try:
         repair = assemble(job,stage,inputs,tracks,client.check,timing)

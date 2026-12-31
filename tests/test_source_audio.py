@@ -31,12 +31,12 @@ class SourceAudio(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
-    def stream(self,name,missing=0,height=120,audio_seconds=3.75,sound='anullsrc=r=48000:cl=stereo',audio_codec='aac'):
+    def stream(self,name,missing=0,height=120,audio_seconds=3.75,sound='anullsrc=r=48000:cl=stereo',audio_codec='aac',width=160):
         # 99 video frames at 24 Hz and 177 AAC frames at 48 kHz differ by 349 ms.
         # Dropping interior packets leaves the same end timestamps in every file.
         url = 'https://cdn.example.org/'+name
         args = ['/usr/bin/ffmpeg','-nostdin','-v','error','-f','lavfi','-i',
-                f'color=s=160x{height}:r=24:d=4.125','-f','lavfi','-i',
+                f'color=s={width}x{height}:r=24:d=4.125','-f','lavfi','-i',
                 f'{sound}:d={audio_seconds}','-c:v','libx264','-threads','1',
                 '-preset','ultrafast','-bf','0','-c:a',audio_codec,'-pes_payload_size','1']
         if missing:

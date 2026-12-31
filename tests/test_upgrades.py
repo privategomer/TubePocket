@@ -222,6 +222,231 @@ class VerifiedUpgrade(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
         self.assertEqual(q.quality_history()[job['id']]['highest'],720)
 
+    def manual_fixture(self,*,legacy=False):
+        from test_source_audio import SourceAudio
+        source = SourceAudio()
+        source.setUp()
+        self.addCleanup(source.doCleanups)
+        q = self.q
+        q.action(dict(op='settings',unverifiedMode='completed'))
+        url = source.stream('short',height=1080,audio_seconds=1,width=1920)
+        request = dict(op='reviewHls',version=3,approved=True,id=self.info['id'],url=url,height=1080)
+        option, = q.action(request)['options']
+        if not option['segments']:
+            option, = q.action(dict(request,choice=option['choice']))['options']
+        self.row['best'] = dict(kind='hls',ext='mp4',height=1080,choice=option['choice'])
+        q.action(self.request())
+        with patch.object(q,'discover',return_value=dict(files=[],streams=source.streams)):
+            job = self.execute()
+        self.assertIn('unverifiedReason',job,job['state'])
+        if legacy:
+            history = json.loads(q.records_path.read_text())
+            del history[job['id']]['details'][-1]['manual']
+            q.records_path.write_text(json.dumps(history))
+        q = self.q = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        return self.output/job['filename'],self.manual_review()
+
+    def manual_review(self):
+        return self.q.action(dict(op='reviewUnverified',ticket=self.q.history[0]['ticket']))
+
+    def accept(self,review,remove=False):
+        selections = [dict(index=c['index'],identity=True,confirmed=True,differences=c['differences'])
+                      for c in review['copies'] if remove and not c.get('blocked')]
+        return self.q.action(dict(op='verifyCompleted',token=review['token'],approved=True,remove=selections))
+
+    def test_manual_acceptance_survives_clear_and_restart_without_rewriting_metadata(self):
+        path,review = self.manual_fixture(legacy=True)
+        q = self.q
+        before = path.read_bytes(),path.with_suffix('.json').read_bytes()
+        row = q.history[0]
+        self.assertIsNone(q.quality_history()[row['id']]['highest'])
+        self.assertEqual(review['replacement']['quality'],1080)
+        self.assertTrue(review['copies'][0]['confirmIdentity'],review)
+        self.accept(review)
+        self.assertTrue(row['manualVerified'])
+        self.assertNotIn('stamp',q.details[row['id']][-1]['manual']['originals'][0])
+        self.assertTrue(self.path.exists())
+        self.assertEqual(before,(path.read_bytes(),path.with_suffix('.json').read_bytes()))
+        restarted = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        self.assertTrue(restarted.history[0]['manualVerified'])
+        self.assertEqual(restarted.history[0]['unverifiedReason'],row['unverifiedReason'])
+        restarted.action(dict(op='clearCompleted',tickets=[restarted.history[0]['ticket']]))
+        restarted = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        self.assertFalse(restarted.history)
+        self.assertEqual(restarted.quality_history()[row['id']]['highest'],1080)
+
+    def test_manual_duplicate_uses_exact_saved_file_only(self):
+        path,review = self.manual_fixture()
+        self.accept(review)
+        other = self.output/'Example (5).mp4'
+        shutil.copyfile(path,other)
+        q = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        q.action(dict(op='comparisonFolder',path=str(self.output),approved=True,add=True))
+        hits = q.action(dict(op='compareNames',names=[[path.stem,other.stem]],refresh=True,
+                             includeCandidates=True))['candidates'][0]
+        self.assertIn(str(path),[hit['path'] for hit in hits])
+        results = {hit['path']:q.action(dict(op='inspectCandidate',info=self.info,version=3,
+                   token=hit['token'],folderVersion=q.folder_version)) for hit in hits}
+        self.assertEqual(results[str(path)]['quality'],1080)
+        self.assertTrue(results[str(path)]['exact'])
+        self.assertFalse(results[str(path)]['blocked'])
+        self.assertFalse(results[str(other)]['exact'])
+
+    def test_legacy_requires_fresh_identity_and_difference_approval(self):
+        path,review = self.manual_fixture(legacy=True)
+        copy, = review['copies']
+        self.assertTrue(copy['differences'],review)
+        for missing in ('identity','differences','confirmed'):
+            review = self.manual_review()
+            choice = dict(index=0,identity=True,differences=copy['differences'],confirmed=True)
+            del choice[missing]
+            with self.assertRaises(pocket.Problem):
+                self.q.action(dict(op='verifyCompleted',token=review['token'],approved=True,remove=[choice]))
+            self.assertTrue(self.path.exists())
+        self.accept(self.manual_review(),True)
+        self.assertFalse(self.path.exists(),self.q.history[0])
+        self.assertTrue(path.exists())
+
+    def test_manual_partial_cleanup_keeps_changed_original_and_never_reuses_path(self):
+        other = self.archive/'Example (2).mkv'
+        shutil.copyfile(self.low,other)
+        path,review = self.manual_fixture()
+        self.assertEqual(len(review['copies']),2)
+        other.unlink()
+        shutil.copyfile(self.low,other)
+        self.accept(review,True)
+        self.assertFalse(self.path.exists(),self.q.history[0])
+        self.assertEqual(other.read_bytes(),self.low.read_bytes())
+        shutil.copyfile(self.low,self.path)
+        self.q = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        self.assertIn('Removed',self.q.history[0]['cleanup'][0]['result'])
+        remaining, = self.manual_review()['copies']
+        self.assertIn('changed',remaining['blocked'])
+        self.assertEqual(remaining['path'],str(other))
+        self.assertTrue(path.exists() and self.path.exists())
+
+    def test_manual_protects_replaced_video_and_expired_scope(self):
+        path,review = self.manual_fixture()
+        self.q.action(dict(op='settings',rights=False))
+        self.q.action(dict(op='settings',rights=True))
+        with self.assertRaises(pocket.Problem):
+            self.accept(review,True)
+        review = self.manual_review()
+        with patch.object(self.q,'monotonic',return_value=self.q.monotonic()+86401):
+            with self.assertRaises(pocket.Problem):
+                self.accept(review,True)
+        review = self.manual_review()
+        path.write_bytes(b'other')
+        with self.assertRaises(pocket.Problem):
+            self.accept(review,True)
+        self.assertTrue(self.path.exists())
+        self.assertIsNone(self.q.quality_history()[self.info['id']]['highest'])
+
+    def test_manual_sidecars_stay_protected_before_and_during_confirmation(self):
+        path,review = self.manual_fixture()
+        self.assertIn('index',review['copies'][0])
+        side = path.with_suffix('.json')
+        side.write_bytes(side.read_bytes())
+        result = self.accept(review,True)
+        self.assertIn('Kept',result['cleanup'][0]['result'])
+        self.assertTrue(self.path.exists())
+        side.unlink()
+        self.assertIn('sidecar',self.manual_review()['copies'][0]['blocked'])
+
+    def test_manual_never_removes_when_history_cannot_commit(self):
+        _,review = self.manual_fixture()
+        with patch.object(pocket,'save_history',side_effect=OSError):
+            with self.assertRaises(pocket.Problem):
+                self.accept(review,True)
+        self.assertTrue(self.path.exists())
+        self.assertNotIn('manualVerified',self.q.history[0])
+        self.assertIsNone(self.q.quality_history()[self.info['id']]['highest'])
+
+    def test_manual_expiry_after_unlink_does_not_erase_outcome(self):
+        _,review = self.manual_fixture()
+        remove = pocket.remove_publication
+
+        def expire(*args,**kwargs):
+            remove(*args,**kwargs)
+            self.q.monotonic = lambda:float('inf')
+
+        with patch.object(pocket,'remove_publication',side_effect=expire):
+            self.accept(review,True)
+        self.assertFalse(self.path.exists())
+        restarted = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        self.assertIn('Removed',restarted.history[0]['cleanup'][0]['result'])
+
+    def test_manual_removal_survives_staging_directory_error(self):
+        _,review = self.manual_fixture()
+        rmdir = os.rmdir
+        def fail_temp(name,*args,**kwargs):
+            if str(name).startswith('.tube-delete-'):
+                raise PermissionError('fixture')
+            return rmdir(name,*args,**kwargs)
+        with patch.object(os,'rmdir',side_effect=fail_temp):
+            with self.assertRaisesRegex(pocket.Problem,'cleanup incomplete'):
+                self.accept(review,True)
+        self.assertFalse(self.path.exists())
+        self.q = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        self.assertEqual(self.q.history[0]['cleanup'][0]['result'],'Removed after verified upgrade')
+        self.assertFalse(self.manual_review()['copies'])
+
+    def test_manual_failed_unlink_restores_and_can_retry(self):
+        _,review = self.manual_fixture()
+        unlink = os.unlink
+        failed = False
+        def fail_once(name,*args,**kwargs):
+            nonlocal failed
+            if name==self.path.name and not failed:
+                failed = True
+                raise PermissionError('fixture')
+            return unlink(name,*args,**kwargs)
+        with patch.object(os,'unlink',side_effect=fail_once):
+            self.accept(review,True)
+        self.assertTrue(failed)
+        self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+        self.q = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        retry = self.manual_review()
+        self.assertFalse(retry['copies'][0]['blocked'])
+        self.accept(retry,True)
+        self.assertFalse(self.path.exists())
+
+    def test_manual_history_interrupted_after_unlink_never_reauthorizes_path(self):
+        _,review = self.manual_fixture()
+        save = pocket.save_history
+        def fail_after_unlink(*args):
+            if not self.path.exists():
+                raise OSError('fixture')
+            save(*args)
+        with patch.object(pocket,'save_history',side_effect=fail_after_unlink):
+            with self.assertRaisesRegex(pocket.Problem,'Cleanup changed'):
+                self.accept(review,True)
+        self.assertFalse(self.path.exists())
+        self.assertTrue(self.q.history_error)
+        self.assertEqual(self.q.history[0]['cleanup'][0]['result'],'Removed after verified upgrade')
+        interrupted = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        pending = interrupted.history[0]['cleanup'][0]['result']
+        self.assertIn('Outcome uncertain',pending)
+        self.assertIn('.tube-delete-',pending)
+        shutil.copyfile(self.low,self.path)
+        result = interrupted.action(dict(op='reviewUnverified',ticket=interrupted.history[0]['ticket']))
+        self.assertIn('changed',result['copies'][0]['blocked'])
+        self.q.retry_history()
+        restarted = pocket.Queue(self.output,prefs=self.base/'limits.json')
+        self.assertEqual(restarted.history[0]['cleanup'][0]['result'],'Removed after verified upgrade')
+        self.assertTrue(self.path.exists())
+
+    def test_manual_retries_failed_removal_with_new_review(self):
+        path,review = self.manual_fixture()
+        with patch.object(pocket,'remove_publication',side_effect=PermissionError):
+            self.accept(review,True)
+        self.assertTrue(self.path.exists())
+        with self.assertRaises(pocket.Problem):
+            self.accept(review,True)
+        self.accept(self.manual_review(),True)
+        self.assertFalse(self.path.exists())
+        self.assertTrue(path.exists())
+
     def test_earlier_removal_preserves_another_videos_approval(self):
         q = self.q
         other = self.archive/'Other.mkv'
