@@ -116,6 +116,11 @@ class TransferCapacity(unittest.TestCase):
         self.expect('verify1','fetch3')
         jobs = self.q.action(dict(op='status'))['jobs']
         self.assertEqual([j['state'] for j in jobs],['Verifying','Downloading','Downloading'])
+        self.now = 4
+        for _ in range(2):
+            active = self.q.action(dict(op='status'))['jobs']
+            self.assertEqual([(j['transferMs'],j['processingMs']) for j in active],
+                             [(3000,1000),(4000,0),(1000,0)])
         self.release('verify1',5)
         self.expect('done1')
         saved, = self.q.action(dict(op='status'))['completed']

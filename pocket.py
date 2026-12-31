@@ -1993,6 +1993,16 @@ def manual_differences(old,new):
     return differences
 
 
+def sync_directory(path,*,parent=None):
+    # open_directory_chain returns O_PATH handles. Reopen the pinned directory
+    # for reading so fsync covers its entries as well as the files we synced.
+    fd = os.open(path,DIRECTORY_FLAGS,dir_fd=parent)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def replacement_file(slot,*,inspect=False):
     path,name = Path(slot['savedFolder']),slot['filename']
     parent = open_directory_chain(path,lambda:None,[slot['savedFolderId']])
@@ -2030,6 +2040,7 @@ def replacement_file(slot,*,inspect=False):
         try:
             side = os.open(sidecar,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent)
         except FileNotFoundError:
+            sync_directory('.',parent=parent)
             if file_stamp(os.stat(name,dir_fd=parent,follow_symlinks=False))!=file_stamp(info):
                 raise Problem('Replacement changed')
             return None
@@ -2043,6 +2054,7 @@ def replacement_file(slot,*,inspect=False):
                     or file_stamp(os.fstat(side))!=file_stamp(meta)):
                 raise Problem('Replacement sidecar does not match')
             os.fsync(side)
+            sync_directory('.',parent=parent)
             if (file_stamp(os.stat(sidecar,dir_fd=parent,follow_symlinks=False))!=file_stamp(meta)
                     or file_stamp(os.stat(name,dir_fd=parent,follow_symlinks=False))!=file_stamp(info)):
                 raise Problem('Replacement or sidecar changed')
@@ -3973,6 +3985,12 @@ class Queue:
             self.check_upgrade(job)
             self.verify_publication(job)
         with self.guard:
+            if 'manualReview' in job:
+                # The pending recovery record was atomically renamed. Persist
+                # that name before removing a copy on another filesystem.
+                if not self.records_path:
+                    raise Problem('Private history unavailable')
+                sync_directory(self.records_path.parent)
             publication = path,hit.directory.identity,{hit.name:hit.stamp[:4]}
             effects = job.setdefault('effects',{})
             try:
@@ -5859,6 +5877,7 @@ class Queue:
                 except Problem as exc:
                     location = dict(error=str(exc))
             pending = list(self.active.values()) + list(self.waiting)
+            snapshot_time = self.monotonic()
             unchanged = op=='status' and data.get('seenVersion')==self.seen_version
             return dict(settings=self.config, discovery=True, scanBounds=SCAN_BOUNDS, embeddedComparison=True,
                         manualVerification=True,reviewRecovery=True,reviewDraftAvailable=self.draft is not None or self.draft_error,
@@ -5878,7 +5897,7 @@ class Queue:
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
                         troubleshooting=self.debug_path is not None, hlsRetry=True, hlsRetry410=True,
                         hlsOutcomes=True, tabDiagnostics=True, reviewDiagnostics=True,
-                        jobs=[dict(self.summary(j),recent=j['ticket'] in self.recent)
+                        jobs=[dict(self.summary(j,snapshot_time),recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
                              [self.summary(j) for j in reversed(self.failed.values())],
                         completed=list(self.history), seenVersion=self.seen_version, seenCount=len(self.records),
@@ -5893,7 +5912,7 @@ class Queue:
             'Checking alternatives','Refreshing expired link','Checking another quality','Checking available qualities','Connecting','Preparing','Downloading','Resuming','Restarting · server sent the full file'))
 
     @staticmethod
-    def summary(job):
+    def summary(job,now=None):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
         if 'initialHeight' in job:
             data.update(initialHeight=job['initialHeight'],fixedQuality=job['fixedQuality'])
@@ -5902,6 +5921,8 @@ class Queue:
         for field in ('transferMs','processingMs','recoveryMs'):
             if field in job:
                 data[field] = job[field]
+                if now is not None and job.get('phase')==field:
+                    data[field] += max(0,round((now-job['phaseStart'])*1000))
         if job.get('unverifiedReason'):
             data['unverifiedReason'] = job['unverifiedReason']
         if job.get('unverifiedPath'):

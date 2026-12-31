@@ -353,6 +353,30 @@ class VerifiedUpgrade(unittest.TestCase):
         side.unlink()
         self.assertIn('sidecar',self.manual_review()['copies'][0]['blocked'])
 
+    def check_manual_sync_failure(self,history):
+        path,review = self.manual_fixture()
+        directory = self.q.records_path.parent if history else path.parent
+        sync = os.fsync
+        def fail_directory(fd):
+            if os.path.samestat(os.fstat(fd),directory.stat()):
+                raise OSError('Directory sync failed')
+            sync(fd)
+        with patch.object(os,'fsync',side_effect=fail_directory):
+            result = self.accept(review,True)
+        self.assertTrue(self.path.exists())
+        self.assertIn('Kept',result['cleanup'][0]['result'])
+        self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+
+    def test_manual_sync_replacement_before_removing_original(self):
+        self.check_manual_sync_failure(False)
+
+    def test_manual_sync_replacement_without_sidecar(self):
+        self.q.action(dict(op='settings',metadata=False))
+        self.check_manual_sync_failure(False)
+
+    def test_manual_sync_history_before_removing_original(self):
+        self.check_manual_sync_failure(True)
+
     def test_manual_never_removes_when_history_cannot_commit(self):
         _,review = self.manual_fixture()
         with patch.object(pocket,'save_history',side_effect=OSError):

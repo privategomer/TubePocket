@@ -1295,7 +1295,7 @@ pocket.main('activated')
             self.assertIn('error',q.control(b'stop'))
         with q.admission:
             self.assertIn('error',q.control(b'stop'))
-        with patch.dict(held,state='Publishing'):
+        with patch.dict(held,state='Saving'):
             self.assertIn('error',q.control(b'stop'))
         held['ready'].set()
         self.assertIn('error',q.control(b'stop'))
