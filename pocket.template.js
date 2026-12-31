@@ -8836,7 +8836,7 @@ async function review(list,group=null,resume=null){
     if(snapshot?.reviewDiagnostics) recordDebug(debugSession,event,{
       outcome,status,reviewed,total:list.length,reused,skipped,...issues,
       elapsedMs:Math.round(performance.now()-started),
-      ...Object.fromEntries(Object.entries(metrics).map(([field,value])=>[field,Math.round(value)]))
+      ...(snapshot.reviewRecovery?Object.fromEntries(Object.entries(metrics).map(([field,value])=>[field,Math.round(value)])):{})
     });
     const individual=issues.streamOnly+issues.multiple+issues.noFile;
     const message="Reviewed "+reviewed+" of "+list.length+summary+(list.partial?" · Could not read the next playlist page":"")+(skipped?" · "+skipped+" saved lookups skipped":"")+
@@ -9397,6 +9397,7 @@ async function submit(stream,confirmation){
     context.override=selected[0].override;
   }
   const started=navigation,startedAt=performance.now();
+  const submissionTiming=()=>snapshot?.reviewRecovery?{submissionMs:Math.round(performance.now()-startedAt)}:{};
   const added=[],watch={};
   let reply,processed=0;
   submittingUpgrade=!!confirmation;
@@ -9493,7 +9494,7 @@ async function submit(stream,confirmation){
     const result=added.length?"queued":"skipped";
     const link=reply.tabDiagnostics?{tabLink:Object.keys(watch).length?"linked":result==="skipped"?"skipped":linkState()}:{};
     recordDebug(session,event,{...context,...link,result,added:added.length,
-      submissionMs:Math.round(performance.now()-startedAt)});
+      ...submissionTiming()});
     if(!keepReview){
       ++sequence;
       notifyAccepted(reply);
@@ -9510,7 +9511,7 @@ async function submit(stream,confirmation){
     }
     return reply;
   } catch(error) {
-    recordDebug(session,event,{...context,...debugFailure(error),submissionMs:Math.round(performance.now()-startedAt)});
+    recordDebug(session,event,{...context,...debugFailure(error),...submissionTiming()});
     if(!keepReview && !confirmation && active() && routing()) for(const row of displayedRows()) delete row.route;
     if(snapshot?.onDemand && error.message!==queueReceiptMissing) await status();
     if(stream && active() && selected[0].best.choice===hlsReady?.choice) hlsError=error.message;

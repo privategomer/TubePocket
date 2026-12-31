@@ -2780,7 +2780,6 @@ class Queue:
         self.candidate_reviews = {}
         self.candidate_inspections = 0
         self.file_reviews = InspectionStore(prefs.with_name('file-reviews.sqlite3') if prefs else None)
-        self.diagnostic = None
         self.legacy_panel = False
         self.candidate_opens = {}
         self.candidate_tokens = {}
@@ -3305,7 +3304,6 @@ class Queue:
             self.candidate_inspections += 1
             self.reviewing += 1
         try:
-            started = self.monotonic()
             result,_,_ = read_copy(*target[:2],dict(source,id=ident),(self.file_reviews,self.clock,lifetime))
             with self.guard:
                 if target!=self.inspection_target(data,renew=True):
@@ -3331,8 +3329,6 @@ class Queue:
                     by_source[ident,source['sourceId'],target[2]] = result['quality'],checked+remaining
                     review.measured = by_source
                     review.expires = max(end for _,end in by_source.values())
-                if self.diagnostic:
-                    self.diagnostic('file_review',reused=result['reused'],elapsedMs=round(1000*(self.monotonic()-started)))
             return result
         except Problem:
             raise
@@ -4009,10 +4005,6 @@ class Queue:
             exc.issue.update(sourcePageFailed=True,stage='page')
             raise
         result=discovery.extract(page,source,read)
-        if self.diagnostic:
-            self.diagnostic('discovery',review=hashlib.sha256((page+'\n').encode()).hexdigest()[:61],
-                            fallback=fallback,advertised=[(s.get('width'),s.get('height'))
-                                                          for s in result['streams']+result['files']])
         # Apply the same metadata safety checks before displaying or routing a public result.
         clean=page_metadata(result)
         for key in ('title','author','uploader','headline','description','duration','published','uploaded','tags','categories'):
@@ -4120,8 +4112,6 @@ class Queue:
             seconds=180 if data['op']=='playlist' else budget/1000
             client = hls.Client(DirectConnection,VERSION,gate=check,seconds=seconds,origin=data.get('pageOrigin'),
                                 retry_origin=data.get('retryOrigin'),retry410=data.get('retry410',False))
-            if self.diagnostic:
-                client.diagnostic = partial(self.diagnostic,review=video_id,operation=data['op'])
             if data['op']=='discover':
                 result=self.discover(client,data.get('url'),fallback=data.get('fallback') is True)
                 check()
@@ -5378,7 +5368,9 @@ class Queue:
             # A retry creates a new job and never inherits removal authority.
             del job['upgradeCopies']
         job['state'] = state
-        self.event(job, state + f" · {job['received']} bytes")
+        # Only the paired queue row needs the destination path.
+        summary = 'Unverified copy kept' if job.get('unverifiedPath') else state
+        self.event(job, summary + f" · {job['received']} bytes")
         if job.get('discard') or job['cancel'].is_set() or job.get('filename'):
             self.discard_partial(job)
         if job.get('cleanupError'):
@@ -5577,12 +5569,7 @@ class Queue:
         tracks=tuple(ref for ref in choice.manifests if ref[0] in choice.variant.urls)
         return tracks,choice.origin,choice.retry_origin,choice.shared_hosts,choice.segment_origin
 
-    def trace(self,job,event,**fields):
-        if self.diagnostic:
-            self.diagnostic(event,review=job['id'],ticket=job['ticket'],attempt=job.get('mediaAttempt',0),**fields)
-
     def source_check(self,job,action,height,error=None):
-        self.trace(job,'source_check',action=action,height=height,issue=error.issue if error else None)
         # Only retain bounded, address-free measurements for this ticket.
         issue = error.issue if error else {}
         parts = [action, f'{height}p' if height else 'Unknown height']
@@ -5810,19 +5797,11 @@ class Queue:
 
         def attempt():
             gate()
-            job['mediaAttempt'] = job.get('mediaAttempt',0)+1
             choice = job.get('hls')
-            if self.diagnostic:
-                self.trace(job,'transfer_start',requested=job['initialHeight'],selected=job['height'],
-                           fixed=job['fixedQuality'],width=choice.variant.width if choice else None,
-                           manifests=[hashlib.sha256(repr(ref).encode()).hexdigest() for ref in choice.manifests]
-                                     if choice else [],origin=bool(choice and choice.origin))
             if choice:
                 connect=partial(DirectConnection,context=tls_context())
                 client=hls.Client(connect,VERSION,gate=gate,seconds=86400,
                                   origin=job['hls'].origin,retry_origin=job['hls'].retry_origin)
-                if self.diagnostic:
-                    client.diagnostic = partial(self.trace,job)
                 client.expired=lambda url: discovery.expired(url,self.clock())
                 try:
                     return hls.transfer(client,job,stage,self.pacer,
@@ -5883,15 +5862,12 @@ class Queue:
             delay=random.uniform(0,.5*2**number)
             with self.guard:
                 self.event(job,f"{action} · attempt {number+1} after {delay:.2f}s")
-            self.trace(job,'rediscover',number=number+1,delay=delay,remaining=deadline-self.monotonic())
             job['cancel'].wait(min(delay,max(0,deadline-self.monotonic())))
             gate()
             if self.monotonic()>=deadline:
                 break
             client=hls.Client(DirectConnection,VERSION,gate=gate,seconds=min(40,deadline-self.monotonic()),
                               retry_origin=site,retry410=retry410)
-            if self.diagnostic:
-                client.diagnostic = partial(self.trace,job)
             try:
                 replacement=self.replacement(job,client,failure,failed_tracks)
                 gate()
@@ -5978,7 +5954,6 @@ class Queue:
         with self.guard:
             self.event(job, 'Verifying file')
         measured = verify(stage, job['minimum'], ext=job['ext'])
-        self.trace(job,'measured',width=measured.get('width'),height=measured.get('height'))
         if job['fixedQuality'] and not job['hls'] and measured['height']!=job['height']:
             raise Problem('Explicit quality unavailable after verification',reason='height_mismatch')
         if job.get('hls'):
@@ -6048,7 +6023,7 @@ class Queue:
                 try:
                     if file_identity(path.lstat())!=stamp:
                         raise Problem('Unverified file changed before publication')
-                    name = f"Unverified {job['ticket']} {height}p.mp4"
+                    name = f"Unverified {secrets.token_hex(8)} {height}p.mp4"
                     os.link(path,name,dst_dir_fd=directory,follow_symlinks=False)
                 finally:
                     os.close(directory)
@@ -6056,7 +6031,6 @@ class Queue:
                 os.close(parent)
             job['unverifiedPath'] = str(library/UNVERIFIED_FOLDER/name)
             job['unverifiedReason'] = reason
-            self.trace(job,'retained_unverified',height=height,reason=reason)
             return True
 
     def checked_download(self,job,library,stage):
@@ -6073,7 +6047,6 @@ class Queue:
                     raise
                 except Problem as exc:
                     self.authorized(job)
-                    self.trace(job,'rejected',issue=exc.issue,reason=str(exc))
                     direct = (not job['hls'] and job['state']=='Checking' and exc.issue.get('reason') in
                               ('verification_failed','height_mismatch','below_minimum'))
                     timing = job['hls'] and self.media_failure(exc)
@@ -6103,8 +6076,7 @@ class Queue:
                                     os.link(proof.stage,path)
                                     reason = str(exc)+(' · Copy may have adjusted timestamps' if fragment else '')
                                     candidate = path,file_identity(path.stat()),height,reason
-                            except (Problem,OSError,subprocess.SubprocessError) as rejected:
-                                self.trace(job,'not_playable',reason=str(rejected))
+                            except (Problem,OSError,subprocess.SubprocessError):
                                 self.authorized(job)
                     if not exhausted and (direct or timing) and 'epoch' in job and retry_page(job):
                         failure = exc
@@ -6181,11 +6153,8 @@ class Queue:
                     elif job.get('mediaRecovery'):
                         hls.verify_direct_audio(tagged,job['ext'],lambda:self.authorized(job))
                     stage, measured = tagged, result
-                    self.trace(job,'embedded',width=result.get('width'),height=result.get('height'))
                     tag_note = ' · tags embedded'
-                except (Problem, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
-                    self.trace(job,'embedding_failed',issue=getattr(exc,'issue',None),
-                               reason=str(exc) if isinstance(exc,Problem) else type(exc).__name__)
+                except (Problem, OSError, subprocess.SubprocessError, ValueError, KeyError):
                     # Retain the already verified original if the container cannot be remuxed.
                     tag_note = ' · tag embedding failed, original kept'
             if job.get('recovery'):
@@ -6205,7 +6174,6 @@ class Queue:
                 job['state'] = 'Publishing'
                 self.event(job, 'Publishing verified file')
                 published = self.publish(job, stage, measured)
-                self.trace(job,'published',height=verified_quality(job,measured),embedded=stage!=original)
                 state = published + tag_note
                 if job.get('mediaRecovery'):
                     state += f" · verified alternative source at {job['height']}p"

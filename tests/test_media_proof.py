@@ -97,7 +97,7 @@ class FragmentProof(unittest.TestCase):
 
     def test_fragment_packet_failure_identifies_track_segment_field_and_value(self):
         for track,selector,packet,segment,field,expected in (
-            ('video','V:0',51,3,'dts',1.88),('audio','a:0',49,2,'duration',1.490521)):
+            ('video','V:0',51,3,'dts','nonmonotonic (-0.080000 s)'),('audio','a:0',49,2,'duration','1.490521 s outside packet limits')):
             with self.subTest(track=track):
                 proof = self.fixture(4,4)
                 source,fmt,ends = proof.sources[0]
@@ -111,19 +111,12 @@ class FragmentProof(unittest.TestCase):
                     audio_header = raw.index(b'tfhd',video_header+4)
                     struct.pack_into('>I',raw,audio_header+12,71545)
                 source.write_bytes(raw)
-                report = []
-                def diagnostic(event,**fields):
-                    report.append((event,fields))
                 with self.assertRaises(hls.Problem) as failure:
-                    hls.packet_timeline(source,fmt,selector,lambda:None,ends=ends,
-                                        diagnostic=diagnostic,phase='original')
+                    hls.packet_timeline(source,fmt,selector,lambda:None,ends=ends,phase='original')
                 self.assertEqual(failure.exception.issue,dict(reason='packet_timing',track=track,segment=segment))
                 self.assertTrue(failure.exception.bad_fragment)
-                event,detail = report[-1]
-                self.assertEqual(event,'hls_packet_failure')
-                self.assertEqual([detail[k] for k in ('phase','track','packet','segment','field')],
-                                 ['original',track,packet,segment,field])
-                self.assertAlmostEqual(detail['value'],expected,places=6)
+                self.assertEqual(str(failure.exception),
+                                 f'{track.title()} segment {segment} packet {packet} · {field} {expected}')
 
     def test_complete_packet_counts_do_not_qualify_undecodable_video(self):
         original = self.fixture(4,2)

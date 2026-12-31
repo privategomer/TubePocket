@@ -43,7 +43,7 @@ class Recovery(unittest.TestCase):
                 fixture.setUp()
                 try:
                     q = fixture.queue
-                    q.action(dict(op='settings',keepUnverified=enabled))
+                    q.action(dict(op='settings',keepUnverified=enabled,diagnostics=True))
                     old = fixture.stream('short',audio_seconds=1)
                     if alternative:
                         fixture.stream('replacement')
@@ -57,6 +57,9 @@ class Recovery(unittest.TestCase):
                         self.assertEqual(path.parent,fixture.library/'TubePocket Unverified')
                         self.assertIn(str(path),job['state'])
                         self.assertIn('Unverified',job['state'])
+                        self.assertTrue(any('Unverified' in event for event in q.events))
+                        self.assertFalse(any(str(path) in event for event in q.events))
+                        self.assertNotIn(job['ticket'],path.name)
                         self.assertIn(job['id'],q.failed)
                         self.assertNotIn('publication',job)
                 finally:

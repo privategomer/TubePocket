@@ -406,8 +406,7 @@ REQUEST_STAGES = {
 class Client:
     """All requests use the same address-pinned TLS connection as direct files."""
     def __init__(self, connection, version, *, gate=lambda:None, seconds=40, origin=None, retry_origin=None,
-                 retry410=False, diagnostic=None):
-        self.diagnostic = diagnostic
+                 retry410=False):
         if type(retry410) is not bool or (retry410 and not retry_origin):
             raise Problem('retry410 must be false or true with retryOrigin')
         self.retry410 = retry410
@@ -454,18 +453,11 @@ class Client:
             raise Problem('Signed HLS link expired',reason='expired',status=410,stage=stage)
         try:
             try:
-                result = self.request(url, value, playlist, consume, site)
-                if self.diagnostic:
-                    self.diagnostic('hls_request',stage=stage,segment=segment,status=200,sentOrigin=bool(site),
-                                    fingerprint=result[1][1].hex() if playlist else None)
-                return result
+                return self.request(url, value, playlist, consume, site)
             except (ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError, http.client.HTTPException) as exc:
                 reason = 'request_timeout' if isinstance(exc,TimeoutError) else 'request_failed'
                 raise Problem('HLS connection interrupted',reason=reason) from None
         except Problem as exc:
-            if self.diagnostic:
-                self.diagnostic('hls_request',stage=stage,segment=segment,status=exc.issue.get('status'),
-                                sentOrigin=bool(site),reason=exc.issue.get('reason'))
             if exc.issue.get('stage')=='verification':
                 # The request that proves a repeated prefix can finish after
                 # the fragment containing the original defect.
@@ -496,11 +488,7 @@ class Client:
         self.check()
         self.retries += 1
         self.shared_hosts.add(url.hostname)
-        result = self.request(url, value, playlist, consume, self.retry_origin)
-        if self.diagnostic:
-            self.diagnostic('hls_request',stage=stage,segment=segment,status=200,sentOrigin=True,
-                            retry=412,fingerprint=result[1][1].hex())
-        return result
+        return self.request(url, value, playlist, consume, self.retry_origin)
 
     def request(self, url, value, playlist, consume, site):
         self.check()
@@ -752,7 +740,6 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
                 return
         client.check()
         start = offset
-        received_size = size
         end = start+size
         planned = base+end
         if planned>MAX_MEDIA:
@@ -800,9 +787,6 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
                         raise Problem('Alternative has the same rejected fragment · '+message,**dict(issue,stage='verification'))
             if index>=0:
                 job['segmentsDone'] += 1
-        if client.diagnostic:
-            client.diagnostic('hls_bytes',track='audio' if track_index else 'video',segment=index+1,
-                              kind='init' if index<0 else 'segment',bytes=received_size)
 
     def fetch(index,url):
         kind = 'audio' if track_index else 'video'
@@ -1191,7 +1175,7 @@ def copy_rate_corrected_audio(inputs, output, frames, check):
                 proc.kill()
 
 
-def assemble(job, stage, inputs, tracks, check, timing, diagnostic=None):
+def assemble(job, stage, inputs, tracks, check, timing):
     # Shift both tracks together. Resetting each input's start would mask
     # a missing lead-in on one track and move the audio out of sync.
     source = ['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror','-n','-copyts',*inputs]
@@ -1201,9 +1185,6 @@ def assemble(job, stage, inputs, tracks, check, timing, diagnostic=None):
         run_assembly(start+end)
         return
     except subprocess.CalledProcessError as exc:
-        if diagnostic:
-            diagnostic('hls_assembly_attempt',mode='copy',exit=exc.returncode,
-                       stderr=(exc.stderr or b'').decode('utf-8','replace')[:16384])
         if assembly_error(exc.stderr)!='timing' or 'mov' in inputs:
             # A transport-clock correction has no proof for an MP4 fragment's decode clock.
             raise
@@ -1277,22 +1258,19 @@ def transfer(client, job, stage, pacer, *, reserve):
     job['state'] = 'Assembling HLS'
     timing = {}
     try:
-        repair = assemble(job,stage,inputs,tracks,client.check,timing,client.diagnostic)
+        repair = assemble(job,stage,inputs,tracks,client.check,timing)
     except (OSError,subprocess.SubprocessError) as exc:
         if isinstance(exc,subprocess.CalledProcessError):
             kind = assembly_error(exc.stderr)
             formats['ffmpegExit'] = exc.returncode
         else:
             kind = 'timeout' if isinstance(exc,subprocess.TimeoutExpired) else 'launch'
-        if client.diagnostic:
-            client.diagnostic('hls_assembly_error',rule=kind,stderr=(getattr(exc,'stderr',None) or b'')
-                              .decode('utf-8','replace')[:16384])
         if kind=='timing' and 'mov' in formats.values():
             for selector,idx in (('V:0',0),('a:0',len(tracks)-1)):
                 ends = [end for end,_ in job['checkpoints'][idx][int(bool(tracks[idx].init)):]]
                 try:
                     packet_timeline(stage.with_name('track'+str(idx)),formats['audioFormat' if idx else 'videoFormat'],
-                                    selector,client.check,ends=ends,diagnostic=client.diagnostic,phase='original')
+                                    selector,client.check,ends=ends,phase='original')
                 except Problem as problem:
                     if (getattr(problem,'backward_dts',False) and len(tracks)==1 and tracks[0].init
                             and formats['videoFormat']=='mov'):
@@ -1304,7 +1282,7 @@ def transfer(client, job, stage, pacer, *, reserve):
             message += f" · {timing['track']} segment {timing['segment']}"
         raise Problem('Could not assemble HLS · '+message,
                       reason='assembly_failed',stage='assembly',assembly=kind,**formats) from None
-    return SourceTiming(stage,tracks,formats,job['checkpoints'],client.check,job.get('mediaRecovery',False),repair,client.diagnostic)
+    return SourceTiming(stage,tracks,formats,job['checkpoints'],client.check,job.get('mediaRecovery',False),repair)
 
 
 def flagged_fragment_copy(stage,track,client,job):
@@ -1329,8 +1307,7 @@ def flagged_fragment_copy(stage,track,client,job):
     if (video_hash(source,'mov',codec)!=video_hash(output,'mov',codec)
             or audio_hash(source,'mov')!=audio_hash(output,'mov')):
         raise Problem('The unverified copy did not preserve all encoded content')
-    return SourceTiming(output,[track],{'videoFormat':'mov'},job['checkpoints'],client.check,False,
-                        diagnostic=client.diagnostic)
+    return SourceTiming(output,[track],{'videoFormat':'mov'},job['checkpoints'],client.check,False)
 
 
 def media_identity(track):
@@ -1359,7 +1336,7 @@ class PacketTimeline:
     raw_drift: float = 0
 
 
-def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,diagnostic=None,phase='assembled',
+def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,phase='assembled',
                 allow_missing_span=False):
     """Stream packet measurements. Only source byte offsets can identify an HLS segment."""
     args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist',fmt,
@@ -1369,12 +1346,8 @@ def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,diagnostic=
     segment = 0
     packet = 0
     prior = None
-    stats = None
 
     def failed(field,value,rule):
-        if diagnostic:
-            diagnostic('hls_packet_failure',phase=phase,track=track,packet=packet,segment=segment+1 if ends else None,
-                       field=field,value=value,rule=rule)
         where = f' segment {segment+1}' if ends else ''
         issue = dict(reason='packet_timing',track=track)
         if ends:
@@ -1429,26 +1402,8 @@ def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,diagnostic=
                     error = failed('dts',dts,f'nonmonotonic ({dts-prior:+.6f} s)')
                     error.backward_dts = True
                     raise error
-                if diagnostic:
-                    end = None if span is None else pts+span
-                    if stats is None or stats['segment']!=(segment+1 if ends else None):
-                        if stats:
-                            diagnostic('hls_packet_span',**stats)
-                        stats = dict(phase=phase,track=track,segment=segment+1 if ends else None,
-                                     firstPacket=packet,lastPacket=packet,start=pts,end=end,
-                                     firstDts=dts,lastDts=dts,minDuration=span,maxDuration=span)
-                    else:
-                        stats.update(lastPacket=packet,start=min(pts,stats['start']),lastDts=dts)
-                        if span is None:
-                            stats['end'] = None
-                        else:
-                            stats['end'] = max(end,stats['end']) if stats['end'] is not None else end
-                            for field,choose in (('minDuration',min),('maxDuration',max)):
-                                stats[field] = choose(span,stats[field]) if stats[field] is not None else span
                 prior = dts
                 yield pts,dts,span,segment
-            if stats:
-                diagnostic('hls_packet_span',**stats)
             if proc.wait(timeout=10) or not packet or (all_segments and segment!=len(ends)-1):
                 raise failed('packets',packet,'incomplete')
         finally:
@@ -1458,12 +1413,12 @@ def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,diagnostic=
 
 
 def packet_timeline(path,fmt,selector,check,*,ends=(),frame_seconds=None,repair=None,all_segments=False,
-                    diagnostic=None,phase='assembled'):
+                    phase='assembled'):
     timeline = PacketTimeline()
     first = previous_end = raw_first = raw_end = last_raw = last_out = None
     shift = 0
     with closing(packet_rows(path,fmt,selector,check,ends=ends,all_segments=all_segments,
-                             diagnostic=diagnostic,phase=phase)) as rows:
+                             phase=phase)) as rows:
         for pts,dts,span,segment in rows:
             if raw_first is None:
                 raw_first = dts
@@ -1508,10 +1463,6 @@ def packet_timeline(path,fmt,selector,check,*,ends=(),frame_seconds=None,repair=
             timeline.frames += 1
             timeline.start = min(timeline.start,pts)
             timeline.end = max(timeline.end,pts+span)
-    if diagnostic:
-        diagnostic('hls_timeline',phase=phase,track='video' if selector=='V:0' else 'audio',frames=timeline.frames,
-                   start=timeline.start,end=timeline.end,gap=timeline.gap,drift=timeline.drift,
-                   lastSpan=timeline.last_span,rawGap=timeline.raw_gap,rawDrift=timeline.raw_drift)
     return timeline
 
 
@@ -1536,7 +1487,7 @@ def video_hash(path,fmt,codec):
         timeout=120,stderr=subprocess.DEVNULL)
 
 
-def decode_streams(path,fmt,selectors,check,diagnostic,phase):
+def decode_streams(path,fmt,selectors,check):
     args = ['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror','-err_detect','explode',
             '-abort_on','empty_output_stream','-threads','2','-protocol_whitelist','file',
             '-format_whitelist',fmt,'-f',fmt,'-i',path]
@@ -1544,7 +1495,7 @@ def decode_streams(path,fmt,selectors,check,diagnostic,phase):
         args.extend(['-map','0:'+selector])
     args.extend(['-fps_mode','passthrough','-f','null','-'])
     check()
-    with tempfile.TemporaryFile() as errors, subprocess.Popen(args,stderr=errors) as proc:
+    with subprocess.Popen(args,stderr=subprocess.DEVNULL) as proc:
         deadline = time.monotonic()+600
         try:
             while proc.poll() is None:
@@ -1558,10 +1509,6 @@ def decode_streams(path,fmt,selectors,check,diagnostic,phase):
         finally:
             if proc.poll() is None:
                 proc.kill()
-        if diagnostic:
-            errors.seek(0)
-            diagnostic('hls_decode',phase=phase,selectors=selectors,exit=proc.returncode,
-                       stderr=errors.read(16384).decode('utf-8','replace'))
         if proc.returncode:
             raise Problem('Media did not decode completely',reason='verification_failed')
 
@@ -1575,10 +1522,9 @@ def packet_count(path,fmt,selector):
 
 
 class SourceTiming:
-    def __init__(self,stage,tracks,formats,checkpoints,check,require_audio_proof,repair=None,diagnostic=None):
+    def __init__(self,stage,tracks,formats,checkpoints,check,require_audio_proof,repair=None):
         self.stage = stage
         self.assembled_stamp = self.file_stamp(stage) if stage.is_file() else None
-        self.diagnostic = diagnostic
         self.video_digest = None
         self.timing_note = None
         self.checked_fragment_clocks = False
@@ -1612,7 +1558,7 @@ class SourceTiming:
                 expected = packet_count(source,fmt,selector)
                 if expected<=0 or packet_count(path,'mov',selector)!=expected:
                     raise ValueError
-            decode_streams(path,'mov',('V:0','a:0'),self.check,self.diagnostic,'flagged')
+            decode_streams(path,'mov',('V:0','a:0'),self.check)
         except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
             raise Problem('Incomplete assembled media cannot be kept',reason='verification_failed') from None
 
@@ -1622,7 +1568,7 @@ class SourceTiming:
         video,fmt,ends = self.sources[0]
         previous = previous_span = None
         with closing(packet_rows(video,fmt,'V:0',self.check,ends=ends,phase='original',
-                                 diagnostic=self.diagnostic,allow_missing_span=True)) as rows:
+                                 allow_missing_span=True)) as rows:
             for pts,dts,span,segment in rows:
                 if previous is not None:
                     # VP9 in MP4 may omit packet durations. Its consecutive decode timestamps
@@ -1634,7 +1580,7 @@ class SourceTiming:
                 previous,previous_span = dts,span
         audio,fmt,ends = self.sources[-1]
         result = packet_timeline(audio,fmt,'a:0',self.check,ends=ends,frame_seconds=AAC_SAMPLES/rate,
-                                 diagnostic=self.diagnostic,phase='original')
+                                 phase='original')
         if max(abs(result.gap),abs(result.drift),result.duration_error)>CLOCK_ROUNDING:
             raise Problem('Gap or overlap in original AAC timeline',reason='packet_timing',track='audio',
                           **({'segment':result.segment} if result.segment else {}))
@@ -1642,15 +1588,14 @@ class SourceTiming:
 
     def verify_picture(self,path,codec,exception):
         source,fmt,ends = self.sources[0]
-        phase = 'assembled' if path==self.stage else 'embedded'
         if self.video_digest is None:
             digest = video_hash(source,fmt,codec)
             if len(self.sources)==1:
-                decode_streams(source,fmt,('V:0','a:0'),self.check,self.diagnostic,'original')
+                decode_streams(source,fmt,('V:0','a:0'),self.check)
             else:
-                decode_streams(source,fmt,('V:0',),self.check,self.diagnostic,'original')
+                decode_streams(source,fmt,('V:0',),self.check)
                 audio,afmt,_ = self.sources[-1]
-                decode_streams(audio,afmt,('a:0',),self.check,self.diagnostic,'original')
+                decode_streams(audio,afmt,('a:0',),self.check)
             self.video_digest = digest
         if self.video_digest!=video_hash(path,'mov',codec):
             raise Problem('Assembled video payload changed',reason='verification_failed',track='video')
@@ -1665,8 +1610,8 @@ class SourceTiming:
                               reason='packet_timing',track='video',segment=segment+1)
             return pts
 
-        original = packet_rows(source,fmt,'V:0',self.check,ends=ends,diagnostic=self.diagnostic,phase='original')
-        assembled = packet_rows(path,'mov','V:0',self.check,diagnostic=self.diagnostic,phase=phase)
+        original = packet_rows(source,fmt,'V:0',self.check,ends=ends,phase='original')
+        assembled = packet_rows(path,'mov','V:0',self.check)
         with closing(original), closing(assembled):
             for number,(before,after) in enumerate(zip_longest(original,assembled),1):
                 if before is None or after is None:
@@ -1690,7 +1635,7 @@ class SourceTiming:
                                   track='video',segment=before[3]+1)
         while presentation:
             previous_pts = next_presentation_time()
-        decode_streams(path,'mov',('V:0','a:0'),self.check,self.diagnostic,phase)
+        decode_streams(path,'mov',('V:0','a:0'),self.check)
 
     def embedding_filters(self):
         if not self.metrics:
@@ -1721,9 +1666,9 @@ class SourceTiming:
             raise ValueError
         separate = len(self.tracks)==2
         video = packet_timeline(video_path,video_fmt,'V:0',self.check,ends=video_ends,repair=self.repair,all_segments=separate,
-                                diagnostic=self.diagnostic,phase="original")
+                                phase="original")
         audio = packet_timeline(audio_path,audio_fmt,'a:0',self.check,ends=audio_ends,repair=self.repair,
-                                all_segments=separate,frame_seconds=AAC_SAMPLES/rate,diagnostic=self.diagnostic,phase="original")
+                                all_segments=separate,frame_seconds=AAC_SAMPLES/rate,phase="original")
         return video,audio,audio_hash(audio_path,audio_fmt)
 
     def verify_audio(self,path,video,audio,delta,short):
@@ -1851,10 +1796,6 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
             end_difference = start_difference+float(audio['duration'])-float(video['duration'])
             exception = abs(end_difference)>.25 or abs(float(audio['duration'])-duration)>.25
             fmp4 = any(fmt=='mov' for _,fmt,_ in source.sources)
-            if source.diagnostic:
-                source.diagnostic('hls_streams',phase='assembled' if path==source.stage else 'embedded',
-                                  declaredDuration=duration,expectedHeight=height,expectedWidth=expected_width,
-                                  streams=streams,startDifference=start_difference,endDifference=end_difference)
             if fmp4 and round(abs(start_difference),6)>MAX_SOURCE_START_DIFFERENCE:
                 raise Problem('Relative track starts exceed the source-difference limits',
                               reason='start_mismatch',deltaMs=round(start_difference*1000))
