@@ -591,9 +591,14 @@ def check_saved_redirects(js,click,web,request,url,tmp):
             until(lambda:js("return location.pathname==='/other/video/title' && typeof window.openPocket==='function'"))
             js("window.testTabIds=Array.from({length:41},(_,i)=>'tab'+i)")
             click('toggle')
+            # A new panel can appear before its first status reply. Wait for
+            # this page and queue before deciding whether to discard a draft.
+            until(lambda:js("""return root && $('rights')?.checked && $('work').textContent==='Queue (5)' &&
+                $('results').children.length===1 && $('results').textContent.includes('Single title')"""))
             start_independent_review(js,click,until)
             click('work')
-            until(lambda:js("return $('pendingItems').children.length===5 && !$('reviewPending').disabled"))
+            until(lambda:js("""return $('pendingItems').children.length===5 && !$('reviewPending').disabled &&
+                $('reviewPending').textContent==='Review saved queue (5)'"""))
             start=len(web.requests)
             replace_saved_review(js,click)
             until(lambda:js("""return $('note').textContent.includes('Stopped at 4 of 5 (HTTP 429)') &&

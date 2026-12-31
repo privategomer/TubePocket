@@ -2434,9 +2434,16 @@ pocket.main('activated')
         data=path.read_bytes()
         split=len(data)//2
         done=threading.Event()
-        # First attempt, failure, resume, transfer end, publication and cleanup.
-        clock=iter([0,5,600,850,852,853])
-        q=app.Queue(self.lib,monotonic=lambda:next(clock))
+        # Status snapshots also read the clock. Advance only at I/O boundaries.
+        clock=Mock(return_value=0)
+        q=app.Queue(self.lib,monotonic=clock)
+        publish=q.publish
+        def timed_publish(*args):
+            clock.return_value=852
+            result=publish(*args)
+            clock.return_value=853
+            return result
+        q.publish=timed_publish
         finish=q.finish
         def signal(j,state):
             finish(j,state)
@@ -2449,7 +2456,15 @@ pocket.main('activated')
             r.headers.get_content_type.return_value='video/mp4'
             headers={'Content-Length':str(len(data)), 'ETag':'"v1"'}
             r.getheader.side_effect=headers.get
-            r.read.side_effect=[data[:split],TimeoutError()]
+            def read(size):
+                if r.status==206:
+                    clock.return_value=850
+                    return data[split:]
+                if clock.return_value==0:
+                    clock.return_value=5
+                    return data[:split]
+                raise TimeoutError()
+            r.read.side_effect=read
             q.action(batch('a',embeddingMode='off'))
             self.assertTrue(done.wait(8))
             first=q.action(dict(op='status'))['jobs'][0]
@@ -2461,7 +2476,7 @@ pocket.main('activated')
             r.status=206
             headers.update({'Content-Length':str(len(data)-split),
                             'Content-Range':f'bytes {split}-{len(data)-1}/{len(data)}'})
-            r.read.side_effect=[data[split:]]
+            clock.return_value=600
             q.action(dict(op='retry',id='a',ticket=first['ticket']))
             self.assertTrue(done.wait(8))
             sent=client.request.call_args.kwargs['headers']

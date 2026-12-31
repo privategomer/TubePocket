@@ -501,7 +501,7 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
         request('/url',{'url':landing})
         until(lambda:js("return typeof window.openPocket==='function'"))
         js('window.openPocket()')
-        until(lambda:js("return root && $('rights').checked"))
+        until(lambda:js("return root && $('rights')?.checked"))
 
     queue=web.queue=pocket.Queue(library,prefs=prefs)
     queue.action(dict(op='settings',rights=True,dock='float'))
