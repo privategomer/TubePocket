@@ -324,11 +324,20 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
             queue=web.queue=pocket.Queue(library,prefs=prefs)
             queue.action(dict(op='pause',paused=True))
             assert queue.draft and [row['checked'] for row in queue.draft['rows']]==[True,False]
+            # The draft and saved queue overlap. Resuming must recover the
+            # review without queuing anything or losing the other saved choice.
+            saved_ids=[row['info']['id'] for row in queue.draft['rows']]
+            queue.replace_pending(dict.fromkeys(saved_ids,720))
             open_draft_page()
             until(lambda:js("return !$('savedReviewDraft').hidden && !$('resumeReviewDraft').disabled"))
-            click('resumeReviewDraft')
+            click('work')
+            until(lambda:js("return !$('pendingLine').hidden && $('pendingSummary').textContent.includes('(2)')"))
+            assert js("return !$('reviewPending').disabled && $('reviewPending').textContent==='Resume review'")
+            assert js("return $('pendingHelp').textContent.includes('already queued')")
+            click('reviewPending')
             until(lambda:js("return $('results').children.length===2 && $('note').textContent.includes('Review restored')"))
-            assert js("return $('save').disabled && !$('refreshDraftSources').hidden")
+            assert not queue.waiting and list(queue.pending)==saved_ids
+            assert js("return !$('reviewPanel').hidden && $('save').disabled && !$('refreshDraftSources').hidden")
             assert reads==list(pages),reads
 
             click('refreshDraftSources')
@@ -336,6 +345,7 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
             assert reads==[*pages,next(iter(pages))],reads
             click('save')
             until(lambda:len(queue.waiting)==1)
+            assert list(queue.pending)==saved_ids[1:]
             assert queue.waiting[0]['title']=='Fixture first'
             assert 'saved edit' in queue.waiting[0]['info']['tags']
             until(lambda:queue.draft and [row['info']['title'] for row in queue.draft['rows']]==['Fixture second'])

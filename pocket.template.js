@@ -184,7 +184,7 @@ function send(data) {
     GM_xmlhttpRequest({
       method:"POST", url:"http://127.0.0.1:38647/queue", anonymous:true, timeout:data.op==="tagCandidate"?1350000:data.op==="inspectCandidate"?55000:data.op==="playlist"?190000:data.budgetMs?data.budgetMs+2000:data.op==="reviewHls"?55000:data.embedded?15000:7000,
       headers:{"Content-Type":"application/json","X-Pocket-Key":key},
-      data:JSON.stringify(data), onerror:fail,
+      data:JSON.stringify(data), onerror:fail, onabort:fail,
       ontimeout:data.op==="playlist" || data.budgetMs?()=>reject(new DOMException("Review timed out","TimeoutError")):fail,
       onload:r=>{
         try {
@@ -917,6 +917,9 @@ details{margin-top:10px}#pattern,#copyFallback{width:100%;background:var(--input
 #reviewActions small{color:var(--accent);font-weight:650}
 #reviewToolbar .actionRow small{flex:1;min-width:0}
 #bulkProgress:empty{display:none}
+#upgradeProgress{margin:8px 0}
+#upgradeProgress .actionRow{margin-top:6px}
+#upgradeProblems>div{max-height:12em;overflow:auto}
 #attentionLinks{margin-block:5px}
 #attentionLinks .actionRow{margin-block:0}
 #attentionEntries article{margin-top:5px;padding:7px;background:var(--card);border-radius:var(--radius);overflow-wrap:anywhere}
@@ -1138,6 +1141,10 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <div id="savedReviewActions" class="actionRow" hidden>
 <button id="mergeSavedReview" hidden>Merge into review</button><button id="replaceSavedReview" hidden>Replace review</button>
 <button id="cancelSavedReview">Cancel</button></div></div>
+<div id="upgradeProgress" hidden>
+<small id="upgradeStep" role="status"></small>
+<div class="actionRow"><button id="skipUpgrade" hidden>Skip video</button><button id="stopUpgrades">Stop queueing</button></div>
+</div>
 <div id="firstPermission"></div>
 <label class="item" id="permission"><input type="checkbox" id="rights" disabled><span>I have permission for automated access and saving the files I choose.<small>Remember on this helper. Reset under Settings → Connection &amp; permissions.</small></span></label>
 <div id="reviewPanel">
@@ -1147,6 +1154,7 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <small id="reviewDraftStatus" role="status"></small>
 <div class="line toolbar"><button id="resumeReviewDraft">Resume review</button><button id="discardReviewDraft">Discard review</button></div>
 </div>
+<button id="resumeUpgrades" hidden>Review remaining upgrades</button>
 <button id="refreshDraftSources" hidden>Recheck selected source qualities</button>
 <div id="stoppedReview" class="fixedControls" hidden>
 <strong>Review stopped</strong>
@@ -1171,6 +1179,7 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <button id="resolveConflicts" hidden>Resolve destination conflicts</button></div></div>
 <div class="actionRow"><small id="bulkProgress" role="status"></small>
 <button id="cancelDuplicateChecks" hidden>Cancel checks</button></div>
+<details id="upgradeProblems" hidden><summary></summary><div></div></details>
 <details id="bulkProblems" hidden><summary>File check issues</summary><div></div></details>
 <div class="actionRow"><small id="dismissalStatus" role="status" hidden></small>
 <button id="undoDismissal" hidden>Undo</button><button id="undoMatches" hidden>Undo uncheck</button></div>
@@ -3044,11 +3053,18 @@ function selection() {
   $("tabHelp").hidden=mode!=="tabs" || !!snapshot?.discovery;
   $("pasteGroup").disabled=busy || !!(snapshot?.reviewRecovery && reviewDraftBlocks());
   reviewTagControls();
+  const resume=snapshot?.reviewRecovery && reviewDraftBlocks() && !!reviewDraft.pending;
   const savedQueueIssue=accessIssue || (busy || reviewTagBusy || hlsRequest || inspectingCopies>0 || bulkCheck?.running?
-    "Wait for the current review to finish.":snapshot?.reviewRecovery && reviewDraftBlocks()?
-    "Use Videos → Resume review or Discard review first.":"");
+    "Wait for the current review to finish.":snapshot?.reviewRecovery && !resume && reviewDraftBlocks()?
+    reviewDraft.error || "Checking for a saved review…":"");
   $("reviewPending").disabled=!!savedQueueIssue;
-  controlHelp("pendingHelp",snapshot?.pending?.length?savedQueueIssue:"");
+  const pendingCount=snapshot?.pending?.length;
+  if(pendingCount){
+    const label=resume?"Resume review":"Review saved queue ("+pendingCount+")";
+    if($("reviewPending").textContent!==label) $("reviewPending").textContent=label;
+  }
+  controlHelp("pendingHelp",pendingCount?savedQueueIssue || (resume?
+    "Resume in Videos to restore your choices and check which downloads are already queued. Nothing new starts until you confirm.":""):"");
   $("clearPending").disabled=busy || !online;
   for(const btn of $("results").querySelectorAll(".loadDetails"))
     btn.disabled=busy || !online || !$("rights").checked || !snapshot?.settings.rights;
@@ -3087,7 +3103,7 @@ function selection() {
 let reviewFilter="all",undo=[],comparisonKey="",comparisonTimer,comparisonRun=0,folderListKey;
 const reviewFilters={all:["filterAll","All"],upgrades:["filterUpgrades","Upgrades"],
   current:["filterCurrent","Up to date"],attention:["filterExceptions","Needs attention"]};
-let comparedRows=[],pendingComparison,indexingFolders=false;
+let comparedRows=[],pendingComparison,comparisonTask,indexingFolders=false;
 const reviewUpgradeChoices=new Map();
 const comparedInputs=new WeakMap();
 function comparisonInput(row){
@@ -3717,8 +3733,8 @@ function showBulkActions(){
   $("reviewMatches").textContent="Review filename matches ("+pending+")";
   const needsFiles=snapshot?.reviewRecovery && items.some(row=>!row.ignoreFolderMatches && !row.queued &&
     row.folderCandidates?.some(hit=>hit.token && !candidateReview(row,hit).data));
-  const needsSources=snapshot?.reviewRecovery && items.some(row=>row.deferred && row.draftHeight!==undefined &&
-    !row.ignoreFolderMatches && (row.folderCandidates?.length || priorFor(row.info)));
+  const needsSources=snapshot?.reviewRecovery && items.some(needsUpgradeSource);
+  $("resumeUpgrades").hidden=!needsSources;
   const reviewable=eligible || needsFiles || needsSources || snapshot?.reviewRecovery && pending;
   if(reviewable) $("bulkActions").hidden=false;
   const label=eligible?"Review upgrades ("+eligible+")":"Review upgrades";
@@ -3889,24 +3905,41 @@ function reviewFilenameMatches(afterConfirm){
   dialog.showModal();
 }
 click($("reviewMatches"),()=>reviewFilenameMatches());
+// Earlier drafts did not record default selections until a checkbox changed.
+// Offer rechecking for a known match, but respect an explicit opt-out.
+function needsUpgradeSource(row){
+  return row.deferred && row.draftHeight!==undefined && !row.ignoreFolderMatches && !row.queued &&
+    (reviewUpgradeChoices.get(tagKey(row))?.selected ?? !!(row.folderCandidates?.length || priorFor(row.info)));
+}
+let upgradeReviewRun=0;
 async function reviewUpgrades(){
   if(!snapshot?.reviewRecovery) return confirmBulkUpgrades();
-  const review=reviewTags,version=snapshot.folderVersion,href=current;
-  const active=()=>review===reviewTags && version===snapshot?.folderVersion && href===current &&
-    href===location.href && !suspended && online && !busy && $("rights").checked && snapshot.settings.rights;
-  if(!active() || inspectingCopies || bulkCheck?.running) return;
+  if(busy || reviewTagBusy || inspectingCopies || bulkCheck?.running || upgradeBatch) return;
+  const review=reviewTags,version=snapshot.folderVersion,href=current,request=++upgradeReviewRun;
+  const active=()=>request===upgradeReviewRun && review===reviewTags && version===snapshot?.folderVersion &&
+    href===current && href===location.href && !suspended && !panel.hidden && online && !busy &&
+    !reviewTagBusy && $("rights").checked && snapshot.settings.rights;
+  if(!active()) return;
+  const staleSources=rows.filter(needsUpgradeSource);
+  if(staleSources.length && !await refreshDraftSources(staleSources)) return;
+  if(staleSources.length && staleSources.every(row=>row.deferred) && !displayedRows().some(upgradeTarget)) return;
+  if(!active()) return;
+  if(routing()) await reviewDestinations();
+  if(!active()) return;
+  // Restoring quality and destination changes the preview filename. Finish
+  // that comparison before measuring files or asking for identity approval.
+  compareReview();
+  const lookup=comparisonTask;
+  if(lookup?.run===comparisonRun){
+    await lookup.start();
+    if(!active() || lookup.run!==comparisonRun) return;
+  }
   const waiting=displayedRows().some(row=>!row.ignoreFolderMatches && !row.queued &&
     row.folderCandidates?.some(hit=>hit.token && !candidateReview(row,hit).data));
   if(waiting){
     const run=await checkDuplicates(true);
     if(!active() || !run || run.cancelled) return;
   }
-  const staleSources=rows.filter(row=>row.deferred && row.draftHeight!==undefined && !row.ignoreFolderMatches &&
-    (reviewUpgradeChoices.get(tagKey(row))?.selected ?? !!(row.folderCandidates?.length || priorFor(row.info))));
-  if(staleSources.length) await refreshDraftSources(staleSources);
-  if(!active()) return;
-  if(routing()) await reviewDestinations();
-  if(!active()) return;
   function choose(){
     if(!active()) return;
     if(routing() && destinationGroups(readyTagRows()).length) return resolveConflicts(choose);
@@ -3924,7 +3957,7 @@ function confirmBulkUpgrades(){
   const sameReview=()=>initial===bulkCheck && bulkScope(run);
   if(!sameReview() || run.running || !offers.length) return;
   const {dialog,body,footer}=reviewDialog("Review upgrades","bulkDialog");
-  const groups=[],scope=el("small"),outcomes=el("div"),actions=el("div");
+  const groups=[],scope=el("small"),actions=el("div");
   body.append(el("p","Choose videos and copies. Confirm a filename match only if it is this video."));
   if(displayedRows().some(row=>row.folderOverflow || row.incompleteCoverage) || run.failures.length || run.cancelled){
     const warning=el("small","Coverage is incomplete. Only measured copies shown here can be selected.");
@@ -3980,13 +4013,11 @@ function confirmBulkUpgrades(){
   approve.className="primaryAction";
   cancel.autofocus=true;
   scope.setAttribute("aria-live","polite");
-  outcomes.setAttribute("role","status");
   actions.className="actionRow";
   actions.append(cancel,recheck,approve);
   footer.append(scope);
   if(hasFiles) footer.append(removalWarning());
-  footer.append(outcomes,actions);
-  let submitting=false;
+  footer.append(actions);
   function selected(){
     const chosen=[],approvalScope=bulkApprovalScope();
     for(const group of groups){
@@ -4008,7 +4039,6 @@ function confirmBulkUpgrades(){
     return chosen;
   }
   function summary(){
-    if(submitting) return;
     const chosen=selected();
     const count=chosen.reduce((sum,g)=>sum+g.copies.length,0);
     const removals=remove.checked?count:0;
@@ -4036,21 +4066,72 @@ function confirmBulkUpgrades(){
   });
   click(approve,async()=>{
     const chosen=selected(),removeCopies=remove.checked;
-    if(!chosen.length) return;
-    submitting=true;
-    for(const input of dialog.querySelectorAll("input,button")) input.disabled=true;
-    dialog.oncancel=event=>event.preventDefault();
-    const validScope=()=>dialog.open && online && sameReview() && !suspended &&
+    if(!chosen.length || upgradeBatch) return;
+    keepChoices();
+    dialog.close();
+    const batch=upgradeBatch={total:chosen.length,stopped:false};
+    note("","videos");
+    const validScope=()=>!batch.stopped && online && sameReview() && !suspended && !panel.hidden &&
       $("rights").checked && snapshot.settings.rights;
-    const {added,stopped}=await queueBulkSelection(chosen,removeCopies,run.version,validScope);
-    if(stopped) outcomes.append(el("small","Stopped · "+stopped));
-    outcomes.prepend(el("strong","Queued "+added+" of "+chosen.length+(chosen.length===1?" upgrade":" upgrades")));
-    dialog.oncancel=null;
-    cancel.disabled=false;
-    cancel.textContent="Done";
-    approve.hidden=true;
+    const problems=$("upgradeProblems");
+    problems.hidden=true;
+    problems.open=false;
+    problems.lastElementChild.replaceChildren();
+    $("stopUpgrades").disabled=false;
+    $("upgradeProgress").hidden=false;
+    panel.scrollTop=0;
+    try{
+      const {added,stopped}=await queueBulkSelection(chosen,removeCopies,run.version,validScope,batch);
+      if(run.review!==reviewTags || run.href!==current || current!==location.href || suspended) return;
+      const failures=problems.lastElementChild.childElementCount;
+      problems.hidden=!failures;
+      problems.firstElementChild.textContent="Upgrade issues ("+failures+")";
+      const result="Queued "+added+" of "+chosen.length+(chosen.length===1?" upgrade":" upgrades");
+      note([result,stopped && "Stopped · "+stopped,failures && "See Upgrade issues in Videos."].filter(Boolean).join(" · "),"videos");
+    }finally{
+      upgradeBatch=null;
+      $("upgradeProgress").hidden=true;
+      $("skipUpgrade").hidden=true;
+      selection();
+    }
   });
   dialog.showModal();
+}
+let upgradeBatch;
+function stopUpgrades(){
+  if(!upgradeBatch || upgradeBatch.stopped) return;
+  upgradeBatch.stopped=true;
+  $("stopUpgrades").disabled=true;
+  $("upgradeStep").textContent="Stopping · Checking the last queue request…";
+  upgradeBatch.interrupt?.("Stopped");
+}
+click($("stopUpgrades"),stopUpgrades);
+click($("skipUpgrade"),()=>upgradeBatch?.interrupt?.("Skipped availability check"));
+$("upgradeProgress").onkeydown=event=>{if(event.key==="Escape") stopUpgrades();};
+
+// Race only read-only checks. Once admission starts, wait for its receipt
+// even if Stop was pressed, so a retry cannot submit the same upgrade twice.
+async function refreshUpgrade(batch,validScope,refresh){
+  if(!validScope()) throw new Error("Stopped before queueing");
+  let timer,interrupted=false;
+  const valid=()=>!interrupted && validScope();
+  const stop=new Promise((_,reject)=>{
+    batch.interrupt=message=>{
+      interrupted=true;
+      reject(new Error(message));
+    };
+    timer=setTimeout(()=>batch.interrupt("Availability check timed out"),REVIEW_BUDGET_MS);
+  });
+  batch.progress("Checking availability");
+  $("skipUpgrade").hidden=false;
+  try{
+    return await Promise.race([refresh(valid),stop]);
+  }finally{
+    clearTimeout(timer);
+    batch.interrupt=null;
+    $("skipUpgrade").hidden=true;
+    if(!batch.stopped) batch.progress("Queueing");
+  }
 }
 function checkBulkApproval(row,entries,copies,version,history,scope=bulkApprovalScope()){
   const evidence=duplicateEvidence(row);
@@ -4068,30 +4149,38 @@ function bulkApprovalScope(){
   const items=displayedRows();
   return {rows:new Set(items),shared:competingPaths(items)};
 }
-async function queueBulkSelection(chosen,remove,version,validScope){
+async function queueBulkSelection(chosen,remove,version,validScope,batch){
   let added=0,stopped="";
-  for(const {row,entries,copies,context,height,status,history} of chosen){
+  const reason=()=>batch?.stopped?"Already queued downloads will continue.":"Connection, permission or review changed.";
+  for(const [index,{row,entries,copies,context,height,history}] of chosen.entries()){
     if(!validScope()){
-      stopped="Connection, permission or review changed.";
+      stopped=reason();
       break;
+    }
+    if(batch){
+      batch.progress=step=>{
+        $("upgradeStep").textContent=step+" · Upgrade "+(index+1)+" of "+batch.total+" · "+added+" queued · "+tidy(row.info.title,60);
+      };
+      batch.progress("Queueing");
     }
     try{
       if(context!==upgradeContext(row,true)) throw new Error("Selection or destination changed. Review this video again.");
-      status.textContent="Waiting for a queue ticket…";
       // History-only approvals use ordinary v3 admission with a checked history
       // revision. Only measured copies can carry a removal grant.
       const upgrade=history?undefined:{id:row.info.id,sourceId:row.info.sourceId,height,approved:true,remove,
         tokens:copies.map(e=>reviewToken(e.hit))};
-      await submit(row===hlsRow,{row,upgrade,bulk:true,revalidate:()=>{
-        if(!validScope()) throw new Error("Connection, permission or review changed.");
+      await submit(row===hlsRow,{row,upgrade,bulk:true,batch,validScope,revalidate:()=>{
+        if(!validScope()) throw new Error(reason());
         checkBulkApproval(row,entries,copies,version,history);
       }});
       added++;
-      status.textContent="Queued";
     }catch(error){
-      status.textContent=error.offline?"Queue receipt unavailable. Check Queue and Completed before retrying.":error.message;
-      if(error.offline || error.issue?.reason==="review_scope_changed" || !validScope()){
-        stopped=status.textContent;
+      const uncertain=error.offline || error.message===queueReceiptMissing;
+      const message=uncertain?queueReceiptMissing:error.message;
+      if(batch && (!batch.stopped || uncertain))
+        $("upgradeProblems").lastElementChild.append(el("small",row.info.title+" · "+message));
+      if(uncertain || error.issue?.reason==="review_scope_changed" || !validScope()){
+        stopped=uncertain?message:reason();
         break;
       }
     }
@@ -4099,6 +4188,7 @@ async function queueBulkSelection(chosen,remove,version,validScope){
   return {added,stopped};
 }
 click($("bulkUpgrade"),reviewUpgrades);
+click($("resumeUpgrades"),reviewUpgrades);
 function upgradeSaveNotice(){
   return el("small","A collision adds a number. The upgrade embeds detailed source tags and measured quality. "+
     ($("exportSource").checked?"Include the source URL.":"Omit the source URL."));
@@ -4440,6 +4530,7 @@ function compareReview(refresh=false,poll=false){
   const key=roots.length && online && names.length?JSON.stringify([version,incremental,names,details,embedded]):"";
   if(!refresh && !poll && key===comparisonKey && (!key || candidates.every((r,i)=>r===comparedRows[i]))) return;
   comparedRows=candidates;
+  comparisonTask=null;
   clearTimeout(comparisonTimer);
   const run=++comparisonRun;
   comparisonKey=key;
@@ -4459,7 +4550,7 @@ function compareReview(refresh=false,poll=false){
     $("folderState").textContent="Checking folders…";
   }
   if(incremental) pendingComparison=run;
-  comparisonTimer=setTimeout(async()=>{
+  async function compare(){
     if(run!==comparisonRun) return;
     if(suspended || panel.hidden){comparisonKey=null;pendingComparison=undefined;return;}
     const query={op:"compareNames",names,details,refresh,indexMode:poll?"poll":"review"};
@@ -4524,12 +4615,16 @@ function compareReview(refresh=false,poll=false){
       showBulkActions();
       $("folderState").textContent=hint.textContent="Duplicate check failed · Run "+settingPath("refreshFolders");
     }finally{
+      if(comparisonTask?.run===run) comparisonTask=null;
       if(pendingComparison===run){
         pendingComparison=undefined;
         if(run===comparisonRun && online && scanning && !panel.hidden && !suspended) compareReview();
       }
     }
-  },refresh || poll?0:180);
+  }
+  let request;
+  comparisonTask={run,start:()=>request??=compare()};
+  comparisonTimer=setTimeout(comparisonTask.start,refresh || poll?0:180);
 }
 click($("addFolder"),async()=>{
   const field=$("comparePath"),path=field.value.trim();
@@ -4667,6 +4762,9 @@ function reviewTagControls(){
   }
 }
 function resetReviewTags(){
+  stopUpgrades();
+  $("upgradeProblems").hidden=true;
+  $("upgradeProblems").lastElementChild.replaceChildren();
   stoppedReview=null;
   reviewTags=emptyReviewTags();
   mergedReview=false;
@@ -5683,7 +5781,7 @@ function videoCard(row){
     const load=el("button",row.draftHeight!==undefined?"Recheck source quality":"Load details");
     load.className="loadDetails";
     load.disabled=busy;
-    click(load,()=>row.draftHeight!==undefined?refreshDraftSources([row]):loadDetails(row));
+    click(load,()=>row.draftHeight!==undefined?refreshDraftSources([row],true):loadDetails(row));
     card.append(load);
   }
   row.reviewIssue=el("small");
@@ -6199,6 +6297,11 @@ $("savedReviewActions").onkeydown=e=>{
 };
 click($("reviewPending"),async()=>{
   if($("reviewPending").disabled || savedReview) return;
+  if(snapshot?.reviewRecovery && reviewDraftBlocks()){
+    if(!reviewDraft.pending) return;
+    switchPanel("videos");
+    return resumeReviewDraft();
+  }
   const list=savedReviewBatch();
   if(!list.length) return;
   const batchKey=batch=>JSON.stringify(batch.map(item=>[item,snapshot.pendingSources?.[item.id]]));
@@ -6304,8 +6407,6 @@ function renderQueue(){
     const count=" ("+pending.length+")";
     const summary="Saved queue"+count;
     if($("pendingSummary").textContent!==summary) $("pendingSummary").textContent=summary;
-    const action="Review saved queue"+count;
-    if($("reviewPending").textContent!==action) $("reviewPending").textContent=action;
     const pages=$("pendingPage"),limit=reviewLimit(),pagination=pending.length+":"+limit;
     if(pages.dataset.pagination!==pagination){
       const previous=Number(pages.value)||0;
@@ -6854,6 +6955,7 @@ function sharePanel(enabling=false){
 }
 click($("toggle"),()=>{show();sharePanel();});
 function minimize(){
+  stopUpgrades();
   if(snapshot?.reviewRecovery) checkpointReviewDraft(true).catch(()=>{});
   clearTimeout(comparisonTimer);
   comparisonKey=null;
@@ -6875,6 +6977,7 @@ click($("close"),async()=>{
   if(dirty.size) await flush();
 });
 function suspendPanel(){
+  stopUpgrades();
   stoppedReview=null;
   shadow.querySelector(".upgradeDialog[open]")?.close();
   suspended=true;
@@ -7871,6 +7974,7 @@ function refreshSoon(){
   scanTimer=setTimeout(()=>{scanTimer=null;inspectSingle();},350);
 }
 window.addEventListener("pagehide",evt=>{
+  stopUpgrades();
   if(snapshot?.reviewRecovery) checkpointReviewDraft(true).catch(()=>{});
   stoppedReview=null;
   manualLinks();
@@ -8252,6 +8356,7 @@ function playlistProgress(total,phase){
 }
 let playlistIntent="",playlistLookup;
 function revokeReview(){
+  stopUpgrades();
   if(playlistLookup || scanning || stoppedReview){
     playlistLookup=null;
     playlistIntent="";
@@ -8406,11 +8511,13 @@ async function checkVideo(item,{signal,valid,automatic=autoEnabled(),reuse,reque
   const remote=publicPage && (!reuse || stale || !reuse.publicPage && (reuse.row?.info.sourceId || requested));
   const row=!fresh && !remote && reuse?{input:reuse}:await readOne(item,timeout,automatic,label,valid,deadline);
   if(fresh && (!row.input || !valid() || inputInfo(row.input)?.multiple ||
-      inputInfo(row.input)?.sourceId!==item.sourceId || inputInfo(row.input)?.id!==item.id))
+      inputInfo(row.input)?.sourceId!==item.sourceId))
     throw new Error("Could not confirm the original source page");
   if(!row.input && !reuse) return row;
   let input={...combineEvidence(row.input,reuse),requested};
   if("height" in item && publicPage) input=await bindSavedIdentity(input,item.id);
+  if(fresh && (!valid() || inputInfo(input)?.id!==item.id))
+    throw new Error("Could not confirm the original source page");
   if(publicPage && !row.input?.publicPage) input.fallbackPage=item.url;
   const info=inputInfo(input);
   onQuality?.(info);
@@ -8967,6 +9074,7 @@ function reviewDraftControls(){
   const locked=busy || reviewTagBusy || !online || !snapshot?.settings.rights || !$("rights").checked;
   $("resumeReviewDraft").hidden=$("discardReviewDraft").hidden=!compatible;
   $("resumeReviewDraft").disabled=$("discardReviewDraft").disabled=locked;
+  $("resumeUpgrades").disabled=locked || !!hlsRequest || inspectingCopies>0 || !!bulkCheck?.running;
   $("refreshDraftSources").hidden=!rows.some(row=>row.draftSelection && row.deferred);
   $("refreshDraftSources").disabled=locked;
 }
@@ -9105,11 +9213,22 @@ async function resumeReviewDraft(){
     if(url) byPage.set(url,index);
     if(id) byId.set(id,index);
   });
+  const pending=new Map((snapshot.pending||[]).map(item=>[item.id,item]));
   rows=draft.rows.filter(saved=>{
     const key=tagKey(saved);
     return !submittedTabs.has(key) && !dismissedReviewKeys.has(key);
   }).map(saved=>{
     const row=restoreDraftRow(saved);
+    // Use the helper's saved choices only for the same source. Display tags
+    // from a draft cannot establish a saved edit or grant removal authority.
+    const {id,sourceId,sourcePage}=row.info,source=snapshot.pendingSources?.[id];
+    if(mode==="saved" && pending.has(id) && sourceId && source?.sourceId===sourceId && !source.multiple &&
+       (!source.sourcePage || source.sourcePage===sourcePage)){
+      row.recovery={...pending.get(id),url:sourcePage,...snapshot.pendingPreferences?.[id],
+        savedTags:snapshot.pendingTags?.[id]};
+      if(row.deferred) row.deferred.height=row.recovery.height;
+      applyPlaylist(row,row.recovery.playlistMeta);
+    }
     row.reviewOrder=byPage.get(saved.info.sourcePage)??byId.get(saved.info.id);
     return row;
   }).sort((a,b)=>(a.reviewOrder??Infinity)-(b.reviewOrder??Infinity));
@@ -9120,7 +9239,9 @@ async function resumeReviewDraft(){
   await checkpointReviewDraft(true);
   note(["Review restored",accepted.size && accepted.size+" confirmed queued",
     unavailable && unavailable+" source addresses unavailable",missing && "Check Queue and Completed for submissions without a receipt",
-    "Recheck source quality before downloading restored videos"].filter(Boolean).join(" · "),"videos");
+    rows.some(needsUpgradeSource)?
+      "Choose Review remaining upgrades to recheck the remaining videos and confirm your selection.":
+      "Recheck source quality before downloading restored videos"].filter(Boolean).join(" · "),"videos");
 }
 click($("resumeReviewDraft"),resumeReviewDraft);
 click($("discardReviewDraft"),async()=>{
@@ -9134,7 +9255,7 @@ click($("discardReviewDraft"),async()=>{
   selection();
   autoReview();
 });
-async function refreshDraftSources(targets=rows.filter(row=>row.draftSelection && row.deferred)){
+async function refreshDraftSources(targets=rows.filter(row=>row.draftSelection && row.deferred),individual=false){
   if(!targets.length || busy || reviewTagBusy || !online || !snapshot.settings.rights || !$("rights").checked) return;
   const review=reviewTags,href=current;
   const controller=scanning=new AbortController(),{signal}=controller;
@@ -9145,22 +9266,33 @@ async function refreshDraftSources(targets=rows.filter(row=>row.draftSelection &
   busy=true;
   scan.hidden=false;
   scan.textContent="Stop review";
-  let checked=0,started=-Infinity;
+  const heldSites=reviewDraft.active?.state?.heldSites || new Map();
+  let attempted=0,checked=0,held=0,started=-Infinity;
   selection();
   try{
     for(const row of targets){
       const valid=()=>active() && rows.includes(row) && !!row.deferred;
+      if(!valid()) break;
+      const site=reviewSite(row.deferred);
+      if(!individual && heldSites.has(site)){
+        held++;
+        continue;
+      }
       const delay=1000-(performance.now()-started);
       if(delay>0) await Promise.race([stop,new Promise(resolve=>setTimeout(resolve,delay))]);
       if(!valid()) break;
-      note("Rechecking source qualities · "+checked+" of "+targets.length,"videos");
+      note("Rechecking source qualities · "+(++attempted)+" of "+targets.length,"videos");
       started=performance.now();
       let fresh;
       try{
         fresh=await Promise.race([stop,checkVideo(row.deferred,{signal,valid,fresh:true,requested:row.quality})]);
       }catch(error){
         const status=error.status??error.issue?.status;
-        if(error.offline || [401,403,407,429,451,503].includes(status)) break;
+        if(error.offline) break;
+        if(valid() && providerRefusalStatuses.has(status)){
+          heldSites.set(site,status);
+          held++;
+        }
       }
       if(!valid()) break;
       if(!fresh?.best || fresh.info.id!==row.info.id || fresh.info.sourceId!==row.info.sourceId) continue;
@@ -9173,7 +9305,9 @@ async function refreshDraftSources(targets=rows.filter(row=>row.draftSelection &
       card?.replaceWith(videoCard(row));
       checked++;
     }
-    if(active()) note("Source quality checked for "+checked+" of "+targets.length+" videos. Review the selection before downloading.","videos");
+    if(active()) note("Source quality checked for "+checked+" of "+targets.length+" videos. "+
+      (held?held+" on hold after a site refused access. Check individual videos later.":"Review the selection before downloading."),"videos");
+    return active();
   }finally{
     busy=false;
     scanning=null;
@@ -9231,11 +9365,11 @@ async function reconcileActiveDraft(){
 function approvedFile({kind,choice,rendition,ext,height,url}){
   return kind?{kind,choice,rendition,ext,height}:{url,ext,height:height||null};
 }
-async function refreshReviews(selected,stream,upgradeRow,bulk=false){
+async function refreshReviews(selected,stream,upgradeRow,bulk=false,allowed=()=>true){
   const reviewedFile=bulk?upgradeTarget:chosenFile;
   const choices=selected.filter(s=>s.best.rendition).map(s=>s.best.choice);
   const {expired}=choices.length?await send({op:"expiredReviews",choices}):{expired:[]};
-  const valid=()=>!suspended && !panel.hidden && location.href===current && $("rights").checked;
+  const valid=()=>allowed() && !suspended && !panel.hidden && location.href===current && $("rights").checked;
   let changed=false;
   for(const [index,item] of selected.entries()){
     const row=stream?null:rows.find(r=>r.info.id===item.info.id && (upgradeRow?r===upgradeRow:r.checked) &&
@@ -9250,7 +9384,7 @@ async function refreshReviews(selected,stream,upgradeRow,bulk=false){
     const input=row?.input?{...row.input,requested:bulk?file.height:row.quality}:explicit?{files:[],streams:[hlsSource()]}:row?.quality || (local && directTouched && row)?
       {row,files:[file],streams:[]}:local?pageInput:row.input;
     if(!input) return false;
-    note("Refreshing availability · "+(index+1)+" of "+selected.length+"…");
+    if(!bulk) note("Refreshing availability · "+(index+1)+" of "+selected.length+"…");
     let result;
     try{
       result=await reviewBest(input,valid,{trigger:local?"automatic":undefined,
@@ -9259,6 +9393,7 @@ async function refreshReviews(selected,stream,upgradeRow,bulk=false){
       if(changed) draw();
       throw error;
     }
+    if(!valid()) return false;
     const {best}=result;
     const same=best && file.url===best.url && file.height===best.height && file.ext===best.ext &&
       file.rendition===best.rendition;
@@ -9409,10 +9544,12 @@ async function submit(stream,confirmation){
     const {path:destination,folderId}=snapshot.destination;
     const settingsCurrent=()=>active() && $("rights").checked &&
       JSON.stringify(reviewed)===JSON.stringify(config()) && (!folderVersion || folderVersion===snapshot.folderVersion);
-    note("Sending selection to the local queue…");
+    if(!confirmation?.batch) note("Sending selection to the local queue…");
     await flush();
     for(let attempt=0; ;attempt++){
-      if(!await refreshReviews(selected,stream,confirmation?.row,confirmation?.bulk)) return declined("Selection changed. Review the replacement before downloading.");
+      const refresh=valid=>refreshReviews(selected,stream,confirmation?.row,confirmation?.bulk,valid);
+      const ready=confirmation?.batch?await refreshUpgrade(confirmation.batch,confirmation.validScope,refresh):await refresh();
+      if(!ready) return declined("Selection changed. Review the replacement before downloading.");
       if(!settingsCurrent() || JSON.stringify(selected)!==JSON.stringify(selectedFiles()))
         return declined("Selection or settings changed. Review again.");
       try{
@@ -9425,7 +9562,7 @@ async function submit(stream,confirmation){
           confirmation?.revalidate?.();
           const submissionId=snapshot?.reviewRecovery?await checkpointSubmission(batch):undefined;
           try{
-            if(submissionId){
+            if(submissionId || confirmation?.batch){
               if(!settingsCurrent()) throw new Error("Selection or settings changed. Review again.");
               confirmation?.revalidate?.();
             }
@@ -9445,7 +9582,8 @@ async function submit(stream,confirmation){
           }
           const exactReceipt=acceptedRows(reply,batch);
           if(submissionId && exactReceipt) finishDraftSubmission(submissionId,exactReceipt);
-          if(submissionId && !exactReceipt && !keepReview) throw new Error(queueReceiptMissing);
+          const receiptRequired=submissionId || (confirmation?.batch && snapshot?.reviewRecovery);
+          if(receiptRequired && !exactReceipt && !keepReview) throw new Error(queueReceiptMissing);
           if(keepReview){
             let receipt=exactReceipt,state=reply;
             if(!receipt){
@@ -9503,7 +9641,7 @@ async function submit(stream,confirmation){
       if(active()) draw();
       jobs(reply);
     }
-    if(active()){
+    if(active() && !confirmation?.batch){
       note(reply.note,"videos");
       if(!confirmation?.bulk && started===navigation && !document.hidden && !panel.hidden && !$("sticky").checked) switchPanel("jobs");
       note(reply.note+(Object.keys(watch).length?" · Linked tabs close after saving.":" · You can close this tab."),"jobs");
@@ -9513,7 +9651,7 @@ async function submit(stream,confirmation){
   } catch(error) {
     recordDebug(session,event,{...context,...debugFailure(error),...submissionTiming()});
     if(!keepReview && !confirmation && active() && routing()) for(const row of displayedRows()) delete row.route;
-    if(snapshot?.onDemand && error.message!==queueReceiptMissing) await status();
+    if(!confirmation?.batch && snapshot?.onDemand && error.message!==queueReceiptMissing) await status();
     if(stream && active() && selected[0].best.choice===hlsReady?.choice) hlsError=error.message;
     if(keepReview && active()){
       const message=(added.length?"Queued "+added.length+" · ":"")+error.message;

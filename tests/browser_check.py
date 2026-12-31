@@ -1325,7 +1325,7 @@ def check_bulk_upgrades(js,click,clickNode,web,request,url,tmp):
         clickNode('.upgradeDialog fieldset:nth-of-type(2) .bulkVideo input')
         assert '3 copies selected for removal' in dialog_text()
         click('queueBulkUpgrades')
-        until(lambda:'Queued 2 of 2' in (dialog_text() or ''))
+        until(lambda:js("return !root.querySelector('dialog[open]') && $('note').textContent.includes('Queued 2 of 2')"))
         assert len(seen)==5
         assert {j['title']:{Path(c.path).name for c in j['upgradeCopies']} for j in q.waiting}=={
             'Bulk one':{'Bulk one.mp4','Bulk one (2).mp4'},'Bulk two':{'Bulk two.mp4'}}
@@ -1346,9 +1346,8 @@ def check_bulk_upgrades(js,click,clickNode,web,request,url,tmp):
         clickNode('.upgradeDialog fieldset:nth-of-type(2) .bulkVideo input')
         clickNode('.upgradeDialog .bulkRemove input')
         click('queueBulkUpgrades')
-        until(lambda:'Queued 1 of 1 upgrade' in (dialog_text() or ''))
+        until(lambda:js("return !root.querySelector('dialog[open]') && $('note').textContent.includes('Queued 1 of 1 upgrade')"))
         assert [j['title'] for j in q.waiting]==['Bulk one'] and not q.waiting[0]['removeCopies']
-        clickNode('.upgradeDialog .actionRow button:first-child')
         js("""const card=[...$('results').querySelectorAll('article')].find(n=>n.querySelector('label.item').textContent.startsWith('Bulk two'));
               card.id='remainingBulkVideo'; card.querySelector('.folderCandidates').parentElement.open=true""")
         clickNode('#remainingBulkVideo .upgradeCandidate')
