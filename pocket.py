@@ -37,6 +37,7 @@ import hls
 import discovery
 from discovery import HOSTS
 import firefox_session
+import engine
 import random
 from library_index import FolderPass, InspectionStore, approved_device, nfs_mount, registered_nfs
 from hls import Problem, Denied, ReservationError
@@ -44,7 +45,7 @@ from hls import Problem, Denied, ReservationError
 ROOT = Path(__file__).resolve().parent
 PRIVATE = ROOT / 'private'
 LIBRARY = Path.home() / 'Downloads' / 'TubeArr'
-ADDRESS = ('127.0.0.1', 38647)
+ADDRESS = engine.ADDRESS
 HOST = '%s:%d' % ADDRESS
 MAX_BODY = 4_000_000
 MAX_LOG_BYTES = 64 * 1024
@@ -56,6 +57,11 @@ except OSError:
 if not re.fullmatch(r'[0-9]+[.][0-9]+[.][0-9]+',VERSION):
     sys.exit(f'VERSION received {VERSION[:40]!r}. Use three numbers such as 1.0.0.')
 
+
+BUILD = (ROOT/'DEV_BUILD').read_text().strip() if (ROOT/'DEV_BUILD').exists() else ''
+if BUILD and not re.fullmatch('[a-f0-9]{8}', BUILD):
+    sys.exit('Invalid development build identifier')
+DISPLAY_VERSION = VERSION + (' · Dev ' + BUILD if BUILD else '')
 
 TOKENS = ('title','id','author','uploader','published','date','uploaddate','quality','height',
           'playlist','site','headline','duration','tags','genre','language','views','likes','comments','categories')
@@ -1204,16 +1210,24 @@ def normalize_tags(tags, *, user):
             yield None, tag
 
 
-def tag_edit(edit):
-    if not isinstance(edit,dict) or set(edit)!={'mode','tags'} or edit['mode'] not in ('merge','replace'):
-        raise Problem('Tag edit needs a mode of merge or replace and a tags list')
+def tag_edit(edit, *, waiting=False):
+    modes = ('merge','replace','remove')
+    if waiting:
+        modes += ('reset',)
+    if not isinstance(edit,dict) or set(edit)!={'mode','tags'} or edit['mode'] not in modes:
+        mode = edit.get('mode') if isinstance(edit,dict) else None
+        raise Problem(f"Tag edit mode received {mode!r}. Use a mode of {' or '.join(modes)} and a tags list")
     validate_tags(edit['tags'],'User tags')
+    if edit['mode']=='reset' and edit['tags']:
+        raise Problem('Tag edit mode reset requires an empty tags list')
     return edit['mode'], list(normalize_tags(edit['tags'],user=True))
 
 
 def resolve_tags(detected, edit):
     mode, user = edit
     plain, keyed = {}, {}
+    if mode=='remove':
+        return remove_tags(detected,user)[0]
     baseline = normalize_tags(detected,user=False) if mode=='merge' else ()
     for key, tag in itertools.chain(baseline,user):
         if key is None:
@@ -1223,6 +1237,15 @@ def resolve_tags(detected, edit):
     result = [*plain,*keyed.values()]
     validate_tags(result,'Effective tags')
     return result
+
+
+def remove_tags(detected, user):
+    # Resolve duplicate keys first so removing the visible value cannot
+    # silently restore an older value from the same metadata.
+    current = resolve_tags(detected, ('merge', []))
+    removed = {tag for _, tag in user}
+    result = [tag for tag in current if tag not in removed]
+    return result, len(current)-len(result)
 
 
 def checked_edited_tags(tags):
@@ -1393,7 +1416,7 @@ def validate(item, config, *, reviewed=False, resolve_choice=None):
                 pattern=config['pattern'], nameLimit=config['nameLimit'],
                 exportSource=config.get('exportSource') is True,
                 privateSourceId=source.get('sourceId') if 'sourcePage' not in source else None,
-                fixedQuality=fixed, fixedAudio=(choice.variant.audio,choice.variant.language) if audio else None,
+                initialHeight=height, fixedQuality=fixed, fixedAudio=(choice.variant.audio,choice.variant.language) if audio else None,
                 reviewMinimum=config['minimum'],
                 ticket=secrets.token_hex(8), **edited,
                 state='Queued', received=0, total=None, cancel=threading.Event(),
@@ -1557,7 +1580,7 @@ def stream_layout(path):
     return data['streams']
 
 
-def embed_tags(stage, job, tags, measured):
+def embed_tags(stage, job, tags, measured, *, timing=None):
     target = stage.with_name('tagged')
     if STRUCTURED_TAG in tags:
         # Retain meaningful existing conventional descriptions. The structured
@@ -1582,9 +1605,10 @@ def embed_tags(stage, job, tags, measured):
     output = ['-f', 'webm'] if job['ext']=='webm' else [
         '-movflags', 'use_metadata_tags', '-f', 'mp4']
     metadata = [arg for k,v in tags.items() for arg in ('-metadata',k+'='+v)]
+    filters = timing.embedding_filters() if timing else []
     subprocess.run(['/usr/bin/ffmpeg', '-nostdin', '-v', 'error', '-n',
                     '-protocol_whitelist', 'file', '-format_whitelist', 'mov,matroska,webm',
-                    '-i', stage, '-map', '0', '-c', 'copy', *metadata,
+                    '-i', stage, '-map', '0', '-c', 'copy', *filters, *metadata,
                     *output, target], check=True, timeout=600, stderr=subprocess.DEVNULL)
     result = verify(target,job['minimum'],ext=job['ext'],expected_tags=tags)
     if (any(result[key]!=measured[key] for key in ('width','height','codec_name'))
@@ -2201,6 +2225,13 @@ def restored_details(item,video_id,stamp):
     result = {key:page[key] for key in SAVE_PAGE_FIELDS if key in page}
     result.update(save_measurements(item),**stored_source(item,video_id))
     result.update(savedAt=stamp,occurrence=item['occurrence'])
+    # Only private history holds this pair. Never accept it from a session row,
+    # copy it into exported metadata or infer it from today's routing rules.
+    path, identity = item.get('savedFolder'), item.get('savedFolderId')
+    if (isinstance(path,str) and path.startswith('/') and '\0' not in path
+            and '..' not in Path(path).parts and str(Path(path))==path
+            and isinstance(identity,str) and re.fullmatch(r'[0-9]+:[0-9]+',identity)):
+        result.update(savedFolder=path,savedFolderId=identity)
     return result
 
 
@@ -2371,7 +2402,7 @@ LOG_CHOICES = {
                'track_mismatch','request_failed','offline','refused','playlist_changed','incomplete_segment',
                'transfer_failed','cancelled','below_minimum','assembly_failed','verification_failed',
                'height_mismatch','video_codec','audio_codec','duration_mismatch','start_mismatch',
-               'invalid_timing','packet_timing','incomplete_timeline'),
+               'invalid_timing','packet_timing','incomplete_timeline','incomplete_audio'),
     'tag': hls.REPORT_TAGS,
     'attribute': hls.REPORT_ATTRIBUTES,
     'encoding': ('br','deflate','zstd','gzip','unknown')
@@ -2386,9 +2417,9 @@ LOG_RANGES = {'sources':(0,64),'source':(1,64),'line':(1,hls.MAX_PLAYLIST),
               'session':(0,2**32-1),'step':(1,65536),'variant':(1,hls.MAX_VARIANTS),
               'retries412':(0,3),'elapsedMs':(0,86400000),'attempt':(1,65536),
               'segment':(1,hls.MAX_SEGMENTS),'segmentsDone':(0,2*hls.MAX_SEGMENTS),'hlsParallel':(1,10),
-              'ffmpegExit':(-255,255),'aacRateHz':(8000,96000),
+              'ffmpegExit':(-255,255),'aacRateHz':(8000,96000),'audioFrames':(1,hls.MAX_SECONDS*96000//hls.AAC_SAMPLES+1),
               **{key:(-1000*hls.MAX_SECONDS,1000*hls.MAX_SECONDS)
-                 for key in ('deltaMs','aacPeakMs','aacEndMs','aac48PeakMs')}}
+                 for key in ('deltaMs','aacPeakMs','aacEndMs','aac48PeakMs','sourceGapMs','sourceDriftMs')}}
 
 
 def log_entry(data, now, limit=250):
@@ -2511,7 +2542,9 @@ def session_row(item, completed=False):
         notes = item.get('state','').split(' · ')
         row['state'] = ' · '.join(note for note in notes if note in (
             'Saved','Saved video','metadata failed','tags embedded',
-            'tag embedding failed, original kept','corrected AAC rate to 48 kHz')) or 'Saved'
+            'tag embedding failed, original kept','corrected AAC rate to 48 kHz','corrected packet timestamps')
+            or re.fullmatch(r'verified source audio ended (?:[1-9]?[0-9]|[1-4][0-9]{2}|500) ms earlier',note)
+            or re.fullmatch(r'verified alternative source at [1-9][0-9]{0,3}p',note)) or 'Saved'
     return row
 
 
@@ -2790,6 +2823,8 @@ class Queue:
                               ((slots[i].get('occurrence') if i<len(slots) and slots[i] else None)==row.get('occurrence'))),None)
             if surviving is not None:
                 used.add((key,surviving))
+                if surviving<len(slots) and (slots[surviving] or {}).get('savedFolder'):
+                    row['canOpenFolder'] = True
                 history.append(dict(row,ticket=secrets.token_hex(8),state=row['state']+' · previous session',
                                     retry=False,idle=None,resumable=False))
         self.history = history
@@ -2927,6 +2962,40 @@ class Queue:
             self.observe_folder(location)
             process = self.start_folder_opener(location['path'])
         return self.folder_opened(process,'download folder')
+
+    def open_completed_folder(self,data):
+        ticket = data.get('ticket')
+        changed = 'Saved folder unavailable or changed. Refresh Completed and check the original folder.'
+        if (set(data)!={'op','ticket'} or not isinstance(ticket,str)
+                or not re.fullmatch('[a-f0-9]{16}',ticket)):
+            raise Problem('Opening a saved folder requires one completed ticket.')
+        with self.guard:
+            item = next((row for row in self.history if row['ticket']==ticket),None)
+            if self.stopping or not item or not item.get('canOpenFolder'):
+                raise Problem(changed)
+            slot = next((s for s in self.details.get(item['id'],()) if s and
+                         s['occurrence']==item['occurrence'] and s['savedAt']==item['savedAt']),None)
+            if not slot or not slot.get('savedFolder'):
+                raise Problem(changed)
+            path = slot['savedFolder']
+
+        def verify(deadline):
+            fd = open_directory_chain(Path(path),lambda:None,[slot['savedFolderId']])
+            try:
+                if not os.access('.',os.R_OK|os.X_OK,dir_fd=fd):
+                    raise PermissionError
+            finally:
+                os.close(fd)
+        try:
+            task = self.scan_checks.start(('open',path),verify,share=False)
+            self.scan_checks.result(task)
+        except (OSError,ValueError):
+            raise Problem(changed) from None
+        with self.guard:
+            if self.stopping or not any(row is item for row in self.history):
+                raise Problem(changed)
+            process = self.start_folder_opener(path)
+        return self.folder_opened(process,'saved folder')
 
     @staticmethod
     def start_folder_opener(path):
@@ -3511,6 +3580,39 @@ class Queue:
             self.pending_preferences = {k:v for k,v in self.pending_preferences.items() if k in items}
         self.pending_error = False
 
+    def retry_history(self):
+        if self.history_error and self.records_path:
+            try:
+                save_history(self.records_path, self.records, self.details)
+                self.history_error = False
+            except OSError:
+                pass
+
+    def control(self, command):
+        with self.guard:
+            if command == b'status':
+                return dict(self.badge(), pending=len(self.pending), completed=len(self.history),
+                            onDemand=self.on_demand, policy=self.config['closePolicy'],
+                            sessionError=self.session_error or self.pending_error or self.history_error,
+                            version=DISPLAY_VERSION,
+                            reviewing=self.reviewing)
+            if command not in (b'stop', b'update'):
+                return dict(error='Unknown engine command')
+            if self.active or self.waiting or self.reviewing or (command == b'update' and self.failed):
+                return dict(error='Finish or cancel jobs, retries and reviews before stopping')
+            try:
+                self.retry_checkpoint()
+            except Problem as exc:
+                return dict(error=str(exc))
+            self.retry_history()
+            if self.session_error or self.pending_error or self.history_error:
+                return dict(error='Queue or history changes not saved. Check private/ and available space')
+            self.stopping = True
+            self.scan_revoked.set()
+            for job in self.failed.values():
+                self.discard_partial(job)
+            return dict(note='Stopping')
+
     def tick(self, now=None):
         now = time.monotonic() if now is None else now
         if now<self.next_poll or self.stopping:
@@ -3535,7 +3637,10 @@ class Queue:
                 return
             if self.idle_since is None:
                 self.idle_since = now
-            if now-self.idle_since < IDLE_SECONDS or (self.session_error and self.session_path):
+            if now-self.idle_since < IDLE_SECONDS or self.session_error:
+                return
+            self.retry_history()
+            if self.history_error:
                 return
             jobs = [*self.active.values(), *self.waiting, *self.failed.values()]
             pending = {j['id']:j['height'] for j in jobs if not j.get('discard')}
@@ -4204,30 +4309,68 @@ class Queue:
                 not isinstance(ticket,str) or not re.fullmatch('[0-9a-f]{16}',ticket) for ticket in tickets)
                 or len(set(tickets))!=len(tickets)):
             raise Problem('Select distinct waiting tickets')
-        edit = tag_edit(data.get('edit'))
+        mode,user = tag_edit(data.get('edit'),waiting=True)
         waiting = {job['ticket']:job for job in self.waiting}
         if any(ticket not in waiting for ticket in tickets):
             raise Problem('Selection changed. Select only jobs that are still waiting')
+
+        def apply(job,tags,edited):
+            # A missing tag list and an explicit empty replacement differ on recovery.
+            info = job['info'].copy()
+            if tags is None:
+                info.pop('tags',None)
+            else:
+                info['tags'] = tags
+            job['info'] = info
+            if edited is None:
+                job.pop('editedTags',None)
+            else:
+                job['editedTags'] = edited
+
         changes = []
+        removed = 0
         for ticket in tickets:
             job = waiting[ticket]
-            tags = resolve_tags(job['info'].get('tags',[]),edit)
-            if job.get('editedTags')!=tags:
-                changes.append((job,job['info'],job.get('editedTags'),tags))
-        for job, info, _, tags in changes:
-            job.update(info=dict(info,tags=tags),editedTags=tags)
+            info = job['info']
+            previous = info.get('tags'),job.get('editedTags')
+            if mode=='reset':
+                if 'waitingTagBase' not in job:
+                    continue
+                updated = job['waitingTagBase']
+            else:
+                if mode=='remove':
+                    tags,count = remove_tags(info.get('tags',[]),user)
+                    if not count:
+                        continue
+                    removed += count
+                else:
+                    tags = resolve_tags(info.get('tags',[]),(mode,user))
+                    if mode=='merge' and tags==info.get('tags',[]):
+                        continue
+                if job.get('editedTags')==tags:
+                    continue
+                updated = tags,tags
+            changes.append((job,previous,updated))
+        for job,_,updated in changes:
+            apply(job,*updated)
         self.checkpoint()
         if self.session_error:
-            for job, info, previous, _ in changes:
-                job['info'] = info
-                if previous is None:
-                    job.pop('editedTags')
-                else:
-                    job['editedTags'] = previous
+            for job,previous,_ in changes:
+                apply(job,*previous)
             raise Problem('Could not save tag edits. Check private/session.json and try again')
-        for job, _, _, _ in changes:
-            self.event(job,'Waiting tags updated with '+edit[0])
-        return f'Tags saved for {len(tickets)} waiting jobs'
+        for job,previous,_ in changes:
+            # Only the effective edit survives a restart. Reset belongs to this waiting ticket.
+            if mode=='reset':
+                job.pop('waitingTagBase')
+            else:
+                job.setdefault('waitingTagBase',previous)
+            self.event(job,'Waiting tags updated with '+mode)
+        affected = f"{len(changes)} waiting job"+('' if len(changes)==1 else 's')
+        if mode=='remove':
+            return f"Removed {removed} tag"+('' if removed==1 else 's')+f" from {affected}"
+        if mode=='reset':
+            return f'Tags reset for {affected}'
+        return f'Tags saved for {affected}'
 
     def action(self, data):
         if not isinstance(data, dict):
@@ -4304,6 +4447,8 @@ class Queue:
             return dict(png=artwork(data.get('name'),poster=True))
         if op == 'openFolder':
             return self.open_download_folder(data)
+        if op == 'openCompletedFolder':
+            return self.open_completed_folder(data)
         if op == 'openCandidateFolder':
             return self.open_candidate_folder(data)
         # Validate the chosen destination outside the queue lock. If settings change during
@@ -4764,12 +4909,13 @@ class Queue:
             pending = list(self.active.values()) + list(self.waiting)
             unchanged = op=='status' and data.get('seenVersion')==self.seen_version
             return dict(settings=self.config, discovery=True, scanBounds=SCAN_BOUNDS, embeddedComparison=True,
-                        indexProgress=self.index_progress(),folderVersion=self.folder_version, helperVersion=VERSION,destination=location,
+                        indexProgress=self.index_progress(),folderVersion=self.folder_version, helperVersion=VERSION, helperBuild=BUILD,
+                        destination=location,
                         onDemand=self.on_demand, note=note, events=list(self.events), watch=signals,
                         pending=self.review_list(), pendingError=self.pending_error,
                         pendingTitles=self.pending_titles, pendingSources=self.pending_sources, pendingTags=self.pending_tags,
                         pendingPreferences=self.pending_preferences,
-                        tagEditing=True, candidateInspection=True, updateUserscript=self.legacy_panel,
+                        tagEditing=True, waitingTagReset=True, candidateInspection=True, updateUserscript=self.legacy_panel,
                         candidateUpgrade=os.access('/usr/bin/ffmpeg',os.X_OK),
                         candidateTagging=os.access('/usr/bin/ffmpeg',os.X_OK), routeVersion=self.route_version,
                         canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
@@ -4796,12 +4942,21 @@ class Queue:
     @staticmethod
     def summary(job):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
+        if 'initialHeight' in job:
+            data.update(initialHeight=job['initialHeight'],fixedQuality=job['fixedQuality'])
+            if job['info'].get('heights'):
+                data['listedHeights'] = job['info']['heights']
+        if job.get('sourceChecks'):
+            data['sourceChecks'] = list(job['sourceChecks'])
+        if job.get('filename') and 'measuredWidth' in job:
+            data.update(measuredHeight=job['measuredHeight'],measuredWidth=job['measuredWidth'])
         if job.get('retry') and (page:=retry_page(job)):
             data['sourcePage']=page
         if 'location' in job and not job.get('filename'):
             data['destination'] = job['location']['path']
         if job['state']=='Queued':
             data['tags'] = job['info'].get('tags',[])
+            data['canResetTags'] = 'waitingTagBase' in job
         if job.get('redirects'):
             data.update(redirects=job['redirects'],redirectHostChanged=job.get('redirectHostChanged',False))
         if job.get('hls'):
@@ -4810,10 +4965,10 @@ class Queue:
                 data['retried410'] = True
             if job.get('timingRetry'):
                 data['timingRetry'] = True
-            if job.get('filename') and 'measuredWidth' in job:
-                data.update(measuredHeight=job['measuredHeight'],measuredWidth=job['measuredWidth'])
             if 'hlsParallel' in job:
                 data['hlsParallel'] = job['hlsParallel']
+            if 'audioEvidence' in job:
+                data['audioEvidence'] = job['audioEvidence']
             if 'hlsFailure' in job:
                 data['hlsFailure'] = job['hlsFailure']
             if job.get('filename') and 'hlsCodec' in job:
@@ -4883,7 +5038,7 @@ class Queue:
                 completed['height'] = job['measuredHeight']
             if 'publication' in job:
                 self.publications[job['ticket']] = job['publication']
-                completed.update(canDelete=True,hasMetadata=len(job['publication'][2])==2)
+                completed.update(canOpenFolder=True,canDelete=True,hasMetadata=len(job['publication'][2])==2)
             self.history.appendleft(completed)
             self.prune_publications()
             if job.get('tab'):
@@ -4896,6 +5051,7 @@ class Queue:
 
     def start_job(self, job, immediate=False):
         self.waiting.remove(job)
+        job.pop('waitingTagBase',None)
         job.pop('spaceError',None)
         job['state'] = 'Preparing'
         job['immediate'] = immediate
@@ -4980,13 +5136,16 @@ class Queue:
             files = {dest.name:video}
             job['publication'] = library,folder,files
             job['measuredHeight'] = measured['height']
+            if 'width' in measured:
+                job['measuredWidth'] = measured['width']
             job['savedAt'] = self.clock()
             if 'started' in job:
                 job['elapsedMs'] = max(0,round(1000*(self.monotonic()-job['started'])))
             times = self.records.setdefault(job['id'], [])
             slots = self.details.setdefault(job['id'],[None]*len(times))
             job['occurrence'] = secrets.token_hex(8)
-            slots.append(save_details(job,measured))
+            slots.append(dict(save_details(job,measured),savedFolder=str(library),
+                              savedFolderId=f'{folder[0]}:{folder[1]}'))
             times.append(job['savedAt'])
             self.seen_version = secrets.token_hex(16)
             try:
@@ -5043,6 +5202,23 @@ class Queue:
         tracks=tuple(ref for ref in choice.manifests if ref[0] in choice.variant.urls)
         return tracks,choice.origin,choice.retry_origin,choice.shared_hosts,choice.segment_origin
 
+    @staticmethod
+    def source_check(job,action,height,error=None):
+        # Only retain bounded, address-free measurements for this ticket.
+        issue = error.issue if error else {}
+        parts = [action, f'{height}p' if height else 'Unknown height']
+        for key in ('stage','track','reason'):
+            value = issue.get(key)
+            if isinstance(value,str) and re.fullmatch('[a-z_]{1,40}',value):
+                parts.append(value.replace('_',' '))
+        for key,fmt in [('segment','segment {}'),('status','HTTP {}'),('deltaMs','{} ms')]:
+            if type(issue.get(key)) is int:
+                parts.append(fmt.format(issue[key]))
+        checks = job.setdefault('sourceChecks',[])
+        if len(checks)>=12:
+            del checks[1]
+        checks.append(' · '.join(parts))
+
     def replacement(self,job,client,failure,failed_tracks,*,checked=None,rejected=None):
         page=job_source(job).get('sourcePage')
         if not page or not page.startswith('https://') or job['info'].get('multiple'):
@@ -5068,28 +5244,40 @@ class Queue:
                 return False
             checked.add(candidate)
             if discovery.expired(source['url'],self.clock()):
+                self.source_check(job,'Expired link',source['height'])
                 if not rejected:
                     rejected=Problem('Signed link already expired',reason='expired')
                 return False
             return True
 
-        timing=failure and failure.issue.get('reason')=='duration_mismatch'
+        timeline = failure and self.media_failure(failure)
         def add(height,choice=None,file=None):
-            # Signed URLs can rotate without changing the failing encoding.
-            if timing and height==job['height'] and (not job['fixedQuality'] or
-                    (choice and choice.variant.urls==job['hls'].variant.urls)):
-                return
             if not height or (job['fixedQuality'] and height!=job['height']):
+                self.source_check(job,'No confirmed height' if not height else 'Different fixed quality',height)
                 return
             variant=choice.variant if choice else None
             if job['fixedAudio'] and (not choice or job['fixedAudio']!=(variant.audio,variant.language)):
+                self.source_check(job,'Different audio',height)
                 return
             audio=0 if not choice or variant.default else (3 if not variant.automatic else
                 1 if language and variant.language.lower().split('-')[0]==language else 2)
             options.append(((-height,bool(choice),audio),choice,file))
         for file in result['files']:
-            if fresh(file) and not (failure and file['url']==job.get('url')):
+            if not fresh(file):
+                continue
+            if ('direct',file['url']) in failed_tracks:
+                self.source_check(job,'Previously failed file',file['height'])
+                continue
+            try:
                 add(file['height'] or probe_resolution(client,file['url']),file=file)
+            except Denied:
+                raise
+            except Problem as exc:
+                if exc.issue.get('reason')=='cancelled':
+                    raise
+                client.check()
+                self.source_check(job,'File probe failed',file['height'],exc)
+                rejected=exc
         if os.access('/usr/bin/ffmpeg',os.X_OK):
             for source in result['streams']:
                 client.check()
@@ -5110,8 +5298,12 @@ class Queue:
                     if exc.issue.get('reason')=='cancelled':
                         raise
                     client.check()
+                    self.source_check(job,'Playlist check failed',source['height'],exc)
                     rejected=exc
-        for key,choice,file in discovery.ranked(options):
+        ranked = discovery.ranked(options)
+        if timeline:
+            ranked.sort(key=lambda item:-item[0][0]!=job['height'])
+        for key,choice,file in ranked:
             client.check()
             retried=False
             try:
@@ -5124,12 +5316,14 @@ class Queue:
                         tracks=client.reviewed_tracks
                     else:
                         tracks=reviewed[choice]
-                    if self.track_identity(choice) in failed_tracks:
-                        rejected=rejected or failure
+                    failed_media = getattr(failure,'failed_media',None)
+                    if (self.track_identity(choice) in failed_tracks or (failed_media and
+                            hls.media_identity(tracks[failed_media[0]])==failed_media[1])):
+                        self.source_check(job,'Previously failed stream',-key[0])
                         continue
                     if failure and failure.issue.get('status') in (404,410):
                         # A fresh manifest can still point at the missing segment.
-                        # Check just its headers before committing to that rendition.
+                        # Verify the corresponding part returns media before switching.
                         stage=failure.issue.get('stage','')
                         index=int(stage.startswith('audio_'))
                         if stage.endswith(('_segment','_init')) and index<len(tracks):
@@ -5139,8 +5333,11 @@ class Queue:
                                      track.segments[min(part,len(track.segments)-1)])
                             if address:
                                 client.restore(choice)
+                                def sample(response,size):
+                                    if not response.read(1):
+                                        raise Problem('Empty replacement segment',reason='incomplete_segment',stage=stage)
                                 def probe():
-                                    client.get(address,consume=lambda response,size:None,stage=stage,
+                                    client.get(address,consume=sample,stage=stage,
                                                parent=choice.variant.urls[index],
                                                segment=part+1 if stage.endswith('_segment') else None)
                                 try:
@@ -5159,6 +5356,7 @@ class Queue:
                     raise
                 client.check()
                 exc.issue.setdefault('stage','media')
+                self.source_check(job,'Alternative rejected',-key[0],exc)
                 rejected=exc
                 continue
             height=-key[0]
@@ -5176,13 +5374,13 @@ class Queue:
                             ext=file['ext'] if file else 'mp4',minimum=min(height,self.config['minimum']),override=override)
         if original and result.get('identified') and not fallback and not result.get('fallback'):
             return self.replacement(job,client,failure,failed_tracks,checked=checked,rejected=rejected)
-        if job['fixedQuality'] or job['fixedAudio']:
-            raise Problem('Explicit quality or audio unavailable. Choose another option on the source page')
-        if timing:
-            failure.issue['stage']='verification'
-            detail=str(rejected) if rejected else 'No other usable quality'
+        if timeline:
+            detail = str(rejected) if rejected else ('No other source for explicit quality or audio'
+                     if job['fixedQuality'] or job['fixedAudio'] else 'No other usable quality')
             failure.args=(str(failure)+' · '+detail,)
             raise failure
+        if job['fixedQuality'] or job['fixedAudio']:
+            raise Problem('Explicit quality or audio unavailable. Choose another option on the source page')
         if rejected:
             # Keep the request stage and HTTP status without exposing signed addresses.
             status=rejected.issue.get('status')
@@ -5208,7 +5406,9 @@ class Queue:
                 try:
                     return hls.transfer(client,job,stage,self.pacer,
                                         reserve=reserve_video if job['preallocate'] else None)
-                except Problem:
+                except Problem as exc:
+                    if self.media_failure(exc) and client.reviewed_tracks:
+                        self.exclude_failed_media(exc,client.reviewed_tracks)
                     failed_tracks.add(self.track_identity(job['hls']))
                     raise
             self.fetch(job,stage,self.pacer)
@@ -5251,6 +5451,10 @@ class Queue:
                        str(failure) if failure else 'Signed link expired before transfer')
         for number in range(1 if verification else 2):
             gate()
+            if failure:
+                self.source_check(job,'Transfer failed',job['height'],failure)
+                if not job.get('hls'):
+                    failed_tracks.add(('direct',job['url']))
             job['state']=action
             delay=random.uniform(0,.5*2**number)
             with self.guard:
@@ -5272,16 +5476,20 @@ class Queue:
                     job['partial']=staging_folder(library)
                     stage=Path(job['partial'].name)/'video'
                     for key in ('etag','resumeUrl','retried410','sample','segmentsDone','hlsFailure','goneMedia',
-                                'aacFrames48','segmentFailed'):
+                                'aacFrames48','segmentFailed','timingRetry','audioEvidence','sourceEndMs'):
                         job.pop(key,None)
                     job.update(received=0,total=None,resuming=False)
                 with self.guard:
                     self.authorized(job)
                     job.update(replacement)
+                    self.source_check(job,'Alternative selected',job['height'])
                     job.pop('httpStatus',None)
                     job.update(hlsParallel=self.config['hlsParallel'],expires=self.clock()+hls.REVIEW_SECONDS)
-                    cause=('Video duration mismatch' if verification and verification.issue.get('reason')=='duration_mismatch'
-                           else 'Verification failed' if verification else 'Link refreshed')
+                    media_recovery = verification and self.media_failure(verification)
+                    if media_recovery:
+                        job['mediaRecovery'] = True
+                    cause=('Checking alternative source' if media_recovery else
+                           'Verification failed' if verification else 'Link refreshed')
                     job['recovery']=f"{cause} · {job['height']}p selected"
                     self.event(job,job['recovery'])
                 if stale():
@@ -5297,6 +5505,21 @@ class Queue:
                 failure=exc
         raise Problem('Link refresh exhausted · '+(str(failure) if failure else 'source still expired'),
                       **(failure.issue if failure else {}))
+
+    @staticmethod
+    def media_failure(failure):
+        issue = failure.issue
+        if issue.get('reason')=='assembly_failed':
+            return issue.get('assembly') in ('missing_audio','missing_video','timing','corrupt','codec','format')
+        return (issue.get('reason') in ('duration_mismatch','start_mismatch','audio_codec','incomplete_audio',
+                                        'packet_timing','invalid_timing','incomplete_timeline')
+                or (issue.get('reason')=='verification_failed' and issue.get('track')=='audio'))
+
+    @staticmethod
+    def exclude_failed_media(failure,tracks):
+        issue = failure.issue
+        index = 0 if issue.get('track')=='video' or issue.get('assembly')=='missing_video' else -1
+        failure.failed_media = index,hls.media_identity(tracks[index])
 
     @staticmethod
     def recoverable_transfer(failure,status):
@@ -5318,11 +5541,20 @@ class Queue:
             variant = job['hls'].variant
             tail_ms = hls.verify(stage,expected,duration,variant.codec,variant.width,
                                  aac_frames_48=job.get('aacFrames48'))
+            if isinstance(duration,hls.SourceTiming) and duration.metrics:
+                job['audioEvidence'] = dict(duration.metrics)
+                video,audio,_ = duration.original
+                if video.end-audio.end>.25:
+                    job['sourceEndMs'] = round(1000*(video.end-audio.end))
+                    with self.guard:
+                        self.event(job,f"Verified source audio ended {job['sourceEndMs']} ms earlier")
             if tail_ms:
                 with self.guard:
                     self.event(job,f'Accepted {tail_ms} ms quiet AAC tail after continuous video')
             job['measuredWidth'] = measured['width']
             job['hlsCodec'] = measured['codec_name']
+        elif job.get('mediaRecovery'):
+            hls.verify_direct_audio(stage,job['ext'],lambda:self.authorized(job))
         return measured
 
     @staticmethod
@@ -5373,19 +5605,22 @@ class Queue:
                     self.event(job,f"HLS limit · {job['hlsParallel']} segments at a time")
                 self.event(job, 'Connecting')
             failed_tracks=set()
-            stage,duration=self.download(job,library,stage,failed_tracks)
+            duration = None
             try:
+                stage,duration=self.download(job,library,stage,failed_tracks)
                 measured=self.verify_download(job,stage,duration)
             except Problem as exc:
-                # One independently reviewed alternative must pass the same final checks.
-                direct_failure=not job['hls'] and exc.issue.get('reason') in (
-                    'verification_failed','height_mismatch','below_minimum')
-                timing=(job['hls'] and exc.issue.get('reason')=='duration_mismatch' and
-                        exc.issue.get('track')=='video' and job['height'] and not (job['fixedQuality'] and job['fixedAudio']))
-                if (not (direct_failure or timing)
-                        or 'epoch' not in job or job['info'].get('multiple')
-                        or not job_source(job).get('sourcePage','').startswith('https://')):
+                direct_failure=(not job['hls'] and job['state']=='Checking' and exc.issue.get('reason') in (
+                    'verification_failed','height_mismatch','below_minimum'))
+                timing=job['hls'] and self.media_failure(exc)
+                if not (direct_failure or timing) or 'epoch' not in job or not retry_page(job):
                     raise
+                self.authorized(job)
+                if timing:
+                    failed_tracks.add(self.track_identity(job['hls']))
+                    exc.issue.setdefault('stage','verification')
+                    if isinstance(duration,hls.SourceTiming):
+                        self.exclude_failed_media(exc,duration.tracks)
                 stage,duration=self.download(job,library,stage,failed_tracks,verification=exc)
                 measured=self.verify_download(job,stage,duration)
             tag_note = ''
@@ -5406,12 +5641,15 @@ class Queue:
             if tags and not job['cancel'].is_set():
                 job['state'] = 'Embedding tags'
                 try:
-                    tagged, result = embed_tags(stage, job, tags, measured)
+                    options = {'timing':duration} if isinstance(duration,hls.SourceTiming) else {}
+                    tagged, result = embed_tags(stage, job, tags, measured, **options)
                     if job.get('hls'):
                         if (result['width'],result['height'])!=(measured['width'],measured['height']):
                             raise Problem('Embedding changed video dimensions')
                         hls.verify(tagged,measured['height'],duration,measured['codec_name'],
                                    aac_frames_48=job.get('aacFrames48'))
+                    elif job.get('mediaRecovery'):
+                        hls.verify_direct_audio(tagged,job['ext'],lambda:self.authorized(job))
                     stage, measured = tagged, result
                     tag_note = ' · tags embedded'
                 except (Problem, OSError, subprocess.SubprocessError, ValueError, KeyError):
@@ -5435,10 +5673,16 @@ class Queue:
                 self.event(job, 'Publishing verified file')
                 published = self.publish(job, stage, measured)
                 state = published + tag_note
-                if job.get('recovery'):
+                if job.get('mediaRecovery'):
+                    state += f" · verified alternative source at {job['height']}p"
+                elif job.get('recovery'):
                     state += ' · '+job['recovery']
                 if job.get('aacFrames48'):
                     state += ' · corrected AAC rate to 48 kHz'
+                elif job.get('timingRetry'):
+                    state += ' · corrected packet timestamps'
+                if 'sourceEndMs' in job:
+                    state += f" · verified source audio ended {job['sourceEndMs']} ms earlier"
                 if self.history_error:
                     state += ' · history not saved'
             if 'upgradeCopies' in job:
@@ -5528,15 +5772,8 @@ class LocalHandler(BaseHTTPRequestHandler):
                 raise Problem('Batch too large. Use a smaller selection')
             data = json.loads(self.rfile.read(size))
             if data == {'op':'stop'}:
-                with self.server.queue.guard:
-                    if self.server.queue.active or self.server.queue.waiting:
-                        raise Problem('Finish or cancel jobs before stopping')
-                    self.server.queue.retry_checkpoint()
-                    self.server.queue.stopping = True
-                    self.server.queue.scan_revoked.set()
-                    for job in self.server.queue.failed.values():
-                        self.server.queue.discard_partial(job)
-                self.send_json(200,dict(note='Stopped'))
+                result = self.server.queue.control(b'stop')
+                self.send_json(400 if 'error' in result else 200, result)
                 return
             self.send_json(200, self.server.queue.action(data))
         except Problem as exc:
@@ -5585,7 +5822,7 @@ def render_script(key):
 
 
 def fill_script(header,body,markup,key):
-    markup = markup.replace('__VERSION__',VERSION)
+    markup = markup.replace('__VERSION__',DISPLAY_VERSION)
     panel = BytesIO()
     # GzipFile keeps the gzip OS header stable across supported Python versions.
     with gzip.GzipFile(fileobj=panel,mode='wb',mtime=0) as compressed:
@@ -5625,48 +5862,26 @@ def enable_on_demand():
         raise Problem('No systemd user manager. Use /usr/bin/python3 pocket.py start')
     if not os.access('/usr/bin/ffprobe',os.X_OK):
         raise Problem('Install FFprobe before enabling automatic startup')
-    config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')
-    if not config.is_absolute():
-        raise Problem(f'XDG_CONFIG_HOME received {str(config)!r}. Use an absolute path or leave unset')
-    units = config/'systemd'/'user'
-    script = str(ROOT/'pocket.py')
-    if not script.isprintable():
-        raise Problem('Use an installation folder without control characters')
-    # Quote the whole path, escape systemd specifiers and disable $ expansion.
-    quoted = json.dumps(script,ensure_ascii=False).replace('%','%%')
-    files = {
-        units/'tubepocket.service': f"""[Unit]
-Description=TubePocket helper
-
-[Service]
-ExecStart=:/usr/bin/python3 {quoted} activated
-UMask=0077
-""",
-        units/'tubepocket.socket': f"""[Unit]
-Description=TubePocket local listener
-
-[Socket]
-ListenStream={HOST}
-Accept=no
-
-[Install]
-WantedBy=sockets.target
-"""
-    }
+    controller = engine.Engine(ROOT, ADDRESS)
+    files = controller.files
+    units = next(iter(files)).parent
     units.mkdir(mode=0o700,parents=True,exist_ok=True)
     for path,content in files.items():
         if path.is_symlink() or (path.exists() and (not path.is_file() or path.read_text()!=content)):
             raise Problem(f'Conflicting unit {path}. Review and move it aside before enabling TubePocket')
+    if not all(path.exists() for path in files):
+        # Do not strand a running manual helper behind a new registration.
+        engine.port_free(ADDRESS)
     prepare()
     for path,content in files.items():
         if not path.exists():
             with path.open('x') as f:
                 f.write(content)
-    result = subprocess.run(['/usr/bin/systemctl','--user','enable','--now','tubepocket.socket'])
-    if result.returncode:
-        raise Problem(f'Check your systemd user session and whether {HOST} is in use. '
-                      'After manual downloads finish, stop the manual helper and retry enable')
-    print(f'TubePocket {VERSION} enabled on demand at {HOST}. Install private/TubePocket.user.js')
+    engine.systemctl('daemon-reload')
+    state, _ = controller.inspect()
+    controller.restore(engine.Startup(True, True, True, state.running))
+    print(f'TubePocket {DISPLAY_VERSION} enabled on demand at {HOST}. Install this file in Tampermonkey.')
+    print(str(PRIVATE/'TubePocket.user.js'))
 
 
 def activated_server():
@@ -5706,83 +5921,75 @@ def client(key, op):
         conn.close()
 
 
-def serve(server):
-    # handle_request returns on timeout even with Firefox closed. Do not call
-    # BaseServer.shutdown from inside its own serve_forever loop.
-    server.timeout = 0.25
-    server.daemon_threads = False
-    while not server.queue.stopping:
-        server.handle_request()
-        server.queue.tick()
+def engine_status(state, reply):
+    print('TubePocket', reply['version'] if reply else DISPLAY_VERSION)
+    print('Engine         ', 'Running' if reply else 'Idle' if state.listening else 'Stopped')
+    startup = 'Manual'
+    if state.managed:
+        startup = 'On demand' if state.enabled else 'Suspended'
+        if state.enabled != state.listening:
+            startup += ' (listening now)' if state.listening else ' (listener inactive)'
+    print('Startup        ', startup)
+    print('Rollback       ', 'Available' if (ROOT/'.tubepocket'/'original'/'backup.zip').is_file() else 'None')
+    print('Userscript     ', PRIVATE/'TubePocket.user.js')
+    if reply:
+        print('Queue paused' if reply['paused'] else 'Queue',
+              f"· {reply['active']} active · {reply.get('held',0)} held · {reply['waiting']} waiting "
+              f"· {reply.get('failed',0)} failed · {reply['pending']} awaiting review "
+              f"· {reply['completed']} completed")
+        policy = dict(keep='keep downloading', pause='pause', finish='finish active downloads')
+        print('When Firefox closes ·', policy[reply['policy']])
+        if reply['sessionError']:
+            print(f'Queue or history not saved. Check {PRIVATE} and available space before restarting.')
 
 
 def main(cmd):
     os.umask(0o077)
-    if cmd=='save-session':
-        return capture_session()
-    if cmd not in ('start','stop','status','prepare','serve','activated','enable'):
-        raise Problem(f'Command {cmd!r} must be start, stop, status, save-session, prepare, serve, activated or enable')
-    if cmd == 'enable':
-        return enable_on_demand()
     if cmd in ('serve','activated'):
-        automatic = cmd=='activated'
-        with (activated_server() if automatic else ThreadingHTTPServer(ADDRESS,LocalHandler)) as server:
-            server.key = pairing_key() if automatic else prepare()
+        automatic = cmd == 'activated'
+        with engine.lifetime(PRIVATE.parent), (
+                activated_server() if automatic else ThreadingHTTPServer(ADDRESS,LocalHandler)) as server:
+            server.key = pairing_key()
             server.queue = Queue(prefs=PRIVATE/'limits.json',on_demand=automatic,
                                  debug_path=ROOT/'TubePocket-debug.log')
-            serve(server)
+            engine.serve(server, PRIVATE.parent)
         return
-    key = pairing_key() if cmd in ('status','stop') and (PRIVATE/'key').exists() else prepare()
-    if cmd == 'prepare':
-        print(f'TubePocket {VERSION} ready in private/TubePocket.user.js')
-        print('Replace the Tampermonkey script and reload open tabs to enable quality checks and upgrades.')
-        return
-    try:
-        reply = client(key,'stop' if cmd=='stop' else 'status')
-    except ConnectionRefusedError:
-        if cmd != 'start':
-            print('Helper is stopped')
+    with engine.lock(ROOT):
+        if any((ROOT/'.tubepocket'/name).exists() for name in ('transaction.json','resume.json')):
+            raise Problem('Update interrupted. Run python3 update.py recover')
+        if cmd == 'save-session':
+            return capture_session()
+        if cmd == 'enable':
+            return enable_on_demand()
+        if cmd == 'prepare':
+            prepare()
+            print(f'TubePocket {DISPLAY_VERSION} paired script ready.')
+            print(str(PRIVATE/'TubePocket.user.js'))
+            print('Replace the Tampermonkey script and reload open tabs to enable quality checks and upgrades.')
             return
-        if not os.access('/usr/bin/ffprobe',os.X_OK):
+        if cmd not in ('start','stop','restart','status'):
+            raise Problem(f'Command {cmd!r} must be start, stop, restart, status, save-session, prepare or enable')
+        controller = engine.Engine(ROOT, ADDRESS)
+        state, reply = controller.inspect()
+        if cmd == 'status':
+            return engine_status(state, reply)
+        if cmd in ('start', 'restart') and not os.access('/usr/bin/ffprobe', os.X_OK):
             raise Problem('Install FFprobe before starting')
-        process = subprocess.Popen(['/usr/bin/python3',str(Path(__file__).resolve()),'serve'],
-                                   cwd=ROOT, start_new_session=True, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(40):
-            time.sleep(0.1)
-            if process.poll() is not None:
-                break
-            try:
-                client(key,'status')
-                print('Helper started on loopback. Install the private script once.')
-                return
-            except ConnectionRefusedError:
-                continue
-        raise Problem('Helper could not bind to the local port')
-    if cmd == 'stop':
-        print(reply['note'])
-    else:
-        jobs = reply['jobs']
-        waiting = sum(j['state']=='Queued' for j in jobs)
-        held = sum(j['state']=='Paused' for j in jobs)
-        failed = sum(j['retry'] for j in jobs)
-        active = len(jobs)-waiting-held-failed
-        policy = dict(keep='keep downloading',pause='pause',finish='finish active downloads')
-        print('Helper running', '· Queue paused' if reply['paused'] else '',
-              f"· {active} active · {held} held · {waiting} waiting · {failed} failed",
-              f"· {len(reply['pending'])} awaiting review · {len(reply['completed'])} completed")
-        print('When Firefox closes ·',policy[reply['settings']['closePolicy']])
-        if not reply.get('candidateInspection'):
-            print('For quality checks, restart the updated helper when idle and install private/TubePocket.user.js.')
-        elif reply.get('updateUserscript'):
-            print('An older panel connected. Replace the Tampermonkey script with private/TubePocket.user.js and reload tabs.')
-        if reply.get('sessionError'):
-            print('Session not saved. Check private/session.json before restarting.')
+        if cmd in ('stop','restart'):
+            with controller.stopped(state):
+                if cmd == 'stop':
+                    print('Stopped · port released · automatic startup suspended')
+                    return
+        prepare()
+        desired = engine.Startup(state.managed, state.managed, state.managed, True)
+        if cmd == 'restart' or state != desired:
+            reply = controller.restore(desired)
+        engine_status(desired, reply)
 
 
 if __name__ == '__main__':
     try:
         main(sys.argv[1] if len(sys.argv)>1 else 'start')
-    except (Problem, OSError, http.client.HTTPException, ValueError) as exc:
-        sys.exit(str(exc) if isinstance(exc,Problem) else 'Check the local port and private folder permissions')
+    except (Problem, engine.ControlError, OSError, http.client.HTTPException, ValueError) as exc:
+        sys.exit(str(exc) if isinstance(exc,(Problem, engine.ControlError)) else 'Check the local port and private folder permissions')
 

@@ -27,6 +27,10 @@ MAX_MEDIA = 32 * 1024**3
 MAX_SECONDS = 12 * 3600
 TS_HZ = 90_000
 MAX_PACKET_SECONDS = 0.25
+MAX_SOURCE_END_DIFFERENCE = 0.5
+MAX_SOURCE_START_DIFFERENCE = 0.025
+# MP4 edit lists can round starts to a millisecond.
+CLOCK_ROUNDING = 0.0011
 AAC_SAMPLES = 1024
 MAX_AAC_JITTER_MS = 100
 MAX_AAC_END_ERROR_MS = 10
@@ -580,7 +584,7 @@ class Client:
         return self.confirmed(choice.video_id,choice.variant,tuple(refs),tracks)
 
     def confirmed(self, video_id, variant, refs, tracks):
-        if len(tracks)==2 and abs(tracks[0].duration-tracks[1].duration)>.25:
+        if len(tracks)==2 and not -.25<=round(tracks[0].duration-tracks[1].duration,6)<=MAX_SOURCE_END_DIFFERENCE:
             raise Problem('HLS audio and video lengths differ',reason='track_mismatch')
         self.reviewed_tracks = tracks
         if {url for url,_ in refs}.intersection(self.reviewed_media()):
@@ -619,6 +623,7 @@ class Client:
                               reason='playlist_changed',stage=stage)
             if isinstance(result,Track):
                 tracks.append(result)
+        self.reviewed_tracks = tracks
         return tracks
 
 
@@ -1177,14 +1182,14 @@ def assemble(job, stage, inputs, tracks, check, timing):
                           '-protocol_whitelist','file','-format_whitelist','aac','-f','aac','-i',audio.name,
                           '-map','0:V','-map','1:a:0','-c','copy',*end])
             job['aacFrames48'] = repair.frames
-        return
+        return repair
     if mode=='aac':
         # Leave video untouched and keep the original audio lead or delay.
         step = f'+N*{AAC_SAMPLES}/SR/TB'
         if repair.start_shift_ticks:
             step += f'{repair.start_shift_ticks:+d}/{TS_HZ}/TB'
         run_assembly(start+['-bsf:a','setts=dts=STARTDTS'+step+':pts=STARTPTS'+step]+end)
-        return
+        return repair
     if mode=='segments':
         # Carry each confirmed reset forward. Preserve the original spacing
         # and the presentation delay of every packet within each segment.
@@ -1197,6 +1202,7 @@ def assemble(job, stage, inputs, tracks, check, timing):
                  r'\,PREV_OUTDTS+DURATION-DTS\,0)')
     correction = 'setts=dts=DTS+'+delta+':pts=PTS+'+delta
     run_assembly(start+['-bsf:v',correction,'-bsf:a',correction]+end)
+    return repair or ClockRepair('packet')
 
 
 def transfer(client, job, stage, pacer, *, reserve):
@@ -1225,7 +1231,7 @@ def transfer(client, job, stage, pacer, *, reserve):
     job['state'] = 'Assembling HLS'
     timing = {}
     try:
-        assemble(job,stage,inputs,tracks,client.check,timing)
+        repair = assemble(job,stage,inputs,tracks,client.check,timing)
     except (OSError,subprocess.SubprocessError) as exc:
         if isinstance(exc,subprocess.CalledProcessError):
             kind = assembly_error(exc.stderr)
@@ -1237,8 +1243,229 @@ def transfer(client, job, stage, pacer, *, reserve):
             formats.update(timing)
             message += f" · {timing['track']} segment {timing['segment']}"
         raise Problem('Could not assemble HLS · '+message,
-                      reason='assembly_failed',assembly=kind,**formats) from None
-    return tracks[0].duration
+                      reason='assembly_failed',stage='assembly',assembly=kind,**formats) from None
+    return SourceTiming(stage,tracks,formats,job['checkpoints'],client.check,job.get('mediaRecovery',False),repair)
+
+
+def media_identity(track):
+    # Signed aliases and master playlists can still supply the same failed segments.
+    digest = hashlib.sha256()
+    for url in chain((track.init,),track.segments):
+        path,_,query = url.partition('?')
+        # Preserve resource selectors, including encodings served by a shared path.
+        volatile = {'sig','signature','token','expires','expiry','exp','expire','validto','policy','key-pair-id'}
+        fields = [part for part in query.split('&') if part and part.partition('=')[0].lower() not in volatile]
+        digest.update((path+'?'+'&'.join(fields)).encode('ascii')+b'\0')
+    return digest.digest()
+
+
+@dataclass
+class PacketTimeline:
+    frames: int = 0
+    start: float = math.inf
+    end: float = -math.inf
+    gap: float = 0
+    drift: float = 0
+    segment: int = 0
+    duration_error: float = 0
+    last_span: float = 0
+    raw_gap: float = 0
+    raw_drift: float = 0
+
+
+def packet_timeline(path,fmt,selector,check,*,ends=(),frame_seconds=None,repair=None,all_segments=False):
+    """Read presentation bounds and decode continuity without buffering a packet list."""
+    args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist',fmt,
+            '-f',fmt,'-select_streams',selector,'-show_entries','packet=pts_time,dts_time,duration_time,pos',
+            '-of','csv=p=0',path]
+    timeline = PacketTimeline()
+    first = previous_end = raw_first = raw_end = last_raw = last_out = None
+    shift = 0
+    segment = 0
+    with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
+        timer = threading.Timer(120,proc.kill)
+        try:
+            timer.start()
+            for line in proc.stdout:
+                if not line.strip():
+                    continue
+                if timeline.frames%1024==0:
+                    check()
+                pts,dts,span,offset,*_ = line.strip().split(b',')
+                pts = float(pts)
+                # Matroska can omit decode timestamps for early reordered video frames.
+                dts = pts if selector=='V:0' and dts==b'N/A' else float(dts)
+                span = float(span)
+                if not all(map(math.isfinite,(pts,dts))) or not 0<span<=MAX_PACKET_SECONDS:
+                    raise ValueError
+                if ends and offset!=b'N/A':
+                    position = int(offset)
+                    current = bisect_right(ends,position)
+                    if (not 0<=position<ends[-1] or current not in (segment,segment+1)
+                            or (all_segments and not timeline.frames and current!=0)):
+                        raise ValueError
+                    segment = current
+                if raw_first is None:
+                    raw_first = dts
+                if raw_end is not None and abs(dts-raw_end)>abs(timeline.raw_gap):
+                    timeline.raw_gap = dts-raw_end
+                raw_end = dts+span
+                if frame_seconds is not None:
+                    raw_drift = dts-raw_first-timeline.frames*frame_seconds
+                    if abs(raw_drift)>abs(timeline.raw_drift):
+                        timeline.raw_drift = raw_drift
+                # Reapply only the correction that actually assembled these bytes. Each
+                # mode retains forward holes unless its independent AAC clock proof passed.
+                if repair:
+                    if repair.mode=='segments' and last_raw is not None and dts<=last_raw:
+                        shift = previous_end-dts
+                    elif repair.mode=='packet':
+                        shift = last_out+span-dts if last_out is not None and 0<=last_out-dts<=span else 0
+                    elif repair.mode in ('aac','rate') and frame_seconds is not None:
+                        shift = raw_first+repair.start_shift_ticks/TS_HZ+timeline.frames*frame_seconds-dts
+                        if repair.mode=='rate':
+                            span = frame_seconds
+                last_raw = dts
+                dts += shift
+                pts += shift
+                last_out = dts
+                if first is None:
+                    first = dts
+                if previous_end is not None:
+                    gap = dts-previous_end
+                    if abs(gap)>abs(timeline.gap):
+                        timeline.gap,timeline.segment = gap,segment+1
+                if frame_seconds is not None:
+                    drift = dts-first-timeline.frames*frame_seconds
+                    if abs(drift)>abs(timeline.drift):
+                        timeline.drift = drift
+                    # A container may trim padding on its final AAC packet.
+                    if timeline.frames:
+                        timeline.duration_error = max(timeline.duration_error,abs(timeline.last_span-frame_seconds))
+                    timeline.duration_error = max(timeline.duration_error,span-frame_seconds,abs(pts-dts))
+                timeline.last_span = span
+                previous_end = dts+span
+                timeline.frames += 1
+                timeline.start = min(timeline.start,pts)
+                timeline.end = max(timeline.end,pts+span)
+            if proc.wait(timeout=10) or not timeline.frames or (all_segments and segment!=len(ends)-1):
+                raise ValueError
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+    return timeline
+
+
+def audio_hash(path,fmt):
+    # Remove TS ADTS headers to compare exactly the AAC payloads in the MP4 samples.
+    return subprocess.check_output(['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror',
+        '-protocol_whitelist','file','-format_whitelist',fmt,'-f',fmt,'-i',path,
+        '-map','0:a:0','-c','copy','-bsf:a','aac_adtstoasc,setts=ts=N','-f','hash','-hash','sha256','pipe:1'],
+        timeout=120,stderr=subprocess.DEVNULL)
+
+
+class SourceTiming:
+    def __init__(self,stage,tracks,formats,checkpoints,check,require_audio_proof,repair=None):
+        self.repair = repair
+        self.require_audio_proof = require_audio_proof
+        self.tracks = tracks
+        self.sources = [(stage.with_name('track'+str(i)),formats['audioFormat' if i else 'videoFormat'],
+                         tuple(end for end,_ in checkpoints[i][int(bool(track.init)):]))
+                        for i,track in enumerate(tracks)]
+        self.check = check
+        self.original = None
+        self.metrics = None
+
+    def embedding_filters(self):
+        if not self.metrics:
+            return []
+        # FFmpeg 6 can subtract the MP4 start offset from the last packet
+        # when remuxing. Preserve the verified source durations, including
+        # any trimmed AAC padding, without changing timestamps or content.
+        filters = []
+        for selector,track in zip(('v','a'),self.original[:2]):
+            duration = rf'if(eq(N\,{track.frames-1})\,round({track.last_span:.9f}/TB)\,DURATION)'
+            filters.extend(['-bsf:'+selector,'setts=duration='+duration])
+        return filters
+
+    def inspect(self,rate):
+        video_path,video_fmt,video_ends = self.sources[0]
+        audio_path,audio_fmt,audio_ends = self.sources[-1]
+        stream = json.loads(subprocess.check_output(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file',
+            '-format_whitelist',audio_fmt,'-f',audio_fmt,'-select_streams','a:0',
+            '-show_entries','stream=codec_name,sample_rate','-of','json',audio_path],
+            timeout=40,stderr=subprocess.DEVNULL))['streams'][0]
+        source_rate = 44100 if self.repair and self.repair.mode=='rate' else rate
+        if stream['codec_name']!='aac' or int(stream['sample_rate'])!=source_rate:
+            raise ValueError
+        separate = len(self.tracks)==2
+        video = packet_timeline(video_path,video_fmt,'V:0',self.check,ends=video_ends,repair=self.repair,all_segments=separate)
+        audio = packet_timeline(audio_path,audio_fmt,'a:0',self.check,ends=audio_ends,repair=self.repair,
+                                all_segments=separate,frame_seconds=AAC_SAMPLES/rate)
+        return video,audio,audio_hash(audio_path,audio_fmt)
+
+    def verify_audio(self,path,video,audio,delta,short):
+        rate = int(audio['sample_rate'])
+        if not 8000<=rate<=96000:
+            raise ValueError
+        if self.original is None:
+            self.original = self.inspect(rate)
+        source_video,source_audio,digest = self.original
+        start = float(audio['start_time'])-float(video['start_time'])
+        source_start = source_audio.start-source_video.start
+        end = start+float(audio['duration'])-float(video['duration'])
+        source_end = round(source_audio.end-source_video.end,6)
+        end = round(end,6)
+        metrics = dict(deltaMs=round(delta*1000),sourceGapMs=round(source_audio.raw_gap*1000),
+                       sourceDriftMs=round(source_audio.raw_drift*1000),audioFrames=source_audio.frames,
+                       aacRateHz=rate)
+        reason = None
+        if max(abs(source_audio.gap),abs(source_audio.drift),source_audio.duration_error)>CLOCK_ROUNDING:
+            reason = 'original AAC packets have a gap, overlap or clock drift'
+            if source_audio.segment:
+                metrics['segment'] = source_audio.segment
+        elif short and (round(delta,6) < -MAX_SOURCE_END_DIFFERENCE
+                        or not -MAX_SOURCE_END_DIFFERENCE<=source_end<0 or not -MAX_SOURCE_END_DIFFERENCE<=end<0
+                        or round(max(abs(start),abs(source_start)),6)>MAX_SOURCE_START_DIFFERENCE):
+            reason = 'track starts or endings exceed the source-difference limits'
+        elif (max(abs(start-source_start),abs(end-source_end))>CLOCK_ROUNDING
+              or abs(source_video.gap)>.01
+              or abs(float(video['duration'])-(source_video.end-source_video.start))>CLOCK_ROUNDING):
+            reason = 'original and assembled track timing did not verify'
+        elif (len(self.tracks)==2 and
+              abs(source_audio.end-source_audio.start-self.tracks[1].duration)>.25):
+            reason = 'audio does not cover its own playlist duration'
+        elif (int(audio['nb_frames'])!=source_audio.frames or int(video['nb_frames'])!=source_video.frames
+              or audio_hash(path,'mov')!=digest):
+            reason = 'assembly changed the delivered frames'
+        if reason:
+            raise Problem(f'Incomplete audio · {reason} ({metrics["deltaMs"]:+d} ms, '
+                          f'{metrics["audioFrames"]} frames, {metrics["sourceGapMs"]:+d} ms packet gap)',
+                          reason='incomplete_audio',track='audio',**metrics)
+        self.metrics = metrics
+
+
+def verify_direct_audio(path,ext,check):
+    # A direct alternative has no HLS playlist. Independently check its delivered
+    # audio against its own video, including MP4 packet lengths that can hide gaps.
+    fmt = 'matroska' if ext=='webm' else 'mov'
+    try:
+        video = packet_timeline(path,fmt,'V:0',check)
+        stream, = json.loads(subprocess.check_output(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file',
+            '-format_whitelist',fmt,'-f',fmt,'-select_streams','a:0','-show_entries','stream=codec_name,sample_rate',
+            '-of','json',path],timeout=40,stderr=subprocess.DEVNULL))['streams']
+        rate = int(stream['sample_rate'])
+        if rate<=0:
+            raise ValueError
+        frame = AAC_SAMPLES/rate if stream['codec_name']=='aac' else None
+        audio = packet_timeline(path,fmt,'a:0',check,frame_seconds=frame)
+        if (abs(video.start-audio.start)>.25 or abs(video.end-audio.end)>.25 or abs(audio.gap)>.01
+                or abs(audio.drift)>.025 or audio.duration_error>.01):
+            raise ValueError
+    except (ValueError,KeyError,IndexError,TypeError,subprocess.SubprocessError):
+        raise Problem('Incomplete audio · alternative file has no verifiable continuous audio track',
+                      stage='verification',reason='incomplete_audio',track='audio') from None
 
 
 def quiet_audio_tail(path, video, audio, duration):
@@ -1266,6 +1493,9 @@ def quiet_audio_tail(path, video, audio, duration):
 def verify(path, height, duration, expected_codec=None, expected_width=None, *, aac_frames_48=None):
     # MP4 sample durations can absorb a missing interior segment. Check every
     # packet as well as both stream timelines, without buffering a packet dump.
+    source = duration if isinstance(duration,SourceTiming) else None
+    if source:
+        duration = source.tracks[0].duration
     args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist','mov','-f','mov']
     try:
         data = subprocess.check_output([*args,'-show_entries','stream=codec_name,width,height,duration,start_time,sample_rate,nb_frames,channels',
@@ -1298,6 +1528,21 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
                 delta = float(stream[prop])-reference
                 if not math.isfinite(delta) or abs(delta)>MAX_SECONDS:
                     raise Problem(f'Invalid {name.lower()} timeline',reason='invalid_timing')
+                if source and name=='Audio' and prop=='duration':
+                    relative_end = (float(audio['start_time'])+float(audio['duration'])
+                                    -float(video['start_time'])-float(video['duration']))
+                    short = min(delta,relative_end)<-.25
+                    if short or source.require_audio_proof or source.original:
+                        try:
+                            source.verify_audio(path,video,audio,delta,short)
+                        except (ValueError,KeyError,TypeError,IndexError):
+                            raise Problem('Incomplete audio · original timing or frame count could not be measured',
+                                          reason='incomplete_audio',track='audio',deltaMs=round(1000*delta)) from None
+                        if short:
+                            # The packet pass below still checks every assembled sample.
+                            continue
+                    if len(source.tracks)==2:
+                        delta = float(stream[prop])-source.tracks[1].duration
                 if abs(delta)>.25:
                     if (name=='Video' and prop=='duration' and -.5<=delta<-.25
                             and quiet_audio_tail(path,video,audio,duration)):
@@ -1312,6 +1557,8 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
                                '-of','csv=p=0',path],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
             last = [None,None]
             cadence = None
+            audio_first = None
+            audio_count = 0
             timer = threading.Timer(120,proc.kill)
             timer.start()
             try:
@@ -1320,6 +1567,17 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
                         continue
                     index, dts, length, *_ = line.split(b',')
                     n, start, span = int(index), float(dts), float(length)
+                    if source and source.metrics and n==1:
+                        original_audio = source.original[1]
+                        step = AAC_SAMPLES/source.metrics['aacRateHz']
+                        if audio_first is None:
+                            audio_first = start
+                        drift = start-audio_first-audio_count*step
+                        audio_count += 1
+                        expected_span = original_audio.last_span if audio_count==original_audio.frames else step
+                        if max(abs(span-expected_span),abs(drift))>CLOCK_ROUNDING:
+                            raise Problem('Incomplete audio · assembled AAC cadence changed',
+                                          reason='incomplete_audio',track='audio',**source.metrics)
                     if tail_ms is not None and n==0:
                         # Reject a missing interior frame absorbed into an MP4 sample.
                         if cadence is None:

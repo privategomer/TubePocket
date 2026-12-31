@@ -19,7 +19,7 @@ from discovery import HOSTS
 
 def pairing_fixture(root,key):
     root.mkdir()
-    for name in ('pocket.py','hls.py','discovery.py','firefox_session.py','library_index.py','pocket.template.js','VERSION'):
+    for name in ('pocket.py','engine.py','hls.py','discovery.py','firefox_session.py','library_index.py','pocket.template.js','VERSION'):
         shutil.copyfile(app.ROOT/name,root/name)
     shutil.copytree(app.ROOT/'art',root/'art')
     private=root/'private'
@@ -189,7 +189,15 @@ class Checks(unittest.TestCase):
         job=queue.waiting[0]
         queue.action(dict(op='editWaitingTags',tickets=[job['ticket']],edit=dict(mode='replace',tags=['city'])))
         self.assertEqual(job['info']['tags'],['city'])
+        queue.action(dict(op='editWaitingTags',tickets=[job['ticket']],edit=dict(mode='remove',tags=['city'])))
+        self.assertEqual(job['info']['tags'],[])
         self.assertEqual(job['location']['path'],str(trips))
+        self.assertEqual(app.Queue(self.lib,prefs=prefs).pending_tags,{'a':[]})
+        queue.action(dict(op='editWaitingTags',tickets=[job['ticket']],edit=dict(mode='reset',tags=[])))
+        self.assertEqual(job['info']['tags'],['travel'])
+        self.assertEqual(job['location']['path'],str(trips))
+        # Keep the original restart case with a tag pointing at a different folder.
+        queue.action(dict(op='editWaitingTags',tickets=[job['ticket']],edit=dict(mode='replace',tags=['city'])))
         trips.rename(self.lib/'approved')
         trips.mkdir()
         stage=self.base/'video'
@@ -243,6 +251,79 @@ class Checks(unittest.TestCase):
         for bad in (None,'travel',['trip=old','trip=new'],['https://example.org/media']):
             with self.subTest(effective=bad),self.assertRaises(app.Problem):
                 app.validate(dict(legacy,editedTags=bad),q.config,reviewed=True)
+
+    def test_waiting_tag_remove_and_reset_keep_each_tickets_original_tags(self):
+        prefs=self.base/'settings.json'
+        q=app.Queue(self.lib,prefs=prefs)
+        q.action(dict(op='settings',rights=True))
+        status=q.action(dict(op='pause',paused=True))
+        first,second,other=map(row,('one','two','other'))
+        first['info']['tags']=['travel','Travel','trip=older','trip=new']
+        second['editedTags']=['travel','trip=old']
+        other['info']['tags']=['travel']
+        q.action(dict(op='submit',approved=True,version=3,rows=[first,second,other],
+                      destination=status['destination']['path']))
+        one,two,untouched=q.waiting
+        before=q.session_path.read_bytes()
+        def edit(mode,tags,tickets=None):
+            return q.action(dict(op='editWaitingTags',tickets=tickets or [one['ticket'],two['ticket']],
+                                 edit=dict(mode=mode,tags=tags)))
+        remove=['travel','trip=old']
+        self.assertEqual(edit('remove',remove)['note'],'Removed 3 tags from 2 waiting jobs')
+        self.assertEqual(one['info']['tags'],['Travel','trip=new'])
+        self.assertEqual(two['editedTags'],[])
+        self.assertEqual(untouched['info']['tags'],['travel'])
+        self.assertNotIn('editedTags',untouched)
+        removed=q.session_path.read_bytes()
+        self.assertEqual(edit('remove',remove)['note'],'Removed 0 tags from 0 waiting jobs')
+        self.assertEqual(q.session_path.read_bytes(),removed)
+        self.assertEqual(app.Queue(self.lib,prefs=prefs).pending_tags,{'one':['Travel','trip=new'],'two':[]})
+        with self.assertRaisesRegex(app.Problem,'still waiting'):
+            edit('remove',['Travel'],[one['ticket'],'f'*16])
+        with self.assertRaisesRegex(app.Problem,'reset'):
+            edit('reset',['unexpected'])
+        with patch.object(app,'save_json',side_effect=OSError):
+            with self.assertRaisesRegex(app.Problem,'Could not save'):
+                edit('reset',[])
+        self.assertEqual(q.session_path.read_bytes(),removed)
+        self.assertEqual(one['info']['tags'],['Travel','trip=new'])
+        edit('merge',['new tag'])
+        edit('reset',[])
+        self.assertEqual(one['info']['tags'],first['info']['tags'])
+        self.assertNotIn('editedTags',one)
+        self.assertEqual(two['editedTags'],second['editedTags'])
+        self.assertEqual(q.session_path.read_bytes(),before)
+        edit('reset',[])
+        self.assertEqual(q.session_path.read_bytes(),before)
+        edit('remove',['absent'],[untouched['ticket']])
+        self.assertNotIn('editedTags',untouched)
+
+    def test_waiting_tag_absent_and_explicit_empty(self):
+        prefs=self.base/'settings.json'
+        q=app.Queue(self.lib,prefs=prefs)
+        q.action(dict(op='settings',rights=True))
+        status=q.action(dict(op='pause',paused=True))
+        q.action(dict(op='submit',approved=True,version=3,rows=[row()],destination=status['destination']['path']))
+        job,=q.waiting
+        def edit(mode,tags):
+            return q.action(dict(op='editWaitingTags',tickets=[job['ticket']],edit=dict(mode=mode,tags=tags)))
+        self.assertNotIn('tags',job['info'])
+        for mode in ('remove','merge','reset'):
+            self.assertFalse(edit(mode,[])['jobs'][0]['canResetTags'])
+        self.assertTrue(edit('replace',[])['jobs'][0]['canResetTags'])
+        self.assertEqual(app.Queue(self.lib,prefs=prefs).pending_tags,{'a':[]})
+        self.assertEqual(edit('replace',[])['note'],'Tags saved for 0 waiting jobs')
+        edit('merge',['one'])
+        job['info']['title']='Updated'
+        with patch.object(app,'save_json',side_effect=OSError):
+            with self.assertRaisesRegex(app.Problem,'Could not save'):
+                edit('remove',['one'])
+        self.assertEqual(job['editedTags'],['one'])
+        self.assertFalse(edit('reset',[])['jobs'][0]['canResetTags'])
+        self.assertEqual(job['info']['title'],'Updated')
+        self.assertNotIn('tags',job['info'])
+        self.assertNotIn('editedTags',job)
+        self.assertEqual(app.Queue(self.lib,prefs=prefs).pending_tags,{})
 
     def test_tag_editing_waiting_lock_checkpoint_and_recovery(self):
         prefs=self.base/'settings.json'
@@ -877,6 +958,7 @@ class Checks(unittest.TestCase):
         result=prepare_cli(root)
         self.assertEqual(result.returncode,0,result.stderr)
         output=private/'TubePocket.user.js'
+        self.assertIn(str(output.resolve()), result.stdout.splitlines())
         exact=output.read_bytes()
         os.utime(output,(1,1))
         before=output.stat().st_mtime_ns
@@ -959,15 +1041,17 @@ class Checks(unittest.TestCase):
         units=self.base/'systemd'/'user'
         private=self.base/'private'
         with patch.dict(os.environ,XDG_CONFIG_HOME=str(self.base)),patch.object(app,'PRIVATE',private), \
-             patch.object(subprocess,'run',return_value=Mock(returncode=0)) as run,patch('builtins.print'):
+             patch.object(app.engine,'systemctl') as run,patch.object(app.engine,'port_free'),patch('builtins.print'), \
+             patch.object(app.engine.Engine,'inspect',return_value=(app.engine.Startup(True),None)), \
+             patch.object(app.engine.Engine,'restore') as restore:
             app.enable_on_demand()
             files={p:p.read_bytes() for p in [*units.iterdir(),*private.iterdir()]}
             app.enable_on_demand()
             self.assertEqual(files,{p:p.read_bytes() for p in [*units.iterdir(),*private.iterdir()]})
             self.assertEqual(run.call_count,2)
-            run.assert_called_with(['/usr/bin/systemctl','--user','enable','--now','tubepocket.socket'])
-            run.return_value.returncode=1
-            with self.assertRaisesRegex(app.Problem,'systemd user session'):
+            restore.assert_called_with(app.engine.Startup(True,True,True,False))
+            run.side_effect=app.engine.ControlError('systemd user session')
+            with self.assertRaisesRegex(app.engine.ControlError,'systemd user session'):
                 app.enable_on_demand()
             service=units/'tubepocket.service'
             listener=units/'tubepocket.socket'
@@ -1939,7 +2023,9 @@ pocket.main('activated')
         status=dict(jobs=[dict(state=state,retry=state=='Failed') for state in
                           ('Paused','Queued','Downloading','Failed')],paused=True,
                     pending=[{}],completed=[{},{}],settings=dict(closePolicy='finish'))
-        with patch.object(app,'PRIVATE',self.base), patch.object(app,'client',return_value=status), \
+        snapshot=dict(active=1,held=1,waiting=1,failed=1,paused=True,pending=1,completed=2,
+                      version=app.VERSION,policy='finish',sessionError=False)
+        with patch.object(app.engine.Engine,'inspect',return_value=(app.engine.Startup(running=True),snapshot)), \
                 patch('builtins.print') as output:
             app.main('status')
         self.assertIn('1 active · 1 held · 1 waiting · 1 failed',str(output.call_args_list))
@@ -2385,6 +2471,81 @@ pocket.main('activated')
             queue.run(j)
         self.assertNotIn(j['id'],queue.failed)
         return queue.history[0]
+
+    def test_completed_folders_follow_private_save_occurrences(self):
+        source=self.base/'sample.mp4'
+        clip(source)
+        prefs=self.base/'settings.json'
+        q=app.Queue(self.lib,lambda j,d,p:shutil.copyfile(source,d),prefs,clock=lambda:100.)
+        folders=[self.lib/'One',self.lib/'Two']
+        for folder in folders:
+            folder.mkdir(parents=True)
+        rules=[dict(tag=f.name,folder=f.name) for f in folders]
+        state=q.action(dict(op='settings',rights=True,routeVersion=q.route_version,tagRoutes=rules))
+        for index,folder in enumerate(folders):
+            item=dict(row('same'),editedTags=[folder.name])
+            if index:
+                item['repeat']=100.
+            preview=dict(op='previewRoutes',rows=[item],routeVersion=q.route_version)
+            item['route']=q.action(preview)['routes'][0]['options'][0]['choice']
+            saved=self.complete(q,dict(preview,op='submit',approved=True,version=3,
+                destination=str(self.lib),folderId=state['destination']['folderId'],metadata=True))
+            self.assertTrue(saved['canOpenFolder'])
+            self.assertNotIn(str(folder),(folder/saved['filename']).with_suffix('.json').read_text())
+            self.assertNotIn(str(folder),json.dumps(saved))
+            self.assertNotIn(str(folder),q.session_path.read_text())
+        def request(item):
+            return dict(op='openCompletedFolder',ticket=item['ticket'])
+        stale=request(saved)
+        with patch.object(app.Queue,'start_folder_opener') as opener, patch.object(app,'MOUNT_RETRY_SECONDS',0):
+            opener.return_value.wait.return_value=0
+            for restart in (False,True):
+                if restart:
+                    q=app.Queue(self.lib,prefs=prefs)
+                    self.assertFalse(any(item.get('canDelete') for item in q.history))
+                    with self.assertRaises(app.Problem):
+                        q.action(stale)
+                self.assertEqual(len(q.history),2)
+                for item,folder in zip(reversed(q.history),folders):
+                    q.action(request(item))
+                    opener.assert_called_once_with(str(folder))
+                    opener.reset_mock()
+            action=request(q.history[0])
+            for invalid in (dict(action,path=str(self.lib)),dict(action,ticket='bad')):
+                with self.assertRaises(app.Problem):
+                    q.action(invalid)
+            with patch.object(os,'access',return_value=False),self.assertRaises(app.Problem):
+                q.action(action)
+            moved=self.lib/'moved'
+            folder.rename(moved)
+            with self.assertRaises(app.Problem):
+                q.action(action)
+            folder.symlink_to(moved)
+            with self.assertRaises(app.Problem):
+                q.action(action)
+            folder.unlink()
+            folder.mkdir()
+            with self.assertRaises(app.Problem):
+                q.action(action)
+            folder.rmdir()
+            moved.rename(folder)
+            checked=q.scan_checks.result
+            def remove_after_check(task):
+                result=checked(task)
+                q.action(dict(op='clearCompleted',tickets=[action['ticket']]))
+                return result
+            with patch.object(q.scan_checks,'result',side_effect=remove_after_check),self.assertRaises(app.Problem):
+                q.action(action)
+            with self.assertRaises(app.Problem):
+                q.action(action)
+            raw=json.loads(q.records_path.read_text())
+            del raw['same']['details'][0]['savedFolderId']
+            app.save_json(q.records_path,raw)
+            q=app.Queue(self.lib,prefs=prefs)
+            self.assertFalse(q.history[0].get('canOpenFolder'))
+            with self.assertRaises(app.Problem):
+                q.action(request(q.history[0]))
+            opener.assert_not_called()
 
     def test_delete_one_completion_preserves_other_saves_and_forgets_only_its_stamp(self):
         source=self.base/'sample.mp4'

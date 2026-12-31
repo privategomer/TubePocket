@@ -5,6 +5,29 @@ from discovery import HOSTS
 
 
 class ReviewContract(unittest.TestCase):
+    def test_review_removal_is_exact_repeatable_and_does_not_edit_the_queue(self):
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = pocket.Queue(Path(tmp))
+            rows = [['joi','solo','outdoor'], ['solobbw','studio'], ['joi','solobbw','studio'],
+                    ['solo','studio'], ['JOI','soloBBW','joi=1','type=solo','artist=Solo'],
+                    ['joi','joi','type = solo','artist=solo'], ['type=solo','type=old']]
+            edit = dict(mode='remove',tags=['joi','solobbw','artist=solo','type=old','type=other'])
+            def preview(values):
+                return queue.action(dict(op='previewTags',tags=values,edit=edit))['tags']
+            expected = [['solo','outdoor'], ['studio'], ['studio'], ['solo','studio'],
+                        ['JOI','soloBBW','joi=1','type=solo','artist=Solo'], ['type=solo'], []]
+            self.assertEqual(preview(rows), expected)
+            self.assertEqual(preview(expected), expected)
+            self.assertFalse(queue.waiting)
+            self.assertFalse(queue.pending)
+            with self.assertRaisesRegex(pocket.Problem,'mode.*remove'):
+                queue.action(dict(op='previewTags',tags=rows,edit=dict(mode='subtract',tags=[])))
+            with self.assertRaisesRegex(pocket.Problem,'key and a value'):
+                queue.action(dict(op='previewTags',tags=rows,edit=dict(mode='remove',tags=['type='])))
+
     def test_queue_receipt_names_accepted_request_rows(self):
         from pathlib import Path
         import tempfile
