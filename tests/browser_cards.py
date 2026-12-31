@@ -4,6 +4,7 @@ from urllib.parse import quote
 from unittest.mock import patch
 
 import pocket
+from browser_views import start_independent_review
 
 
 COVER = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNwWLCgYMICAAo3AyHoL7wOAAAAAElFTkSuQmCC'
@@ -43,6 +44,9 @@ def check_review_cards(js,click,click_node,web,net,request,url,tmp,capture,until
         until(lambda:js("return location.pathname==='/web/provider-card-"+case+"' && typeof window.openPocket==='function'"))
         js('return window.openPocket()')
         until(lambda:js("return root && $('rights').checked"))
+        # Each fixture page starts a separate review. Discard any checkpoint
+        # left by trusted edits to cards on the previous page.
+        start_independent_review(js,click,until)
         if card:
             until(lambda:js("return !!root.querySelector('#results .videoCard .item input')"))
 
@@ -141,6 +145,27 @@ def check_review_cards(js,click,click_node,web,net,request,url,tmp,capture,until
             assert queue.config['minimum']==1080
             assert js("return $('results').querySelector('.videoStatus').textContent.includes('Minimum overridden')")
             capture('video-card-override')
+            assert js("return $('dismissLow').disabled && $('dismissLow').textContent.endsWith('(0)')")
+
+            # An incomplete list still has a best confirmed height. Only this review loses the card.
+            queue.action(dict(op='settings',showThumbnails=False))
+            visit('https://example.org/home','incomplete',card=False)
+            incomplete=pocket.discovery.extract(page,markup,lambda _:None)
+            with patch.object(queue,'discover',return_value=dict(incomplete,sourceListFailed=True)):
+                js(f"window.prompt=()=>{json.dumps(page)};")
+                click('pasteGroup')
+                until(lambda:js("return !$('pasteGroup').disabled && $('results').textContent.includes('Source list incomplete')"))
+            click('filterExceptions')
+            assert js("return $('dismissLow').textContent==='Below configured minimum (1)'")
+            for attempt in range(2):
+                click('reviewActionButton')
+                click_node('#dismissLow')
+                assert js("""return !$('results').querySelector('.videoCard') && $('dismissLow').disabled &&
+                    !$('undoDismissal').hidden && $('filterAll').textContent==='All (0)'""")
+                if attempt==0:
+                    click('undoDismissal')
+                    assert not checked() and js("return !!$('results').querySelector('.recheckQuality')")
+            assert queue.config['minimum']==1080 and not queue.waiting
 
             queue.action(dict(op='settings',showThumbnails=False,minimum=720))
             visit('https://example.org/home','tabs',card=False)

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 
-REVIEW_LIMIT_PATH = "Settings → Performance → Advanced review and transfer limits → Maximum videos per review"
+REVIEW_LIMIT_PATH = "Settings → Video quality & review → Maximum videos per review"
 
 
 SECTIONS = ('settingsDownloads', 'settingsFolders', 'settingsDuplicates', 'settingsTags',
@@ -12,13 +12,11 @@ SECTIONS = ('settingsDownloads', 'settingsFolders', 'settingsDuplicates', 'setti
 
 def check_settings(js, click, click_node, request, queue, until, capture, *, preview=False):
     """Run on an open, connected panel backed by a disposable queue."""
-    original = {key: queue.config[key] for key in ('minimum', 'showThumbnails', 'wide', 'removeOlderCopies', 'rights', 'dock')}
+    original = {key: queue.config[key] for key in ('minimum', 'showThumbnails', 'wide', 'removeOlderCopies', 'fileReviewMinutes', 'unverifiedMode', 'reviewDelayMs', 'rights', 'dock')}
 
     def type_value(name, value):
-        field = js(f"return $('{name}');")
-        element = '/element/'+next(iter(field.values()))
-        request(element+'/clear', {})
-        request(element+'/value', {'text': value})
+        js(f"""const field=$('{name}');field.focus();field.value={json.dumps(value)};
+            field.dispatchEvent(new Event('input',{{bubbles:true}}));""")
 
     def active(name):
         return js(f"return root.activeElement===$('{name}')")
@@ -78,29 +76,58 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         if preview:
             request('/window/rect',dict(width=790,height=960))
             until(lambda:js("return innerHeight>=810"))
-            # Resize only the preview and keep its full frame inside the viewport.
-            js("""root.querySelector('section').style.height='786px';
-                   root.host.style.setProperty('top','10px','important')""")
+            from browser_views import layout_panel
+            preview_layout=js("return GM_getValue('panelPixels',null)")
+            layout_panel(js,472,786)
             until(lambda:js("""const r=root.querySelector('section').getBoundingClientRect();
-                return r.height===786 && r.top===10 && r.bottom<innerHeight"""))
+                return r.height===786 && r.top>=0 && r.bottom<innerHeight"""))
         js("$('version').style.visibility='hidden'")
         try:
             capture('settings')
         finally:
             js("$('version').style.removeProperty('visibility')")
             if preview:
+                js(f"""const key='panelPixels',value={json.dumps(preview_layout)};
+                    GM_setValue(key,value);
+                    dispatchEvent(new StorageEvent('storage',{{key,newValue:JSON.stringify(value)}}));""")
                 request('/window/rect',dict(width=790,height=700))
         click_node('#settingsDuplicates > summary')
         click('removeOlderCopies')
         until(lambda:queue.config['removeOlderCopies']!=original['removeOlderCopies'])
+        assert js("return !$('fileReviewMinutes').disabled && Number($('fileReviewMinutes').value)")==original['fileReviewMinutes']
+        minutes=60 if original['fileReviewMinutes']==45 else 45
+        type_value('fileReviewMinutes',str(minutes))
+        until(lambda:queue.config['fileReviewMinutes']==minutes)
         click_node('#settingsDuplicates > summary')
         assert js("return !$('connection').open && $('online').textContent==='Connected'")
         click_node('#settingsDownloads > summary')
+        assert js("return !$('unverifiedMode').disabled && !$('reviewDelayMs').disabled")
+        assert js("return $('unverifiedMode').value")==original['unverifiedMode']
+        for mode in ('separate', 'completed', 'off'):
+            click_node(f'#unverifiedMode option[value="{mode}"]')
+            until(lambda:queue.config['unverifiedMode']==mode)
+        for seconds,milliseconds in [('0.25',250),('30',30000),('1',1000)]:
+            type_value('reviewDelayMs',seconds)
+            until(lambda:queue.config['reviewDelayMs']==milliseconds)
+        type_value('reviewDelayMs','0.249')
+        until(lambda:js("return $('reviewDelayMs').getAttribute('aria-invalid')==='true'"))
+        assert queue.config['reviewDelayMs']==1000
+        type_value('reviewDelayMs','1')
+        until(lambda:js("return $('reviewDelayMsError').hidden && $('saved').textContent==='Saved'"))
+        click_node('#settingsFolders > summary')
+        field=js("return $('pattern')")
+        click('videos')
+        click('editFilename')
+        assert js("return $('options').parentNode.id==='reviewDefaults' && $('options').open")
+        assert js("return $('pattern')")==field
+        click('settings')
+        assert js("return $('options').parentNode.id==='filenameSettings' && $('settingsFolders').open")
+        assert js("return $('pattern')")==field
         type_value('minimum', '8641')
         until(lambda:js("return $('minimum').getAttribute('aria-invalid')==='true' && "
                         "$('minimumError').textContent.includes('1 to 8640')"))
         assert queue.config['minimum']==original['minimum']
-        assert js("return $('minimumError').textContent.startsWith('Settings → Downloads → Minimum video quality (p)')")
+        assert js("return $('minimumError').textContent.startsWith('Settings → Video quality & review → Minimum video quality (p)')")
         assert active('minimum')
         # The preferences list can move without shifting the fixed controls.
         assert js("""
@@ -140,7 +167,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         button = js("const shortcut=$('exitSettings');shortcut.focus();return shortcut")
         request('/element/'+next(iter(button.values()))+'/value', {'text':'\ue007'})
         until(lambda:active('closePolicy'))
-        assert js("return $('settingsDownloads').open && !$('settingsPerformance').open")
+        assert js("return !$('settingsDownloads').open && $('settingsPerformance').open")
         unreadable=js(r"""
             function luminance(rgb){
                 const [r,g,b]=rgb.match(/\d+/g).map(v=>v/255)
@@ -155,8 +182,27 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         """)
         assert not unreadable,set(unreadable)
         print('PASS · dark dropdowns and options with readable text on a light host page')
-        for tab in ('done','work','settings','videos'):
+        click('expandSettings')
+        assert js("""return $('expandSettings').textContent==='Collapse all settings' &&
+            [...$('settingsGroups').children].every(fold=>fold.open)""")
+        click('expandSettings')
+        assert js("""return $('expandSettings').textContent==='Expand all settings' &&
+            [...$('settingsGroups').children].every(fold=>!fold.open)""")
+        click_node('#settingsPrivacy > summary')
+        for field,on,off in [('diagnostics','Private events on','Private events off'),
+                             ('retryHls','Site-name retry on','Site-name retry off')]:
+            was=js(f"return $('{field}').checked")
+            click(field)
+            until(lambda:js("return $('settingsPrivacySummary').textContent.includes("+json.dumps(off if was else on)+")"))
+            click(field)
+            until(lambda:js("return $('settingsPrivacySummary').textContent.includes("+json.dumps(on if was else off)+")"))
+        click_node('#settingsTags > summary')
+        js("$('embeddingMode').scrollIntoView({block:'center'})")
+        capture('dropdown-embeddingMode','#embeddingMode')
+        for tab in ('done','work','videos'):
             click(tab)
+            if tab=='videos' and js("return $('options').open"):
+                click_node('#options > summary')
             if js("return $('wide').checked"):
                 click('sizing')
             for expanded in (True,False):
@@ -177,11 +223,9 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
                     assert js("return $('options').open && $('patternFields').checkVisibility()")
                     if not expanded:
                         click_node('#options > summary')
-                if expanded and tab in ('settings','videos'):
-                    field='embeddingMode' if tab=='settings' else 'patternFields'
-                    js(f"$('{field}').scrollIntoView({{block:'center'}})")
-                    capture('dropdown-'+field,'#'+field)
-        print('PASS · Show and Hide details cover all four tabs and leave review editors unchanged')
+                if expanded and tab=='videos':
+                    capture('dropdown-patternFields','#patternFields')
+        print('PASS · Settings expand and collapse, shared filename editor, mode and delay autosave, and effective privacy summary')
         print('PASS · Firefox Settings fixed controls, independent scroll, background status, keyboard and autosave')
     finally:
         click_node(f'button[data-dock="{original["dock"]}"]')
@@ -222,9 +266,8 @@ def check_review_limit(js, click, click_node, request, url, queue, until):
         """)
         click('settings')
         assert js("""
-            const field=$('maxReview'), group=$('settingsPerformance');
+            const field=$('maxReview'), group=$('settingsDownloads');
             return [ $('settings').textContent, group.firstElementChild.firstChild.textContent,
-                field.closest('details').firstElementChild.textContent,
                 field.labels[0].textContent.trim() ].join(' → ');
         """)==REVIEW_LIMIT_PATH
         print('PASS · 380/250 playlist warning wraps with its complete Settings path in a 332px pinned panel')

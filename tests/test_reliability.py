@@ -113,7 +113,7 @@ class Reliability(unittest.TestCase):
              patch.object(pocket.random,'uniform',return_value=0),patch.object(pocket,'verify',side_effect=error) as verify:
             self.q.run(job)
         self.assertEqual(verify.call_count,2)
-        self.assertEqual(discover.call_count,1)
+        self.assertEqual(discover.call_count,2)
         self.assertEqual(probe.call_args.args[1],updated)
         self.assertEqual(self.q.summary(job)['directFailure']['stage'],'verification')
         self.assertFalse(self.q.records or list(self.root.glob('*.mp4')))
@@ -174,7 +174,7 @@ class Reliability(unittest.TestCase):
                      patch.object(pocket,'DirectConnection',net),patch.object(pocket.hls,'verify'), \
                      patch.object(pocket.hls,'assemble',side_effect=lambda job,path,*a:path.write_bytes(b'verified')):
                     job=self.run_job()
-                self.assertEqual(discover.call_count,1)
+                self.assertEqual(discover.call_count,1 if alt_height==1080 else 2)
                 self.assertIs(job['location'],location)
                 self.assertEqual(job['ticket'],ticket)
                 self.assertEqual(job['height'],1080)
@@ -573,7 +573,7 @@ class Reliability(unittest.TestCase):
         self.assertEqual([u for u in net.requests if u.endswith('.ts')],[old,fresh])
         self.assertEqual((self.root/job['filename']).read_bytes(),b'renewed')
 
-    def test_real_hls_duration_recovery_publishes_only_verified_alternate(self):
+    def test_proven_quiet_tail_keeps_the_requested_height(self):
         import subprocess
         from test_hls import FakeHTTPS
         self.q.action(dict(op='settings',diagnostics=True))
@@ -595,14 +595,15 @@ class Reliability(unittest.TestCase):
             job=self.q.waiting.popleft()
             self.q.active[job['id']]=job
             self.q.run(job)
-        self.assertTrue(any('-539 ms' in e for e in self.q.events))
+        self.assertIn('Verified source timing',job['state'])
+        self.assertNotIn(new,net.requests)
         self.assertEqual(job['ticket'],ticket)
-        self.assertEqual(job['height'],720)
+        self.assertEqual(job['height'],1080)
         self.assertEqual(len(self.q.history),1)
         saved,=self.root.glob('*.mp4')
-        self.assertEqual(pocket.verify(saved,720)['height'],720)
+        self.assertEqual(pocket.verify(saved,1080)['height'],1080)
 
-    def test_video_duration_fallback_once(self):
+    def test_video_duration_fallback_skips_failed_media_on_rediscovery(self):
         from test_hls import FakeHTTPS
         old='https://cdn.example.org/old.m3u8'
         new='https://cdn.example.org/new.m3u8'
@@ -624,7 +625,7 @@ class Reliability(unittest.TestCase):
                     with patch.object(self.q,'index_quality',return_value=720 if mode=='duplicate' else None):
                         job=self.run_job()
                 self.assertEqual(job['ticket'],ticket)
-                self.assertEqual(read.call_count,1)
+                self.assertEqual(read.call_count,2 if mode in ('repeat','fixed','alias','below','duplicate') else 1)
                 self.assertEqual(verify.call_count,2 if mode in ('success','same','audio','repeat') else 1)
                 if mode in ('success','same','audio'):
                     self.assertIn('filename',job,job['state'])

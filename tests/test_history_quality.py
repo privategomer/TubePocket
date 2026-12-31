@@ -327,7 +327,7 @@ class HistoryQualityTests(unittest.TestCase):
             playlist: b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\npart.ts\n#EXT-X-ENDLIST\n',
             segment: subprocess.check_output([
                 '/usr/bin/ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
-                'color=blue:s=1080x1920:r=25:d=1', '-f', 'lavfi', '-i', 'sine=duration=1:sample_rate=48000',
+                'color=blue:s=1080x1920:r=25:d=1', '-f', 'lavfi', '-i', 'sine=duration=1:sample_rate=48000,afade=t=out:st=0.75:d=0.1',
                 '-c:v', 'libx264', '-threads:v', '2', '-preset', 'ultrafast', '-bf', '0',
                 '-c:a', 'aac', '-output_ts_offset', '1', '-f', 'mpegts', '-'], timeout=40)
         })
