@@ -5932,6 +5932,8 @@ class Queue:
                     if not last_error or exc.issue.get('status'):
                         last_error=exc
                     continue
+                if getattr(exc,'fragment_source',None):
+                    raise  # Offer only the complete source to the flagged-file check.
                 if not self.recoverable_transfer(exc,status) and not self.media_failure(exc):
                     raise
                 last_error=None
@@ -6085,21 +6087,25 @@ class Queue:
                         if isinstance(duration,hls.SourceTiming):
                             hls.remember_rejected_prefix(job,duration.tracks,exc)
                             self.exclude_failed_media(exc,duration.tracks,failed)
-                            if self.config['keepUnverified'] and candidate is None and 'epoch' in job:
-                                # No partial or remux error can create a SourceTiming.
-                                # Pin the complete assembly before a retry removes its stage.
-                                try:
-                                    media = verify(stage,job['minimum'],ext='mp4')
-                                    height = verified_quality(job,media)
-                                    if height and height==job['height']:
-                                        duration.verify_playable(stage)
-                                        held = staging_folder(library)
-                                        path = Path(held.name)/'candidate'
-                                        os.link(stage,path)
-                                        candidate = path,file_identity(path.stat()),height,str(exc)
-                                except (Problem,OSError) as rejected:
-                                    self.trace(job,'not_playable',reason=str(rejected))
-                                    self.authorized(job)
+                        fragment = getattr(exc,'fragment_source',None)
+                        if (self.config['keepUnverified'] and candidate is None and 'epoch' in job
+                                and (fragment or isinstance(duration,hls.SourceTiming))):
+                            # Pin a complete, independently decoded assembly before a
+                            # retry replaces the stage. It cannot enter normal publication.
+                            try:
+                                proof = (hls.flagged_fragment_copy(*fragment,job) if fragment else duration)
+                                media = verify(proof.stage,job['minimum'],ext='mp4')
+                                height = verified_quality(job,media)
+                                if height and height==job['height']:
+                                    proof.verify_playable(proof.stage)
+                                    held = staging_folder(library)
+                                    path = Path(held.name)/'candidate'
+                                    os.link(proof.stage,path)
+                                    reason = str(exc)+(' · Copy may have adjusted timestamps' if fragment else '')
+                                    candidate = path,file_identity(path.stat()),height,reason
+                            except (Problem,OSError,subprocess.SubprocessError) as rejected:
+                                self.trace(job,'not_playable',reason=str(rejected))
+                                self.authorized(job)
                     if not exhausted and (direct or timing) and 'epoch' in job and retry_page(job):
                         failure = exc
                         continue

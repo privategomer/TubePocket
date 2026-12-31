@@ -1290,8 +1290,14 @@ def transfer(client, job, stage, pacer, *, reserve):
         if kind=='timing' and 'mov' in formats.values():
             for selector,idx in (('V:0',0),('a:0',len(tracks)-1)):
                 ends = [end for end,_ in job['checkpoints'][idx][int(bool(tracks[idx].init)):]]
-                packet_timeline(stage.with_name('track'+str(idx)),formats['audioFormat' if idx else 'videoFormat'],
-                                selector,client.check,ends=ends,diagnostic=client.diagnostic,phase='original')
+                try:
+                    packet_timeline(stage.with_name('track'+str(idx)),formats['audioFormat' if idx else 'videoFormat'],
+                                    selector,client.check,ends=ends,diagnostic=client.diagnostic,phase='original')
+                except Problem as problem:
+                    if (getattr(problem,'backward_dts',False) and len(tracks)==1 and tracks[0].init
+                            and formats['videoFormat']=='mov'):
+                        problem.fragment_source = stage,tracks[0],client
+                    raise
         message = ASSEMBLY_ERRORS[kind]
         if kind=='timing' and timing:
             formats.update(timing)
@@ -1299,6 +1305,32 @@ def transfer(client, job, stage, pacer, *, reserve):
         raise Problem('Could not assemble HLS · '+message,
                       reason='assembly_failed',stage='assembly',assembly=kind,**formats) from None
     return SourceTiming(stage,tracks,formats,job['checkpoints'],client.check,job.get('mediaRecovery',False),repair,client.diagnostic)
+
+
+def flagged_fragment_copy(stage,track,client,job):
+    # Strict assembly stopped on a backwards decode clock. The muxer may
+    # adjust timestamps in this separate copy. Require identical encoded
+    # content and never send the copy through the verified-save path.
+    source = stage.with_name('track0')
+    output = stage.with_name('unverified.mp4')
+    codec = job['hls'].variant.codec
+    pieces = job['checkpoints'][0]
+    if len(pieces)!=len(track.segments)+1:
+        raise Problem('Missing fragments in the unverified source')
+    with source.open('rb') as original:
+        check_prefix(client,original,pieces)
+    capacity(stage,pieces[-1][0])
+    client.check()
+    run_assembly(['/usr/bin/ffmpeg','-nostdin','-v','error','-n','-copyts',
+                  '-protocol_whitelist','file','-format_whitelist','mov','-f','mov','-i',source,
+                  '-map','0:V:0','-map','0:a:0','-c','copy','-avoid_negative_ts','make_zero',
+                  '-map_metadata','-1','-map_chapters','-1','-f','mp4',output])
+    client.check()
+    if (video_hash(source,'mov',codec)!=video_hash(output,'mov',codec)
+            or audio_hash(source,'mov')!=audio_hash(output,'mov')):
+        raise Problem('The unverified copy did not preserve all encoded content')
+    return SourceTiming(output,[track],{'videoFormat':'mov'},job['checkpoints'],client.check,False,
+                        diagnostic=client.diagnostic)
 
 
 def media_identity(track):
@@ -1394,7 +1426,9 @@ def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,diagnostic=
                 if span is not None and not 0<span<=MAX_PACKET_SECONDS:
                     raise failed('duration',span,f'{span:.6f} s outside packet limits')
                 if fmt=='mov' and prior is not None and dts<=prior:
-                    raise failed('dts',dts,f'nonmonotonic ({dts-prior:+.6f} s)')
+                    error = failed('dts',dts,f'nonmonotonic ({dts-prior:+.6f} s)')
+                    error.backward_dts = True
+                    raise error
                 if diagnostic:
                     end = None if span is None else pts+span
                     if stats is None or stats['segment']!=(segment+1 if ends else None):

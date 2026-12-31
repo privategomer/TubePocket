@@ -5,6 +5,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import threading
 
 import pocket
@@ -19,10 +20,10 @@ class FragmentProof(unittest.TestCase):
         self.root = Path(directory.name)
         self.stage = self.root/'assembled.mp4'
 
-    def fixture(self, video_seconds, audio_seconds, *, sound='anullsrc=r=48000:cl=stereo', color='red',bframes=0):
+    def fixture(self, video_seconds, audio_seconds, *, sound='anullsrc=r=48000:cl=stereo', color='red',bframes=0,size='64x48'):
         original = self.root/'track0'
         subprocess.run(['/usr/bin/ffmpeg','-nostdin','-y','-v','error','-f','lavfi','-i',
-                        f'color=c={color}:s=64x48:r=25:d={video_seconds}','-f','lavfi','-t',
+                        f'color=c={color}:s={size}:r=25:d={video_seconds}','-f','lavfi','-t',
                         str(audio_seconds),'-i',sound,'-c:v','libx264','-threads:v','1','-bf',str(bframes),
                         '-g','25','-c:a','aac','-movflags','delay_moov+frag_keyframe+default_base_moof',
                         '-f','mp4',original],check=True)
@@ -169,3 +170,48 @@ class FragmentProof(unittest.TestCase):
         for options in (dict(init='different'),dict(parts='axcdef')):
             transfer('third',**options)
             self.assertEqual(len(net.requests),7)
+
+    def test_original_backward_clock_can_only_keep_a_complete_flagged_copy(self):
+        from test_source_audio import SourceAudio
+        fixture = SourceAudio()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        proof = self.fixture(4,4,size='160x120')
+        source,_,ends = proof.sources[0]
+        data = bytearray(source.read_bytes())
+        box = data.index(b'tfdt',ends[1])
+        timestamp, = struct.unpack_from('>Q',data,box+8)
+        struct.pack_into('>Q',data,box+8,timestamp-1536)
+        source.write_bytes(data)
+        base = 'https://cdn.example.org/'
+        init = data.index(b'moof')-4
+        fixture.net.files[base+'init.mp4'] = bytes(data[:init])
+        lines = ['#EXTM3U','#EXT-X-TARGETDURATION:1','#EXT-X-MAP:URI="init.mp4"']
+        for i,end in enumerate(ends):
+            part = str(i)+'.m4s'
+            fixture.net.files[base+part] = bytes(data[init:end])
+            lines.extend(['#EXTINF:1,',part])
+            init = end
+        url = base+'original.m3u8'
+        fixture.net.files[url] = ('\n'.join([*lines,'#EXT-X-ENDLIST',''])).encode()
+        q = fixture.queue
+        for enabled in (False,True):
+            q.action(dict(op='settings',keepUnverified=enabled))
+            job = fixture.queue_job(url)
+            self.assertNotIn('filename',job)
+            self.assertIn('nonmonotonic',job['state'])
+            self.assertFalse(q.history or q.records)
+            self.assertEqual('unverifiedPath' in job,enabled,job['state'])
+            if enabled:
+                kept = Path(job['unverifiedPath'])
+                for selector in ('V:0','a:0'):
+                    self.assertEqual(hls.packet_count(kept,'mov',selector),hls.packet_count(source,'mov',selector))
+                self.assertEqual(hls.video_hash(kept,'mov','h264'),hls.video_hash(source,'mov','h264'))
+                self.assertEqual(hls.audio_hash(kept,'mov'),hls.audio_hash(source,'mov'))
+
+        for digest in ('video_hash','audio_hash'):
+            with patch.object(hls,digest,side_effect=[b'original',b'changed']):
+                failed = fixture.queue_job(url)
+            self.assertNotIn('unverifiedPath',failed)
+            self.assertFalse(q.history or q.records)
+        self.assertEqual(list(kept.parent.iterdir()),[kept])
