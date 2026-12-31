@@ -3079,7 +3079,7 @@ class Queue:
         self.pending_preferences = preferences
         self.paused = data['paused'] and bool(self.pending)
 
-    def checkpoint(self,*,admitting=(),receipts=None):
+    def checkpoint(self,*,admitting=(),receipts=None,force=False):
         if not self.session_path or self.stopping:
             return
         incoming = {job['id'] for job in admitting}
@@ -3099,19 +3099,12 @@ class Queue:
             saved = self.review_receipts if receipts is None else receipts
             if saved:
                 data['reviewReceipts'] = saved
-            if data!=self.last_session or self.session_error:
+            if force or data!=self.last_session or self.session_error:
                 save_json(self.session_path,data)
                 self.last_session = data
             self.session_error = False
         except (OSError,ValueError):
             self.session_error = True
-
-    def retry_checkpoint(self):
-        # A transient disk error must not turn an orderly exit into lost or resurrected rows.
-        if self.session_error and self.session_path:
-            self.checkpoint()
-            if self.session_error:
-                raise Problem('Session not saved. Check free space and private/session.json before stopping')
 
     def check_destination(self,path,source,scope=None):
         if self.library and source=='Test folder':
@@ -3887,7 +3880,20 @@ class Queue:
             except OSError:
                 pass
 
-    def control(self, command):
+    def running_transfers(self):
+        return any(not self.pausable(job) or job['ready'].is_set() for job in self.active.values())
+
+    def finish_stop(self):
+        # The durable choices must be in place before workers can discard partial data.
+        self.stopping = True
+        self.scan_revoked.set()
+        for job in [*self.waiting,*self.failed.values()]:
+            self.discard_partial(job)
+        for job in self.active.values():
+            job['discard'] = True
+            job['cancel'].set()
+
+    def control(self, command, *, local=True):
         with self.guard:
             if command == b'status':
                 return dict(self.badge(), pending=len(self.pending), completed=len(self.history),
@@ -3897,19 +3903,23 @@ class Queue:
                             reviewing=self.reviewing)
             if command not in (b'stop', b'update'):
                 return dict(error='Unknown engine command')
-            if self.active or self.waiting or self.reviewing or (command == b'update' and self.failed):
-                return dict(error='Finish or cancel jobs, retries and reviews before stopping')
-            try:
-                self.retry_checkpoint()
-            except Problem as exc:
-                return dict(error=str(exc))
+            if self.reviewing or self.admission.locked():
+                return dict(error='Wait for the current review or submission to finish before stopping')
+            if command == b'update' and (self.active or self.waiting or self.failed):
+                return dict(error='Finish jobs and retries or pause the queue and run stop before updating')
+            if self.active or self.waiting:
+                if not local or not self.paused or self.running_transfers():
+                    return dict(error='Pause the queue and wait for active work to settle before running stop locally')
+                if not self.session_path:
+                    return dict(error='Session not saved. Check private/session.json before stopping')
+            # Rebuild the full session from held, waiting, failed and saved choices.
+            # Never retire a ticket on the strength of a cached write alone.
+            if self.active or self.waiting or self.failed or self.session_error:
+                self.checkpoint(force=True)
             self.retry_history()
             if self.session_error or self.pending_error or self.history_error:
                 return dict(error='Queue or history changes not saved. Check private/ and available space')
-            self.stopping = True
-            self.scan_revoked.set()
-            for job in self.failed.values():
-                self.discard_partial(job)
+            self.finish_stop()
             return dict(note='Stopping')
 
     def tick(self, now=None):
@@ -3923,7 +3933,7 @@ class Queue:
                 self.checkpoint()
             # Paused sockets can close only after saving their review choices. A read,
             # verification, tag operation or publication must finish on its own.
-            running = any(not self.pausable(j) or j['ready'].is_set() for j in self.active.values())
+            running = self.running_transfers()
             unfinished = bool(self.active or self.waiting or self.failed)
             # A layout lookup can activate an empty helper. Let it sleep again,
             # but never lose a manual pause before the user submits work.
@@ -3948,13 +3958,7 @@ class Queue:
                 self.replace_pending({**pending,**self.pending})
             except Problem:
                 return  # Keep attempts recoverable if private storage is full.
-            self.stopping = True
-            self.scan_revoked.set()
-            for job in [*self.waiting,*self.failed.values()]:
-                self.discard_partial(job)
-            for job in self.active.values():
-                job['discard'] = True
-                job['cancel'].set()
+            self.finish_stop()
 
     def pause_queue(self, paused, *, force=False):
         if self.paused==paused and not force:
@@ -6459,7 +6463,7 @@ class LocalHandler(BaseHTTPRequestHandler):
                 raise Problem('Batch too large. Use a smaller selection')
             data = json.loads(self.rfile.read(size))
             if data == {'op':'stop'}:
-                result = self.server.queue.control(b'stop')
+                result = self.server.queue.control(b'stop', local=False)
                 self.send_json(400 if 'error' in result else 200, result)
                 return
             self.send_json(200, self.server.queue.action(data))
@@ -6624,6 +6628,10 @@ def engine_status(state, reply):
               f"· {reply['active']} active · {reply.get('held',0)} held · {reply['waiting']} waiting "
               f"· {reply.get('failed',0)} failed · {reply['pending']} awaiting review "
               f"· {reply['completed']} completed")
+        if reply.get('reviewing'):
+            print(f"Reviews in progress · {reply['reviewing']} · wait for these before stopping")
+        if reply['paused'] and any(reply.get(k) for k in ('held','waiting','failed')):
+            print('Stop saves choices for review. Partial transfers and retry tickets will be lost.')
         policy = dict(keep='keep downloading', pause='pause', finish='finish active downloads')
         print('When Firefox closes ·', policy[reply['policy']])
         if reply['sessionError']:
@@ -6666,6 +6674,8 @@ def main(cmd):
             with controller.stopped(state):
                 if cmd == 'stop':
                     print('Stopped · port released · automatic startup suspended')
+                    if reply and any(reply.get(k) for k in ('waiting','active','held','failed')):
+                        print('Review saved choices in Queue → Saved queue after starting. Transfers start over.')
                     return
         prepare()
         desired = engine.Startup(state.managed, state.managed, state.managed, True)

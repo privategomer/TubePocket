@@ -1149,7 +1149,7 @@ pocket.main('activated')
     def test_server(self):
         with app.ThreadingHTTPServer(('127.0.0.1',0),app.LocalHandler) as srv:
             srv.key='dummy'
-            srv.queue=app.Queue(self.lib)
+            srv.queue=app.Queue(self.lib,prefs=self.base/'limits.json')
             with patch.object(app,'ADDRESS',srv.server_address),patch.object(app,'HOST','%s:%d'%srv.server_address):
                 thread=threading.Thread(target=srv.serve_forever,daemon=True)
                 thread.start()
@@ -1157,6 +1157,11 @@ pocket.main('activated')
                     with self.assertRaisesRegex(app.Problem,'pairing'):
                         app.client('different','status')
                     self.assertEqual(app.client('dummy','status')['jobs'],[])
+                    srv.queue.action(dict(op='pause',paused=True))
+                    srv.queue.action(batch('waiting'))
+                    with self.assertRaises(app.Problem):
+                        app.client('dummy','stop')
+                    self.assertFalse(srv.queue.stopping)
                 finally:
                     srv.shutdown()
                     thread.join()
@@ -1218,6 +1223,95 @@ pocket.main('activated')
         self.assertEqual(json.loads(path.read_text()),{})
         self.assertEqual([j['id'] for j in again.waiting],['a'])
         again.fetch.assert_not_called()
+        q.fetch.assert_not_called()
+
+    def test_stop_paused_queue_restores_choices_and_draft(self):
+        from test_candidate_tagging import page_info
+        prefs=self.base/'limits.json'
+        fetch=Mock()
+        q=app.Queue(self.lib,fetch,prefs,browser=lambda:True)
+        q.action(dict(op='settings',rights=True))
+        q.action(dict(op='pause',paused=True))
+        pending={f'saved{i}':1080 for i in range(31)}
+        q.replace_pending(pending)
+        draft=dict(version=1,id='d'*32,mode='saved',items=[],rows=[dict(info=page_info(),checked=True)])
+        rev=q.action(dict(op='reviewDraft'))['revision']
+        q.action(dict(op='saveReviewDraft',revision=rev,draft=draft))
+        failed=[f'failed{i}' for i in range(7)]
+        waiting=[f'waiting{i}' for i in range(26)]
+        def submit(keys):
+            q.action(dict(op='submit',version=3,approved=True,destination=str(self.lib),
+                          rows=[dict(row(key),editedTags=['edited']) for key in keys]))
+        submit(failed)
+        while q.waiting:
+            q.finish(q.waiting.popleft(),'Network timeout')
+        submit(waiting)
+        status=q.control(b'status')
+        self.assertEqual([status[k] for k in ('active','waiting','failed','pending')],[0,26,7,31])
+        self.assertIn('error',q.control(b'update'))
+        self.assertFalse(q.stopping)
+        self.assertEqual(q.control(b'stop'),dict(note='Stopping'))
+        again=app.Queue(self.lib,fetch,prefs)
+        self.assertEqual(again.pending,{**dict.fromkeys(waiting+failed,720),**pending})
+        self.assertEqual(list(again.pending)[:26],waiting)
+        self.assertTrue(again.paused)
+        self.assertEqual(again.pending_tags,{k:['edited'] for k in waiting+failed})
+        self.assertEqual(again.action(dict(op='reviewDraft'))['draft'],draft)
+        self.assertFalse(again.active or again.waiting or again.failed or again.choices)
+        self.assertNotIn('secret',again.session_path.read_text())
+        fetch.assert_not_called()
+
+    def test_stop_held_only_cli(self):
+        q=app.Queue(self.lib,Mock(),self.base/'limits.json',browser=lambda:True)
+        with patch.object(threading.Thread,'start'):
+            q.action(batch('held'))
+        q.action(dict(op='pause',paused=True))
+        from contextlib import contextmanager
+        @contextmanager
+        def stopped(state):
+            self.assertEqual(q.control(b'stop'),dict(note='Stopping'))
+            yield
+        with patch.object(app,'ROOT',self.base), patch.object(app.engine,'Engine') as engine, patch('builtins.print') as output:
+            engine.return_value.inspect.return_value=(app.engine.Startup(running=True),q.control(b'status'))
+            engine.return_value.stopped=stopped
+            app.main('status')
+            self.assertIn('0 active · 1 held · 0 waiting',str(output.call_args_list))
+            self.assertIn('retry tickets',str(output.call_args_list))
+            output.reset_mock()
+            app.main('stop')
+            self.assertIn('Saved queue',str(output.call_args_list))
+        self.assertTrue(q.active['held']['cancel'].is_set())
+
+    def test_stop_held_requires_safe_state_and_durable_checkpoint(self):
+        prefs=self.base/'limits.json'
+        q=app.Queue(self.lib,Mock(),prefs,browser=lambda:True)
+        with patch.object(threading.Thread,'start'):
+            q.action(batch('held','waiting',parallel=1))
+        held=q.active['held']
+        partial=q.waiting[0]['partial']=Mock()
+        self.assertIn('error',q.control(b'stop'))
+        q.action(dict(op='pause',paused=True))
+        with patch.object(q,'reviewing',1):
+            self.assertIn('error',q.control(b'stop'))
+        with q.admission:
+            self.assertIn('error',q.control(b'stop'))
+        with patch.dict(held,state='Publishing'):
+            self.assertIn('error',q.control(b'stop'))
+        held['ready'].set()
+        self.assertIn('error',q.control(b'stop'))
+        held['ready'].clear()
+        with patch.object(q,'session_path',None):
+            self.assertIn('not saved',q.control(b'stop').get('error',''))
+        with patch.object(app,'save_json',side_effect=OSError('full')):
+            self.assertIn('not saved',q.control(b'stop').get('error',''))
+        self.assertFalse(q.stopping or held['cancel'].is_set() or q.scan_revoked.is_set())
+        partial.cleanup.assert_not_called()
+        self.assertEqual(q.control(b'stop'),dict(note='Stopping'))
+        self.assertTrue(q.stopping and held['cancel'].is_set() and q.scan_revoked.is_set())
+        partial.cleanup.assert_called_once()
+        again=app.Queue(self.lib,Mock(),prefs)
+        self.assertEqual(again.pending,dict(held=720,waiting=720))
+        self.assertTrue(again.paused)
         q.fetch.assert_not_called()
 
     def test_held_exit(self):

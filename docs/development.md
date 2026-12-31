@@ -24,9 +24,9 @@ The Dev ID identifies the runtime contents. Direct builds include local edits to
 
 ## Test in the paired folder
 
-Follow [Test a development build in place](../README.md#test-a-development-build-in-place). Finish jobs, reviews and retries, then close panels. Run the supplied `deploy.py --check` command from the paired folder. Resolve any [registration conflict](troubleshooting.md#helper-connection) or unsaved changes before proceeding. Run the same command without `--check` to install. Leave the engine in its usual mode. The updater handles the stop and restart. An explicitly stopped engine stays stopped until you run `/usr/bin/python3 pocket.py start`.
+Follow [Test a development build in place](../README.md#test-a-development-build-in-place). Finish reviews and any transfers or retries whose progress you need. If jobs remain, [pause the queue and stop the installed helper](troubleshooting.md#stopping-with-a-paused-queue) first. The installer refuses waiting, held and failed jobs even when paused. Stopping discards partial downloads and retry tickets. Clearing the queue removes choices.
 
-If failed jobs block the check, keep any partial transfers you want by finishing those retries first. A deliberate stop discards failed partial data and retry tickets. Saved choices can be reviewed again after startup. Clearing the queue removes choices.
+Close panels and run the supplied `deploy.py --check` command from the paired folder. Resolve any [registration conflict](troubleshooting.md#helper-connection) or unsaved changes and repeat the check until it passes. Run the same command without `--check` to install. The updater restores the previous startup mode. An explicit stop suspends automatic startup until you run `/usr/bin/python3 pocket.py start`.
 
 Replace the contents of the existing Tampermonkey entry with the script at the printed path. Reload the tabs and match the panel's Dev ID to `python3 pocket.py status`. Check connectivity, destination, history and pending choices before testing the changed features. Use disposable files for operations that can replace or remove media.
 
