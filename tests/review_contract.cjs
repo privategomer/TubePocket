@@ -113,18 +113,18 @@ async function stagedSavedReview(){
   view.reviewLimit=()=>250;
   originals[0].matchQuality=1080;
   originals[42].matchQuality=1080;
-  assert.equal(view.dismissCurrentRows(),2);
+  assert.equal(view.dismissReviewRows(view.canDismissCurrent),2);
   assert.equal(view.rows.length,101);
   assert.equal(view.reviewDismissed(originals[0]),true);
   assert.equal(view.commitSavedReview(prepared,true),true);
   assert.equal(view.rows.length,101);
   // An accepted row can disappear while Undo is available.
   view.rows=view.rows.filter(row=>row!==originals[1]);
-  assert.equal(view.undoCurrentRows(),2);
+  assert.equal(view.undoReviewDismissal(),2);
   assert.equal(view.rows.length,102);
   assert.deepEqual([...view.rows].slice(0,3),[originals[0],originals[2],originals[3]]);
   assert.equal(view.reviewDismissed(originals[0]),false);
-  assert.equal(view.undoCurrentRows(),0);
+  assert.equal(view.undoReviewDismissal(),0);
 
   const stream=makeRow("stream");
   pendingControl.hls.hidden=false;
@@ -139,8 +139,8 @@ async function stagedSavedReview(){
   Object.assign(view,{hlsRow:stream,hlsError:"",hlsBlock:()=>null});
   stream.matchQuality=1080;
   // Undo restored both confirmed files earlier, so all three qualify.
-  assert.equal(view.dismissCurrentRows(),3);
-  assert.equal(view.undoCurrentRows(),3);
+  assert.equal(view.dismissReviewRows(view.canDismissCurrent),3);
+  assert.equal(view.undoReviewDismissal(),3);
 
   const savedHistory={id:"history",highest:720,revision:"confirmed"};
   const historyView={inQueue:new Map(),$:name=>({value:"720"}),chosenFile:row=>row.best,
@@ -505,13 +505,13 @@ async function reviewRetention(){
   untouched.checked=false;
   Object.assign(view,{hlsRow:null,reviewLimit:()=>3,priorFor:()=>null,meetsMinimum:()=>true,
     confirmedQuality:row=>row.matchQuality,goneFile:()=>false});
-  assert.equal(view.dismissCurrentRows(),1);
+  assert.equal(view.dismissReviewRows(view.canDismissCurrent),1);
   await view.submit(false);
   assert.deepEqual(sent.map(call=>call.rows.map(row=>row.info.id).join()),[fresh.info.id]);
   view.restoredTab({...current});
   view.restoredTab({...fresh});
   assert.deepEqual([...view.rows],[untouched]);
-  assert.equal(view.undoCurrentRows(),1);
+  assert.equal(view.undoReviewDismissal(),1);
   assert.deepEqual([...view.rows],[current,untouched]);
 
   const split=start(79);
@@ -693,13 +693,18 @@ function compactReview(){
     renderAttentionLinks:()=>0,streamPicked:()=>false,routing:()=>false,reviewLimit:()=>400,
     reviewTagBusy:false,busy:false,online:true,canSkipFolderMatch:()=>false,orderReviewCards(){},
     selection:()=>view.showExceptions()};
-  nodes.hls={hidden:true,classList:{toggle(){}}};
-  vm.runInNewContext(section("let reviewFilter=","let comparedRows=")+
+  nodes.hls={hidden:true,classList:{toggle(){},contains:()=>false}};
+  nodes.minimum={validity:{valid:true},valueAsNumber:720};
+  Object.assign(view,{goneFile:f=>!!f?.gone,chosenFile:r=>r.best,hlsBlock:()=>null,hlsError:"",hlsRequest:null,
+    fixedRendition:false,reviewedHeight:()=>1080});
+  vm.runInNewContext(section("function meetsMinimum(","function chosenFile(")+
+    section("function upgradeTarget(","function upgradeView(")+
+    section("let reviewFilter=","let comparedRows=")+
     section("function showExceptions(","function orderReviewCards(")+
     section("for(const [filter,[id]] of Object.entries(reviewFilters))","function dismissalNotice("),view);
   view.selection();
   assert.equal(get("dismissCurrent").textContent,"Dismiss up-to-date (73)");
-  assert.equal(view.dismissCurrentRows(),73);
+  assert.equal(view.dismissReviewRows(view.canDismissCurrent),73);
   const picks=()=>view.rows.filter(r=>r.check.checked).map(r=>r.key);
   const selected=picks();
   assert.equal(selected.length,254);
@@ -714,9 +719,57 @@ function compactReview(){
   assert.equal(get("filterExceptions").textContent,"Needs attention (279)");
   assert.match(get("exceptionSummary").textContent,/7 selected files hidden/);
   assert.equal(get("undoDismissal").hidden,false);
-  assert.equal(view.undoCurrentRows(),73);
+  assert.equal(view.undoReviewDismissal(),73);
   assert.equal(view.rows.length,359);
   console.log("PASS: 359 videos, 73 dismissals, 254 retained selections, 7 hidden picks and Undo");
+
+  const make=(key,height,extra={})=>({key,info:{id:key,title:key},kind:"attention",best:file(height),
+    checked:true,check:{checked:false},...extra});
+  const partial=make("partial",480,{best:{...file(480),partial:true},input:{sourceListFailed:true,heights:[1080,480]}});
+  const keep=[make("unknown",null),make("checked",480,{check:{checked:true}}),make("queued",480,{queued:true}),
+    make("failed",480,{error:"Unavailable"}),make("busy",480,{checking:true}),make("deferred",480,{deferred:{}}),
+    make("gone",480,{best:{...file(480),gone:true}}),make("chosen",480,{input:{confirmedBest:file(1080)}}),
+    make("full",1080)];
+  const original=[partial,...keep,make("boundary",720)];
+  view.rows=original;
+  view.selection();
+  const action=get("dismissLow");
+  assert.equal(action.textContent,"Dismiss below 720p (1)");
+  assert.equal(action.hidden,false);
+  view.hlsRequest={};
+  view.selection();
+  assert.equal(action.hidden,true);
+  assert.equal(view.dismissReviewRows(view.canDismissLow),0);
+  view.hlsRequest=null;
+  nodes.minimum.validity.valid=false;
+  view.selection();
+  assert.equal(action.hidden,true);
+  nodes.minimum.validity.valid=true;
+  nodes.minimum.valueAsNumber=1080;
+  view.selection();
+  assert.equal(action.textContent,"Dismiss below 1080p (2)");
+  assert.equal(view.dismissReviewRows(view.canDismissLow),2);
+  assert.deepEqual([...view.rows],keep);
+  assert.equal(view.dismissReviewRows(view.canDismissLow),0);
+  assert.equal(view.undoReviewDismissal(),2);
+  assert.deepEqual([...view.rows],original);
+  view.rows=[];
+  nodes.hls.hidden=false;
+  view.hlsReady=file(720);
+  view.hlsRow=make("stream",720);
+  view.streamPicked=()=>true;
+  view.selection();
+  assert.equal(action.hidden,true);
+  view.streamPicked=()=>false;
+  view.fixedRendition=true;
+  view.selection();
+  assert.equal(action.hidden,true);
+  view.fixedRendition=false;
+  view.selection();
+  assert.equal(action.textContent,"Dismiss below 1080p (1)");
+  assert.equal(view.dismissReviewRows(view.canDismissLow),1);
+  assert.equal(view.undoReviewDismissal(),1);
+  console.log("PASS: configured minimum, partial results, selected overrides, higher confirmed options and stream dismissal");
 }
 
 async function waitingEditor(){

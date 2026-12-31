@@ -1173,7 +1173,8 @@ nav button{flex:1 0 auto;padding-inline:4px}
 <button id="checkDuplicates">Check all duplicate qualities</button>
 <button id="reviewMatches" hidden>Review filename matches</button><button id="bulkUpgrade" hidden>Review upgrades</button></div>
 <div><small>Selection</small><button id="skipMatches" hidden>Uncheck matches</button>
-<button id="dismissCurrent" hidden>Dismiss up-to-date</button></div>
+<button id="dismissCurrent" hidden>Dismiss up-to-date</button>
+<button id="dismissLow" hidden>Dismiss below minimum</button></div>
 <div><small>Editing</small><button id="editReviewTags" hidden>Edit review tags</button>
 <button id="editFilename">Filename pattern</button>
 <button id="resolveConflicts" hidden>Resolve destination conflicts</button></div></div>
@@ -3193,8 +3194,9 @@ function reviewIssue(row){
 }
 function showExceptions(){
   const focused=shadow.activeElement,counts={all:rows.length,upgrades:0,current:0,attention:0};
-  let hidden=0,selected=0;
+  let hidden=0,selected=0,low=0;
   for(const row of rows){
+    if(canDismissLow(row)) low++;
     if(row.matchReason==="embedded") showFolderHint(row);
     const issue=reviewIssue(row),evidence=issue?null:duplicateEvidence(row);
     const classification=issue?"attention":evidence.kind;
@@ -3216,6 +3218,7 @@ function showExceptions(){
   const hasStream=!$("hls").hidden;
   let streamFilter="new";
   if(hasStream){
+    if(hlsRow && canDismissLow(hlsRow)) low++;
     if(hlsError || hlsBlock() || hlsReady && reviewIssue(hlsRow)) streamFilter="attention";
     else if(hlsReady) streamFilter=reviewClassification(hlsRow);
     if(Object.hasOwn(counts,streamFilter)) counts[streamFilter]++;
@@ -3240,6 +3243,10 @@ function showExceptions(){
   dismiss.hidden=!counts.current;
   dismiss.disabled=busy || reviewTagBusy;
   dismiss.textContent="Dismiss up-to-date ("+counts.current+")";
+  const dismissLow=$("dismissLow");
+  dismissLow.hidden=!low;
+  dismissLow.disabled=busy || reviewTagBusy;
+  if(low) dismissLow.textContent="Dismiss below "+$("minimum").valueAsNumber+"p ("+low+")";
   $("undoDismissal").hidden=!latestDismissal;
   const undoLimit=rows.length+(latestDismissal?.rows.length||0)>reviewLimit();
   $("undoDismissal").disabled=busy || reviewTagBusy || undoLimit;
@@ -3285,10 +3292,21 @@ for(const [filter,[id]] of Object.entries(reviewFilters)) click($(id),()=>{
 const dismissedReviewKeys=new Set();
 let latestDismissal,dismissedStream;
 const reviewDismissed=row=>dismissedReviewKeys.has(tagKey(row));
-function dismissCurrentRows(){
-  const removed=rows.filter(row=>!reviewIssue(row) && reviewClassification(row)==="current");
-  const stream=hlsRow && hlsReady && !hlsError && !hlsBlock() && !reviewIssue(hlsRow) &&
-    reviewClassification(hlsRow)==="current"?tagKey(hlsRow):null;
+function canDismissLow(row){
+  // A partial check still has a best known height. Never hide a higher
+  // confirmed option just because the picker is set to a smaller one.
+  if(hlsRequest || row.checking || row.queued || row.error || row.issue || row.deferred || row.check?.checked) return false;
+  if(!row.info?.id || !(row.best?.height>0) || goneFile(row.best) || !$("minimum").validity.valid || upgradeTarget(row)) return false;
+  if(row===hlsRow) return hlsReady && !hlsError && !hlsBlock() && !streamPicked() &&
+    !hlsReady.gone && (!fixedRendition || reviewedHeight()<$("minimum").valueAsNumber);
+  return true;
+}
+function canDismissCurrent(row){
+  return !reviewIssue(row) && reviewClassification(row)==="current";
+}
+function dismissReviewRows(matches){
+  const removed=rows.filter(matches);
+  const stream=hlsRow && hlsReady && !hlsError && !hlsBlock() && matches(hlsRow)?tagKey(hlsRow):null;
   if(!removed.length && !stream) return 0;
   if(stream) dismissedStream=stream;
   const order=rows.map(tagKey);
@@ -3300,7 +3318,7 @@ function dismissCurrentRows(){
   latestDismissal={order,rows:removed,stream};
   return removed.length+Number(!!stream);
 }
-function undoCurrentRows(){
+function undoReviewDismissal(){
   if(!latestDismissal || rows.length+latestDismissal.rows.length>reviewLimit()) return 0;
   const {order,rows:removed,stream}=latestDismissal;
   if(stream) dismissedStream=null;
@@ -3314,9 +3332,9 @@ function dismissalNotice(text){
   $("dismissalStatus").textContent=text;
   $("dismissalStatus").hidden=!text;
 }
-click($("dismissCurrent"),()=>{
+for(const [id,matches] of [["dismissCurrent",canDismissCurrent],["dismissLow",canDismissLow]]) click($(id),()=>{
   if(busy || reviewTagBusy) return;
-  const count=dismissCurrentRows();
+  const count=dismissReviewRows(matches);
   if(!count) return;
   dismissalNotice("Dismissed "+count+(count===1?" video.":" videos."));
   selection();
@@ -3324,7 +3342,7 @@ click($("dismissCurrent"),()=>{
 });
 click($("undoDismissal"),()=>{
   if(busy || reviewTagBusy) return;
-  const count=undoCurrentRows();
+  const count=undoReviewDismissal();
   if(!count) return;
   dismissalNotice("");
   note("Restored "+count+(count===1?" video.":" videos."),"videos");
