@@ -63,7 +63,7 @@ During normal on-demand use the helper can exit when idle and the socket stays a
 
 ### Test a development build in place
 
-This is the standard way to test TubePocket development builds. Use the same paired installation and Tampermonkey entry for each build. Build and review changes in a separate source checkout. [Prepare a kit and check the handoff](docs/development.md).
+Ask the lead agent for a [verified test kit](docs/development.md) or prepare one yourself. Keep the same installation and Tampermonkey entry. The kit handles shutdown, replacement and startup for you. The only file you copy is the generated userscript, after deployment.
 
 Keep the trusted build kit outside the installation. Finish jobs and retries, close the panels and run this command **from the existing paired TubePocket folder**. Substitute the path to the kit.
 
