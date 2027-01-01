@@ -4723,11 +4723,15 @@ class Queue:
     def review_list(self):
         return [dict(id=key,height=height) for key,height in self.pending.items()]
 
+    def cancellable_tickets(self):
+        # Published upgrades can still be checking originals for removal.
+        return [job['ticket'] for job in itertools.chain(self.active.values(),self.waiting,self.failed.values())
+                if not job.get('discard')]
+
     def cancel_queue_revision(self):
         # Transfer progress must not invalidate the confirmation. A new ticket
         # or an edited saved choice from another panel must invalidate it.
-        tickets = [job['ticket'] for job in itertools.chain(self.active.values(),self.waiting,self.failed.values())
-                   if not job.get('discard') and not job.get('filename')]
+        tickets = self.cancellable_tickets()
         choices = [self.recovery_epoch,tickets,list(self.pending_details()),self.recovery_records,
                    self.recovery_stage[0][0] if self.recovery_stage else None]
         return hashlib.sha256(json.dumps(choices,sort_keys=True).encode()).hexdigest()
@@ -6487,8 +6491,7 @@ class Queue:
                 if op=='cancelQueue':
                     if data.get('approved') is not True:
                         raise Problem('Confirm cancellation of the entire queue.')
-                    tickets = {j['ticket'] for j in itertools.chain(self.active.values(),self.waiting,self.failed.values())
-                               if not j.get('discard') and not j.get('filename')}
+                    tickets = set(self.cancellable_tickets())
                     if tickets or self.pending or self.recovery_stage:
                         if data.get('revision')!=self.cancel_queue_revision():
                             raise Problem('The queue changed. Check the list and confirm cancellation again.')
@@ -6506,8 +6509,11 @@ class Queue:
                     for job in [*self.waiting,*active,*self.failed.values()]:
                         if job['ticket'] not in tickets:
                             continue
-                        job['discard'] = True
                         job['cancel'].set()
+                        if job.get('filename'):
+                            # Revoke further cleanup but let finish record the published result.
+                            continue
+                        job['discard'] = True
                         if job in self.waiting:
                             self.waiting.remove(job)
                         self.failed.pop(job['id'],None)

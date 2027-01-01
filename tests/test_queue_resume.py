@@ -528,9 +528,10 @@ class QueueResume(unittest.TestCase):
                 self.assertFalse(self.q.waiting or self.q.active)
         self.fetch.assert_not_called()
 
-    def test_checkpoint_during_post_publication_cleanup_excludes_the_saved_result(self):
+    def publish_active_upgrade(self,remove):
         info = self.info(1)
         rows,hits = self.upgrade_rows([info])
+        rows[0]['upgrade']['remove'] = remove
         approved, = self.q.action(self.approval(rows))['rows']
         self.q.action(self.submission(info,approved,1,upgrade=rows[0]['upgrade']))
         job = self.q.waiting.popleft()
@@ -541,7 +542,39 @@ class QueueResume(unittest.TestCase):
         self.assertEqual(self.q.publish(job,stage,dict(height=1080,width=1920)),'Saved')
         self.assertEqual(self.q.records[job['id']],[job['savedAt']])
         self.assertIs(self.q.active[job['id']],job)
+        return job,hits
 
+    def test_cancel_during_upgrade_cleanup_preserves_original_and_completed_result(self):
+        stale = self.q.action(dict(op='status'))['cancelQueueRevision']
+        job,hits = self.publish_active_upgrade(remove=True)
+        with self.assertRaisesRegex(pocket.Problem,'queue changed'):
+            self.q.action(dict(op='cancelQueue',approved=True,revision=stale))
+        self.assertFalse(job['cancel'].is_set())
+        revision = self.q.action(dict(op='status'))['cancelQueueRevision']
+        self.q.action(dict(op='cancelQueue',approved=True,revision=revision))
+        with patch.object(self.q,'published_media',return_value=None):
+            self.q.finish_upgrade(job,True)
+        self.assertEqual(job['cleanup'][0]['result'],'Kept · Cancelled')
+        self.q.active.pop(job['id'])
+        self.q.finish(job,'Saved')
+        completed, = self.q.action(dict(op='status'))['completed']
+        self.assertEqual(completed['ticket'],job['ticket'])
+        self.restart()
+        self.assertEqual(self.q.records[job['id']],[job['savedAt']])
+        self.assertEqual(self.recover(),[])
+        self.assertEqual((self.library/job['filename']).read_bytes(),b'already verified')
+        self.assertEqual(Path(hits[0]['path']).read_bytes(),b'synthetic original')
+
+    def test_remove_one_during_cleanup_keeps_published_history(self):
+        job,_ = self.publish_active_upgrade(remove=True)
+        self.q.action(dict(op='clearQueue',tickets=[job['ticket']]))
+        self.assertTrue(job['cancel'].is_set())
+        self.q.active.pop(job['id'])
+        self.q.finish(job,'Saved')
+        self.assertEqual(self.q.history[0]['ticket'],job['ticket'])
+
+    def test_checkpoint_during_post_publication_cleanup_excludes_the_saved_result(self):
+        job,hits = self.publish_active_upgrade(remove=False)
         # A queued operation can checkpoint the helper while its worker is cleaning up.
         self.assertFalse(self.q.action(dict(op='pause',paused=True))['sessionError'])
         self.restart()
