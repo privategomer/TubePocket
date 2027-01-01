@@ -4980,6 +4980,16 @@ def check_filename_fallback(js,click,clickNode,web,request,url,tmp):
             click('toggle')
             until(lambda:js("return !$('save').disabled && !!root.querySelector('.preview code')"))
             if case=='present':
+                from browser_views import layout_panel
+                for width in (332,431,560):
+                    layout_panel(js,width,620)
+                    spacing=js("""const summary=root.querySelector('.preview:not([hidden]) summary'),
+                        range=document.createRange();
+                        range.selectNodeContents(summary.firstChild);
+                        const label=range.getBoundingClientRect(),file=summary.querySelector('code').getBoundingClientRect();
+                        return [file.left-label.right,file.top-label.bottom,summary.scrollWidth-summary.clientWidth]""")
+                    horizontal,vertical,overflow=spacing
+                    assert (horizontal>=6 or vertical>=3) and overflow<=1,(width,spacing)
                 click('settings')
                 assert js("return !$('folder').hidden && $('folder').value")==str(output)
                 click('videos')

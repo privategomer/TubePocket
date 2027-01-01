@@ -1163,7 +1163,8 @@ nav button[aria-pressed=true]{background:#283948}
 .saved .prior{color:var(--fill);font-weight:600}
 .prior button,.removeFromReview{margin-left:10px;font-size:var(--secondary);padding:3px 7px}
 .preview{margin:7px 0 4px 25px;padding:var(--compact)}
-.preview summary{display:flex;align-items:baseline;gap:0;font-size:var(--secondary)}
+.preview summary{display:flex;align-items:baseline;gap:var(--gap) var(--space);font-size:var(--secondary)}
+.preview summary::before{margin-inline-end:0}
 .preview:not([open]) code{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .preview[open] summary{flex-wrap:wrap}
 .preview[open] code{width:100%}
