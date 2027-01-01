@@ -378,6 +378,11 @@ class Fixture(pocket.LocalHandler):
                         window.finishSubmit=()=>opts.onload(reply);
                         return;
                     }
+                    if(op==='reviewDirect' && window.deferDirect){
+                        window.deferDirect=false;
+                        window.finishDirect=()=>opts.onload(reply);
+                        return;
+                    }
                     if(op==='reviewHls' && window.deferHls){
                         window.finishReview=()=>opts.onload(reply);
                         return;
@@ -798,10 +803,18 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
         assert js("return !root.querySelector('#startSelected').disabled"),dialog()
     try:
         request('/url',{'url':url+'/a/video/title'})
+        # Finish the automatic page check only after the user switches to Queue.
+        js("window.deferDirect=true;window.oldAuto=localStorage.getItem('autoHls');GM_setValue('autoHls',true)")
         click('toggle')
-        until(lambda:js("return root && $('rights').checked && $('results').children.length===1"))
+        until(lambda:js("return root && $('rights').checked && $('results').children.length===1 && !!window.finishDirect"))
         js("window.originalCard=$('results').firstElementChild;originalCard.querySelector('details.preview').open=true")
         click('work')
+        js("window.finishDirect()")
+        until(lambda:js("return !$('save').disabled"))
+        assert js("return originalCard===$('results').firstElementChild && originalCard.querySelector('details.preview').open")
+        assert js("""return !$('resumeSaved').hidden && !$('clearPending').hidden &&
+            $('clearPending').textContent.includes('Forget saved choices') && $('cancelQueue').hidden &&
+            $('pendingLine').textContent.includes('Unfinished downloads')""")
         js("$('pendingLine').open=false")
         layout_panel(js,431,460)
         click('resumeSaved')
@@ -877,17 +890,36 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
         until(lambda:js("return $('waitingSelected').textContent==='0 of 1 selected'"))
         assert js("return !$('entries').querySelector('.waitingTagPick:checked') && $('waitingTagForm').innerText.includes('Selection changed')")
         clickNode('#waitingTags summary')
+        assert js("""return !$('queueMaintenance').open && $('queueMaintenance').contains($('cancelQueue')) &&
+            !$('queueTools').contains($('cancelQueue')) && !$('queueMaintenance').innerText.includes('Cancel entire queue')""")
+        clickNode('#queueMaintenance > summary')
+        assert js("""return !$('clear').hidden && !$('cancelQueue').hidden &&
+            $('clearHelp').textContent.includes('3 active or paused') && $('cancelHelp').textContent.includes('saved')""")
         js("window.confirm=text=>{window.promptText=text;return false}")
         click('cancelQueue')
         assert js("return promptText.includes('3 active or paused') && promptText.includes('1 waiting') && promptText.includes('1 saved for recovery')")
         assert len(queue.waiting)==1 and len(queue.pending)==1 and all(not j['cancel'].is_set() for j in queue.active.values())
+        click('clear')
+        assert js("return promptText.includes('1 waiting') && promptText.includes('stay in place')")
+        assert len(queue.waiting)==1 and len(queue.pending)==1
         js("window.confirm=()=>true")
+        click('pendingSummary')
+        click('clearPending')
+        until(lambda:js("return $('pendingLine').hidden && $('resumeSaved').hidden && !$('reviewJobs').hidden"))
+        assert len(queue.waiting)==1 and not queue.pending and all(not j['cancel'].is_set() for j in queue.active.values())
+        request_count=len(requests)
+        click('reviewJobs')
+        until(lambda:dialog() and 'Review unfinished jobs' in dialog())
+        clickNode('.resumeDialog .actionRow button:first-child')
+        until(lambda:js("return !$('cancelQueue').disabled"))
+        assert len(requests)==request_count
         click('cancelQueue')
-        until(lambda:js("return $('work').textContent==='Queue (0)' && $('cancelQueue').hidden"))
+        until(lambda:js("return $('work').textContent==='Queue (0)' && $('cancelQueue').hidden && $('queueMaintenance').hidden"))
         assert all(j['cancel'].is_set() for j in queue.active.values()) and not queue.waiting and not queue.pending
         assert source.read_bytes()==b'original' and js("return originalCard===$('results').firstElementChild")
-        print('PASS: waiting selection, label geometry, changed membership and entire queue confirmation')
+        print('PASS: waiting selection, saved choices, distinct maintenance actions and entire queue confirmation')
     finally:
+        js("if(window.oldAuto===null) localStorage.removeItem('autoHls');else if(window.oldAuto!=null) localStorage.setItem('autoHls',window.oldAuto)")
         web.queue=previous
 
 
@@ -1324,13 +1356,14 @@ def check_panel_footers(js,click,clickNode,web,request,url,tmp,capture):
         click('work')
         assert js("return !$('log').hidden")
         clickNode('#log > summary')
+        assert js("return $('resumeSaved').hidden && $('clear').hidden && !$('cancelQueue').hidden")
         clickNode('#queueMaintenance > summary')
         click('done')
         clickNode('#historyControls > summary')
 
         layouts=(
             ('videos','videoList','videoArt','reviewFooter','save'),
-            ('work','jobs','queueArt','queueFooter','clear'),
+            ('work','jobs','queueArt','queueFooter','cancelQueue'),
             ('done','jobs','queueArt','queueFooter','clear'),
             ('settings','preferences','poster','settingsStatus','saved'),
         )
@@ -2724,7 +2757,7 @@ def check_queued_hls(js,click,clickNode,queue,net,request,url,capture):
     assert 'partial' not in failed and failed['id'] in queue.failed
     click('work')
     assert js("return $('entries').textContent.includes('Restart')")
-    assert js("return $('clear').textContent==='Clear attempts (1)'")
+    assert js("return $('clear').textContent==='Clear failed attempts (1)' && !$('clear').hidden && $('cancelQueue').hidden")
     click('clear')
     until(lambda:not queue.failed)
     queue.action(dict(op='settings',hlsParallel=parallel))

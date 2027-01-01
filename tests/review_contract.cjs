@@ -1201,6 +1201,26 @@ async function transferControls(){
     section("function waitingJobs()","for(const all of [true,false])")+
     section("function presentAction(","function reviewAction(")+section("function units(","function reveal(ticket)")+
     section("function audioMeasurements(",'for(const [id,name] of Object.entries({videos:'),view);
+  const waiting={state:"Queued"},past={retry:true},cancelled={retry:true,userCancelled:true};
+  function controls(jobs,saved=0,modern=true){
+    const {cancel,clear,review,savedQueue}=view.queueOptions({
+      jobs,pending:Array(saved),cancelQueueRevision:modern?"revision":null,canClearInactive:true,
+      canRecover:!!saved || jobs.some(item=>!item.userCancelled),queueRecovery:true
+    });
+    return [cancel,clear,review,savedQueue];
+  }
+  // Waiting and retryable rows are live tickets, not a second saved queue.
+  assert.deepEqual(controls([job,job,job,...Array(70).fill(waiting),past]),[true,true,true,false]);
+  assert.equal(view.clearQueueLabel([waiting,past]),"Clear waiting and failed jobs");
+  assert.equal(view.clearQueueLabel([past,cancelled]),"Clear failed and cancelled attempts");
+  assert.equal(view.clearQueueLabel([waiting,cancelled]),"Clear waiting jobs and past attempts");
+  assert.deepEqual(controls([waiting,past]),[true,false,true,false]);
+  assert.deepEqual(controls([waiting],1),[true,true,false,true]);
+  assert.deepEqual(controls([],1),[false,false,false,true]);
+  assert.deepEqual(controls([cancelled]),[false,true,false,false]);
+  assert.deepEqual(controls([past]),[false,true,true,false]);
+  assert.deepEqual(controls([waiting],0,false),[false,true,true,false]);
+  assert.deepEqual(controls([]),[false,false,false,false]);
   const find=selector=>get("entries").querySelector(selector);
   view.renderQueue();
   const details=find(".transferDetails"),technical=find(".queueTechnical");

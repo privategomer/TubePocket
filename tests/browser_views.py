@@ -517,7 +517,7 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                     until(lambda:js(f"return $('pendingSummary').textContent==='Saved queue ({count})'"))
                     folded=js("""const fold=$('pendingLine'), summary=$('pendingSummary');
                         return {open:fold.open,focused:root.activeElement?.id,
-                            overflow:fold.scrollWidth-fold.clientWidth,visible:fold.innerText.includes('Forget list')}""")
+                            overflow:fold.scrollWidth-fold.clientWidth,visible:fold.innerText.includes('Forget saved choices')}""")
                     assert folded==dict(open=False,focused='pendingSummary',overflow=0,visible=False),folded
                     assert js(f'''const record=$('entries').querySelector('[data-ticket="000000000000001a"]');
                         return !record.innerText.includes({json.dumps(flagged)}) &&

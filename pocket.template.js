@@ -1116,7 +1116,8 @@ header{flex-wrap:wrap;gap:var(--gap)}
 .transferDetails{margin-top:4px;min-width:0;overflow-wrap:anywhere}
 .transferDetails>summary{font-size:var(--secondary)}
 .transferDetails>:not(summary){margin:5px 0 0 12px}
-#queueMaintenance button{margin-top:5px}
+#queueMaintenance button{display:block;margin-top:6px;max-width:100%;white-space:normal}
+#queueMaintenance small{display:block;margin-top:2px;color:var(--secondary-text)}
 #historyControls>summary small{display:inline;margin-left:6px}
 
 header .item{gap:var(--gap);margin:0;color:#d3deef}
@@ -1604,7 +1605,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <select id="completedFilter" aria-label="Filter completed downloads"></select>
 <button id="reviewUnverified" hidden>Review unverified</button><button id="finishUpgrades" hidden>Finish upgrades</button><button id="openFolder" hidden disabled aria-describedby="openFolderPath openFolderHelp">Open download folder</button>
 </div>
-<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Resume saved queue</button><button id="cancelQueue" hidden>Cancel entire queue…</button></div>
+<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Resume saved queue</button></div>
 <small id="openFolderPath" hidden></small><small id="openFolderHelp" role="status" hidden></small>
 <div id="queueSummary"><small id="queueState"></small><small id="recentText" hidden></small></div>
 <small id="spaceError" role="alert" hidden></small>
@@ -1612,10 +1613,10 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <summary id="pendingSummary">Saved queue (0)</summary>
 <div class="line toolbar">
 <button id="reviewPending" aria-describedby="pendingHelp">Review saved queue</button><select id="pendingPage" aria-label="Saved queue batch" hidden></select>
-<button id="clearPending">Forget list</button>
+<button id="clearPending">Forget saved choices…</button>
 </div>
 <small id="pendingHelp" role="status" hidden></small>
-<small>Waiting for review. Reopen source tabs for other sites and recheck streams on their original pages. Transfers start over.</small>
+<small>Unfinished downloads saved for review. Resume checks them before starting over. Forgetting them keeps current jobs and files.</small>
 <div id="pendingItems"></div></details>
 <button id="resumeOthers" hidden>Resume others</button>
 <details id="waitingTags" hidden><summary>Edit waiting tags</summary>
@@ -1640,7 +1641,13 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <small id="historyScope" hidden>Choose All to clear download history across every filter.</small>
 <small>Clears duplicate detection for this period. Saved files stay on disk.</small>
 </details>
-<details id="queueMaintenance"><summary>List maintenance</summary><button id="clear" disabled>Clear queue</button></details>
+<details id="queueMaintenance"><summary>List maintenance</summary>
+<button id="reviewJobs" hidden>Review unfinished jobs…</button>
+<button id="clear" disabled>Clear completed</button>
+<small id="clearHelp" hidden></small>
+<button id="cancelQueue" aria-describedby="cancelHelp" hidden>Cancel entire queue…</button>
+<small id="cancelHelp" hidden></small>
+</details>
 </div>
 </div>
 </section>
@@ -3292,6 +3299,7 @@ async function reviewHls(variant,trigger="button"){
   if(!variant) clearHls();
   autoChecked=true;
   const request=hlsRequest={};
+  let updateCards=false;
   const valid=()=>hlsRequest===request && location.href===href && visibleVideos() && (manual || !directTouched);
   selection();
   try{
@@ -3303,10 +3311,12 @@ async function reviewHls(variant,trigger="button"){
       result=await reviewBest(input,valid,{trigger,manual,preferred:selected.rendition,deadline});
     }
     if(!valid()) return;
+    updateCards=true;
     showChoice(input,result);
     if(input.streams.length && !input.unified) await inspectSingle();
   }catch(error){
     if(valid()){
+      updateCards=true;
       hlsError=error.message;
       if(error.issue?.status===412){
         if(!sharedPage && canShareOrigin() && !retryEnabled()) hlsError+=" To retry with the site name, enable Share below.";
@@ -3318,7 +3328,9 @@ async function reviewHls(variant,trigger="button"){
   }finally{
     if(hlsRequest===request){
       hlsRequest=null;
-      draw();
+      // An ignored reply after switching tabs must not replace an open Videos card.
+      if(updateCards) draw();
+      else selection();
     }
   }
 }
@@ -6689,7 +6701,8 @@ async function command(data) {
 }
 click($("clearPending"),async()=>{
   const pending=snapshot.pending;
-  if(confirm("Forget "+pending.length+" saved choices? Current downloads and files stay untouched."))
+  if(pending.length && confirm("Forget "+pending.length+(pending.length===1?" saved choice":" saved choices")+
+      "? Current jobs, downloaded files and your Videos review stay in place."))
     await command({op:"clearPending",pending});
 });
 function forgetOperation(row){
@@ -6917,7 +6930,8 @@ async function startRecovery(entry,valid){
 }
 async function resumeSavedQueue(){
   if(resumeDialog || privateWindow() || !snapshot?.queueRecovery || !$("rights").checked) return;
-  const {dialog,body,footer}=reviewDialog("Resume saved queue","resumeDialog");
+  const title=snapshot.pending?.length?"Resume saved queue":"Review unfinished jobs";
+  const {dialog,body,footer}=reviewDialog(title,"resumeDialog");
   const progress=el("small","Checking queue receipts…"),actions=el("div"),cancel=el("button","Cancel"),
     start=el("button","Start selected"),warning=removalWarning();
   const controller=new AbortController(),entries=[];
@@ -6992,7 +7006,7 @@ async function resumeSavedQueue(){
     if(!dialog.open) return;
     if(started===chosen.length) dialog.close();
     else{
-      progress.textContent="Started "+started+" of "+chosen.length+". Check remaining items and reopen Resume saved queue.";
+      progress.textContent="Started "+started+" of "+chosen.length+". Check remaining items and reopen "+title+".";
       body.inert=false;
       cancel.textContent="Close";
     }
@@ -7019,12 +7033,13 @@ async function resumeSavedQueue(){
       try{await prepareRecovery(entry,context);}
       catch(error){block.append(el("small",error.message,"error"));}
     }
-    if(!valid()) throw new Error("Queue or settings changed. Reopen Resume saved queue.");
+    if(!valid()) throw new Error("Queue or settings changed. Reopen "+title+".");
     ready=true;
     summary();
   }catch(error){progress.textContent=error.message;}
 }
 click($("resumeSaved"),resumeSavedQueue);
+click($("reviewJobs"),resumeSavedQueue);
 
 function savedReviewBatch(){
   const start=Number($("pendingPage").value)||0;
@@ -7857,11 +7872,16 @@ function renderQueue(){
     if($(id).textContent!==label+suffix) $(id).replaceChildren(label,el("span",suffix));
     $(id).setAttribute("aria-label",label+suffix);
   }
-  $("resumeSaved").hidden=page!=="jobs" || !snapshot.queueRecovery || !snapshot.canRecover || privateWindow();
-  $("resumeSaved").disabled=!online || !snapshot.settings.rights || snapshot.sessionError || !!resumeDialog || submitting;
-  $("cancelQueue").hidden=page!=="jobs" || !snapshot.cancelQueueRevision || !(work.length || pending.length);
-  $("cancelQueue").textContent=pending.length || work.some(j=>!j.retry)?"Cancel entire queue…":clearQueueLabel(work)+"…";
+  const options=queueOptions(snapshot);
+  const recovering=page==="jobs" && (options.savedQueue || options.review) && !privateWindow();
+  $("resumeSaved").hidden=!recovering || !options.savedQueue;
+  $("reviewJobs").hidden=!recovering || !options.review;
+  $("reviewJobs").disabled=$("resumeSaved").disabled=!online || !snapshot.settings.rights ||
+    snapshot.sessionError || !!resumeDialog || submitting || waitingTagBusy;
+  $("cancelQueue").hidden=$("cancelHelp").hidden=page!=="jobs" || !options.cancel;
   $("cancelQueue").disabled=!online || submitting || waitingTagBusy || !!resumeDialog;
+  $("cancelHelp").textContent=pending.length?"Stops all jobs. Discards partial downloads and saved choices.":
+    "Stops all jobs and discards partial downloads.";
   $("pendingLine").hidden=page!=="jobs" || !pending.length;
   if(!$("pendingLine").hidden){
     const count=" ("+pending.length+")";
@@ -7928,8 +7948,17 @@ function renderQueue(){
   if(filtered) $("forget").setAttribute("aria-describedby","historyScope");
   else $("forget").removeAttribute("aria-describedby");
   $("forget").disabled=!online || !count || filtered;
-  const removable=work.filter(inactive);
-  const clearLabel=removable.length?clearQueueLabel(removable)+" ("+removable.length+")":"No waiting jobs or attempts";
+  const {removable,active}=options;
+  const clearLabel=removable.length?clearQueueLabel(removable)+" ("+removable.length+")":"";
+  $("clear").hidden=!done && !options.clear;
+  $("queueMaintenance").hidden=!done && $("clear").hidden && $("cancelQueue").hidden && $("reviewJobs").hidden;
+  const kept=[];
+  if(active) kept.push(active+" active or paused "+(active===1?"download":"downloads"));
+  if(pending.length) kept.push("saved choices");
+  $("clearHelp").hidden=done || !options.clear || !kept.length;
+  $("clearHelp").textContent=kept.length?"Keeps "+kept.join(" and ")+".":"";
+  if($("clearHelp").hidden) $("clear").removeAttribute("aria-describedby");
+  else $("clear").setAttribute("aria-describedby","clearHelp");
   $("clear").textContent=filtered?"Clear visible ("+shown.length+")":done?"Clear completed":clearLabel;
   if(done) $("clear").removeAttribute("data-queue");
   else $("clear").setAttribute("data-queue","");
@@ -8295,10 +8324,21 @@ click($("forget"),async()=>{
   await command({op:"clearHistory",period:select.value});
 });
 function inactive(item){return item.retry || item.state==="Queued";}
+function queueOptions({jobs,pending=[],cancelQueueRevision,canClearInactive,queueRecovery,canRecover}){
+  const removable=jobs.filter(inactive),active=jobs.length-removable.length;
+  const saved=pending.length,live=jobs.some(job=>!job.retry);
+  const cancel=!!cancelQueueRevision && !!jobs.length && (live || !!saved);
+  // Offer both actions only when clearing the list would leave something behind.
+  const clear=!!canClearInactive && !!removable.length && (!cancel || !!active || !!saved);
+  const recover=!!queueRecovery && !!canRecover;
+  return {removable,active,cancel,clear,savedQueue:recover && !!saved,review:recover && !saved && !!jobs.length};
+}
 function clearQueueLabel(list){
   if(list.every(j=>j.userCancelled)) return "Clear cancelled attempts";
-  if(list.every(j=>j.retry)) return "Clear attempts";
-  return list.some(j=>j.retry)?"Clear waiting jobs and attempts":"Clear waiting jobs";
+  const cancelled=list.some(j=>j.userCancelled);
+  if(list.every(j=>j.retry)) return cancelled?"Clear failed and cancelled attempts":"Clear failed attempts";
+  if(!list.some(j=>j.retry)) return "Clear waiting jobs";
+  return cancelled?"Clear waiting jobs and past attempts":"Clear waiting and failed jobs";
 }
 function confirmQueueRemoval(list,pending,entire){
   const counts=[[list.filter(j=>!inactive(j)).length,"active or paused"],
@@ -8306,8 +8346,9 @@ function confirmQueueRemoval(list,pending,entire){
     [list.filter(j=>j.retry && !j.userCancelled).length,"failed"],
     [list.filter(j=>j.retry && j.userCancelled).length,"cancelled"],[pending,"saved for recovery"]];
   const summary=counts.filter(([n])=>n).map(([n,label])=>n+" "+label).join(" · ");
-  const action=entire && (pending || list.some(j=>!j.retry))?"Cancel the entire queue":clearQueueLabel(list);
-  const warning=entire?"":"Active transfers and saved choices stay in place. ";
+  const action=entire?"Cancel the entire queue":clearQueueLabel(list);
+  const warning=entire?(pending?"All jobs stop and saved choices are forgotten. ":"All unfinished jobs stop. "):
+    "Active or paused downloads and saved choices stay in place. ";
   return confirm(action+" across tabs?\n\n"+summary+"\n\n"+warning+
     "Partial downloads for removed jobs will be discarded. Completed files, originals and the Videos review stay in place.");
 }
@@ -11093,7 +11134,7 @@ async function refreshDraftSources(targets=rows.filter(row=>row.draftSelection &
 }
 click($("refreshDraftSources"),()=>refreshDraftSources());
 function snapshotReviewEdit(event){
-  if(!event.isTrusted || !snapshot?.reviewRecovery || event.target.closest(".resumeDialog,#resumeSaved")) return;
+  if(!event.isTrusted || !snapshot?.reviewRecovery || event.target.closest(".resumeDialog,#resumeSaved,#reviewJobs")) return;
   if(!reviewDraft.active && event.target.closest("#results,#reviewTags,.upgradeDialog") && !busy)
     beginReviewDraft();
   checkpointReviewDraft();
