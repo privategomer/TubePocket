@@ -5515,14 +5515,18 @@ def check_providers(js,click,clickNode,web,net,request,url,tmp,capture):
             js('window.prompt=()=>'+json.dumps(' '.join([ph+'&pkey=123',sb,playlist,ph+'&pkey=bad'])))
             click('pasteGroup')
             until(lambda:js("return $('count').textContent.includes('2 selected')"))
-            assert reads==[xh,ph,sb],reads
+            # Independent providers can reach the helper in either order.
+            # Each URL must be read once and cards must follow the pasted order.
+            assert reads[:1]==[xh] and sorted(reads[1:])==sorted([ph,sb]),reads
+            assert js("return [...$('results').querySelectorAll('article a.sourceOpen')].map(a=>a.href)")==[ph,sb]
+            collected=len(reads)
             visit('session','https://example.org/tabs')
             assert js("return !$('collect').hidden && !$('collect').disabled && $('collectHelp').hidden")
             click('collect')
             until(lambda:js("return $('count').textContent.includes('1 selected')"))
             session.update(urls=[sb,ph,playlist],revision='2')
             until(lambda:js("return $('results').querySelectorAll('article:not([hidden])').length===2"))
-            assert reads==[xh,ph,sb,sb,ph],reads
+            assert reads[collected:]==[sb,ph],reads
             click('backToPage')
             start_independent_review(js,click,until)
             until(lambda:js("return !$('collect').hidden && !$('collect').disabled"))
@@ -5593,7 +5597,7 @@ def check_providers(js,click,clickNode,web,net,request,url,tmp,capture):
             js('window.prompt=()=>'+json.dumps(' '.join([playlist,gone,gone,sb])))
             click('pasteGroup')
             until(lambda:js("return $('note').textContent.startsWith('Reviewed 2 of 2')"))
-            assert reads[-2:]==[gone,sb],reads
+            assert sorted(reads[-2:])==sorted([gone,sb]),reads
             assert js(f"""return $('results').textContent.includes('Link 2 · {HOSTS['xh']} · 12345678') &&
                 $('results').textContent.includes('Public page gone · HTTP 410') &&
                 !$('collect').hidden && !$('collect').disabled && !$('backToPage').hidden""")
