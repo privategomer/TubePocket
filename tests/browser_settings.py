@@ -12,7 +12,7 @@ SECTIONS = ('connection', 'settingsDownloads', 'settingsFolders', 'settingsDupli
 
 def check_settings(js, click, click_node, request, queue, until, capture, *, preview=False):
     """Run on an open, connected panel backed by a disposable queue."""
-    original = {key: queue.config[key] for key in ('minimum', 'showThumbnails', 'wide', 'removeOlderCopies', 'fileReviewMinutes', 'unverifiedMode', 'reviewDelayMs', 'rights', 'dock')}
+    original = {key: queue.config[key] for key in ('minimum', 'showThumbnails', 'wide', 'removeOlderCopies', 'fileReviewMinutes', 'unverifiedMode', 'reviewDelayMs', 'rights', 'dock', 'diagnostics')}
 
     def type_value(name, value):
         js(f"""const field=$('{name}');field.focus();field.value={json.dumps(value)};
@@ -232,6 +232,12 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         capture('dropdown-embeddingMode','#embeddingMode')
         for tab in ('done','work','videos'):
             click(tab)
+            if tab=='work':
+                # An empty queue has no maintenance actions. Give Show details a real fold.
+                queue.action(dict(op='settings',diagnostics=False))
+                until(lambda:js("return $('queueMaintenance').hidden && $('log').hidden && $('sizing').disabled"))
+                queue.action(dict(op='settings',diagnostics=True))
+                until(lambda:js("return !$('log').hidden && !$('sizing').disabled"))
             if tab=='videos' and js("return $('options').open"):
                 click_node('#options > summary')
             if js("return $('sizing').textContent==='Hide details'"):
@@ -245,6 +251,8 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
                 assert states and all(value==expanded for _,value in states),(tab,states)
                 if tab=='done':
                     assert {'historyControls','queueMaintenance'}<=dict(states).keys()
+                if tab=='work':
+                    assert 'log' in dict(states) and 'queueMaintenance' not in dict(states),states
                 if tab=='videos':
                     assert 'detection' in dict(states),states
                     # Show details leaves the editors closed. Hide details preserves the one opened via Actions.
