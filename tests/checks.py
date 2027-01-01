@@ -135,11 +135,18 @@ def run(*command):
     subprocess.run(command, cwd=ROOT, check=True)
 
 
-def run_pinned_firefox(archives=None):
+def check_matrix(selected):
+    # Keep ordinary runs on one runner. Full runs isolate each browser version.
+    return ['primary', *FIREFOX_RELEASES] if {'app', 'platform'} <= selected else ['primary']
+
+
+def run_pinned_firefox(archives=None, release='all'):
     driver = shutil.which('geckodriver')
     if driver is None:
         raise SystemExit('Install geckodriver before running the pinned Firefox checks.')
-    for version, expected in FIREFOX_RELEASES.items():
+    versions = FIREFOX_RELEASES if release == 'all' else [release]
+    for version in versions:
+        expected = FIREFOX_RELEASES[version]
         filename = f'firefox-{version}.tar.xz'
         with tempfile.TemporaryDirectory(prefix='tube-ci-firefox-') as directory:
             scratch = Path(directory)
@@ -213,7 +220,8 @@ def main():
     mode.add_argument('--event', nargs=2, metavar=('EVENT_NAME', 'EVENT_JSON'), help='Select for a GitHub event')
     mode.add_argument('--suite', nargs='+', choices=sorted(ALL), help='Explicitly select suites')
     mode.add_argument('--python', nargs='+', choices=['app', 'state', 'installer'], help='Run selected Python suites')
-    mode.add_argument('--pinned-firefox', action='store_true', help='Run both pinned Firefox browser suites')
+    mode.add_argument('--pinned-firefox', nargs='?', const='all', choices=['all', *FIREFOX_RELEASES],
+                      help='Run one pinned Firefox version or all pinned versions by default')
     parser.add_argument('--merge-base', action='store_true', help='Compare the merge base to HEAD with --diff')
     parser.add_argument('--run', action='store_true', help='Run the selected checks locally')
     parser.add_argument('--browser-smoke', action='store_true', help='Run only the paired-browser smoke test on default Firefox')
@@ -224,7 +232,7 @@ def main():
     if args.python:
         return run_python(set(args.python))
     if args.pinned_firefox:
-        return run_pinned_firefox(args.firefox_archives)
+        return run_pinned_firefox(args.firefox_archives, args.pinned_firefox)
     if args.event:
         selected = event_categories(args.event[0], json.loads(Path(args.event[1]).read_text()))
     elif args.diff:
@@ -233,6 +241,7 @@ def main():
         selected = ALL if args.release else set(args.suite)
     for name in sorted(ALL):
         print(f'{name}={str(name in selected).lower()}', flush=True)
+    print(f'check_matrix={json.dumps(check_matrix(selected), separators=(",", ":"))}', flush=True)
     print(f'platform_matrix={json.dumps(PLATFORM_IMAGES, separators=(",", ":"))}', flush=True)
     if args.run:
         run_selected(selected, args.browser_smoke, args.firefox_archives)

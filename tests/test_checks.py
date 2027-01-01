@@ -112,6 +112,24 @@ class Selection(unittest.TestCase):
         self.assertTrue(any(call.args[-2:] == ('tests/browser_check.py', '--paired-only')
                             for call in command.call_args_list))
 
+    def test_parallel_versions_only_for_full_coverage(self):
+        self.assertEqual(checks.check_matrix(checks.ALL), ['primary', '161.0.1', '162.0.2'])
+        for selected in ({'docs'}, {'app', 'state', 'installer'}, {'platform'}, set()):
+            self.assertEqual(checks.check_matrix(selected), ['primary'])
+
+    def test_each_browser_runner_verifies_only_its_own_archive(self):
+        for version in checks.FIREFOX_RELEASES:
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as folder, \
+                 patch.object(checks.shutil, 'which', return_value='/fixture/geckodriver'), \
+                 patch.object(checks, 'run') as command:
+                archive = Path(folder)/f'firefox-{version}.tar.xz'
+                archive.write_bytes(b'Incorrect Firefox archive')
+                args = ['checks.py', '--pinned-firefox', version, '--firefox-archives', folder]
+                with patch.object(checks.sys, 'argv', args), \
+                     self.assertRaisesRegex(SystemExit, f'Firefox {version} SHA-512 mismatch'):
+                    checks.main()
+                command.assert_not_called()
+
     def test_bad_firefox_archive_stops_before_extraction(self):
         with tempfile.TemporaryDirectory() as folder, \
              patch.object(checks.shutil, 'which', return_value='/fixture/geckodriver'), \

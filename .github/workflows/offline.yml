@@ -17,12 +17,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  checks:
-    name: Selected offline checks
+  classify:
+    name: Select offline checks
     if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 3
     outputs:
+      app: ${{ steps.changes.outputs.app }}
+      state: ${{ steps.changes.outputs.state }}
+      installer: ${{ steps.changes.outputs.installer }}
+      docs: ${{ steps.changes.outputs.docs }}
+      check_matrix: ${{ steps.changes.outputs.check_matrix }}
       platform: ${{ steps.changes.outputs.platform }}
       platform_matrix: ${{ steps.changes.outputs.platform_matrix }}
     steps:
@@ -36,9 +41,24 @@ jobs:
         run: |
           /usr/bin/python3 -B tests/checks.py --event "$GITHUB_EVENT_NAME" "$GITHUB_EVENT_PATH" |
             tee -a "$GITHUB_OUTPUT"
+
+  checks:
+    name: Selected offline checks (${{ matrix.suite }})
+    needs: classify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.classify.outputs.check_matrix) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       # PR caches are private to that PR. A main push seeds the next PRs.
       - name: Resolve media packages
-        if: steps.changes.outputs.app == 'true' || steps.changes.outputs.state == 'true'
+        if: needs.classify.outputs.app == 'true' || needs.classify.outputs.state == 'true'
         id: media
         shell: bash
         run: |
@@ -89,11 +109,11 @@ jobs:
             cp "/var/cache/apt/archives/$deb" ffmpeg-debs/
           done < media.sha256
       - name: Install media tools
-        if: steps.changes.outputs.app == 'true' || steps.changes.outputs.state == 'true'
+        if: needs.classify.outputs.app == 'true' || needs.classify.outputs.state == 'true'
         shell: bash
         run: sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Install native build tools
-        if: steps.changes.outputs.installer == 'true'
+        if: matrix.suite == 'primary' && needs.classify.outputs.installer == 'true'
         shell: bash
         env:
           MEDIA: ${{ steps.media.outcome }}
@@ -102,13 +122,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends rpm
           command -v dpkg-deb rpmbuild gpg gpgv
       - name: Run application, state and installer checks
-        if: steps.changes.outputs.app == 'true' || steps.changes.outputs.state == 'true' || steps.changes.outputs.installer == 'true'
+        if: matrix.suite == 'primary' && (needs.classify.outputs.app == 'true' || needs.classify.outputs.state == 'true' || needs.classify.outputs.installer == 'true')
         shell: bash
         env:
-          APP: ${{ steps.changes.outputs.app }}
-          STATE: ${{ steps.changes.outputs.state }}
-          INSTALLER: ${{ steps.changes.outputs.installer }}
-          PLATFORM: ${{ steps.changes.outputs.platform }}
+          APP: ${{ needs.classify.outputs.app }}
+          STATE: ${{ needs.classify.outputs.state }}
+          INSTALLER: ${{ needs.classify.outputs.installer }}
+          PLATFORM: ${{ needs.classify.outputs.platform }}
         run: |
           suites=()
           if [[ "$APP" == true ]]; then suites+=(app); fi
@@ -117,26 +137,28 @@ jobs:
           options=()
           if [[ "$PLATFORM" == true ]]; then options+=(--browser-smoke); fi
           /usr/bin/python3 -B tests/checks.py --run --suite "${suites[@]}" "${options[@]}"
-      - name: Check both pinned Firefox release versions
-        if: ${{ !cancelled() && steps.changes.outputs.app == 'true' && steps.changes.outputs.platform == 'true' && steps.media.outcome == 'success' }}
+      - name: Check pinned Firefox
+        if: matrix.suite != 'primary'
         shell: bash
-        run: /usr/bin/python3 -B tests/checks.py --pinned-firefox
+        env:
+          VERSION: ${{ matrix.suite }}
+        run: /usr/bin/python3 -B tests/checks.py --pinned-firefox "$VERSION"
       - name: Check documentation
-        if: ${{ !cancelled() && steps.changes.outputs.docs == 'true' }}
+        if: ${{ !cancelled() && matrix.suite == 'primary' && needs.classify.outputs.docs == 'true' }}
         shell: bash
         run: /usr/bin/python3 -B tests/checks.py --run --suite docs
 
   platforms:
     name: Platform acceptance (${{ matrix.image }})
-    needs: checks
-    if: ${{ !cancelled() && needs.checks.outputs.platform == 'true' }}
+    needs: classify
+    if: ${{ !cancelled() && needs.classify.outputs.platform == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        image: ${{ fromJSON(needs.checks.outputs.platform_matrix || '[]') }}
+        image: ${{ fromJSON(needs.classify.outputs.platform_matrix || '[]') }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -155,7 +177,7 @@ jobs:
 
   test:
     name: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'TubePocket main PR offline checks' || 'Offline acceptance' }}
-    needs: [checks, platforms]
+    needs: [classify, checks, platforms]
     if: ${{ always() && (github.event_name != 'push' || !github.event.deleted) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -163,13 +185,14 @@ jobs:
       - name: Require success for every selected category
         shell: bash
         env:
+          CLASSIFY: ${{ needs.classify.result }}
           CHECKS: ${{ needs.checks.result }}
           PLATFORMS: ${{ needs.platforms.result }}
-          PLATFORM_SELECTED: ${{ needs.checks.outputs.platform }}
+          PLATFORM_SELECTED: ${{ needs.classify.outputs.platform }}
         run: |
           printf 'Selected checks %s · platforms selected %s · platforms %s\n' \
             "$CHECKS" "$PLATFORM_SELECTED" "$PLATFORMS"
-          [[ "$CHECKS" == success ]]
+          [[ "$CLASSIFY" == success && "$CHECKS" == success ]]
           case "$PLATFORM_SELECTED" in
             true) [[ "$PLATFORMS" == success ]] ;;
             false) [[ "$PLATFORMS" == skipped ]] ;;
