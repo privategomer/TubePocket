@@ -3317,7 +3317,7 @@ def validate_draft(draft):
         require(isinstance(item,dict) and set(item)<=set(names.split()))
         for key,value in item.items():
             if key in ('tags','heights','base','omitted','removed','keys','copies','items','rows',
-                       'dismissed','submitted','batchTags','itemTags','upgrades','submissions','refused'):
+                       'dismissed','submitted','batchTags','itemTags','upgrades','submissions','refused','attentionPages'):
                 require(isinstance(value,list))
             elif key not in ('info','edit') and not (item is draft and key=='playlist'):
                 require(not isinstance(value,(list,dict)))
@@ -3333,7 +3333,7 @@ def validate_draft(draft):
         elif isinstance(value,list):
             for v in value:
                 safe(v,field,depth+1)
-        elif field=='sourcePage':
+        elif field in ('sourcePage','attentionPages'):
             require(value is None or source_address(value) is not None)
         elif field in ('path','destination'):
             require(isinstance(value,str) and value.startswith('/') and '\x00' not in value and '://' not in value)
@@ -3344,7 +3344,7 @@ def validate_draft(draft):
             require(math.isfinite(value))
 
     fields(draft,'version id sourcePage mode merged inProgress reported partial playlist items rows '
-                 'dismissed submitted batchTags itemTags upgrades submissions refused')
+                 'dismissed submitted batchTags itemTags upgrades submissions refused attentionPages')
     require(type(draft.get('version')) is int and draft['version']==1 and review_id(draft.get('id')))
     require(draft.get('mode') in ('page','group','tabs','saved'))
     require(isinstance(draft.get('items'),list) and isinstance(draft.get('rows'),list))
@@ -3354,7 +3354,11 @@ def validate_draft(draft):
     for item in draft['items']:
         fields(item,'sourcePage id title height fixedQuality done')
     for row in draft['rows']:
-        fields(row,'info height quality checked ignored destination error')
+        fields(row,'info height quality checked ignored destination error sourceUnavailable')
+        if 'sourceUnavailable' in row:
+            require(type(row['sourceUnavailable']) is bool)
+            if row['sourceUnavailable']:
+                require(row.get('error') is True and row.get('checked') is False)
         fields(row.get('info'),'id sourceId sourcePage title author site duration tags heights multiple sourceWithheld playlist')
         require(isinstance(row['info'].get('id'),str))
         require(all(type(height) is int and 1<=height<=8640 for height in row['info'].get('heights',[])))
@@ -3367,7 +3371,7 @@ def validate_draft(draft):
         require(isinstance(provider,str) and provider in discovery.PROVIDERS and provider not in refused)
         require(type(status) is int and status in (401,403,407,429,451,503))
         refused.add(provider)
-    for key in ('dismissed','submitted'):
+    for key in ('dismissed','submitted','attentionPages'):
         strings(draft.get(key,[]))
     for name in ('batchTags','itemTags','upgrades','submissions'):
         require(isinstance(draft.get(name,[]),list))

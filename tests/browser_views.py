@@ -752,3 +752,112 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
         web.queue=previous
     print('PASS · durable queued dismissal and Undo through Firefox and helper restart')
     print('PASS · private review draft across Firefox and helper restart, selective recheck, edited tags and ordinary submission')
+    check_unavailable_dismissal(js,click,click_node,web,request,url,tmp,until,restart)
+
+
+def check_unavailable_dismissal(js,click,click_node,web,request,url,tmp,until,restart):
+    area=tmp/'unavailable-dismissal'
+    library=area/'library'
+    library.mkdir(parents=True)
+    prefs=area/'settings.json'
+    missing='https://example.org/watch/fixture-missing'
+    empty='https://example.org/watch/fixture-empty'
+    playable='https://example.org/watch/fixture-playable'
+    unrelated='https://other.example.org/playlists/fixture'
+    pages=[missing,empty,playable,unrelated]
+    landing=url+'/web/provider-draft-restart#'+quote('https://example.org/unavailable',safe='')
+
+    def page(_client,address,*_args,**_kwargs):
+        if address==missing:
+            raise pocket.Problem('HTTP 404',reason='http_error',status=404)
+        title='No media fixture' if address==empty else 'Playable fixture'
+        metadata={'@type':'VideoObject','url':address,'name':title}
+        media=[] if address==empty else [
+            dict(videoUrl='https://media.example.org/fixture-playable.mp4',quality=720),
+            dict(videoUrl='https://media.example.org/fixture-playable-lower.mp4',quality=480)]
+        assert address in (empty,playable),address
+        return (f'<link rel="canonical" href="{address}">'
+                '<script type="application/ld+json">'+json.dumps(metadata)+'</script>'
+                '<script>var playerConfig='+json.dumps(dict(mediaDefinitions=media))+'</script>')
+
+    def open_videos():
+        request('/url',{'url':landing})
+        until(lambda:js("return typeof window.openPocket==='function'"))
+        js('window.openPocket()')
+        until(lambda:js("return root && $('rights')?.checked"))
+
+    def paste():
+        until(lambda:js("return !$('pasteGroup').disabled"))
+        js(f'window.prompt=()=>{json.dumps(chr(10).join(pages))};')
+        click('pasteGroup')
+        until(lambda:js("return !$('pasteGroup').disabled && $('results').children.length===3"))
+
+    def pending_urls(count):
+        return js(f"return !$('attentionLinks').hidden && $('copyUrls').textContent==='Copy URLs ({count})'")
+
+    def copied_urls():
+        js("Object.defineProperty(navigator,'clipboard',{configurable:true,get(){throw new Error('Fallback fixture')}})")
+        click('copyUrls')
+        until(lambda:js("return !$('copyFallback').hidden"))
+        return js("return $('copyFallback').value.split('\\n')")
+
+    previous=web.queue
+    restart()
+    queue=web.queue=pocket.Queue(library,prefs=prefs)
+    queue.action(dict(op='settings',rights=True,dock='float'))
+    queue.action(dict(op='pause',paused=True))
+    try:
+        with patch.object(pocket.discovery,'read',side_effect=page):
+            open_videos()
+            paste()
+            click('filterExceptions')
+            until(lambda:pending_urls(3))
+            assert set(copied_urls())=={missing,empty,unrelated}
+            assert js("return root.querySelectorAll('.videoCard .dismissUnavailable:not([hidden])').length===2")
+            click_node(f'#results article:has(.reviewSource[href="{missing}"]) .dismissUnavailable')
+            assert js("return root.activeElement===$('undoDismissal')")
+            until(lambda:pending_urls(2))
+            assert set(copied_urls())=={empty,unrelated}
+            click('undoDismissal')
+            until(lambda:pending_urls(3))
+            assert set(copied_urls())=={missing,empty,unrelated}
+
+            click('filterSelected')
+            assert js("return [...$('results').children].filter(card=>!card.hidden).length===1")
+            click('reviewActionButton')
+            assert js("return !$('dismissUnavailable').disabled && $('dismissUnavailable').textContent.includes('2')")
+            click('dismissUnavailable')
+            until(lambda:queue.draft and len(queue.draft['dismissed'])==2)
+            assert js("return $('results').children.length===1 && $('results').textContent.includes('Playable fixture')")
+            assert queue.draft['attentionPages']==[unrelated]
+            assert not queue.waiting and not queue.pending and not queue.history
+            click('filterExceptions')
+            until(lambda:pending_urls(1))
+            assert copied_urls()==[unrelated]
+
+            restart()
+            queue=web.queue=pocket.Queue(library,prefs=prefs)
+            open_videos()
+            until(lambda:js("return !$('resumeReviewDraft').disabled && !$('savedReviewDraft').hidden"))
+            click('resumeReviewDraft')
+            until(lambda:js("return !$('undoDismissal').hidden && $('results').children.length===1"))
+            click('filterExceptions')
+            until(lambda:pending_urls(1))
+            assert copied_urls()==[unrelated]
+            click('undoDismissal')
+            until(lambda:pending_urls(3))
+            assert set(copied_urls())=={missing,empty,unrelated}
+            until(lambda:queue.draft and not queue.draft['dismissed'])
+
+            # Start from the same three links with a second saved dismissal.
+            click('reviewActionButton')
+            click('dismissUnavailable')
+            until(lambda:queue.draft and len(queue.draft['dismissed'])==2)
+            paste()
+            click('filterExceptions')
+            until(lambda:pending_urls(3))
+            assert set(copied_urls())=={missing,empty,unrelated}
+            assert not queue.waiting and not queue.pending and not queue.history
+    finally:
+        web.queue=previous
+    print('PASS · individual and bulk unavailable dismissal, copy URLs, Undo, helper restart and fresh review')
