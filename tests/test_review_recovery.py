@@ -77,6 +77,28 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(pocket.Problem):
             inspect(hit)
 
+    def test_unavailable_review_metadata_round_trips_without_authority(self):
+        draft = dict(version=1,id='u'*32,mode='group',items=[],
+                     rows=[dict(info=page_info(),checked=False,error=True,sourceUnavailable=True)],
+                     attentionPages=['https://example.org/watch/unrelated'])
+        revision = self.queue.action(dict(op='reviewDraft'))['revision']
+
+        def save(value):
+            return self.queue.action(dict(op='saveReviewDraft',revision=revision,draft=value))
+
+        bad_rows = [dict(draft['rows'][0],sourceUnavailable="true"),
+                    dict(draft['rows'][0],checked=True),dict(draft['rows'][0],error=False)]
+        for row in bad_rows:
+            with self.assertRaises(pocket.Problem):
+                save(dict(draft,rows=[row]))
+        with self.assertRaises(pocket.Problem):
+            save(dict(draft,attentionPages=['https://example.org/watch/unrelated?token=secret']))
+        new = save(draft)['revision']
+        self.restart()
+        self.assertEqual(self.queue.action(dict(op='reviewDraft')),dict(draft=draft,revision=new))
+        self.assertFalse(self.queue.waiting)
+        self.assertEqual(self.queue.pending,{})
+
     def test_draft_revision_privacy_and_unknown_version(self):
         get = dict(op='reviewDraft')
         rev = self.queue.action(get)['revision']

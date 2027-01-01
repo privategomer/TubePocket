@@ -1,6 +1,6 @@
 """Bounded, unencrypted VOD playlists. Never hand a playlist to a media tool."""
 from bisect import bisect_right
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from itertools import chain, zip_longest
 import hashlib
@@ -420,6 +420,7 @@ class Client:
         self.shared_hosts = set()
         self.retries = 0
         self.transferring = False
+        self.measure = nullcontext
         self.expired = lambda value: False
         self.reviewed_tracks = ()
         self.connection = connection
@@ -492,15 +493,17 @@ class Client:
 
     def request(self, url, value, playlist, consume, site):
         self.check()
-        client = self.connection(url.hostname,timeout=self.timeout(10 if playlist else 30))
+        with self.measure('requestSetupMs'):
+            client = self.connection(url.hostname,timeout=self.timeout(10 if playlist else 30))
         try:
             target = (url.path or '/') + ('?'+url.query if url.query else '')
             headers = {'User-Agent':'TubePocket/'+self.version,
                        'Accept-Encoding':'gzip, identity' if playlist else 'identity'}
             if site:
                 headers.update(Origin=site,Referer=site+'/')
-            client.request('GET',target,headers=headers)
-            response = client.getresponse()
+            with self.measure('requestSetupMs'):
+                client.request('GET',target,headers=headers)
+                response = client.getresponse()
             status = response.status
             if status in (401,403,429):
                 raise Denied(f'HTTP {status}. HLS request denied',reason='denied',status=status)
@@ -534,7 +537,8 @@ class Client:
             raw = bytearray()
             while len(raw)<=MAX_PLAYLIST and (not size or len(raw)<size):
                 self.check()
-                block = response.read1(min(65536,MAX_PLAYLIST+1-len(raw)))
+                with self.measure('networkReadMs'):
+                    block = response.read1(min(65536,MAX_PLAYLIST+1-len(raw)))
                 if not block:
                     break
                 raw.extend(block)
@@ -723,7 +727,12 @@ def remember_rejected_prefix(job,tracks,error):
 def download_track(client, job, stage, pacer, reserve, track, path, track_index):
     # Only allocating a file range needs playlist order. Each worker writes
     # its own range, even when later requests finish first.
+    projection = 'projectedBytes' if track_index==len(job['hls'].variant.urls)-1 else 'projectedVideoBytes'
+    job.pop('projectedVideoBytes',None)
     changed = threading.Condition()
+    meter = job['meter']
+    kind = 'audio' if track_index else 'video'
+    meter.select_track('main' if len(job['hls'].variant.urls)==1 else kind)
     pieces = job.setdefault('checkpoints',{}).setdefault(track_index,[])
     first = -1 if track.init else 0
     turn = first+len(pieces)
@@ -737,7 +746,7 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
 
     def consume(index, response, size):
         nonlocal turn,offset
-        with changed:
+        with meter.measure('coordinationMs'), changed:
             changed.wait_for(lambda: index==turn or failure is not None)
             if failure is not None:
                 return
@@ -752,30 +761,43 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
         allocated = base+start if reserve else job['received']
         capacity(stage,2*planned-allocated)
         if reserve:
-            reserve(output,start,end)
+            with meter.measure('diskWriteMs'):
+                reserve(output,start,end)
         with changed:
             offset = end
             turn += 1
+            # Headers arrive in playlist order here, even with overlapping reads.
+            # Include known ranges exactly once. Never extrapolate init data
+            # or use video lengths to guess the size of a separate audio track.
+            if index>=0:
+                init_bytes = pieces[0][0] if track.init else 0
+                unseen = len(track.segments)-turn
+                job[projection] = planned+round((end-init_bytes)*unseen/turn)
             changed.notify_all()
         digest = hashlib.sha256()
         while size:
             client.check()
             count, delay = pacer.reserve(size,readers)
-            if job['cancel'].wait(delay):
-                raise Problem('Cancelled')
+            with meter.measure('pacingMs'):
+                if job['cancel'].wait(delay):
+                    raise Problem('Cancelled')
             # Short TLS reads must not charge the unused part of this slice again.
             while count:
                 client.check()
-                part = response.read1(count)
-                if not part or len(part)>count or os.pwrite(output.fileno(),part,start)!=len(part):
+                with meter.measure('networkReadMs'):
+                    part = response.read1(count)
+                if not part or len(part)>count:
                     raise Problem('Incomplete HLS segment',reason='incomplete_segment')
+                with meter.measure('diskWriteMs'):
+                    if os.pwrite(output.fileno(),part,start)!=len(part):
+                        raise Problem('Incomplete HLS segment',reason='incomplete_segment')
                 digest.update(part)
                 start += len(part)
                 count -= len(part)
                 size -= len(part)
                 with changed:
                     job['received'] += len(part)
-                    job['meter'].record(job['received'])
+                    meter.record(job['received'])
         with changed:
             # A later worker can finish before an earlier response fails.
             # Only the contiguous prefix can be reused on the next attempt.
@@ -792,10 +814,10 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
                 job['segmentsDone'] += 1
 
     def fetch(index,url):
-        kind = 'audio' if track_index else 'video'
-        client.get(url,consume=lambda response,size:consume(index,response,size),
-                   stage=kind+('_init' if index<0 else '_segment'),
-                   parent=job['hls'].variant.urls[track_index],segment=index+1 if index>=0 else None)
+        with meter.reader():
+            client.get(url,consume=lambda response,size:consume(index,response,size),
+                       stage=kind+('_init' if index<0 else '_segment'),
+                       parent=job['hls'].variant.urls[track_index],segment=index+1 if index>=0 else None)
 
     def stop(exc):
         nonlocal failure
@@ -856,7 +878,7 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
                 threads.append(thread)
             worker()
         except RuntimeError:
-            stop(Problem('Could not start HLS reader. Reduce Settings → Queue & speed → Advanced stream limits → Stream segments per video'))
+            stop(Problem('Could not start HLS reader. Reduce Settings → Queue & speed → Advanced → Stream segments per video'))
         finally:
             for thread in threads:
                 thread.join()
@@ -865,7 +887,8 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
             # Release partially written ranges and any preallocated tail
             # only after the last writer has stopped.
             retained = pieces[-1][0] if pieces else 0
-            output.truncate(retained)
+            with meter.measure('diskWriteMs'):
+                output.truncate(retained)
             if not pieces:
                 path.unlink()
             job['received'] = base+retained
@@ -1305,7 +1328,12 @@ class CompleteVideo:
 def transfer(client, job, stage, pacer, *, reserve, recovery_started=None):
     if not job.get('checkpoints'):
         job.update(received=0,segmentsDone=0)
+    job.pop('projectedBytes',None)
+    job.pop('projectedVideoBytes',None)
     choice = job['hls']
+    meter = job['meter']
+    meter.begin_attempt('hls')
+    client.measure = meter.measure
     tracks = client.recheck(choice)
     video_path = stage.with_name('track0')
     video_site = client.site_for(urlsplit(choice.variant.urls[0]).hostname)
@@ -1327,7 +1355,7 @@ def transfer(client, job, stage, pacer, *, reserve, recovery_started=None):
             job.update(checkpoints={0:list(retained.pieces)},received=retained.pieces[-1][0],
                        segmentsDone=len(tracks[0].segments))
     job['state'] = 'Downloading'
-    job['meter'].begin(job['received'])
+    meter.begin(job['received'])
     if recovery_started:
         recovery_started(reused_stamp is not None)
 

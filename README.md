@@ -22,10 +22,10 @@ Review a video, a playlist or a whole group of tabs without leaving Firefox. Tub
 <p>Expand <strong>Filename &amp; destination</strong> to see where each file will go. Here the <code>Pink Floyd</code> tag sends both videos to the same folder. The combined estimate is 200 MiB.</p>
 <p><strong>2. Download the checked videos</strong></p>
 <p>While collection continues, click <strong>Show selected</strong> to see checked videos across filters. <strong>Download N ready</strong> queues the ready selection you approved at that moment. Later results appear in <strong>Videos</strong> while transfers run in <strong>Queue</strong>.</p>
-<a href="docs/progress.png"><img src="docs/progress.png" alt="Queue showing both transfers to the Pink Floyd folder at 60% and 40%, with speed, time remaining and pause controls"></a>
+<a href="docs/progress.png"><img src="docs/progress.png" alt="Queue showing direct and HLS transfers at 60% and 40% with aligned byte counts, speeds and ETAs"></a>
 <p><strong>3. Find your saves</strong></p>
-<p>Check <strong>Completed</strong> for the final filenames and whether TubePocket embedded your tags.</p>
-<a href="docs/saved.png"><img src="docs/saved.png" alt="Completed showing Money at 720p and Time at 1080p, both saved with tags embedded"></a>
+<p>Check <strong>Completed</strong> for the final filenames, tag results and verification warnings.</p>
+<a href="docs/saved.png"><img src="docs/saved.png" alt="Completed showing Time at 1080p with tags embedded and a verification warning for Money at 720p"></a>
 </td>
 </tr>
 </table>
@@ -65,6 +65,16 @@ To stop or restart with unfinished downloads, choose **Pause queue**. Wait for r
 3. Run `/usr/bin/python3 pocket.py prepare`. Open the file at the full path printed by the command, copy its contents into the existing Tampermonkey entry and save
 4. Run `/usr/bin/python3 pocket.py start` to resume. Reload the tabs and open TubePocket. Check the version, connection and folder. [Review any unfinished choices](docs/guide.md#queue-and-recovery) and resume the queue when ready
 
+### Upgrading from 1.8.0 to 1.9.0
+
+Update the helper and the Tampermonkey entry together. Your settings and transfer limits stay the same. Expand **Advanced** in **Video quality & review**, **Duplicates & upgrades** or **Queue & speed** for lookup, scan and stream options.
+
+- **Queue → Resolve issues (N)** replaces **Review & resume**. Only failures and interrupted or saved choices needing attention appear. Use **Resume queue** or the individual controls for deliberately paused work
+- Direct files and HLS streams show bytes, speed and ETA in the same columns. Expand a transfer and open **Diagnostics** to see where it spends time. **Open source** is available throughout Queue when the helper has a verified page
+- In **Videos**, use **Dismiss** on an unavailable card or **Actions → Dismiss → Unavailable** across filters. **Undo** restores the last dismissal
+
+Before returning to 1.8.0, finish your reviews or discard drafts you no longer need. Some 1.9.0 drafts contain extra fields for unavailable videos and attention links. While such a draft is present, 1.8.0 cannot load or save reviews. Reinstall 1.9.0 to reopen the draft.
+
 ### Test a development build in place
 
 Ask the lead agent for a [verified test kit](docs/development.md) or prepare one yourself. Keep the same installation and Tampermonkey entry. The kit handles shutdown, replacement and startup for you. The only file you copy is the generated userscript, after deployment.
@@ -102,11 +112,11 @@ Keep `.tubepocket/` as private as `private/`. If the installation is a Git check
 | Return to the player | Choose **View video** or click the thumbnail. If several matching tabs are open, select one |
 | Resume an interrupted review | In **Videos**, choose **Resume review** to recover progress and edits. Recheck sources and grant any replacement approval again |
 | Keep a playable file that failed verification | Under **Settings → Video quality & review → Playable unverified files**, choose **Save separately** for a copy listed in Queue or **Save normally with a warning** for a regular save listed in Completed. [Compare the three choices](docs/guide.md#playable-unverified-files) |
-| Resume unfinished downloads | Choose **Queue → Review & resume**, check the selection and permanent removal count, then **Start selected**. [See what carries over](docs/guide.md#queue-and-recovery) |
+| Resume unfinished downloads | Choose **Queue → Resolve issues (N)**, check the selection and permanent removal count, then **Start selected**. [See what carries over](docs/guide.md#queue-and-recovery) |
 | Choose where downloads are processed | In **Settings → Folders & filenames**, check **Temporary processing folder** and available space. Clear the field for automatic selection |
 | Retry a failed review | Choose **Retry** on a recoverable video card. Use **Open source** if the page needs playback or another action in Firefox |
 | Retry a failed stream | In **Queue**, choose **Restart**. TubePocket can [refresh expired streams](docs/guide.md#queue-and-recovery) with the original tab closed |
-| Revisit a video | Choose **Open source page** on a failed item in **Queue** or a saved item in **Completed** when a public address is available |
+| Revisit a video | Choose **Open source** on a **Queue** or **Completed** row when a verified page is available. Right-click for **Copy URL** |
 
 ## Help and development
 

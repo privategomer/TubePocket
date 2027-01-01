@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 
 
-REVIEW_LIMIT_PATH = "Settings → Video quality & review → Maximum videos per review"
+REVIEW_LIMIT_PATH = "Settings → Video quality & review → Advanced → Maximum videos per review"
 
 
 SECTIONS = ('connection', 'settingsDownloads', 'settingsFolders', 'settingsDuplicates', 'settingsTags',
@@ -89,6 +89,8 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         click_node('#settingsDuplicates > summary')
         click('removeOlderCopies')
         until(lambda:queue.config['removeOlderCopies']!=original['removeOlderCopies'])
+        assert js("return !$('advancedDuplicates').open && !$('fileReviewMinutes').checkVisibility()")
+        click_node('#advancedDuplicates > summary')
         assert js("return !$('fileReviewMinutes').disabled && Number($('fileReviewMinutes').value)")==original['fileReviewMinutes']
         minutes=60 if original['fileReviewMinutes']==45 else 45
         type_value('fileReviewMinutes',str(minutes))
@@ -101,12 +103,18 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         for mode in ('separate', 'completed', 'off'):
             click_node(f'#unverifiedMode option[value="{mode}"]')
             until(lambda:queue.config['unverifiedMode']==mode)
+        assert js("return !$('advancedQuality').open && !$('reviewDelayMs').checkVisibility()")
+        click_node('#advancedQuality > summary')
         for seconds,milliseconds in [('0.25',250),('30',30000),('1',1000)]:
             type_value('reviewDelayMs',seconds)
             until(lambda:queue.config['reviewDelayMs']==milliseconds)
         type_value('reviewDelayMs','0.249')
         until(lambda:js("return $('reviewDelayMs').getAttribute('aria-invalid')==='true'"))
         assert queue.config['reviewDelayMs']==1000
+        click_node('#advancedQuality > summary')
+        click_node('#settingsDownloads > summary')
+        click('fixSetting')
+        assert js("return $('settingsDownloads').open && $('advancedQuality').open") and active('reviewDelayMs')
         type_value('reviewDelayMs','1')
         until(lambda:js("return $('reviewDelayMsError').hidden && $('saved').textContent==='Saved'"))
         click_node('#settingsFolders > summary')
@@ -320,7 +328,7 @@ def check_review_limit(js, click, click_node, request, url, queue, until):
         assert js("""
             const field=$('maxReview'), group=$('settingsDownloads');
             return [ $('settings').textContent, group.firstElementChild.firstChild.textContent,
-                field.labels[0].textContent.trim() ].join(' → ');
+                field.closest('details').firstElementChild.textContent, field.labels[0].textContent.trim() ].join(' → ');
         """)==REVIEW_LIMIT_PATH
         print('PASS · 380/250 playlist warning wraps with its complete Settings path in a 332px pinned panel')
     finally:

@@ -883,7 +883,7 @@ header strong{display:flex;align-items:center;font-size:var(--heading);white-spa
 #artChoices button{background:#202938;border:1px solid #3a4960;display:flex;align-items:center;justify-content:center;gap:var(--space);flex-wrap:wrap;font-size:var(--secondary);padding:8px 3px}
 #artChoices button[aria-pressed=true]{border-color:var(--accent);color:var(--accent);background:#0d1522}
 #artChoices canvas{width:32px;height:32px}
-#viewPoster{font-size:var(--secondary);padding:var(--compact)}
+#viewPoster{font-size:var(--secondary);padding:var(--compact);margin-block-start:var(--space)}
 #viewPoster,#count{color:var(--accent)}
 #cleanup{display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;margin:5px 0}
 #prune{font-size:var(--secondary);padding:var(--compact)}
@@ -999,7 +999,7 @@ label.item{cursor:pointer;font-size:var(--body);margin:9px 0}.item>div,.item>spa
 .metadata button{font:var(--secondary) monospace;color:var(--accent);padding:4px 6px;border-radius:5px}
 :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 details>summary{display:block;list-style:none;cursor:pointer;color:var(--label);font-size:var(--body);
-  font-weight:650;line-height:1.45;border-radius:var(--radius);overflow-wrap:anywhere;padding-block:3px}
+  font-weight:650;line-height:1.45;border-radius:var(--radius);overflow-wrap:anywhere;min-height:24px;padding-block:3px}
 details>summary::before{content:"";display:inline-block;flex:none;vertical-align:0.12em;
   width:0.45em;height:0.45em;margin-inline:0.2em 0.65em;border:solid currentColor;border-width:2px 2px 0 0;transform:rotate(45deg)}
 details[open]>summary::before{transform:rotate(135deg)}
@@ -1019,23 +1019,32 @@ details{margin-top:10px}#pattern,#copyFallback{width:100%;background:var(--input
 #reviewFilterButton{text-align:left;color:var(--accent)}
 #reviewFilters button[aria-pressed=true]{color:var(--accent)}
 #reviewFilters button[aria-pressed=true]::before{content:"✓ "}
-#reviewToolbar #reviewActionButton{font-size:var(--body)}
-#reviewActions{width:min(310px,calc(100vw - 12px));padding:8px 10px;max-height:55vh}
-#reviewActions>div{display:grid;gap:var(--gap)}
-#reviewActions>div+div{border-top:var(--outline);margin-top:10px;padding-top:8px}
-#reviewActions h2{margin:0;padding:0 8px 2px;color:var(--accent);font-size:var(--heading);font-weight:700}
-#reviewActions small{padding:0 8px 4px}
-:is(#reviewActions,.queueMore) button{border:1px solid var(--action-edge);background:var(--control);
-  color:var(--bright);font-size:var(--body)}
-:is(#reviewActions,.queueMore) button:disabled{background:var(--well);color:var(--muted)}
+#reviewToolbar #reviewActionButton{font-size:var(--body);border:1px solid var(--action-edge);min-height:24px}
+#reviewActionButton:focus{outline:2px solid var(--focus);outline-offset:2px}
+#reviewActionButton[aria-expanded=true]{background:var(--selection);color:var(--input);border-color:var(--selection)}
+.disclosureMark{display:inline-block;margin-inline-start:6px;width:6px;height:6px;border:solid currentColor;
+  border-width:0 2px 2px 0;transform:translateY(-2px) rotate(45deg)}
+[aria-expanded=true]>.disclosureMark{transform:translateY(1px) rotate(225deg)}
+#reviewActions{width:min(310px,calc(100vw - 12px));padding:8px;max-height:55vh;scroll-padding:6px}
+.actionGroup{background:var(--card);border:var(--outline);border-radius:var(--card-radius);
+  display:grid;justify-items:start;gap:8px;padding:10px}
+.actionGroup+.actionGroup{margin-block-start:8px}
+.actionGroup>h2{margin:0;color:var(--accent);font-size:var(--heading);font-weight:700}
+.actionGroup>.actionFeedback{padding:0;margin-block-start:-5px}
+#reviewActions button.actionButton{font-size:var(--body)}
+button.actionButton{min-width:24px;min-height:24px;
+  border:1px solid var(--action-edge);background:var(--control);color:var(--bright);font-size:var(--body)}
+[popover] .actionButton{width:fit-content;max-width:100%}
+button.actionButton:disabled{background:var(--well);color:var(--muted)}
+.actionButton[data-action-state="required"]:enabled{border-color:var(--action-warning)}
+.actionCount{display:inline-block;min-width:1.75em;text-align:center;padding:0 4px;border-radius:10px;
+  color:var(--text);background:var(--well);font-size:var(--secondary);font-variant-numeric:tabular-nums;vertical-align:baseline}
 .actionFeedback .actionUnavailable{display:block;font-size:var(--secondary);font-weight:400;color:var(--muted)}
-:is(#reviewActions,.queueMore) button[data-action-state="required"]:enabled{border-color:var(--action-warning)}
 .actionFeedback .actionStatus{display:block;color:var(--muted);font-weight:700;letter-spacing:0;padding:0}
 .actionFeedback[data-action-state="required"] .actionStatus,
 .actionFeedback[data-action-state="destructive"] .actionStatus{color:var(--action-warning)}
 .actionFeedback[data-action-state="running"] .actionStatus,
 .actionFeedback[data-action-state="completed"] .actionStatus{color:var(--selection)}
-#reviewActions .actionFeedback{color:var(--secondary-text)}
 #reviewSelection{gap:2px 8px}
 #reviewSelection #showSelected{margin-left:auto;color:var(--accent);background:transparent;padding:3px 6px}
 #reviewSelection #exceptionSummary{font-weight:650;color:#ffdf74}
@@ -1099,7 +1108,7 @@ header{flex-wrap:wrap;gap:var(--gap)}
 .settingsBody{padding:0 10px 9px}
 .settingsBody label:not(.item){display:block;margin:9px 0 0}
 .settingsNumbers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space);align-items:end}
-.settingsBody :is(.advanced,#scanBounds){background:#151d29;border-radius:var(--radius);padding:6px 8px}
+.settingsBody .advanced{background:var(--card);border:var(--outline);border-radius:var(--radius);padding:6px 8px}
 .settingsBody .settingError{color:var(--fill)}
 
 #preferences .settingsBody :is(select,input[type=number],input[type=text]){display:block;width:100%;margin:4px 0 0}
@@ -1156,10 +1165,15 @@ nav button[aria-pressed=true]{background:#283948}
 .videoControls{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;min-width:0}
 .videoCard .quality,.videoCard .loadDetails,.videoCard .viewVideo{margin:0}
 .viewVideo,.viewTabs a{color:var(--accent);font:650 var(--secondary)/1.45 system-ui;text-underline-offset:2px}
-button.viewVideo{background:transparent;padding:3px 0}
+.sourceControls{display:flex;align-items:flex-start;flex-direction:column;min-width:0}
+.sourceControls :is(.sourceOpen,.viewTabs a),.viewTabs button,#rowMenu button{
+  min-width:24px;min-height:24px;max-width:100%;overflow-wrap:anywhere}
+.sourceControls :is(.sourceOpen,.viewTabs a){display:inline-flex;align-items:center}
+.sourceControls .sourceOpen{margin:0;padding:3px 0}
+.sourceControls small{font-weight:400}
 .videoThumbnail{flex:none;display:block;padding:0;background:transparent;border-radius:5px;overflow:hidden;width:clamp(64px,calc(23.5cqw - 8px),120px)}
 .videoThumbnail img{display:block;width:100%;height:auto}
-.viewTabs{flex-basis:100%;display:flex;align-items:center;flex-wrap:wrap;gap:var(--gap);padding:6px 0}
+.viewTabs{display:flex;align-items:center;flex-wrap:wrap;gap:var(--gap);padding:6px 0}
 .viewTabs button{font-size:var(--secondary);padding:4px 8px}
 .videoCard .videoStatus{margin:6px 0 0 25px}
 .videoCard .videoStatus span,.videoCard .prior{display:block}
@@ -1212,7 +1226,7 @@ nav button{flex:1 0 auto;padding-inline:4px}
 #pendingLine{margin:0 0 7px;border:var(--outline);border-radius:var(--card-radius);padding:8px}
 #pendingLine .toolbar{margin-block:6px}
 #pendingItems{width:100%;max-height:110px;overflow:auto;overscroll-behavior:contain}
-#pendingItems small{padding:3px 0;border-bottom:1px solid var(--control)}
+#pendingItems>div{padding:5px 0;border-bottom:1px solid var(--control);overflow-wrap:anywhere}
 #dismissActions{width:min(300px,94vw);max-height:60vh}
 #warning,#compareNote,.match,.exclusion,#exitPolicy{color:var(--fill)}
 #openFolderPath{margin-bottom:7px}
@@ -1248,12 +1262,16 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 #comparisonAdd{margin:12px 0}
 #comparisonList{margin-top:12px}
 #comparisonList span{min-width:0;overflow-wrap:anywhere;flex:1}
-#entries .item.transferRow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 6px}
+#entries .item.waitingRow{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:3px 6px}
+#entries .item.failedRow,#entries .item.transferRow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 6px}
 .transferRow .queueActions{flex-direction:row}
-.transferRow .full{grid-column:1/-1}
-#jobs .figures{display:flex;gap:3px 8px;justify-content:space-between;flex-wrap:wrap}
-.figures span{white-space:nowrap}
-.figures .extra{flex-basis:100%}
+.queueRecord>.full{grid-column:1/-1}
+#jobs .figures{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.1fr);gap:3px 6px;
+  font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.figures span:nth-child(2){text-align:center}
+.figures span:nth-child(3){text-align:right}
+.figures span:nth-child(n+4){grid-column:1/-1}
+#jobs .figures.elapsed{display:flex;justify-content:space-between;flex-wrap:wrap}
 #entries .transferRow .transfer{margin:4px 0}
 #save,#batchSize,#jobs .elapsed{--accent:var(--download-accent)}
 #jobs .elapsed{color:var(--download-accent)}
@@ -1271,7 +1289,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 [data-tone="error"]{color:var(--error)!important}
 :is([data-tone="success"],[data-tone="pending"],[data-tone="error"]),
 .settingError,#patternError,.dialogWarning,.reviewIssue,#spaceError{font-weight:650}
-:is(#reviewActions,.queueMore) button[data-action-state="destructive"]:enabled,
+.actionButton[data-action-state="destructive"]:enabled,
 :is(#rowMenu .remove,#entries [data-queue-focus="removeAttempt"],#clear[data-queue],#cancelQueue,#clearPartials,#clearDebug,#forget,#clearPending,.permanent):enabled{
   color:var(--error);border:1px solid var(--danger)}
 .actionFeedback[data-action-state="destructive"] .actionStatus,
@@ -1379,26 +1397,27 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <div id="reviewToolbar" class="fixedControls" role="group" aria-label="Review controls">
 <div id="reviewMenus">
 <button id="reviewFilterButton" popovertarget="reviewFilters" disabled>All (0) ▾</button>
-<button id="reviewActionButton" popovertarget="reviewActions">Actions ▾</button></div>
+<button id="reviewActionButton" popovertarget="reviewActions" aria-expanded="false" aria-controls="reviewActions">Actions<span class="disclosureMark" aria-hidden="true"></span></button></div>
 <div id="reviewFilters" popover role="group" aria-label="Filter videos">
 <button id="filterAll" aria-pressed="true">All</button><button id="filterUpgrades" aria-pressed="false">Upgrades</button>
 <button id="filterCurrent" aria-pressed="false">Up to date</button><button id="filterExceptions" aria-pressed="false">Needs attention</button>
 <button id="filterSelected" aria-pressed="false">Selected</button></div>
 <div id="reviewActions" popover role="group" aria-label="Review actions">
-<div><h2>Quality &amp; duplicates</h2>
+<div class="actionGroup" role="group" aria-labelledby="actionGroup-quality"><h2 id="actionGroup-quality">Quality &amp; duplicates</h2>
 <button id="checkDuplicates" aria-describedby="checkDuplicatesHelp">Check duplicate qualities</button><small id="checkDuplicatesHelp" hidden></small>
 <button id="reviewMatches" aria-describedby="reviewMatchesHelp">Review filename matches</button><small id="reviewMatchesHelp" hidden></small>
 <button id="bulkUpgrade" aria-describedby="bulkUpgradeHelp">Review upgrades</button><small id="bulkUpgradeHelp" hidden></small>
 </div>
-<div><h2>Selection</h2>
+<div class="actionGroup" role="group" aria-labelledby="actionGroup-selection"><h2 id="actionGroup-selection">Selection</h2>
 <button id="skipMatches" aria-describedby="skipMatchesHelp">Uncheck matches</button><small id="skipMatchesHelp" hidden></small>
 </div>
-<div><h2>Dismiss</h2>
+<div class="actionGroup" role="group" aria-labelledby="actionGroup-dismiss"><h2 id="actionGroup-dismiss">Dismiss</h2>
 <button id="dismissCurrent" aria-describedby="dismissCurrentHelp">Up-to-date</button><small id="dismissCurrentHelp" hidden></small>
 <button id="dismissLow" aria-describedby="dismissLowHelp">Below configured minimum</button><small id="dismissLowHelp" hidden></small>
 <button id="dismissQueued" aria-describedby="dismissQueuedHelp">Already queued</button><small id="dismissQueuedHelp" hidden></small>
+<button id="dismissUnavailable" aria-describedby="dismissUnavailableHelp">Unavailable</button><small id="dismissUnavailableHelp" hidden></small>
 </div>
-<div><h2>Editing</h2>
+<div class="actionGroup" role="group" aria-labelledby="actionGroup-editing"><h2 id="actionGroup-editing">Editing</h2>
 <button id="editReviewTags" aria-describedby="editReviewTagsHelp">Edit review tags</button><small id="editReviewTagsHelp" hidden></small>
 <button id="editFilename" aria-describedby="editFilenameHelp">Filename pattern</button><small id="editFilenameHelp" hidden></small>
 <button id="resolveConflicts" aria-describedby="resolveConflictsHelp">Resolve destination conflicts</button><small id="resolveConflictsHelp" hidden></small>
@@ -1458,6 +1477,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <label id="originControl" class="item" hidden><input type="checkbox" id="shareOrigin" autocomplete="off"><span id="originLabel"></span></label>
 <small id="originNote" hidden></small>
 <button id="hlsSettings" hidden>Open Settings</button>
+<button id="hlsDismiss" aria-describedby="hlsInfo" hidden>Dismiss</button>
 <div id="hlsDetails"></div><div id="hlsSavedChoices" hidden></div>
 </article>
 <div id="attentionEntries" hidden></div>
@@ -1491,19 +1511,19 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <div class="settingsBody">
 <label class="item"><input id="autoHls" type="checkbox"><span>Check the best quality automatically<small>Compare direct files and streams. A visible player may start muted to find a source. Downloads wait for your click.</small></span></label>
 <small id="hlsUpgrade" hidden>Update the helper after the queue drains to enable automatic checks and site-name retry.</small>
-<div class="settingsNumbers">
 <label>Minimum video quality (p)<input id="minimum" type="number" min="1" max="8640" value="720" required></label>
-<label>Maximum videos per review<input id="maxReview" type="number" min="1" max="9007199254740991" required></label>
-</div>
 <label class="item"><input id="qualityPicker" type="checkbox"><span>Choose quality per video<small>Show file versions for pages with separate links. Automatic reviews always offer the available resolutions.</small></span></label>
-<label>Same-site lookup delay (seconds)<input id="reviewDelayMs" type="number" min="0.25" max="30" step="0.001" required disabled aria-describedby="reviewDelayHelp"></label>
-<small id="reviewDelayHelp">Time between new page lookups on the same site, including across tabs.</small>
 <label>Playable unverified files<select id="unverifiedMode" disabled aria-describedby="unverifiedModeHelp">
 <option value="off">Do not keep</option>
 <option value="separate">Save separately</option>
 <option value="completed">Save normally with a warning</option>
 </select></label>
 <small id="unverifiedModeHelp">Save separately uses the TubePocket Unverified folder. Save normally marks each file in Completed. Both keep originals.</small>
+<details class="advanced" id="advancedQuality"><summary>Advanced</summary>
+<label>Maximum videos per review<input id="maxReview" type="number" min="1" max="9007199254740991" required></label>
+<label>Same-site lookup delay (seconds)<input id="reviewDelayMs" type="number" min="0.25" max="30" step="0.001" required disabled aria-describedby="reviewDelayHelp"></label>
+<small id="reviewDelayHelp">Time between new page lookups on the same site, including across tabs.</small>
+</details>
 </div></details>
 <details id="settingsFolders"><summary>Folders &amp; filenames<small id="settingsFoldersSummary"></small></summary>
 <div class="settingsBody">
@@ -1534,15 +1554,16 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <div id="comparisonList"></div>
 <small id="folderState" role="status"></small>
 <label class="item"><input type="checkbox" id="removeOlderCopies" disabled><span>Remove older copies after a verified upgrade<small>Confirm each upgrade and choose which copies to remove. Ordinary downloads keep existing files.</small></span></label>
+<details class="advanced" id="advancedDuplicates"><summary>Advanced</summary>
 <label>File review lifetime (minutes)<input id="fileReviewMinutes" type="number" min="10" max="1440" value="120" required disabled aria-describedby="fileReviewHelp"></label>
 <small id="fileReviewHelp">Expired checks stay visible. Recheck the files before approving an upgrade.</small>
-<details id="scanBounds" hidden><summary>Advanced folder scan limits</summary>
+<div id="scanBounds" hidden>
 <div class="settingsNumbers">
 <label>Maximum scan depth<input id="scanDepth" type="number" required disabled></label>
 <label>Maximum entries per folder scan<input id="scanEntries" type="number" required disabled></label>
 </div>
 <small>Each comparison folder has its own limits. The root is depth 0. Skipped entries count toward the entry limit.</small>
-</details>
+</div></details>
 </div></details>
 <details id="settingsTags"><summary>Tags &amp; metadata<small id="settingsTagsSummary"></small></summary>
 <div class="settingsBody">
@@ -1565,13 +1586,13 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <option value="finish">Finish active downloads, then pause</option>
 </select></label>
 <small id="closeHelp">Idle queues exit after 60 seconds. After restarting the helper, review saved choices for fresh links. Partial transfers restart from the beginning.</small>
-<details class="advanced"><summary>Advanced stream limits</summary>
-<label>Stream segments per video<input id="hlsParallel" type="number" min="1" max="10" value="2" required disabled aria-describedby="hlsParallelHelp"></label>
-<small id="hlsParallelHelp">Transfers share the speed limit. Changes apply when a transfer starts.</small>
-</details>
-<label class="item"><input type="checkbox" id="preallocate"><span>Reserve disk space before each download<small>Reserve remaining space for a direct file or one HLS segment at a time. Failed reservations pause the queue. Assembly and embedding may need extra space.</small></span></label>
 <button id="clearPartials" disabled aria-describedby="partialSize">Clear partial downloads…</button>
 <small id="partialSize"></small>
+<details class="advanced" id="advancedSpeed"><summary>Advanced</summary>
+<label>Stream segments per video<input id="hlsParallel" type="number" min="1" max="10" value="2" required disabled aria-describedby="hlsParallelHelp"></label>
+<small id="hlsParallelHelp">Transfers share the speed limit. Changes apply when a transfer starts.</small>
+<label class="item"><input type="checkbox" id="preallocate"><span>Reserve disk space before each download<small>Reserve remaining space for a direct file or one HLS segment at a time. Failed reservations pause the queue. Assembly and embedding may need extra space.</small></span></label>
+</details>
 </div></details>
 <details id="settingsAppearance"><summary>Tabs &amp; appearance<small id="settingsAppearanceSummary"></small></summary>
 <div class="settingsBody">
@@ -1608,18 +1629,18 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <select id="completedFilter" aria-label="Filter completed downloads"></select>
 <button id="reviewUnverified" hidden>Review unverified</button><button id="finishUpgrades" hidden>Finish upgrades</button><button id="openFolder" hidden disabled aria-describedby="openFolderPath openFolderHelp">Open download folder</button>
 </div>
-<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Review &amp; resume</button></div>
+<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Resolve issues</button></div>
 <small id="openFolderPath" hidden></small><small id="openFolderHelp" role="status" hidden></small>
 <div id="queueSummary"><small id="queueState"></small><small id="recentText" hidden></small></div>
 <small id="spaceError" role="alert" hidden></small>
 <details id="pendingLine" open hidden>
 <summary id="pendingSummary">Saved queue (0)</summary>
 <div class="line toolbar">
-<button id="reviewPending" aria-describedby="pendingHelp">Review saved queue</button><select id="pendingPage" aria-label="Saved queue batch" hidden></select>
+<button id="reviewPending" aria-describedby="pendingHelp">Open saved choices in Videos</button><select id="pendingPage" aria-label="Saved queue batch" hidden></select>
 <button id="clearPending">Forget saved choices…</button>
 </div>
 <small id="pendingHelp" role="status" hidden></small>
-<small>Unfinished downloads saved for review. Resume checks them before starting over. Forgetting them keeps current jobs and files.</small>
+<small>Unfinished downloads need confirmation before they start. Forgetting them keeps current jobs and files.</small>
 <div id="pendingItems"></div></details>
 <button id="resumeOthers" hidden>Resume others</button>
 <details id="waitingTags" hidden><summary>Edit waiting tags</summary>
@@ -1636,7 +1657,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <summary>Download history<small id="historyCount"></small></summary>
 <div class="line" id="savedSources" hidden>
 <select id="sourceList" aria-label="Previously saved source page"></select>
-<a id="reopenSaved" target="_blank" rel="noopener noreferrer">Open source page</a>
+<div id="savedSourceControl"></div>
 <details id="sourceAddress"><summary>Full source URL</summary><small id="fullSourceAddress"></small></details>
 </div>
 <div class="line"><select id="period" aria-label="Clear history for"><option value="hour">Last hour</option><option value="day">Last 24 hours</option><option value="all">All time</option></select>
@@ -1937,8 +1958,8 @@ const settingErrors=new Map();
 const settingPaths={
   rights:"Connection & permissions",
   minimum:"Video quality & review → Minimum video quality (p)",
-  maxReview:"Video quality & review → Maximum videos per review",
-  reviewDelayMs:"Video quality & review → Same-site lookup delay (seconds)",
+  maxReview:"Video quality & review → Advanced → Maximum videos per review",
+  reviewDelayMs:"Video quality & review → Advanced → Same-site lookup delay (seconds)",
   autoHls:"Video quality & review → Check the best quality automatically",
   unverifiedMode:"Video quality & review → Playable unverified files",
   folder:"Folders & filenames → Download folder",
@@ -1948,9 +1969,9 @@ const settingPaths={
   compareFolders:"Duplicates & upgrades",
   compareOptions:"Duplicates & upgrades",
   refreshFolders:"Duplicates & upgrades → Refresh",
-  fileReviewMinutes:"Duplicates & upgrades → File review lifetime",
-  scanDepth:"Duplicates & upgrades → Advanced folder scan limits → Maximum scan depth",
-  scanEntries:"Duplicates & upgrades → Advanced folder scan limits → Maximum entries per folder scan",
+  fileReviewMinutes:"Duplicates & upgrades → Advanced → File review lifetime (minutes)",
+  scanDepth:"Duplicates & upgrades → Advanced → Maximum scan depth",
+  scanEntries:"Duplicates & upgrades → Advanced → Maximum entries per folder scan",
   removeOlderCopies:"Duplicates & upgrades → Remove older copies after a verified upgrade",
   metadata:"Tags & metadata → Save matching metadata JSON",
   embeddingMode:"Tags & metadata → Embedded metadata",
@@ -1958,8 +1979,8 @@ const settingPaths={
   parallel:"Queue & speed → Simultaneous downloads",
   kib:"Queue & speed → Speed limit (KiB/s)",
   closePolicy:"Queue & speed → When Firefox closes",
-  hlsParallel:"Queue & speed → Advanced stream limits → Stream segments per video",
-  preallocate:"Queue & speed → Reserve disk space before each download",
+  hlsParallel:"Queue & speed → Advanced → Stream segments per video",
+  preallocate:"Queue & speed → Advanced → Reserve disk space before each download",
   showThumbnails:"Tabs & appearance → Show video thumbnails",
   retryHls:"Privacy & diagnostics → Retry with the site name after HTTP 412",
   diagnostics:"Privacy & diagnostics → Show private event log in Queue"
@@ -2617,7 +2638,7 @@ function resolutionPicker(row){
       const result=await reviewBest(input,valid);
       if(!valid()) return;
       if(mode==="page" && !autoStarted) chooseDirect();
-      Object.assign(row,batchChoice(input,result),{quality:requested,override:null,folderRepeat:false,error:""});
+      Object.assign(row,batchChoice(input,result),{quality:requested,override:null,folderRepeat:false,error:"",sourceUnavailable:false});
       applyPlaylist(row,row.playlistMeta);
       matchHistory(row);
     }catch(error){
@@ -2851,8 +2872,10 @@ $("shareOrigin").addEventListener("click",evt=>{
   autoChecked=false;
   selection();
 });
+let hlsUnavailable=false;
 function clearHls(){
   hlsRequest=hlsReady=hlsException=null;
+  hlsUnavailable=false;
   lastCheck=null;
   $("selectHls").checked=false;
   hlsError="";
@@ -2995,6 +3018,9 @@ function showHls(local){
       " to "+(recipients.join(", ")||"the playlist host")+" after HTTP 412. Change "+settingPath("retryHls")+".";
   }
   showHlsDetails(source,option?option.height:source.height||null);
+  hlsRow.sourceUnavailable=hlsUnavailable;
+  $("hlsDismiss").hidden=!canDismissUnavailable(hlsRow);
+  $("hlsDismiss").disabled=!!reviewEditIssue();
   let message="Check availability on "+new URL(source.url).hostname+" without saving video.";
   if(hlsReady){
     const key=JSON.stringify([option.rendition||option.choice,repeat,prior?.revision,upgrade,$("minimum").value]);
@@ -3106,7 +3132,7 @@ async function reviewBest(input,valid,{deadline=performance.now()+REVIEW_BUDGET_
   const requested=input.requested;
   for(const f of files) if(f.height) heights.add(f.height);
   for(const s of streams) if(s.height) heights.add(s.height);
-  let best,stream,partial=false,failure,unavailable;
+  let best,stream,partial=false,failure,unavailable,allFailuresUnavailable=true;
   const check=()=>{
     if(!valid() || !$("rights").checked || !snapshot?.settings.rights) throw new DOMException("Stopped","AbortError");
   };
@@ -3115,7 +3141,7 @@ async function reviewBest(input,valid,{deadline=performance.now()+REVIEW_BUDGET_
     check();
     return reply;
   }
-  function failed(error){
+  function failed(error,stream=false){
     const {status,reason}=error.issue||{};
     if(reason==="server_wait" || [401,403,407,429,451,503].includes(status)) throw error;
     check();
@@ -3123,6 +3149,7 @@ async function reviewBest(input,valid,{deadline=performance.now()+REVIEW_BUDGET_
     if(error.reviewBusy || error.name==="TimeoutError" || ["request_failed","request_timeout","expired"].includes(reason) || status===412 || status>=500)
       partial=true;
     failure=error;
+    allFailuresUnavailable&&=settledSourceFailure(error,stream);
   }
   for(const file of files){
     if(file.height && (requested && requested!==file.height || best && !better(file,best))) continue;
@@ -3211,12 +3238,12 @@ async function reviewBest(input,valid,{deadline=performance.now()+REVIEW_BUDGET_
           stream={...result,ready:best,check:lastCheck};
           if(!master || !source.measure || !ordered.some(o=>!o.height)) break;
         }catch(error){
-          failed(error);
+          failed(error,true);
           if(error.issue?.reason==="expired") throw error;
         }
       }
     }catch(error){
-      failed(error);
+      failed(error,true);
       if(error.issue?.status===412 || error.issue?.reason==="expired") break;
     }
   }
@@ -3250,7 +3277,12 @@ async function reviewBest(input,valid,{deadline=performance.now()+REVIEW_BUDGET_
     }
   }
   if(!best && unavailable && trigger && !input.unified) return {stream:unavailable};
-  if(!best) throw failure || new Error(requested?requested+"p unavailable":"No available source");
+  if(!best){
+    if(failure) throw Object.assign(failure,{
+      sourceUnavailable:allFailuresUnavailable && !partial && !(streams.length && !snapshot.hls)
+    });
+    throw new Error(requested?requested+"p unavailable":"No available source");
+  }
   best.partial=partial || !!input.sourceListFailed;
   best.checkedAt=performance.now();
   if(!requested || !input.confirmedBest || best.height>=input.confirmedBest.height) input.confirmedBest=best;
@@ -3261,7 +3293,7 @@ function showChoice(input,{best,stream}){
   if(input.unified && best){
     const row=rows.find(row=>row.info.id===inputInfo(input).id);
     if(row){
-      Object.assign(row,batchChoice(input,{best,stream}),{error:""});
+      Object.assign(row,batchChoice(input,{best,stream}),{error:"",sourceUnavailable:false});
       matchHistory(row);
     }
     return;
@@ -3274,6 +3306,7 @@ function showChoice(input,{best,stream}){
       hlsSource().info.id=info.id;
     }
     hlsReady=ready;
+    hlsUnavailable=false;
     if(stream.check) lastCheck=stream.check;
     hlsOptions=menu;
     $("hlsVariant").replaceChildren(...menu.map((_,i)=>new Option("",String(i))));
@@ -3288,6 +3321,7 @@ function showChoice(input,{best,stream}){
       row.alternates=input.files.filter(f=>f.url!==best.url);
       row.checked=(row.saved==null || row.upgrade) && !row.conflict;
       row.error="";
+      row.sourceUnavailable=false;
     }
   }
 }
@@ -3329,12 +3363,17 @@ async function reviewHls(variant,trigger="button"){
     if(valid()){
       updateCards=true;
       hlsError=error.message;
+      hlsUnavailable=settledSourceFailure(error);
       if(error.issue?.status===412){
         if(!sharedPage && canShareOrigin() && !retryEnabled()) hlsError+=" To retry with the site name, enable Share below.";
         if(!hlsSources.some(item=>item.observed)) hlsError+=" Redetect can look for other streams during playback.";
       }
       const row=rows.find(r=>r.info.id===inputInfo(input)?.id);
-      if(row && !row.best?.checkedAt){row.checked=false;row.error=hlsError;}
+      if(row && !row.best?.checkedAt){
+        row.checked=false;
+        row.error=hlsError;
+        row.sourceUnavailable=hlsUnavailable && !manual;
+      }
     }
   }finally{
     if(hlsRequest===request){
@@ -3362,6 +3401,7 @@ $("hlsVariant").onchange=evt=>{
   hlsReady=hlsException=lastCheck=null;
   $("selectHls").checked=false;
   hlsError="";
+  hlsUnavailable=false;
   logChoice("choose_quality",{trigger:"quality"});
   if(autoEnabled()) reviewHls(true,"quality");
   selection();
@@ -3476,7 +3516,7 @@ function selection() {
   $("reviewPending").disabled=!!savedQueueIssue || $("reviewPending").hidden;
   const pendingCount=snapshot?.pending?.length;
   if(pendingCount){
-    const label=resume?"Resume review":"Review saved queue ("+pendingCount+")";
+    const label=resume?"Resume review":"Open saved choices in Videos ("+pendingCount+")";
     if($("reviewPending").textContent!==label) $("reviewPending").textContent=label;
   }
   controlHelp("pendingHelp",pendingCount && !snapshot?.queueRecovery?savedQueueIssue || (resume?
@@ -3619,6 +3659,10 @@ function showExceptions(){
     if(!row.card) continue;
     const checked=!!row.check?.checked;
     row.card.hidden=reviewFilter==="selected"?!checked:reviewFilter!=="all" && reviewFilter!==classification;
+    if(row.dismissUnavailable){
+      row.dismissUnavailable.hidden=!canDismissUnavailable(row);
+      row.dismissUnavailable.disabled=!!reviewEditIssue();
+    }
     const reason=row.reviewIssue;
     if(reason){
       const text=issue?(!row.error && !row.deferred && !row.queued?issue[0]:""):evidence.text||"";
@@ -3689,6 +3733,8 @@ function reviewEditIssue(){
   return busy || reviewTagBusy?"Wait for review work to finish.":"";
 }
 function presentAction(button,feedback,issue,detail="",state){
+  button.classList.add("actionButton");
+  if(feedback.id) button.setAttribute("aria-describedby",feedback.id);
   button.disabled=!!issue;
   const kind=state?.kind || (issue?"unavailable":"");
   const status=state?.label;
@@ -3714,10 +3760,18 @@ function presentAction(button,feedback,issue,detail="",state){
   feedback.replaceChildren(...labels,description);
   feedback.hidden=!(status || unavailable || description);
 }
-function reviewAction(id,count,issue,help="",state){
-  const button=$(id),base=button.dataset.label ||= button.textContent;
+function actionCount(button,count){
+  const base=button.dataset.label ||= button.textContent;
   const label=count==null?base:base+" ("+count+")";
-  if(button.textContent!==label) button.textContent=label;
+  if(button.textContent===label) return;
+  if(count==null){button.textContent=base;return;}
+  const badge=el("span","("+count+")");
+  badge.className="actionCount";
+  button.replaceChildren(base+" ",badge);
+}
+function reviewAction(id,count,issue,help="",state){
+  const button=$(id);
+  actionCount(button,count);
   presentAction(button,$(id+"Help"),issue,help,state);
 }
 function visibleBulkRows(){
@@ -3762,7 +3816,7 @@ click($("showSelected"),()=>{
   }
 });
 
-const dismissedReviewKeys=new Set();
+const dismissedReviewKeys=new Set(),unavailableReviewPages=new Map();
 let latestDismissal;
 const reviewDismissed=row=>dismissedReviewKeys.has(tagKey(row));
 function canDismissLow(row){
@@ -3778,13 +3832,30 @@ function canDismissCurrent(row){
   if(row===hlsRow && (!hlsReady || hlsError || hlsBlock())) return false;
   return !reviewIssue(row) && reviewClassification(row)==="current";
 }
+function hasReviewAlternative(row){
+  return [row.best,...row.alternates||[]].some(file=>file?.url && !goneFile(file)) ||
+    !!row.input?.heights?.length;
+}
+function canDismissUnavailable(row){
+  if(!row.sourceUnavailable || !row.info?.id || reviewDismissed(row) || hlsRequest ||
+      row.checking || row.deferred || row.queued || inQueue.has(row.info.id)) return false;
+  if(row===hlsRow && (hlsBlock() || hlsReady || hlsOptions.length || hlsSources.length>1)) return false;
+  const key=tagKey(row);
+  if(hlsRow && row!==hlsRow && tagKey(hlsRow)===key &&
+      (hlsReady || hlsOptions.length || !hlsUnavailable)) return false;
+  return !row.best?.checkedAt && !row.alternates?.length && !row.input?.heights?.length &&
+    !rows.some(other=>other!==row && tagKey(other)===key &&
+      (other.checking || other.deferred || hasReviewAlternative(other)));
+}
 const dismissalRules={
   dismissCurrent:[canDismissCurrent,"Check available qualities and compare folders to find up-to-date videos."],
   dismissLow:[canDismissLow,"Check quality and leave below-minimum videos unchecked."],
-  dismissQueued:[row=>online && inQueue.has(row.info?.id),"Queue a video to dismiss it from this review."]
+  dismissQueued:[row=>online && inQueue.has(row.info?.id),"Queue a video to dismiss it from this review."],
+  dismissUnavailable:[canDismissUnavailable,"Unavailable videos appear here after their source checks finish."]
 };
-function dismissalTargets(id){
-  const [matches]=dismissalRules[id];
+function dismissalTargets(id,target){
+  const [rule]=dismissalRules[id];
+  const matches=row=>(!target || target===row || id==="dismissUnavailable" && tagKey(target)===tagKey(row)) && rule(row);
   const removed=rows.filter(matches);
   const streamRow=hlsRow && !$("hls").hidden && matches(hlsRow)?hlsRow:null;
   const stream=streamRow?tagKey(streamRow):null;
@@ -3806,12 +3877,21 @@ function showDismissalActions(){
   $("undoDismissal").disabled=!!reviewEditIssue() || undoLimit;
   $("undoDismissal").title=undoLimit?"Restoring these videos exceeds the current review limit.":"";
 }
-function dismissReviewRows(id){
-  if(reviewEditIssue()) return 0;
-  const {removed,stream,streamRow,keys}=dismissalTargets(id);
+function dismissReviewRows(id,target){
+  if(reviewEditIssue() || target && !displayedRows().includes(target)) return 0;
+  const {removed,stream,streamRow,keys}=dismissalTargets(id,target);
   if(!keys.size) return 0;
   const order=rows.map(tagKey);
   for(const key of keys) dismissedReviewKeys.add(key);
+  // The copy list can have a pasted alias even after its card is removed.
+  if(id==="dismissUnavailable"){
+    for(const row of streamRow?[...removed,streamRow]:removed){
+      const key=tagKey(row);
+      const pages=unavailableReviewPages.get(key)||new Set();
+      for(const url of attentionRowPages(row)) pages.add(url);
+      unavailableReviewPages.set(key,pages);
+    }
+  }
   const dismissed=new Set(removed);
   rows=rows.filter(row=>!dismissed.has(row));
   for(const row of removed) row.card?.remove();
@@ -3823,7 +3903,10 @@ function undoReviewDismissal(){
   const {order,rows:removed,stream}=latestDismissal;
   const keys=new Set(removed.map(tagKey));
   if(stream) keys.add(stream);
-  for(const key of keys) dismissedReviewKeys.delete(key);
+  for(const key of keys){
+    dismissedReviewKeys.delete(key);
+    unavailableReviewPages.delete(key);
+  }
   const rank=new Map(order.map((key,index)=>[key,index]));
   rows=[...rows,...removed].sort((a,b)=>(rank.get(tagKey(a))??Infinity)-(rank.get(tagKey(b))??Infinity));
   latestDismissal=null;
@@ -3833,20 +3916,25 @@ function dismissalNotice(text){
   $("dismissalStatus").textContent=text;
   $("dismissalStatus").hidden=!text;
 }
-for(const id of Object.keys(dismissalRules)) click($(id),()=>{
-  const count=dismissReviewRows(id);
+function dismissReviewSelection(id,row){
+  const count=dismissReviewRows(id,row);
   if(!count) return;
   dismissalNotice("Dismissed "+count+(count===1?" video.":" videos."));
   selection();
-  checkpointReviewDraft();
+  if(id==="dismissUnavailable" && !reviewDraft.active) beginReviewDraft();
+  checkpointReviewDraft(true).catch(()=>{});
   $("undoDismissal").focus({preventScroll:true});
+}
+for(const id of Object.keys(dismissalRules)) click($(id),()=>dismissReviewSelection(id));
+click($("hlsDismiss"),()=>{
+  if(hlsRow) dismissReviewSelection("dismissUnavailable",hlsRow);
 });
 click($("undoDismissal"),()=>{
   const count=undoReviewDismissal();
   if(!count) return;
   dismissalNotice("Restored "+count+(count===1?" video.":" videos."));
   draw();
-  checkpointReviewDraft();
+  checkpointReviewDraft(true).catch(()=>{});
   $("reviewFilterButton").focus({preventScroll:true});
 });
 function effectiveFolderMatch(row){
@@ -5340,6 +5428,7 @@ function resetReviewTags(){
   reviewUpgradeChoices.clear();
   dismissedTabs.clear();submittedTabs.clear();
   dismissedReviewKeys.clear();
+  unavailableReviewPages.clear();
   latestDismissal=null;
   dismissalNotice("");
   reviewFilter="all";
@@ -6088,6 +6177,7 @@ function appendFileDetails(card,row){
   updatePreviews([row]);
 }
 function videoAddress(value){
+  if(typeof value!=="string" || !/^[\x21-\x7e]+$/.test(value) || value.includes("\\")) return null;
   const href=safeRecoveryPage(value);
   return href && !playlistPage(new URL(href))?href:null;
 }
@@ -6123,51 +6213,129 @@ async function videoTabs(pages){
   }
   return [...matches];
 }
-const tabViewIntents=new WeakMap();
-async function viewVideo(row,panelActions){
-  const review=reviewTags, href=location.href, pages=viewPages(row);
-  const intent={};
-  tabViewIntents.set(panelActions,intent);
-  const active=()=>panelActions.isConnected && !panelActions.closest("article")?.hidden &&
-    !panel.hidden && page==="videos" && href===location.href && review===reviewTags && tabViewIntents.get(panelActions)===intent;
-  if(!active() || !pages.length) return;
-  const options=panelActions.querySelector(".viewTabs");
-  options.replaceChildren();
-  options.hidden=true;
-  if(pages.includes(videoAddress(href))){revealVideo(row);return;}
-  const open=()=>{
+function sourcePages(addresses){
+  return [...new Set([addresses].flat().map(videoAddress).filter(Boolean))];
+}
+const sourceMenus=new WeakMap();
+let sourceChoiceId=0;
+function sourceControls(addresses,{label="Open source",currentAddresses=()=>addresses,
+  isActive=()=>true,onCurrent=()=>revealVideo()}={}){
+  const group=el("div"),pages=sourcePages(addresses),href=pages[0];
+  const trigger=href?videoLink(href,label):el("button",label);
+  group.className="sourceControls";
+  trigger.className="sourceOpen viewVideo";
+  group.append(trigger);
+  if(!href){
+    const explanation=el("small","Source page unavailable","unavailable");
+    explanation.id="sourceUnavailable-"+ ++sourceChoiceId;
+    trigger.disabled=true;
+    trigger.setAttribute("aria-describedby",explanation.id);
+    group.append(explanation);
+    return group;
+  }
+  const options=el("div");
+  options.className="viewTabs";
+  options.id="sourceTabs-"+ ++sourceChoiceId;
+  options.setAttribute("role","group");
+  options.setAttribute("aria-label","Source tab choices");
+  trigger.setAttribute("aria-controls",options.id);
+  group.append(options);
+  function showOptions(open){
+    options.hidden=!open;
+    trigger.setAttribute("aria-expanded",String(open));
+    if(!open) options.replaceChildren();
+  }
+  showOptions(false);
+  const visible=()=>group.isConnected && !group.closest("[hidden],.reviewFiltered") &&
+    (!group.closest("dialog") || group.closest("dialog").open) && isActive();
+  const valid=()=>{
+    if(!visible()) return false;
+    const fresh=sourcePages(currentAddresses());
+    return fresh.length===pages.length && fresh.every((page,index)=>page===pages[index]);
+  };
+  const currentSource=()=>valid()?href:null;
+  sourceMenus.set(trigger,currentSource);
+  let intent=0;
+  function closeOptions(focus=false){
+    intent++;
+    if(focus && !options.hidden) trigger.focus({preventScroll:true});
+    showOptions(false);
+  }
+  async function openSource(){
+    closeOptions(true);
+    const clickIntent=intent, originPage=location.href;
+    const active=()=>clickIntent===intent && location.href===originPage && valid();
     if(!active()) return;
-    const fallback=videoLink(pages[0],"Open in new tab");
-    // Pop-up restrictions can require a second click after waiting for a tab.
-    if(navigator.userActivation?.isActive){
-      options.append(fallback);
-      try{fallback.click();}finally{fallback.remove();}
+    if(pages.includes(videoAddress(originPage))){onCurrent();return;}
+    const fallback=()=>{
+      if(!active()) return;
+      const link=videoLink(href,"Open in new tab");
+      sourceMenus.set(link,()=>active()?href:null);
+      const check=event=>{if(!active()) event.preventDefault();};
+      link.addEventListener("click",check);
+      link.addEventListener("auxclick",check);
+      return link;
+    };
+    const open=()=>{
+      const link=fallback();
+      if(!link) return;
+      // Waiting for a tab can outlast browser permission to open a new one.
+      if(navigator.userActivation?.isActive){
+        options.append(link);
+        try{link.click();}finally{link.remove();}
+      }else{
+        options.replaceChildren(link);
+        showOptions(true);
+        link.focus({preventScroll:true});
+      }
+    };
+    const matches=await videoTabs(pages);
+    if(!active()) return;
+    if(matches.length===0) return open();
+    if(matches.length===1){
+      if(!await requestTabView(matches[0][0])) open();
       return;
     }
-    options.replaceChildren(fallback);
-    options.hidden=false;
-    fallback.focus({preventScroll:true});
+    let requesting=false;
+    for(const [index,[token]] of matches.entries()){
+      const button=el("button","Tab "+(index+1));
+      click(button,async()=>{
+        if(!active() || requesting) return;
+        requesting=true;
+        try{
+          const stillOpen=(await videoTabs(pages)).some(([target])=>target===token);
+          if(!active()) return;
+          if(!stillOpen || !await requestTabView(token)) return open();
+          if(active()) closeOptions(true);
+        }finally{requesting=false;}
+      });
+      options.append(button);
+    }
+    options.append(fallback());
+    showOptions(true);
+    options.querySelector("button").focus({preventScroll:true});
+  }
+  group.openSource=openSource;
+  trigger.addEventListener("click",event=>{
+    if(!event.isTrusted || !valid()){event.preventDefault();return;}
+    if(event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    openSource().catch(()=>note("Could not open the source page.",page,"error"));
+  });
+  trigger.addEventListener("auxclick",event=>{if(!valid()) event.preventDefault();});
+  group.addEventListener("keydown",event=>{
+    if(event.key==="Escape" && !options.hidden){
+      event.preventDefault();
+      event.stopPropagation();
+      closeOptions(true);
+    }
+  });
+  group.oncontextmenu=event=>{
+    // Queue rows supply extra commands in the same popup.
+    if(group.closest("[data-ticket]")?.oncontextmenu) return;
+    showRowMenu(event,trigger);
   };
-  const matches=await videoTabs(pages);
-  if(!active()) return;
-  if(matches.length===0) return open();
-  if(matches.length===1){
-    if(!await requestTabView(matches[0][0]) && active()) open();
-    return;
-  }
-  for(const [index,[token]] of matches.entries()){
-    const button=el("button","Tab "+(index+1));
-    click(button,async()=>{
-      const stillOpen=(await videoTabs(pages)).some(([target])=>target===token);
-      if(!active()) return;
-      if(!stillOpen || !await requestTabView(token)) return open();
-      options.hidden=true;
-    });
-    options.append(button);
-  }
-  options.append(videoLink(pages[0],"Open in new tab"));
-  options.hidden=false;
-  options.querySelector("button").focus({preventScroll:true});
+  return group;
 }
 const artworkTargets=new Map();
 let artworkObserver, artworkCache=new Map(), artworkScope, artworkReads=0;
@@ -6214,7 +6382,7 @@ function loadCardThumbnails(){
     });
   }
 }
-function cardThumbnail(row,card,actions){
+function cardThumbnail(row,card,actions,openSource){
   const url=thumbnailAddress(row.info.thumbnail);
   if(!url || !thumbnailsEnabled() || !viewPages(row).length) return;
   if(artworkScope!==reviewTags){
@@ -6232,34 +6400,27 @@ function cardThumbnail(row,card,actions){
   button.className="videoThumbnail";
   button.hidden=true;
   button.setAttribute("aria-label","View video");
-  click(button,()=>viewVideo(row,actions.querySelector(".videoControls")));
+  click(button,openSource);
   actions.prepend(button);
   artworkTargets.set(card,{url,button,scope:reviewTags,near:false});
   artworkObserver.observe(card);
 }
 function videoActions(card,row,picker){
-  const actions=el("div"),controls=el("div"),options=el("div");
+  const actions=el("div"),controls=el("div"),review=reviewTags;
   actions.className="videoActions";
   controls.className="videoControls";
-  options.className="viewTabs";
-  options.setAttribute("aria-label","Matching video tabs");
-  options.hidden=true;
-  const href=viewPages(row)[0];
-  const view=href?videoLink(href,row.error?"Open source":"View video"):el("button","View video");
-  view.className="viewVideo"+(row.error && href?" reviewSource":"");
-  if(!href){
-    view.disabled=true;
-    view.title="Source page unavailable";
-  }else view.addEventListener("click",event=>{
-    if(event.isTrusted && (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)) return;
-    event.preventDefault();
-    if(event.isTrusted) viewVideo(row,controls).catch(()=>note("Could not open the source page."));
+  const source=sourceControls(viewPages(row),{
+    label:row.error?"Open source":"View video",
+    currentAddresses:()=>viewPages(row),
+    isActive:()=>page==="videos" && review===reviewTags,
+    onCurrent:()=>revealVideo(row)
   });
+  if(row.error) source.firstElementChild.classList.add("reviewSource");
   if(picker) controls.append(picker);
   else if(card.id!=="hls" && chosenFile(row)?.height) controls.append(el("small",chosenFile(row).height+"p","measure"));
-  controls.append(view,options);
+  controls.append(source);
   actions.append(controls);
-  cardThumbnail(row,card,actions);
+  cardThumbnail(row,card,actions,()=>source.openSource?.());
   return actions;
 }
 document.addEventListener("visibilitychange",loadCardThumbnails);
@@ -6351,6 +6512,14 @@ function videoCard(row){
     });
     status.append(remove);
   }
+  if(row.sourceUnavailable){
+    const dismiss=row.dismissUnavailable=el("button","Dismiss");
+    dismiss.className="dismissUnavailable";
+    dismiss.hidden=!canDismissUnavailable(row);
+    dismiss.disabled=!!reviewEditIssue();
+    click(dismiss,()=>dismissReviewSelection("dismissUnavailable",row));
+    status.append(dismiss);
+  }else delete row.dismissUnavailable;
   status.hidden=!status.textContent;
   card.append(status);
   row.savedChoiceBox=el("div");
@@ -6427,11 +6596,14 @@ function units(n){
   return (i?n.toFixed(1):n)+" "+["B","KiB","MiB","GiB"][i];
 }
 function eta(item) {
-  if(item.idle>=5) return el("span","ETA unavailable","unavailable");
-  if(!(item.bps>0)) return el("span","Estimating…","pending");
-  const seconds=Math.ceil((item.total-item.received)/item.bps);
+  if(item.state==="Queued") return el("span","ETA pending","unavailable");
+  const total=item.segments?(item.projectedBytes ?? item.projectedVideoBytes):item.total;
+  if(!(total>item.received) || item.idle>=5 || item.retry || item.state==="Paused")
+    return el("span","ETA unavailable","unavailable");
+  if(!(item.bps>0)) return el("span","ETA pending","pending");
+  const seconds=Math.ceil((total-item.received)/item.bps);
   const h=Math.floor(seconds/3600),m=Math.floor(seconds/60)%60;
-  return el("span","ETA "+(h?h+"h "+m+"m":(m?m+"m ":"")+seconds%60+"s"),"measure");
+  return el("span",(item.projectedVideoBytes?"Video ETA ":"ETA ")+(h?h+"h "+m+"m":(m?m+"m ":"")+seconds%60+"s"),"measure");
 }
 function elapsed(ms){
   if(ms<1000) return "<1s";
@@ -6442,20 +6614,42 @@ function progress(item,compact){
   if(item.filename) return [item.received!=null && units(item.received),
     item.bps!=null && units(item.bps)+"/s avg",
     item.elapsedMs!=null && "Saved in "+elapsed(item.elapsedMs)+(item.resumed?" after resume":"")].filter(Boolean).map(text=>el("span",text));
-  if(!item.segments && item.state==="Connecting") return [el("span","Waiting for file size…","pending")];
-  if(!item.segments && !item.total) return [];
-  const parts=item.segments?["HLS "+item.segmentsDone+"/"+item.segments,units(item.received)]:
-    [units(item.received)+" / "+units(item.total)];
-  if(!item.segments && compact){
-    const [received,unit]=units(item.received).split(" ");
-    const total=units(item.total);
-    if(total.endsWith(" "+unit)) parts[0]=received+" / "+total;
-  }
-  if(!item.retry && item.bps!=null) parts.push(units(item.bps)+"/s");
-  const figures=parts.map(text=>el("span",text,"measure"));
-  if(!item.retry && !["Queued","Paused"].includes(item.state) && item.total>item.received)
-    figures.push(eta(item));
+  const size=item.segments?item.projectedBytes:item.total;
+  const received=units(item.received),total=units(size);
+  const [amount,unit]=received.split(" ");
+  const bytes=!size || size<item.received?received:
+    (compact && total.endsWith(" "+unit)?amount:received)+(item.segments?" / ≈":" / ")+total;
+  const complete=item.transferDiagnostics?.completed;
+  const idle=item.retry || item.state==="Paused";
+  const speed=idle || item.bps==null || item.state==="Queued"?
+    el("span",idle || complete?"No rate":"Speed pending","unavailable"):
+    el("span",units(item.bps)+"/s"+(complete?" avg":""),"measure");
+  const figures=[el("span",bytes,"measure"),speed,complete?el("span","Transferred","success"):eta(item)];
+  if(item.segments) figures.push(el("span","HLS "+item.segmentsDone+"/"+item.segments,"measure"));
   return figures;
+}
+function transferDiagnostics(item){
+  const data=item.transferDiagnostics;
+  const details=el("div");
+  details.className="transferDiagnostics";
+  const labels={direct:"Direct file",hls:"HLS"};
+  const tracks={file:"File",main:"Main stream",video:"Video",audio:"Audio"};
+  const unavailable="Unavailable";
+  const show=(label,text)=>details.append(el("small",label+" · "+text));
+  const rate=value=>Number.isFinite(value)?units(value)+"/s":unavailable;
+  show("Transfer type",labels[data.kind]||unavailable);
+  show("Transfer track",tracks[data.track]||unavailable);
+  show("Queue bandwidth limit",data.bandwidthBps===0?"Unlimited":rate(data.bandwidthBps));
+  show("Active readers",Number.isFinite(data.activeReaders)?String(data.activeReaders):unavailable);
+  show(data.completed?"Completed transfer average":"Recent transfer rate",
+    rate(item.retry && !data.completed?null:item.bps));
+  details.append(el("small","Time across readers for this transfer attempt. Overlapping waits are added."));
+  for(const [field,label] of [["requestSetupMs","Request setup"],["networkReadMs","Network reads"],
+    ["pacingMs","Application pacing"],["coordinationMs","Reader coordination"],["diskWriteMs","Disk writes"]]){
+    const ms=data[field];
+    show(label,Number.isFinite(ms)?ms.toLocaleString()+" ms":unavailable);
+  }
+  return details;
 }
 function reveal(ticket){
   if(!ticket || page!=="jobs") return;
@@ -6504,17 +6698,42 @@ function downloadPicker(item,nextUp){
 
 // Firefox fires contextmenu before pointerup, which dismisses auto popovers.
 const menu=$("rowMenu");
+let rowMenuSource;
+function validateSourceMenu(){
+  if(menu.matches(":popover-open") && rowMenuSource && !rowMenuSource()) menu.hidePopover();
+}
 shadow.addEventListener("pointerdown",e=>{if(!menu.contains(e.target)) menu.hidePopover();},true);
 window.addEventListener("pointerdown",e=>{if(e.target!==box) menu.hidePopover();},true);
-menu.onkeydown=e=>{if(e.key==="Escape") menu.hidePopover();};
-function showRowMenu(e,anchor,actions){
-  if(!e.isTrusted) return;
-  const link=e.target.closest("a.viewVideo[href],#reopenSaved[href]");
-  const source=link && safeRecoveryPage(link.href);
-  if(!source && !actions) return;
-  e.preventDefault();
+let rowMenuInvoker;
+menu.onkeydown=e=>{
+  if(e.key!=="Escape") return;
+  e.stopPropagation();
   menu.hidePopover();
+  rowMenuInvoker?.focus({preventScroll:true});
+};
+function showRowMenu(e,anchor,actions){
+  if(!e.isTrusted || e.defaultPrevented) return;
+  const link=e.target.closest("a.viewVideo[href],.viewTabs a[href]");
+  const readSource=link && sourceMenus.get(link);
+  const source=readSource?.();
+  if(!link && !actions) return;
+  e.preventDefault();
+  if(!source && !actions) return;
+  menu.hidePopover();
+  // Controls outside an open modal are inert, even when a popover is visible.
+  const modal=anchor.closest("dialog[open]");
+  if(modal && menu.parentNode!==modal){
+    modal.append(menu);
+    modal.addEventListener("close",()=>{
+      if(menu.parentNode===modal){
+        menu.hidePopover();
+        shadow.append(menu);
+      }
+    },{once:true});
+  }
   menu.replaceChildren();
+  rowMenuSource=source?()=>readSource()===source:null;
+  rowMenuInvoker=link || anchor;
   menu.setAttribute("aria-label",actions?"Queue actions":"Source page");
   const r=anchor.getBoundingClientRect();
   function place(){
@@ -6528,9 +6747,7 @@ function showRowMenu(e,anchor,actions){
       // Queue polls can replace the link while the clipboard request is pending.
       const current=()=>{
         if(!menu.contains(copy) || !menu.matches(":popover-open")) return false;
-        const selected=link===$("reopenSaved")?link.href:
-          snapshot.jobs.find(job=>job.ticket===anchor.dataset.ticket && job.retry)?.sourcePage;
-        if(selected && safeRecoveryPage(selected)===source) return true;
+        if(readSource()===source) return true;
         menu.hidePopover();
         return false;
       };
@@ -6551,6 +6768,7 @@ function showRowMenu(e,anchor,actions){
       }
       if(current()){
         menu.hidePopover();
+        link.focus({preventScroll:true});
         note("Source URL copied.");
       }
     });
@@ -6564,9 +6782,8 @@ function showRowMenu(e,anchor,actions){
   });
   menu.showPopover();
   place();
-  menu.querySelector(":enabled").focus();
+  menu.querySelector(":enabled")?.focus();
 }
-$("reopenSaved").oncontextmenu=e=>showRowMenu(e,e.currentTarget);
 function removeJob(item){
   if(confirm("Remove #"+item.number+" from the queue and discard any partial download?"))
     return command({op:"clearQueue",tickets:[item.ticket]});
@@ -6946,7 +7163,7 @@ async function startRecovery(entry,valid){
 }
 async function resumeSavedQueue(){
   if(resumeDialog || privateWindow() || !snapshot?.queueRecovery || !$("rights").checked) return;
-  const title="Review & resume";
+  const title="Queue items needing attention";
   const {dialog,body,footer}=reviewDialog(title,"resumeDialog");
   const progress=el("small","Checking queue receipts…"),actions=el("div"),cancel=el("button","Cancel"),
     start=el("button","Start selected"),warning=removalWarning();
@@ -6983,6 +7200,11 @@ async function resumeSavedQueue(){
     resumeDialog=null;
     status();
   };
+  function removeEntry(entry){
+    entry.block.remove();
+    const index=entries.indexOf(entry);
+    if(index>=0) entries.splice(index,1);
+  }
   function remaining(entry,reason){
     const {block,include,saved}=entry;
     if(reason){
@@ -6997,9 +7219,7 @@ async function resumeSavedQueue(){
     retry.className="resumeRetry";
     dismiss.title="Leave this item for later";
     click(dismiss,()=>{
-      include.checked=false;
-      include.disabled=true;
-      block.remove();
+      removeEntry(entry);
       summary();
     });
     click(retry,async()=>{
@@ -7007,12 +7227,18 @@ async function resumeSavedQueue(){
       ready=false;
       body.inert=start.disabled=true;
       try{
-        const {rows}=await send({op:"queueRecovery",includeScheduled:true});
+        const {rows}=await send({op:"queueRecovery",attentionOnly:true});
         const next=rows.find(r=>r.id===saved.id);
-        if(!valid() || !next || next.ticket!==saved.ticket || next.recoveryKey!==saved.recoveryKey){
+        if(!valid()) return;
+        if(!next){
+          removeEntry(entry);
+          if(!entries.length) dialog.close();
+          return;
+        }
+        if(next.ticket!==saved.ticket || next.recoveryKey!==saved.recoveryKey){
           include.checked=false;
           include.disabled=true;
-          block.append(el("small","Queue changed. Reopen Review & resume to check the latest choice.","error"));
+          block.append(el("small","Queue changed. Reopen Resolve issues to check the latest choice.","error"));
           return;
         }
         const context={valid,signal:controller.signal,loaded:await loadedVideos(undefined,true),heldSites:new Map()};
@@ -7026,14 +7252,6 @@ async function resumeSavedQueue(){
       finally{ready=true;body.inert=false;summary();}
     });
     controls.append(retry,dismiss);
-    const page=safeRecoveryPage(saved.sourcePage);
-    if(page){
-      const link=el("a","Open source page");
-      link.href=page;
-      link.target="_blank";
-      link.rel="noopener noreferrer";
-      controls.append(link);
-    }
     if(!saved.ticket && snapshot.unifiedRecovery && snapshot.canForgetPending){
       const forget=el("button","Forget saved choice");
       forget.className="resumeForget";
@@ -7044,9 +7262,7 @@ async function resumeSavedQueue(){
         try{
           const reply=await command({op:"forgetPending",pending:snapshot.pending,approved:true,choice:{id,height},recoveryKey});
           if(reply.sessionError || reply.pending.some(r=>r.id===id)) throw new Error(reply.note || "Check Queue again.");
-          include.checked=false;
-          include.disabled=true;
-          block.remove();
+          removeEntry(entry);
           summary();
         }catch(error){block.append(el("small",error.message,"error"));forget.disabled=false;}
       });
@@ -7061,10 +7277,7 @@ async function resumeSavedQueue(){
     const entry={saved,include,block};
     if(previous) previous.replaceWith(block);
     else body.append(block);
-    if(["running","scheduled"].includes(saved.state)){
-      block.append(el("small",saved.state==="running"?"Already running":"Already scheduled","measure"));
-      return entry;
-    }
+    block.append(queueSource(saved));
     const origin=saved.ticket?"Current queue":saved.previousState?"Interrupted session":
       saved.batchId?"Approved batch · awaiting admission":"Saved choice";
     block.append(el("small",[origin,saved.previousState||saved.state,saved.failure].filter(Boolean).join(" · ")));
@@ -7106,9 +7319,7 @@ async function resumeSavedQueue(){
       progress.textContent="Starting "+(i+1)+" of "+chosen.length+"…";
       try{
         await startRecovery(entry,valid);
-        entry.include.disabled=true;
-        entry.controls?.remove();
-        entry.block.append(el("small","Started","success"));
+        removeEntry(entry);
         started++;
       }catch(error){
         remaining(entry,error.message);
@@ -7116,10 +7327,12 @@ async function resumeSavedQueue(){
       }
     }
     if(!dialog.open) return;
-    if(started===chosen.length && !entries.some(e=>e.include.disabled && e.controls?.isConnected)) dialog.close();
+    if(!entries.length) dialog.close();
     else{
       starting=false;
-      progress.textContent="Started "+started+" of "+chosen.length+". Retry remaining checks or reopen "+title+".";
+      summary();
+      progress.textContent="Started "+started+" of "+chosen.length+". "+entries.length+" remaining. "+progress.textContent;
+      status();
       body.inert=false;
       start.disabled=!selected().length || !valid();
       cancel.textContent="Close";
@@ -7132,15 +7345,15 @@ async function resumeSavedQueue(){
     await status();
     if(!valid()) throw new Error("Queue unavailable. Check permission and try again.");
     scope=recoveryScope();
-    const {rows:choices}=await send({op:"queueRecovery",includeScheduled:true});
-    if(!choices.length){progress.textContent="No unfinished items to resume.";return;}
+    const {rows:choices}=await send({op:"queueRecovery",attentionOnly:true});
+    if(!choices.length){progress.textContent="No queue items need attention.";return;}
     const context={valid,signal:controller.signal,loaded:await loadedVideos(undefined,true),heldSites:new Map()};
     for(const [i,saved] of choices.entries()){
       if(!valid()) break;
       progress.textContent="Checking "+(i+1)+" of "+choices.length+" · "+tidy(saved.title,60);
       entries.push(await check(saved,context,i));
     }
-    if(!valid()) throw new Error("Queue or settings changed. Reopen "+title+".");
+    if(!valid()) throw new Error("Queue or settings changed. Reopen Resolve issues.");
     ready=true;
     summary();
   }catch(error){progress.textContent=error.message;}
@@ -7952,6 +8165,16 @@ function completedAction(controls,item,button,id){
 const processingLabels={waiting:"Waiting to process",assembly:"Assembly",verify:"Media verification",
   tags:"Writing tags",tagged:"Tagged-file verification",copy:"Copying to destination",
   publish:"Saving",cleanup:"Upgrade cleanup"};
+function queueSource(item,completed=false){
+  const {id,ticket}=item;
+  const addresses=row=>row && !row.multiple && !row.sourceWithheld?[row.sourcePage,row.originalPage]:[];
+  const currentAddresses=()=>addresses(ticket?
+    (completed?snapshot.completed:snapshot.jobs).find(job=>job.ticket===ticket && job.id===id):
+    snapshot.pendingSources?.[id]);
+  const controls=sourceControls(addresses(item),{currentAddresses});
+  controls.querySelector(".sourceOpen").dataset.queueFocus="source";
+  return controls;
+}
 function renderQueue(){
   if(!snapshot) return;
   const {jobs:work,completed,events}=snapshot;
@@ -7982,8 +8205,9 @@ function renderQueue(){
     $(id).setAttribute("aria-label",label+suffix);
   }
   const options=queueOptions(snapshot);
-  const recovering=page==="jobs" && (options.savedQueue || options.review) && !privateWindow();
+  const recovering=page==="jobs" && options.attention>0 && !privateWindow();
   $("resumeSaved").hidden=!recovering;
+  if(recovering) actionCount($("resumeSaved"),options.attention);
   $("resumeSaved").disabled=!online || !snapshot.settings.rights ||
     snapshot.sessionError || !!resumeDialog || submitting || waitingTagBusy;
   $("cancelQueue").hidden=$("cancelHelp").hidden=page!=="jobs" || !options.cancel;
@@ -8007,16 +8231,17 @@ function renderQueue(){
     }
     const start=Number(pages.value)||0;
     const labels=pending.slice(start,start+reviewLimit()).map(({id,height})=>
-      [snapshot.pendingTitles?.[id]||"Saved item",height]);
+      [snapshot.pendingTitles?.[id]||"Saved item",height,id,snapshot.pendingSources?.[id]]);
     const list=$("pendingItems");
     const stamp=JSON.stringify([start,labels]);
     if(list.stamp!==stamp){
       list.stamp=stamp;
-      list.replaceChildren(...labels.map(([title,height],i)=>{
-        const label=el("small",(start+i+1)+". ");
+      list.replaceChildren(...labels.map(([title,height,id,source],i)=>{
+        const row=el("div"),label=el("small",(start+i+1)+". ");
         label.append(el("span",title,"title"));
         if(height) label.append(" · ",el("span",height+"p","measure"));
-        return label;
+        row.append(label,queueSource({...source,id}));
+        return row;
       }));
       list.scrollTop=0;
     }
@@ -8026,7 +8251,7 @@ function renderQueue(){
   $("partialSize").textContent=snapshot.canClearPartials?
     units(bytes)+" kept for Resume. Clearing keeps the rows. Active downloads and saved files stay untouched.":
     "Update the helper after the queue drains to clear partial downloads.";
-  if($("queue").hidden) return;
+  if($("queue").hidden){validateSourceMenu();return;}
   $("pause").textContent=snapshot.paused?"Resume queue":"Pause queue";
   $("pause").setAttribute("aria-pressed",snapshot.paused);
   const blocked=work.find(item=>item.spaceError);
@@ -8039,13 +8264,16 @@ function renderQueue(){
   $("historyCount").textContent=count+" unique video"+(count===1?"":"s")+" remembered";
   if(page==="completed" && $("sourceList").dataset.revision!==snapshot.seenVersion){
     const list=$("sourceList"),previous=list.value;
-    const pages=[...new Set(Object.values(snapshot.qualityHistory||{}).flatMap(item=>item.sourcePages||[item.sourcePage]).map(safeRecoveryPage).filter(Boolean))];
+    const pages=sourcePages(Object.values(snapshot.qualityHistory||{}).flatMap(item=>item.sourcePages||[item.sourcePage]));
     list.replaceChildren(...pages.map(url=>new Option(url,url)));
     if(pages.includes(previous)) list.value=previous;
     list.onchange=()=>{
       $("fullSourceAddress").textContent=list.value;
-      if(list.value) $("reopenSaved").href=list.value;
-      else $("reopenSaved").removeAttribute("href");
+      const source=sourceControls(list.value,{label:"Open source page",
+        currentAddresses:()=>list.value,isActive:()=>page==="completed"});
+      source.firstElementChild.id="reopenSaved";
+      $("savedSourceControl").replaceChildren(source);
+      validateSourceMenu();
     };
     list.onchange();
     $("savedSources").hidden=!pages.length;
@@ -8092,13 +8320,14 @@ function renderQueue(){
     const queued=page==="jobs" && waiting.has(item.ticket);
     const nextUp=queued && first===item;
     const cached=old.get(item.ticket);
-    const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
+    const stamp=queued?[item.id,item.sourcePage,item.originalPage,nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
       selectingTags,waitingTagTickets.has(item.ticket),selectingTags?JSON.stringify(item.tags):""].join("/"):null;
-    const {received,total,segmentsDone,bps,idle,...transferFields}=item;
+    const {received,total,projectedBytes,projectedVideoBytes,segmentsDone,bps,idle,transferDiagnostics:measurements,...transferFields}=item;
     const completedStamp=page==="completed"?JSON.stringify([item,online,snapshot.settings.rights,snapshot.manualVerification,snapshot.finishUpgrades]):null;
     // Resizing changes the figures, which can update without moving a focused action.
-    const transferStamp=!queued && !item.retry && page==="jobs"?
-      JSON.stringify([transferFields,online,snapshot.browserHold,snapshot.solo]):null;
+    const transferStamp=!queued && page==="jobs"?
+      JSON.stringify([transferFields,!!measurements,online,snapshot.browserHold,snapshot.solo,
+        item.retry && snapshot.settings.rights]):null;
     if((queued && cached?.waitingStamp===stamp) || (completedStamp && cached?.completedStamp===completedStamp)){
       list.push(cached);
       continue;
@@ -8227,12 +8456,12 @@ function renderQueue(){
         figures.append(value);
       }
       if(item.state==="Downloading" && item.idle>=5)
-        figures.append(el("span","No new data for "+item.idle+"s","pending"));
+        figures.append(el("span","No new data written for "+item.idle+"s","pending"));
       title.append(figures);
     }
     const timing=audioMeasurements(item);
     if(item.stageTimes || item.initialHeight!==undefined || item.sourceChecks?.length || item.listedHeights?.length ||
-       item.retried410 || item.timingRetry || timing || item.measuredWidth && item.measuredHeight){
+       item.retried410 || item.timingRetry || timing || item.measuredWidth && item.measuredHeight || measurements){
       const technical=el("details");
       technical.className="queueTechnical";
       technical.open=!!cached?.querySelector(".queueTechnical")?.open;
@@ -8240,6 +8469,7 @@ function renderQueue(){
       summary.dataset.queueFocus="technical";
       const measure=text=>technical.append(el("small",text,"measure"));
       technical.append(summary);
+      if(measurements && page==="jobs") technical.append(transferDiagnostics(item));
       if(item.manualVerified) technical.append(el("small","Original warning · "+item.unverifiedReason));
       for(const [field,label] of [["transferMs","Transfer"],["processingMs","Processing"],["recoveryMs","Recovery"]]){
         if(item[field]!=null) measure(label+" · "+(item[field]<1000?item[field]+" ms":elapsed(item[field])));
@@ -8262,12 +8492,13 @@ function renderQueue(){
       details.append(technical);
     }
     const gone=(item.hlsFailure || item.directFailure)?.status===410;
-    const source=item.retry && safeRecoveryPage(item.sourcePage);
-    if(source){
-      const link=videoLink(source,"Open source page");
-      link.className="viewVideo";
-      link.dataset.queueFocus="source";
-      title.append(link);
+    // Keep the same validated source and any tab choices through progress polls.
+    line.sourceStamp=JSON.stringify([done,item.id,item.sourcePage,item.originalPage,item.multiple,item.sourceWithheld]);
+    const source=cached?.sourceStamp===line.sourceStamp?cached.sourceControl:queueSource(item,done);
+    line.sourceControl=source;
+    if(!(transferStamp && cached?.transferStamp===transferStamp)) title.append(source);
+    const available=!source.querySelector(".sourceOpen").disabled;
+    if(item.retry && available){
       if(item.segments && !item.resumable && (gone || item.hlsFailure?.status===404 || item.segmentsDone===item.segments))
         title.append(el("small","Restart checks the source page for fresh links."));
     }else if(gone) title.append(el("small","Reload the video page for fresh links. Retrying uses the same address."));
@@ -8279,7 +8510,7 @@ function renderQueue(){
       choose.dataset.queueFocus="review";
       click(choose,()=>reviewFailed(item,recheck));
       title.append(choose);
-    }else if(!source && item.hlsFailure?.status===404){
+    }else if(!available && item.hlsFailure?.status===404){
       title.append(el("small","Reopen the video page to check for new streams."));
     }
     line.append(title);
@@ -8370,15 +8601,16 @@ function renderQueue(){
       more.append(summary,controls);
       line.append(more);
     }else line.append(controls);
-    if(!queued && !item.retry && page==="jobs"){
-      line.classList.add("transferRow");
-      for(const detail of title.querySelectorAll(".transferDetails,.transfer,.figures")){
+    if(page==="jobs"){
+      line.classList.add(queued?"waitingRow":item.retry?"failedRow":"transferRow");
+      const full=queued || item.retry?".transfer,.figures":".transferDetails,.transfer,.figures";
+      for(const detail of title.querySelectorAll(full)){
         detail.classList.add("full");
         line.append(detail);
       }
     }
     if(transferStamp && cached?.transferStamp===transferStamp){
-      for(const part of [".transfer",".figures"]){
+      for(const part of [".transfer",".figures",".transferDiagnostics"]){
         const previousPart=cached.querySelector(part),nextPart=line.querySelector(part);
         if(nextPart && previousPart) previousPart.replaceWith(nextPart);
         else if(nextPart) cached.append(nextPart);
@@ -8398,6 +8630,7 @@ function renderQueue(){
   $("jobs").scrollTop=previous;
   $("log").hidden=page!=="jobs" || !snapshot.settings.diagnostics;
   $("events").textContent=events.join("\n")||"No recent events";
+  validateSourceMenu();
 }
 for(const [id,name] of Object.entries({videos:"videos",work:"jobs",done:"completed",settings:"settings"}))
   click($(id),()=>{
@@ -8440,14 +8673,13 @@ click($("forget"),async()=>{
   await command({op:"clearHistory",period:select.value});
 });
 function inactive(item){return item.retry || item.state==="Queued";}
-function queueOptions({jobs,pending=[],cancelQueueRevision,canClearInactive,queueRecovery,canRecover}){
+function queueOptions({jobs,pending=[],cancelQueueRevision,canClearInactive,queueRecovery,attentionCount}){
   const removable=jobs.filter(inactive),active=jobs.length-removable.length;
   const saved=pending.length,live=jobs.some(job=>!job.retry);
   const cancel=!!cancelQueueRevision && !!jobs.length && (live || !!saved);
   // Offer both actions only when clearing the list would leave something behind.
   const clear=!!canClearInactive && !!removable.length && (!cancel || !!active || !!saved);
-  const recover=!!queueRecovery && !!canRecover;
-  return {removable,active,cancel,clear,savedQueue:recover && !!saved,review:recover && !saved && !!jobs.length};
+  return {removable,active,cancel,clear,attention:queueRecovery?attentionCount:0};
 }
 function clearQueueLabel(list){
   if(list.every(j=>j.userCancelled)) return "Clear cancelled attempts";
@@ -8658,23 +8890,32 @@ function show(){
   previewPoster();
 }
 let firstView=true,newVisit=false,suspended=false,dismissed="",hostVisit="";
-for(const id of ["dismiss","positionMenu","reviewFilterButton","reviewActionButton"]){
-  const trigger=$(id),popup=trigger.popoverTargetElement;
+function bindDisclosure(trigger,navigateButtons=false){
+  const popup=trigger.popoverTargetElement;
   popup.onbeforetoggle=e=>{
-    if(e.newState!=="open") return;
+    const open=e.newState==="open";
+    if(trigger.hasAttribute("aria-expanded")) trigger.setAttribute("aria-expanded",String(open));
+    if(!open) return;
     const rect=trigger.getBoundingClientRect(),style=popup.style;
     style.right=Math.max(4,Math.min(innerWidth-rect.right,innerWidth-314))+"px";
     const top=Math.min(rect.bottom+3,innerHeight*.54);
     style.top=top+"px";
-    if(id==="reviewActionButton") style.maxHeight=Math.min(innerHeight*.6,innerHeight-top-8)+"px";
+    if(popup.id==="reviewActions") style.maxHeight=Math.min(innerHeight*.6,innerHeight-top-8)+"px";
   };
-  if(!id.startsWith("review")) continue;
+  if(!navigateButtons) return;
   popup.addEventListener("click",e=>{
     if(!e.isTrusted || !e.target.closest("button:enabled")) return;
     popup.hidePopover();
     trigger.focus({preventScroll:true});
   },true);
   function navigate(e){
+    if(!e.isTrusted) return;
+    if(e.key==="Escape" && popup.matches(":popover-open")){
+      e.preventDefault();
+      popup.hidePopover();
+      trigger.focus({preventScroll:true});
+      return;
+    }
     if(!["ArrowDown","ArrowUp","Home","End"].includes(e.key)) return;
     e.preventDefault();
     if(!popup.matches(":popover-open")) popup.showPopover();
@@ -8685,6 +8926,8 @@ for(const id of ["dismiss","positionMenu","reviewFilterButton","reviewActionButt
   }
   trigger.onkeydown=popup.onkeydown=navigate;
 }
+for(const id of ["dismiss","positionMenu"]) bindDisclosure($(id));
+for(const id of ["reviewFilterButton","reviewActionButton"]) bindDisclosure($(id),true);
 function stickyControls(enabled){
   const blocked=hostDismissed();
   $("sticky").checked=enabled;
@@ -9329,11 +9572,11 @@ async function inspectSingle(force=false,includePlayback=false){
     const reviewed=unchanged && autoChecked && old && input?.row===fresh;
     if(reviewed && old.input && input.unified) return {...old,info:{...fresh.info,heights:old.info.heights}};
     if(old?.quality && old.input && input?.unified) return {...old,input:{...input,heights:old.input.heights}};
-    return {...old,...fresh,...(reviewed?{best:old.best,alternates:old.alternates}:{error:fresh.error||""}),
+    return {...old,...fresh,...(reviewed?{best:old.best,alternates:old.alternates}:{error:fresh.error||"",sourceUnavailable:fresh.sourceUnavailable}),
       previousIds:fresh.previousIds,sourceTab:tabFor(fresh.info.id),
       checked:old?.checked??(!input || input.row===fresh || !autoEnabled())};
   });
-  const signature=row=>JSON.stringify([row.info,row.best,row.alternates,row.previousIds,row.sourceTab]);
+  const signature=row=>JSON.stringify([row.info,row.best,row.alternates,row.previousIds,row.sourceTab,row.sourceUnavailable]);
   if(next.length===rows.length && next.every((row,i)=>signature(row)===signature(rows[i]))){
     if(force) recordDebug(session,"redetect");
     if(force) note(changedSources && sources.length?playbackNote || "Found an HLS stream. Check it below.":
@@ -9606,31 +9849,40 @@ function pendingReviewLinks(pending,issues){
   return [...pending].map(([item,url])=>[url,{page:item.url||url,
     title:item.title,reason:issues?.get(url) || "This page was not reviewed."}]);
 }
-function renderAttentionLinks(){
+function attentionRowPages(row){
+  return [row.reviewPage,row.deferred?.url,row.recovery?.url,row.tabPage,row.recoveryPage,row.info?.sourcePage].filter(Boolean);
+}
+function attentionLinksValue(){
   const issues=new Map(manualReviewLinks);
   const cardLinks=new Map();
   const representedPages=new Set([...issues].map(([,issue])=>issue.page));
-  for(const row of rows){
-    for(const url of [row.reviewPage,row.deferred?.url,row.recovery?.url,row.tabPage,row.recoveryPage,row.info?.sourcePage]){
-      if(url && !cardLinks.has(url)) cardLinks.set(url,row);
-    }
-    const url=row.reviewPage || row.recovery?.url;
-    if(url && row.error && !issues.has(url) && !representedPages.has(url))
+  // A passive HLS card cannot stand in for Collect tabs' source link.
+  for(const row of hlsRow?.sourceUnavailable?displayedRows():rows){
+    for(const url of attentionRowPages(row)) if(!cardLinks.has(url)) cardLinks.set(url,row);
+    const url=row.reviewPage || row.recovery?.url || (row.sourceUnavailable && row.info?.sourcePage);
+    if(url && (row.error || row.sourceUnavailable) && !issues.has(url) && !representedPages.has(url))
       issues.set(url,{page:url,title:row.info?.title});
   }
   const entries=[];
   const represented=new Set();
-  attentionUrls=[];
+  const urls=[];
+  const suppressed=new Set([...unavailableReviewPages.values()].flatMap(pages=>[...pages]));
   for(const [url,issue] of issues){
     const row=cardLinks.get(issue.page) || cardLinks.get(url);
-    if(row?.error || row?.issue || !row){
+    if(!row && (suppressed.has(url) || suppressed.has(issue.page))) continue;
+    if(row?.error || row?.issue || row?.sourceUnavailable || !row){
       const key=row || issue.page;
       if(represented.has(key)) continue;
       represented.add(key);
-      attentionUrls.push(url);
+      urls.push(url);
       if(!row) entries.push([url,issue]);
     }
   }
+  return {entries,urls};
+}
+function renderAttentionLinks(){
+  const {entries,urls}=attentionLinksValue();
+  attentionUrls=urls;
   const key=JSON.stringify(entries);
   const list=$("attentionEntries");
   if(!$("copyFallback").hidden && $("copyFallback").value!==attentionUrls.join("\n")){
@@ -9996,7 +10248,7 @@ async function discoverPage(doc,href,playback,signal,cache=new Map()){
           publicPage:remote.page||href,fallbackPage:remote.fallbackPage};
       }
       if(remote.info) return {...remote,videos:[{info:{...remote.info,id:await pageId(href),...await sourceFields(href)},
-        error:"No available source",alternates:[]}]};
+        error:"No available source",sourceUnavailable:!remote.facts.has("Source list unavailable") && !remote.sources.length,alternates:[]}]};
     }catch(error){
       if(error.name==="AbortError" && cache.get(href)===task) cache.delete(href);
       if(error.name==="AbortError" || error.reviewBusy || error.status || error.issue?.reason==="identity") throw error;
@@ -10087,7 +10339,9 @@ async function readOne(item,signal,automatic,label,valid,deadline) {
     const input=candidates(evidence);
     if(automatic && input) return {input};
     if(input?.row) return input.row;
-    return {info:{...evidence.info,id:item.id},issue:"noFile",error:"No eligible public source found."};
+    return {info:{...evidence.info,id:item.id},issue:"noFile",error:"No eligible public source found.",
+      sourceUnavailable:!input && !evidence.videos.length && !evidence.sources.length &&
+        !evidence.facts?.has("Source list unavailable")};
   }
   // Saved short IDs lack the page slug. Let Firefox resolve it, but constrain
   // every hop before sending the request and check the final identity below.
@@ -10139,7 +10393,8 @@ async function readOne(item,signal,automatic,label,valid,deadline) {
   if(videos.length>1) return {info:item,issue:"multiple",error:"Multiple videos. Open the page to choose one."};
   if(!videos[0]?.best) return sources.length?
     {info:item,issue:"streamOnly",error:"Review HLS on the original page."}:
-    {info:item,issue:"noFile",error:"Unavailable without playback on an activated tab."};
+    {info:item,issue:"noFile",error:"Unavailable without playback on an activated tab.",
+      sourceUnavailable:!evidence.endpoints?.size && !evidence.facts?.has("Source list unavailable")};
   const row=videos[0];
   Object.assign(row.info,{id},await sourceFields(href,item.url));
   if("height" in item){
@@ -10328,6 +10583,17 @@ function needsPageLookup(item,reuse,requested){
   return !!(reuse.capturedAt && Date.now()-reuse.capturedAt>=snapshot.reviewSeconds*1000 ||
     !reuse.publicPage && (reuse.row?.info.sourceId || requested));
 }
+const unavailableStreamReasons=new Set([
+  "invalid_utf8","invalid_header","malformed_playlist","encrypted","unexpected_resource",
+  "missing_resource","unsupported_variant","incomplete_playlist","incomplete_vod","missing_audio",
+  "no_variant","nested_master","track_mismatch"
+]);
+function settledSourceFailure(error,stream=false){
+  if(error.sourceUnavailable!==undefined) return error.sourceUnavailable;
+  if(error.offline || error.reviewBusy || error.name==="AbortError" || error.issue?.retryAfterMs) return false;
+  const status=error.status??error.issue?.status;
+  return status===404 || status===410 || stream && unavailableStreamReasons.has(error.issue?.reason);
+}
 function retryableReview(error){
   const status=error.status??error.issue?.status;
   if(error.offline || error.reviewBusy || error.name==="AbortError") return false;
@@ -10403,7 +10669,7 @@ async function retrySource(row,button){
     if(!valid()) return;
     if(!fresh.best || fresh.info.multiple) throw new Error("No confirmed quality. Open source and review again.");
     applyPlaylist(fresh,item.playlist);
-    Object.assign(row,fresh,{quality:item.requested,checked:false,error:undefined,retryItem:null,
+    Object.assign(row,fresh,{quality:item.requested,checked:false,error:undefined,sourceUnavailable:false,retryItem:null,
       qualityPage:item.ext?undefined:item.url,recovered:!!row.recovery});
     matchHistory(row);
     row.checked=false;
@@ -10414,6 +10680,7 @@ async function retrySource(row,button){
     if(!retryableReview(error)) row.retryItem=null;
     const stage=error.issue?.stage==="media"?"Media link":error.issue?.stage==="source_list"?"Source list":"Public page";
     row.error=stage+" · "+(status?"HTTP "+status:error.message);
+    row.sourceUnavailable=settledSourceFailure(error);
   }finally{
     row.checking=busy=false;
     scanning=null;
@@ -10818,7 +11085,8 @@ async function review(list,group=null,resume=null){
             error.issue?.stage?(error.message.startsWith(stage)?error.message:stage+" · "+error.message):why+help;
           const retryItem=transient && valid()?{...item,requested,label:labels.get(item.url),
             expected:progress.info || previous?.info,playlist:group?.recovered?item.playlistMeta:playlist}:undefined;
-          publish({info,checked:false,error:message,reviewPage:item.url,retryItem},savedChoice);
+          publish({info,checked:false,error:message,reviewPage:item.url,retryItem,
+            sourceUnavailable:settledSourceFailure(error)},savedChoice);
           // Never keep requesting a site after a denial. Independent sites in
           // a mixed collection can still finish without retrying that provider.
           if(mixed && http && !missing){
@@ -10958,15 +11226,18 @@ function draftQuality(value){
 }
 function draftRow(row){
   const {info}=row;
-  const sourcePage=safeDraftSource(info.sourcePage || row.qualityPage || row.reviewPage || row.tabPage);
+  const sourcePage=[info.sourcePage,row.qualityPage,row.reviewPage,row.tabPage].map(safeDraftSource).find(Boolean);
+  const checked=!!(row.draftHeight!==undefined?row.draftSelection:row.checked);
+  const sourceUnavailable=!checked && row.sourceUnavailable===true;
   return {info:{id:info.id,sourceId:info.sourceId,sourcePage,
     title:draftText(info.title,500)||"Untitled",author:draftText(info.author,500),site:draftText(info.site,255),
     duration:draftText(info.duration,64),tags:draftTags(row.recovery?.savedTags??info.tags),
     heights:info.heights?.map(draftQuality).filter(Boolean),
     multiple:info.multiple===true,sourceWithheld:info.sourceWithheld===true,playlist:draftText(info.playlist,320)},
     height:draftQuality(row.best?.height??row.draftHeight),quality:draftQuality(row.quality),
-    checked:!!(row.draftHeight!==undefined?row.draftSelection:row.checked),
-    ignored:!!row.ignoreFolderMatches,destination:draftPath(row.route?.selected?.path??row.draftDestination),error:!!row.error};
+    checked,
+    ignored:!!row.ignoreFolderMatches,destination:draftPath(row.route?.selected?.path??row.draftDestination),
+    error:!!row.error || sourceUnavailable,sourceUnavailable:sourceUnavailable || undefined};
 }
 function draftInput(item,done){
   const info=item.collected?.info || item;
@@ -11001,11 +11272,14 @@ function reviewDraftValue(active){
     }
   }
   const playlist=state?.playlist;
+  // Card source pages are saved with their rows. Save safe standalone links once.
+  const attentionPages=attentionLinksValue().entries.map(([url])=>safeDraftSource(url)).filter(Boolean);
   return {version:reviewDraftVersion,id:active.id,sourcePage:active.sourcePage,mode,merged:mergedReview,
     inProgress:!!state && state.done.size<state.list.length,reported:state?.list.reported,partial:!!state?.list.partial,
     playlist:playlist?{title:draftText(playlist.title,320),tags:draftTags(playlist.tags)}:undefined,
     refused:draftProviderRefusals(state?.heldSites || reviewTags.heldSites),items:state?.list.map(item=>draftInput(item,state.done.has(item)))||[],rows:[...draftRows.values()],
     dismissed:[...dismissedReviewKeys],submitted:[...new Set([...submittedTabs,...accepted])],
+    attentionPages:attentionPages.length?[...new Set(attentionPages)]:undefined,
     batchTags:draftTagEdits(reviewTags.batch),itemTags:draftTagEdits(reviewTags.items),
     upgrades:[...reviewUpgradeChoices].map(([key,{selected,copies}])=>({key,selected,
       copies:copies.filter(copy=>draftPath(copy.path)).map(({path,selected})=>({path,selected}))})),
@@ -11076,7 +11350,7 @@ function checkpointReviewDraft(immediate=false){
   clearTimeout(reviewDraft.timer);
   reviewDraft.timer=undefined;
   const value=reviewDraftValue(active);
-  const draft=value.rows.length || value.inProgress || value.submissions.length?value:null;
+  const draft=value.rows.length || value.inProgress || value.submissions.length || value.attentionPages?.length?value:null;
   const payload=JSON.stringify(draft);
   const pending=reviewDraft.write.catch(()=>{}).then(async()=>{
     if(active.saved===payload) return;
@@ -11098,8 +11372,11 @@ function leaveReviewDraft(){
   reviewDraft.loaded=reviewDraft.unavailable=false;
 }
 function restoreDraftRow(saved){
-  const {info,height,quality,checked,ignored,destination,error}=saved;
+  const {info,height,quality,checked,ignored,destination,error,sourceUnavailable}=saved;
   // Persisted choices have no source, destination or removal capability.
+  if(sourceUnavailable===true && error===true && !checked)
+    return {info,checked:false,ignoreFolderMatches:ignored,inspections:new Map(),recovered:true,
+      reviewPage:info.sourcePage,error:"Source was unavailable in the last check.",sourceUnavailable:true};
   return {info,quality,checked:false,draftHeight:height??0,draftSelection:checked,draftDestination:destination,
     ignoreFolderMatches:ignored,inspections:new Map(),recovered:true,
     deferred:info.sourcePage?{id:info.id,sourceId:info.sourceId,url:info.sourcePage,title:info.title}:undefined,
@@ -11189,6 +11466,9 @@ async function resumeReviewDraft(){
   rows=restored.filter(row=>!dismissedReviewKeys.has(tagKey(row)));
   const dismissed=restored.filter(row=>dismissedReviewKeys.has(tagKey(row)));
   if(dismissed.length) latestDismissal={rows:dismissed,order:restored.map(tagKey)};
+  for(const row of dismissed) if(row.sourceUnavailable)
+    unavailableReviewPages.set(tagKey(row),new Set(attentionRowPages(row)));
+  manualLinks((draft.attentionPages||[]).map(page=>[page,{page,reason:"This source still needs review."}]));
   const unavailable=draft.items.filter(item=>!item.done && !item.sourcePage).length;
   const missing=submissions.filter(({id})=>!Object.hasOwn(receipts,id)).length;
   stoppedReview=draft.inProgress && state.done.size<state.list.length?state:null;

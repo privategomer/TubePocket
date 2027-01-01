@@ -2,7 +2,7 @@
 """Private TubePocket helper. Standard library, FFprobe and optional FFmpeg."""
 from collections import deque
 from concurrent.futures import Future, TimeoutError as FutureTimeout
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 import base64
@@ -200,8 +200,8 @@ def folder_issue(exc):
 
 DOWNLOAD_FOLDER_SETTING = 'Settings → Folders & filenames → Download folder'
 TAG_ROUTE_SETTING = 'Settings → Folders & filenames → Route downloads by tag'
-REVIEW_LIMIT_SETTING = 'Settings → Video quality & review → Maximum videos per review'
-RESERVE_SPACE_SETTING = 'Settings → Queue & speed → Reserve disk space before each download'
+REVIEW_LIMIT_SETTING = 'Settings → Video quality & review → Advanced → Maximum videos per review'
+RESERVE_SPACE_SETTING = 'Settings → Queue & speed → Advanced → Reserve disk space before each download'
 REFRESH_FOLDERS_SETTING = 'Settings → Duplicates & upgrades → Refresh'
 
 
@@ -1540,11 +1540,15 @@ def playlist_context(value):
     return dict(title=safe.get('playlist',''),tags=safe.get('tags',[]))
 
 
+def navigation_pages(source):
+    if (source.get('multiple') or source.get('sourceWithheld')
+            or not source.get('sourcePage','').startswith('https://')):
+        return {}
+    return {key:source[key] for key in ('sourcePage','originalPage') if key in source}
+
+
 def retry_page(job):
-    source=job_source(job)
-    page=source.get('sourcePage','')
-    if page.startswith('https://') and not source.get('multiple'):
-        return page
+    return navigation_pages(job_source(job)).get('sourcePage')
 
 
 def validate(item, config, *, reviewed=False, resolve_choice=None):
@@ -1628,10 +1632,60 @@ class Meter:
         self.samples = deque(maxlen=16)
         self.last = self.started = None
         self.average = None
+        self.kind = self.track = None
+        self.completed = False
+        self.readers = 0
+        self.timings = {}
+        self.inflight = {}
+
+    def begin_attempt(self, kind, track=None):
+        with self.lock:
+            self.started = self.last = self.average = None
+            self.kind, self.track = kind, track
+            self.completed = False
+            self.timings.clear()
+
+    def select_track(self, track):
+        with self.lock:
+            self.track = track
+
+    @contextmanager
+    def reader(self):
+        with self.lock:
+            self.readers += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.readers -= 1
+
+    @contextmanager
+    def measure(self, field):
+        # Keep only totals and in-flight operations. Concurrent readers can
+        # wait in the same operation, so each span gets its own start time.
+        token = object()
+        with self.lock:
+            self.inflight[token] = (field, self.clock())
+        try:
+            yield
+        finally:
+            with self.lock:
+                _, started = self.inflight.pop(token)
+                self.timings[field] = self.timings.get(field, 0) + (self.clock() - started)
+
+    def _diagnostics(self, bandwidth_bps, now):
+        seconds = self.timings.copy()
+        for field, started in self.inflight.values():
+            seconds[field] = seconds.get(field, 0) + (now - started)
+        return dict(kind=self.kind, track=self.track, bandwidthBps=bandwidth_bps,
+                    activeReaders=0 if self.completed else self.readers,
+                    completed=self.completed,
+                    **{field:round(duration*1000) for field,duration in seconds.items()})
 
     def begin(self, offset=0):
         with self.lock:
             self.average = None
+            self.completed = False
             self.samples.clear()
             self.started = self.last = self.clock()
             self.offset = offset
@@ -1645,27 +1699,38 @@ class Meter:
 
     def end(self, count):
         with self.lock:
+            self.completed = True
             if self.started is not None:
                 elapsed = self.clock() - self.started
                 if elapsed > 0 and count > self.offset:
                     self.average = round((count - self.offset) / elapsed)
 
     def read(self, count):
+        speed, idle, _ = self.snapshot(count)
+        return speed, idle
+
+    def snapshot(self, count, bandwidth_bps=None):
         with self.lock:
-            if self.started is None:
-                return None, None
             now = self.clock()
-            idle = max(0, int(now - self.last))
-            if self.average is not None:
-                return self.average, None
-            if idle >= 5:
-                return 0, idle
-            start, base = self.samples[0]
-            for t, n in self.samples:
-                if t > now - 3:
-                    break
-                start, base = t, n
-            return (round((count-base)/(now-start)) if count > self.offset and now-start >= 0.25 else None), idle
+            speed, idle = self._speed(count, now)
+            diagnostics = (self._diagnostics(bandwidth_bps, now)
+                           if bandwidth_bps is not None and self.kind is not None else None)
+            return speed, idle, diagnostics
+
+    def _speed(self, count, now):
+        if self.started is None:
+            return None, None
+        if self.completed or self.average is not None:
+            return self.average, None
+        idle = max(0, int(now - self.last))
+        if idle >= 5:
+            return 0, idle
+        start, base = self.samples[0]
+        for t, n in self.samples:
+            if t > now - 3:
+                break
+            start, base = t, n
+        return (round((count-base)/(now-start)) if count > self.offset and now-start >= 0.25 else None), idle
 
 
 
@@ -1682,6 +1747,10 @@ class Pacer:
             if self.rate != kib * 1024:
                 self.rate = kib * 1024
                 self.next_time = self.clock()
+
+    def limit(self):
+        with self.lock:
+            return self.rate
 
     def reserve(self, remaining, readers=1):
         with self.lock:
@@ -2515,6 +2584,8 @@ MAX_DIRECT_REDIRECTS = 3
 
 @contextmanager
 def direct_response(job, *, review=None, probe=False):
+    meter = job.get('meter') if review is None else None
+    measure = meter.measure if meter is not None else nullcontext
     value = job['url']
     visited = set()
     while True:
@@ -2534,11 +2605,13 @@ def direct_response(job, *, review=None, probe=False):
             wait_for_transfer(job)
         timeout = review.timeout(10) if review else 30
         connect = review.connection if review else DirectConnection
-        client = connect(url.hostname,timeout=timeout)
+        with measure('requestSetupMs'):
+            client = connect(url.hostname,timeout=timeout)
         try:
             target = (url.path or '/') + ('?'+url.query if url.query else '')
-            client.request('HEAD' if review and not probe else 'GET',target,headers=headers)
-            response = client.getresponse()
+            with measure('requestSetupMs'):
+                client.request('HEAD' if review and not probe else 'GET',target,headers=headers)
+                response = client.getresponse()
             status = job['httpStatus'] = response.status
             if status not in (301,302,303,307,308) or not job.get('allowRedirects'):
                 yield response,value,resume
@@ -2655,7 +2728,9 @@ def transfer(job, path, pacer):
     if offset and (not path.is_file() or path.stat().st_size!=offset or not job.get('etag')):
         job.pop('etag',None)
         raise Problem('Partial file changed. Retry from the beginning')
-    with direct_response(job) as (response,value,resume):
+    meter = job['meter']
+    meter.begin_attempt('direct', 'file')
+    with meter.reader(), direct_response(job) as (response,value,resume):
         if response.status in (401, 403, 429):
             raise Denied(f'HTTP {response.status}. Stopped the queue')
         if response.status==410:
@@ -2693,9 +2768,10 @@ def transfer(job, path, pacer):
                 job['etag'] = tag if re.fullmatch(r'"[!#-~]*"', tag) else None
             try:
                 if job.get('preallocate'):
-                    reserve_video(dest,job['received'],total)
+                    with meter.measure('diskWriteMs'):
+                        reserve_video(dest,job['received'],total)
                 dest.seek(job['received'])
-                job['meter'].begin(job['received'])
+                meter.begin(job['received'])
                 check_at = job['received']+16*1024*1024
                 while job['received'] < total:
                     wait_for_transfer(job)
@@ -2703,25 +2779,30 @@ def transfer(job, path, pacer):
                         require_space(path.parent,total-job['received'])
                         check_at = job['received']+16*1024*1024
                     size, delay = pacer.reserve(total - job['received'])
-                    if job['cancel'].wait(delay):
-                        raise Problem('Cancelled')
+                    with meter.measure('pacingMs'):
+                        if job['cancel'].wait(delay):
+                            raise Problem('Cancelled')
                     wait_for_transfer(job)
-                    part = response.read(size)
+                    with meter.measure('networkReadMs'):
+                        part = response.read(size)
                     if not part:
                         raise Problem('Transfer ended early',reason='request_failed')
-                    if dest.write(part)!=len(part):
-                        raise Problem('Incomplete disk write')
+                    with meter.measure('diskWriteMs'):
+                        if dest.write(part)!=len(part):
+                            raise Problem('Incomplete disk write')
                     job['received'] += len(part)
-                    job['meter'].record(job['received'])
+                    meter.record(job['received'])
                 if complete:=job.get('transferComplete'):
                     complete()
-                os.fsync(dest.fileno())
+                with meter.measure('diskWriteMs'):
+                    os.fsync(dest.fileno())
                 job['syncedStage'] = file_stamp(os.fstat(dest.fileno()))
             finally:
                 # A retry trusts the actual file length. Never retain unwritten
                 # reservation bytes after a cancellation, timeout or failed read.
                 if job['received']<total:
-                    dest.truncate(job['received'])
+                    with meter.measure('diskWriteMs'):
+                        dest.truncate(job['received'])
 
 
 def save_measurements(item):
@@ -3240,7 +3321,7 @@ def validate_draft(draft):
         require(isinstance(item,dict) and set(item)<=set(names.split()))
         for key,value in item.items():
             if key in ('tags','heights','base','omitted','removed','keys','copies','items','rows',
-                       'dismissed','submitted','batchTags','itemTags','upgrades','submissions','refused'):
+                       'dismissed','submitted','batchTags','itemTags','upgrades','submissions','refused','attentionPages'):
                 require(isinstance(value,list))
             elif key not in ('info','edit') and not (item is draft and key=='playlist'):
                 require(not isinstance(value,(list,dict)))
@@ -3256,7 +3337,7 @@ def validate_draft(draft):
         elif isinstance(value,list):
             for v in value:
                 safe(v,field,depth+1)
-        elif field=='sourcePage':
+        elif field in ('sourcePage','attentionPages'):
             require(value is None or source_address(value) is not None)
         elif field in ('path','destination'):
             require(isinstance(value,str) and value.startswith('/') and '\x00' not in value and '://' not in value)
@@ -3267,7 +3348,7 @@ def validate_draft(draft):
             require(math.isfinite(value))
 
     fields(draft,'version id sourcePage mode merged inProgress reported partial playlist items rows '
-                 'dismissed submitted batchTags itemTags upgrades submissions refused')
+                 'dismissed submitted batchTags itemTags upgrades submissions refused attentionPages')
     require(type(draft.get('version')) is int and draft['version']==1 and review_id(draft.get('id')))
     require(draft.get('mode') in ('page','group','tabs','saved'))
     require(isinstance(draft.get('items'),list) and isinstance(draft.get('rows'),list))
@@ -3277,7 +3358,11 @@ def validate_draft(draft):
     for item in draft['items']:
         fields(item,'sourcePage id title height fixedQuality done')
     for row in draft['rows']:
-        fields(row,'info height quality checked ignored destination error')
+        fields(row,'info height quality checked ignored destination error sourceUnavailable')
+        if 'sourceUnavailable' in row:
+            require(type(row['sourceUnavailable']) is bool)
+            if row['sourceUnavailable']:
+                require(row.get('error') is True and row.get('checked') is False)
         fields(row.get('info'),'id sourceId sourcePage title author site duration tags heights multiple sourceWithheld playlist')
         require(isinstance(row['info'].get('id'),str))
         require(all(type(height) is int and 1<=height<=8640 for height in row['info'].get('heights',[])))
@@ -3290,7 +3375,7 @@ def validate_draft(draft):
         require(isinstance(provider,str) and provider in discovery.PROVIDERS and provider not in refused)
         require(type(status) is int and status in (401,403,407,429,451,503))
         refused.add(provider)
-    for key in ('dismissed','submitted'):
+    for key in ('dismissed','submitted','attentionPages'):
         strings(draft.get(key,[]))
     for name in ('batchTags','itemTags','upgrades','submissions'):
         require(isinstance(draft.get(name,[]),list))
@@ -3664,6 +3749,7 @@ class Queue:
             if surviving is not None:
                 used.add((key,surviving))
                 slot = (slots[surviving] or {}) if surviving<len(slots) else {}
+                row.update(navigation_pages(stored_source(slot,key)))
                 if slot.get('unverifiedReason'):
                     row['unverifiedReason'] = slot['unverifiedReason']
                     manual_display(row,slot)
@@ -5794,6 +5880,15 @@ class Queue:
             if not state:
                 return
             row = session_row(item)
+            # Live choices can also be bound to a specific media rendition.
+            # Only the verified page aliases may reach navigation controls.
+            row.pop('sourcePage',None)
+            row.pop('originalPage',None)
+            source = job_source(item)
+            if pages := navigation_pages(source):
+                row.pop('multiple',None)
+                row.pop('sourceWithheld',None)
+                row.update(pages,sourceId=source['sourceId'])
             row.update(item.get('resumeRecord',{}))
             if item.get('decision'):
                 row['mode'] = item['decision']['mode']
@@ -5817,6 +5912,26 @@ class Queue:
     def needs_recovery(self,state):
         # Waiting for a free slot in a running queue requires no user action.
         return state is not None and (state!='waiting' or self.paused)
+
+    def attention_items(self):
+        # Admitted tickets keep their individual pause and scheduling controls.
+        # After a restart no ticket survives, so pending choices need confirmation.
+        admitted = set(self.active)
+        admitted.update(job['id'] for job in self.waiting)
+        for job in reversed(self.failed.values()):
+            if job['id'] not in admitted and self.recovery_state(job)=='failed':
+                admitted.add(job['id'])
+                yield job,True
+        for item in self.pending_details():
+            if item['id'] not in admitted:
+                yield item,False
+
+    def attention_rows(self):
+        for item,live in self.attention_items():
+            row = self.recovery_row(item,live)
+            if live:
+                row['failure'] = item['state']
+            yield row
 
     def recovery_rows(self,include_scheduled=False):
         seen = set()
@@ -5955,7 +6070,7 @@ class Queue:
             pending = {item['id']:self.recovery_row(item) for item in self.pending_details()}
             for (choice,_),key in entries:
                 if not key or pending.get(choice['id'],{}).get('recoveryKey')!=key:
-                    raise Problem('Queue changed in another tab. Reopen Review & resume.')
+                    raise Problem('Queue changed in another tab. Reopen Resolve issues.')
         return [entry for entry,_ in entries]
 
     def recovery_action(self,data):
@@ -5963,6 +6078,10 @@ class Queue:
             if self.stopping or not self.config['rights'] or not self.session_path or self.session_error:
                 raise Problem('Check permission and private/session.json before recovering the queue.')
             if data['op']=='queueRecovery':
+                if type(data.get('attentionOnly',False)) is not bool:
+                    raise Problem(f"attentionOnly received {str(data['attentionOnly'])[:24]!r}. Use true or false.")
+                if data.get('attentionOnly'):
+                    return dict(rows=list(self.attention_rows()))
                 return dict(rows=list(self.recovery_rows(data.get('includeScheduled') is True)))
             if data['op']=='skipRecovery':
                 key = data.get('id')
@@ -6538,7 +6657,7 @@ class Queue:
                     raise Problem('Confirm permission before retrying')
                 prior = self.failed.get(data.get('id'))
                 if prior and prior['id'] in self.recovery_records:
-                    raise Problem('A newer selection is waiting. Review the saved queue before retrying.')
+                    raise Problem('A newer selection is waiting. Choose Resolve issues before retrying.')
                 if not prior or prior['ticket'] != data.get('ticket'):
                     note = 'This attempt was already handled'
                 elif self.stopping or len(self.waiting) >= 2*self.config['maxReview']:
@@ -6640,7 +6759,7 @@ class Queue:
                 if 'recoveryKey' in data and choice['id'] in self.pending:
                     current = next(item for item in self.pending_details() if item['id']==choice['id'])
                     if self.recovery_row(current)['recoveryKey']!=data['recoveryKey']:
-                        raise Problem('The saved choice changed. Reopen Review & resume.')
+                        raise Problem('The saved choice changed. Reopen Resolve issues.')
                 if choice in self.review_list() and data.get('pending')==self.review_list():
                     self.replace_pending({k:h for k,h in self.pending.items() if k!=choice['id']})
                     note = 'Saved choice forgotten. Current jobs and files kept.'
@@ -6735,14 +6854,15 @@ class Queue:
                     location = dict(error=str(exc))
             pending = list(self.active.values()) + list(self.waiting)
             snapshot_time = self.monotonic()
+            bandwidth_bps = self.pacer.limit()
             unchanged = op=='status' and data.get('seenVersion')==self.seen_version
             if config['temporaryFolder']!=self.config['temporaryFolder']:
                 storage = dict(error='Temporary processing folder changed. Checking again…')
+            attention_count = sum(1 for _ in self.attention_items())
             return dict(settings=self.config, temporaryStorage=storage, discovery=True, scanBounds=SCAN_BOUNDS, embeddedComparison=True,
                         manualVerification=True,finishUpgrades=True,queueRecovery=bool(self.session_path),
                         unifiedRecovery=bool(self.session_path),
-                        canRecover=bool(self.pending or any(self.needs_recovery(self.recovery_state(j))
-                                       for j in itertools.chain(pending,self.failed.values()))),
+                        attentionCount=attention_count,canRecover=bool(attention_count),
                         reviewRecovery=True,reviewDraftAvailable=self.draft is not None or self.draft_error,
                         indexProgress=self.index_progress(),folderVersion=self.folder_version, helperVersion=VERSION, helperBuild=BUILD,
                         destination=location,
@@ -6761,9 +6881,10 @@ class Queue:
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
                         troubleshooting=self.debug_path is not None, hlsRetry=True, hlsRetry410=True,
                         hlsOutcomes=True, tabDiagnostics=True, reviewDiagnostics=True,
-                        jobs=[dict(self.summary(j,snapshot_time),recent=j['ticket'] in self.recent)
+                        jobs=[dict(self.summary(j,snapshot_time,bandwidth_bps=bandwidth_bps),
+                                   recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
-                             [self.summary(j) for j in reversed(self.failed.values())],
+                             [self.summary(j,bandwidth_bps=bandwidth_bps) for j in reversed(self.failed.values())],
                         completed=list(self.history), seenVersion=self.seen_version, seenCount=len(self.records),
                         seen=None if unchanged else {k:max(v) for k,v in self.records.items()},
                         qualityHistory=None if unchanged else self.quality_history(),
@@ -6776,7 +6897,7 @@ class Queue:
             'Checking alternatives','Refreshing expired link','Checking another quality','Checking available qualities','Connecting','Preparing','Downloading','Resuming','Restarting · server sent the full file'))
 
     @staticmethod
-    def summary(job,now=None):
+    def summary(job,now=None,*,bandwidth_bps=None):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
         if job.get('userCancelled'):
             data['userCancelled']=True
@@ -6806,8 +6927,11 @@ class Queue:
             data['sourceChecks'] = list(job['sourceChecks'])
         if (job.get('filename') or job.get('unverifiedPath')) and 'measuredWidth' in job:
             data.update(measuredHeight=job['measuredHeight'],measuredWidth=job['measuredWidth'])
-        if job.get('retry') and (page:=retry_page(job)):
-            data['sourcePage']=page
+        if job.get('info'):
+            source=job_source(job)
+            pages=navigation_pages(source)
+            if pages:
+                data.update(pages,sourceId=source['sourceId'])
         if 'location' in job and not job.get('filename'):
             data['destination'] = job['location']['path']
         if job['state']=='Queued':
@@ -6817,6 +6941,10 @@ class Queue:
             data.update(redirects=job['redirects'],redirectHostChanged=job.get('redirectHostChanged',False))
         if job.get('hls'):
             data.update(segments=job['hls'].segments,segmentsDone=job.get('segmentsDone',0))
+            if job['state']=='Downloading' and not job.get('retry'):
+                for field in ('projectedBytes','projectedVideoBytes'):
+                    if job.get(field):
+                        data[field] = job[field]
             if job.get('retried410'):
                 data['retried410'] = True
             if job.get('timingRetry'):
@@ -6850,8 +6978,13 @@ class Queue:
             data['spaceError'] = job['spaceError']
         if stage:=job.get('recoveryStage'):
             data.update(recoveryStage=stage,recoveryStatus=job['recoveryStatus'])
-        speed, idle = ((None,None) if stage in ('waiting','checking','retaining')
-                       else job['meter'].read(data['received']))
+        if stage in ('waiting','checking','retaining'):
+            speed, idle, diagnostics = None, None, None
+        else:
+            limit = None if not stage and job['state']=='Checking alternatives' else bandwidth_bps
+            speed, idle, diagnostics = job['meter'].snapshot(data['received'],limit)
+        if diagnostics is not None:
+            data['transferDiagnostics'] = diagnostics
         if Queue.pausable(job):
             data['pausable'] = True
             data['held'] = bool(job.get('manual_hold'))

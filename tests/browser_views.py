@@ -92,8 +92,18 @@ def check_action_accessibility(js, click, click_node, layout, request):
             click('settings')
             click_node(f'[data-art="{theme}"]')
             for width in (332,431,560):
-                layout(width,460)
+                layout(width,460 if width==431 else 330)
                 click('videos')
+                click('reviewActionButton')
+                pointer=js("""const trigger=$('reviewActionButton'), popup=$('reviewActions');
+                    const style=getComputedStyle(trigger);
+                    return [root.activeElement===trigger,popup.matches(':popover-open'),
+                        trigger.getAttribute('aria-expanded'),style.outlineStyle,parseFloat(style.outlineWidth),
+                        style.color,style.backgroundColor,style.outlineColor,
+                        getComputedStyle($('reviewMenus').closest('#reviewToolbar')).backgroundColor];""")
+                assert pointer[:4]==[True,True,'true','solid'] and pointer[4]>=2,(theme,width,pointer)
+                click('reviewActionButton')
+                assert js("return $('reviewActionButton').getAttribute('aria-expanded')==='false'")
                 trigger=js("const button=$('reviewActionButton');button.focus();return button")
                 request('/element/'+next(iter(trigger.values()))+'/value',dict(text='\ue007'))
                 key('\ue004')  # Tab
@@ -102,16 +112,26 @@ def check_action_accessibility(js, click, click_node, layout, request):
                 review=js("""const menu=$('reviewActions'), bounds=menu.getBoundingClientRect();
                     const disabled=$('skipMatches'), available=$('dismissQueued'), help=$('skipMatchesHelp');
                     const marker=help.querySelector('.actionUnavailable'), markerStyle=getComputedStyle(marker);
-                    const surface=getComputedStyle(menu).backgroundColor;
+                    const bg=element=>getComputedStyle(element).backgroundColor;
+                    const surface=element=>bg(element.closest('.actionGroup'));
                     const headings=[...menu.querySelectorAll('h2')];
                     return {headings:headings.map(heading=>{const style=getComputedStyle(heading);
                               return [heading.textContent,style.fontSize,style.fontWeight]}),
-                        separators:[...menu.children].slice(1).every(group=>getComputedStyle(group).borderTopStyle==='solid'),
-                        text:[...[disabled,available].map(button=>[getComputedStyle(button).color,
-                            getComputedStyle(button).backgroundColor]),...[marker,help,...headings].map(element=>[
-                            getComputedStyle(element).color,surface])],
+                        groups:[...menu.children].every(group=>group.getAttribute('role')==='group' &&
+                            group.getAttribute('aria-labelledby')===group.firstElementChild.id &&
+                            getComputedStyle(group).borderTopStyle==='solid' &&
+                            getComputedStyle(group).paddingTop==='10px'),
+                        compact:available.getBoundingClientRect().width<available.parentNode.clientWidth-20 &&
+                            !!available.querySelector('.actionCount'),
+                        expanded:$('reviewActionButton').getAttribute('aria-expanded')==='true',
+                        targets:[...menu.querySelectorAll('button')].every(button=>{
+                            const rect=button.getBoundingClientRect(); return rect.width>=24 && rect.height>=24;
+                        }),
+                        text:[...[disabled,available,available.querySelector('.actionCount')].map(control=>
+                            [getComputedStyle(control).color,bg(control)]),
+                            ...[marker,help,...headings].map(element=>[getComputedStyle(element).color,surface(element)])],
                         edges:[disabled,available,root.activeElement].map(button=>[button===root.activeElement?
-                            getComputedStyle(button).outlineColor:getComputedStyle(button).borderColor,surface]),
+                            getComputedStyle(button).outlineColor:getComputedStyle(button).borderColor,surface(button)]),
                         sizes:[disabled,available].map(button=>getComputedStyle(button).fontSize),
                         solid:[disabled,available].every(button=>getComputedStyle(button).borderStyle==='solid'),
                         focus:{id:root.activeElement?.id, keyboard:root.activeElement?.matches(':focus-visible'),
@@ -130,7 +150,7 @@ def check_action_accessibility(js, click, click_node, layout, request):
                         accent:getComputedStyle(headings[0]).color};
                 """)
                 assert all(review[key] for key in ('visible','unavailable','available','solid','description',
-                                                   'separators')),(theme,width,review)
+                                                   'groups','compact','expanded','targets')),(theme,width,review)
                 focus=review['focus']
                 assert all(focus[key] for key in ('keyboard','enabled','inside','outlineWidth')) and focus['outline']!='none',(
                     theme,width,focus)
@@ -146,7 +166,12 @@ def check_action_accessibility(js, click, click_node, layout, request):
                 key('\ue015')  # ArrowDown
                 assert js("""return root.activeElement===[...$('reviewActions').querySelectorAll('button:enabled')][1]""")
                 key('\ue00c')  # Escape
-                assert js("return !$('reviewActions').matches(':popover-open') && root.activeElement===$('reviewActionButton')")
+                assert js("""return !$('reviewActions').matches(':popover-open') &&
+                    root.activeElement===$('reviewActionButton') &&
+                    $('reviewActionButton').getAttribute('aria-expanded')==='false'""")
+                click('reviewActionButton')
+                click_node('#reviewToolbar')
+                assert js("return !$('reviewActions').matches(':popover-open')")
                 click('done')
                 click_node('#entries .queueMore > summary')
                 completed=js("""const row=$('entries').firstElementChild;
@@ -162,8 +187,10 @@ def check_action_accessibility(js, click, click_node, layout, request):
                 assert completed['warning'] and completed['visible'],(theme,width,completed)
                 click_node('#entries .queueMore > summary')
                 for simulation in ('standard','grayscale','deuteranopia'):
-                    text=min(contrast(rgb(fg),rgb(bg),simulation) for state in (review,completed) for fg,bg in state['text'])
-                    edge=min(contrast(rgb(fg),rgb(bg),simulation) for state in (review,completed) for fg,bg in state['edges'])
+                    text=min(contrast(rgb(fg),rgb(bg),simulation)
+                             for fg,bg in review['text']+completed['text']+[pointer[5:7]])
+                    edge=min(contrast(rgb(fg),rgb(bg),simulation)
+                             for fg,bg in review['edges']+completed['edges']+[pointer[7:9]])
                     assert text>=4.5 and edge>=3,(theme,width,simulation,text,edge)
                     results.append((text,edge))
     finally:
@@ -193,18 +220,27 @@ def check_download_recovery(js, layout, until, job):
                 job.update(recoveryStage=stage,recoveryStatus=label,state=state,
                            received=10*MIB,total=20*MIB,bps=2*MIB)
                 if stage=='reuse':
-                    job.update(segments=12,segmentsDone=4,total=None)
+                    job.update(segments=12,segmentsDone=4,total=None,projectedBytes=30*MIB)
                 else:
+                    job.pop('projectedBytes',None)
                     job.pop('segments',None)
                     job.pop('segmentsDone',None)
                 until(lambda:js(record+f"return row.querySelector('.transferDetails > summary').innerText.includes({json.dumps(label)})"))
                 metrics=js(record+"""return {bar:row.querySelector('.percent')?.innerText ?? null,
                     figures:[...row.querySelectorAll('.figures span')].map(span=>span.innerText),
+                    columns:[...row.querySelectorAll('.figures span')].slice(0,3).map(span=>{
+                        const r=span.getBoundingClientRect();
+                        return [r.x,r.width,r.top-row.querySelector('.figures').getBoundingClientRect().top];
+                    }),
                     folded:!row.querySelector('.transferDetails').open, fits:row.scrollWidth<=row.clientWidth+1};""")
                 assert metrics['folded'] and metrics['fits'],(stage,width,metrics)
                 if stage=='reuse':
-                    assert metrics['bar']=='33.3%' and 'HLS 4/12' in metrics['figures'],(stage,width,metrics)
+                    assert metrics['figures'][0] in ('10.0 / ≈30.0 MiB','10.0 MiB / ≈30.0 MiB'),metrics
+                    assert metrics['bar']=='33.3%' and metrics['figures'][1:4]==[
+                        '2.0 MiB/s','ETA 10s','HLS 4/12'],(stage,width,metrics)
+                    columns=metrics['columns']
                 elif transfer:
+                    assert metrics['columns']==columns,(width,metrics,columns)
                     assert metrics['bar']=='50.0%' and {'2.0 MiB/s','ETA 5s'}<=set(metrics['figures']),(stage,width,metrics)
                 else:
                     assert metrics['bar'] is None and not metrics['figures'],(stage,width,metrics)
@@ -258,7 +294,8 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
     jobs=[]
     completed=[]
     for number,(title,height,total,received,speed) in enumerate(titles,1):
-        common=dict(id=f'demo{title}',number=number,title=title,height=height,destination=FOLDER,idle=0)
+        common=dict(id=f'demo{title}',number=number,title=title,height=height,destination=FOLDER,
+                    sourcePage=f'https://example.org/watch/{title.lower()}',idle=0)
         jobs.append(dict(common,ticket=f'{number:016x}',state='Downloading',total=total*MIB,
                          received=received*MIB,bps=speed*MIB,pausable=True))
         completed.append(dict(common,ticket=f'{number+10:016x}',state='Saved · tags embedded',
@@ -266,6 +303,7 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                               received=total*MIB,bps=speed*MIB,elapsedMs=total*1000//speed,
                               hasMetadata=True))
 
+    jobs[1].update(segments=20,segmentsDone=8,projectedBytes=jobs[1].pop('total'))
     jobs[0].update(initialHeight=1080,listedHeights=[720,1080],fixedQuality=False,
                    recovery='Link refreshed · 1080p selected',sourceChecks=['Previous link expired · HTTP 410'],
                    destination='/Downloads/'+'collection-'*15+'last')
@@ -402,8 +440,8 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             js("$('version').style.visibility='hidden';for(const box of $('results').querySelectorAll('.preview')) box.open=true")
             for view,nav,height,expected in (
                 ('review','videos',1125,('Time','Money','Download')),
-                ('progress','work',560,('Time','Money','60.0%','40.0%')),
-                ('saved','done',565,('Time [1080p].mp4','Money [720p].mp4','Open download folder')),
+                ('progress','work',820,('Time','Money','60.0%','40.0%')),
+                ('saved','done',820,('Time [1080p].mp4','Money [720p].mp4','Open download folder')),
                 ('settings','settings',786,('Video quality & review','Tabs & appearance','Privacy & diagnostics')),
             ):
                 if view!='review':
@@ -725,3 +763,112 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
         web.queue=previous
     print('PASS · durable queued dismissal and Undo through Firefox and helper restart')
     print('PASS · private review draft across Firefox and helper restart, selective recheck, edited tags and ordinary submission')
+    check_unavailable_dismissal(js,click,click_node,web,request,url,tmp,until,restart)
+
+
+def check_unavailable_dismissal(js,click,click_node,web,request,url,tmp,until,restart):
+    area=tmp/'unavailable-dismissal'
+    library=area/'library'
+    library.mkdir(parents=True)
+    prefs=area/'settings.json'
+    missing='https://example.org/watch/fixture-missing'
+    empty='https://example.org/watch/fixture-empty'
+    playable='https://example.org/watch/fixture-playable'
+    unrelated='https://other.example.org/playlists/fixture'
+    pages=[missing,empty,playable,unrelated]
+    landing=url+'/web/provider-draft-restart#'+quote('https://example.org/unavailable',safe='')
+
+    def page(_client,address,*_args,**_kwargs):
+        if address==missing:
+            raise pocket.Problem('HTTP 404',reason='http_error',status=404)
+        title='No media fixture' if address==empty else 'Playable fixture'
+        metadata={'@type':'VideoObject','url':address,'name':title}
+        media=[] if address==empty else [
+            dict(videoUrl='https://media.example.org/fixture-playable.mp4',quality=720),
+            dict(videoUrl='https://media.example.org/fixture-playable-lower.mp4',quality=480)]
+        assert address in (empty,playable),address
+        return (f'<link rel="canonical" href="{address}">'
+                '<script type="application/ld+json">'+json.dumps(metadata)+'</script>'
+                '<script>var playerConfig='+json.dumps(dict(mediaDefinitions=media))+'</script>')
+
+    def open_videos():
+        request('/url',{'url':landing})
+        until(lambda:js("return typeof window.openPocket==='function'"))
+        js('window.openPocket()')
+        until(lambda:js("return root && $('rights')?.checked"))
+
+    def paste():
+        until(lambda:js("return !$('pasteGroup').disabled"))
+        js(f'window.prompt=()=>{json.dumps(chr(10).join(pages))};')
+        click('pasteGroup')
+        until(lambda:js("return !$('pasteGroup').disabled && $('results').children.length===3"))
+
+    def pending_urls(count):
+        return js(f"return !$('attentionLinks').hidden && $('copyUrls').textContent==='Copy URLs ({count})'")
+
+    def copied_urls():
+        js("Object.defineProperty(navigator,'clipboard',{configurable:true,get(){throw new Error('Fallback fixture')}})")
+        click('copyUrls')
+        until(lambda:js("return !$('copyFallback').hidden"))
+        return js("return $('copyFallback').value.split('\\n')")
+
+    previous=web.queue
+    restart()
+    queue=web.queue=pocket.Queue(library,prefs=prefs)
+    queue.action(dict(op='settings',rights=True,dock='float'))
+    queue.action(dict(op='pause',paused=True))
+    try:
+        with patch.object(pocket.discovery,'read',side_effect=page):
+            open_videos()
+            paste()
+            click('filterExceptions')
+            until(lambda:pending_urls(3))
+            assert set(copied_urls())=={missing,empty,unrelated}
+            assert js("return root.querySelectorAll('.videoCard .dismissUnavailable:not([hidden])').length===2")
+            click_node(f'#results article:has(.reviewSource[href="{missing}"]) .dismissUnavailable')
+            assert js("return root.activeElement===$('undoDismissal')")
+            until(lambda:pending_urls(2))
+            assert set(copied_urls())=={empty,unrelated}
+            click('undoDismissal')
+            until(lambda:pending_urls(3))
+            assert set(copied_urls())=={missing,empty,unrelated}
+
+            click('filterSelected')
+            assert js("return [...$('results').children].filter(card=>!card.hidden).length===1")
+            click('reviewActionButton')
+            assert js("return !$('dismissUnavailable').disabled && $('dismissUnavailable').textContent.includes('2')")
+            click('dismissUnavailable')
+            until(lambda:queue.draft and len(queue.draft['dismissed'])==2)
+            assert js("return $('results').children.length===1 && $('results').textContent.includes('Playable fixture')")
+            assert queue.draft['attentionPages']==[unrelated]
+            assert not queue.waiting and not queue.pending and not queue.history
+            click('filterExceptions')
+            until(lambda:pending_urls(1))
+            assert copied_urls()==[unrelated]
+
+            restart()
+            queue=web.queue=pocket.Queue(library,prefs=prefs)
+            open_videos()
+            until(lambda:js("return !$('resumeReviewDraft').disabled && !$('savedReviewDraft').hidden"))
+            click('resumeReviewDraft')
+            until(lambda:js("return !$('undoDismissal').hidden && $('results').children.length===1"))
+            click('filterExceptions')
+            until(lambda:pending_urls(1))
+            assert copied_urls()==[unrelated]
+            click('undoDismissal')
+            until(lambda:pending_urls(3))
+            assert set(copied_urls())=={missing,empty,unrelated}
+            until(lambda:queue.draft and not queue.draft['dismissed'])
+
+            # Start from the same three links with a second saved dismissal.
+            click('reviewActionButton')
+            click('dismissUnavailable')
+            until(lambda:queue.draft and len(queue.draft['dismissed'])==2)
+            paste()
+            click('filterExceptions')
+            until(lambda:pending_urls(3))
+            assert set(copied_urls())=={missing,empty,unrelated}
+            assert not queue.waiting and not queue.pending and not queue.history
+    finally:
+        web.queue=previous
+    print('PASS · individual and bulk unavailable dismissal, copy URLs, Undo, helper restart and fresh review')
