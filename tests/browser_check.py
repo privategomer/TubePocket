@@ -5143,7 +5143,8 @@ unified-mid.m3u8
                 q.finish(job,'Explicit quality or audio unavailable')
             visit('https://example.org/home')
             click('work')
-            until(lambda:js("return !!$('entries').querySelector('a.viewVideo')"))
+            # Waiting and active tickets now have the same source control.
+            until(lambda:js("return $('entries').querySelector('.queueActions button:last-child')?.textContent==='Restart'"))
             assert js("""const link=$('entries').querySelector('a.viewVideo');
                 return [link.href,link.target,link.rel,!!$('entries').querySelector('.meter'),
                     $('entries').querySelector('.queueActions button:last-child').textContent]""")==[
