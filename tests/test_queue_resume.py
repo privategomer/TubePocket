@@ -702,6 +702,8 @@ class QueueResume(unittest.TestCase):
         stage.write_bytes(b'published fixture')
         self.assertEqual(self.q.publish(published,stage,dict(height=1080,width=1920)),'Saved')
         self.q.finish(published,'Saved')
+        checkpoint = pocket.session_row(self.q.history[0],completed=True)
+        self.assertEqual(checkpoint['sourcePage'],completed['sourcePage'])
         saved_file = self.library/published['filename']
 
         for job in (transfer,retry):
@@ -745,6 +747,7 @@ class QueueResume(unittest.TestCase):
         restored = self.q.action(dict(op='status'))
         self.assertFalse(restored['sessionError'])
         self.assertEqual([row['id'] for row in restored['completed']],[completed['id']])
+        self.assertEqual(restored['completed'][0]['sourcePage'],completed['sourcePage'])
         self.assertEqual(saved_file.read_bytes(),b'published fixture')
         if running.active.pop(transfer['id'],None):
             running.finish(transfer,'Cancelled')
@@ -805,6 +808,59 @@ class QueueResume(unittest.TestCase):
         for _ in range(2):
             self.assertFalse(self.q.action(dict(forget,recoveryKey=updated['recoveryKey']))['pending'])
 
+    def test_attention_ignores_healthy_holds_and_includes_saved_and_interrupted_once(self):
+        active = self.occupy_transfer_slot()
+        info, choice = self.info(11), self.info(12)
+        destination = self.destination()
+        self.q.action(self.submission(info,self.approved_row(info,destination),11))
+        self.q.action(self.approval([self.approved_row(choice,destination)]))
+        def check(expected):
+            status = self.q.action(dict(op='status'))
+            rows = self.q.action(dict(op='queueRecovery',attentionOnly=True))['rows']
+            self.assertEqual(status['attentionCount'],len(expected))
+            self.assertEqual(status['canRecover'],bool(expected))
+            self.assertEqual([row['id'] for row in rows],expected)
+            return rows
+        for paused in (False,True):
+            self.q.action(dict(op='pause',paused=paused))
+            check([choice['id']])
+        self.q.action(dict(op='hold',paused=True,id=active['id'],ticket=active['ticket']))
+        check([choice['id']])
+        self.q.finish(self.q.waiting.popleft(),'Network timeout')
+        failed,_ = check([info['id'],choice['id']])
+        self.assertEqual(failed['failure'],'Network timeout')
+        self.q.failed[info['id']]['userCancelled'] = True
+        check([choice['id']])
+        self.q.checkpoint()
+        self.restart()
+        # Once restarted, even a previously held transfer needs confirmation.
+        check([active['id'],choice['id']])
+        self.fetch.assert_not_called()
+
+    def test_source_navigation_uses_verified_pages_throughout_transfer(self):
+        job = self.occupy_transfer_slot()
+        page = self.info(900)['sourcePage']
+        for state in ('Queued','Downloading','Verifying','Saving'):
+            job['state'] = state
+            summary, = self.q.action(dict(op='status'))['jobs']
+            self.assertEqual(summary['sourcePage'],page)
+            self.assertNotIn(SIGNED_MEDIA,json.dumps(summary))
+        for invalid in (dict(multiple=True),dict(sourceWithheld=True),dict(sourceId='wrong')):
+            with patch.dict(job['info'],invalid):
+                self.assertNotIn('sourcePage',self.q.summary(job))
+        with patch.dict(job,url=page+'?signature=private'):
+            self.assertNotIn('sourcePage',self.q.summary(job))
+
+    def test_failed_redirect_has_the_same_public_aliases_in_status_and_attention(self):
+        original = f'https://{HOSTS["sb"]}/a/video/'
+        page = original+'example'
+        info = dict(page_info(page),id='a',originalPage=original)
+        self.q.action(self.submission(info,self.approved_row(info,self.destination()),1))
+        self.q.finish(self.q.waiting.popleft(),'Network timeout')
+        for op,field in (('status','jobs'),('queueRecovery','rows')):
+            row, = self.q.action(dict(op=op,attentionOnly=True))[field]
+            self.assertEqual((row['sourcePage'],row['originalPage']),(page,original))
+
     def test_review_visibility_follows_actionable_rows(self):
         self.occupy_transfer_slot()
         info = self.info(1)
@@ -814,7 +870,7 @@ class QueueResume(unittest.TestCase):
             status = self.q.action(dict(op='status'))
             rows = self.q.action(dict(op='queueRecovery',includeScheduled=True))['rows']
             self.assertEqual([r['state'] for r in rows],expected)
-            self.assertEqual(status['canRecover'],any('recoveryKey' in r for r in rows))
+            self.assertEqual(status['canRecover'],'failed' in expected)
 
         check(['running','waiting'])
         for _ in range(2):

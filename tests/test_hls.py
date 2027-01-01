@@ -1232,7 +1232,10 @@ class Reviews(unittest.TestCase):
         ticket = self.queue.waiting[0]['ticket']
         self.queue.action(dict(op='settings',preallocate=True))
         calls = []
+        estimates = []
         def reserve(fd,start,size):
+            job, = self.queue.active.values()
+            estimates.append((job.get('projectedBytes'),job.get('projectedVideoBytes')))
             calls.append((start,size,bodies[-1].tell()))
             if len(calls)==4:
                 raise OSError(errno.EDQUOT,'fixture')
@@ -1241,6 +1244,7 @@ class Reviews(unittest.TestCase):
         with patch.object(hls.os,'posix_fallocate',reserve),patch.object(self.queue,'pump'):
             job = self.run_next()
         self.assertEqual(calls,[(0,4,0),(4,6,0),(0,3,0),(3,5,0)])
+        self.assertEqual(estimates,[(None,None)]*4)
         self.assertEqual([body.tell() for body in bodies],[4,6,3,0])
         self.assertIn('quota',job['spaceError'])
         self.assertTrue(self.queue.paused)
@@ -1254,6 +1258,8 @@ class Reviews(unittest.TestCase):
         allocate.assert_not_called()
         assemble.assert_called_once()
         self.assertEqual(job['received'],18)
+        self.assertEqual(job['projectedBytes'],18)
+        self.assertNotIn('projectedVideoBytes',job)
         self.assertEqual([body.tell() for body in bodies[4:]],[4,6,3,5])
 
     def segment_fixture(self,count):
@@ -1261,6 +1267,25 @@ class Reviews(unittest.TestCase):
         self.net.files[self.mid]=(b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n'+
             b''.join(f'#EXTINF:1,\np{i}.ts\n'.encode() for i in range(count))+b'#EXT-X-ENDLIST\n')
         return list(hls.parse(self.net.files[self.mid],self.mid).segments)
+
+    def test_estimated_size_uses_segment_headers_without_counting_inflight_bytes_twice(self):
+        urls = self.segment_fixture(3)
+        projections = []
+        queue = self.queue
+        class Part(Response):
+            def read1(self,n):
+                job, = queue.active.values()
+                projections.append(queue.summary(job).get('projectedBytes'))
+                return super().read1(n)
+        for url,size in zip(urls,(100,200,60)):
+            self.net.files[url] = lambda size=size:Part(b'x'*size)
+        self.queue.action(dict(op='settings',hlsParallel=1))
+        self.queue.action(self.submit(self.select(0)))
+        with patch.object(hls,'run_assembly',side_effect=OSError):
+            job = self.run_next()
+        self.assertEqual(projections,[300,450,360])
+        self.assertEqual(job['received'],360)
+        self.assertNotIn('projectedBytes',self.queue.summary(job))
 
     def test_parallel_segment_window_and_ordered_reservations(self):
         for workers in (1,2,10):
@@ -1317,6 +1342,7 @@ class Reviews(unittest.TestCase):
                                                for i in range(len(chunks))])
                 self.assertEqual(job['received'],len(expected))
                 self.assertEqual(job['segmentsDone'],len(chunks))
+                self.assertEqual(job['projectedBytes'],len(expected))
                 self.assertEqual(pocket.Queue.summary(job)['hlsParallel'],workers)
 
     def test_parallel_resume_drops_completed_ranges_after_a_hole(self):

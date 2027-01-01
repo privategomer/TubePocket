@@ -1540,11 +1540,15 @@ def playlist_context(value):
     return dict(title=safe.get('playlist',''),tags=safe.get('tags',[]))
 
 
+def navigation_pages(source):
+    if (source.get('multiple') or source.get('sourceWithheld')
+            or not source.get('sourcePage','').startswith('https://')):
+        return {}
+    return {key:source[key] for key in ('sourcePage','originalPage') if key in source}
+
+
 def retry_page(job):
-    source=job_source(job)
-    page=source.get('sourcePage','')
-    if page.startswith('https://') and not source.get('multiple'):
-        return page
+    return navigation_pages(job_source(job)).get('sourcePage')
 
 
 def validate(item, config, *, reviewed=False, resolve_choice=None):
@@ -3745,6 +3749,7 @@ class Queue:
             if surviving is not None:
                 used.add((key,surviving))
                 slot = (slots[surviving] or {}) if surviving<len(slots) else {}
+                row.update(navigation_pages(stored_source(slot,key)))
                 if slot.get('unverifiedReason'):
                     row['unverifiedReason'] = slot['unverifiedReason']
                     manual_display(row,slot)
@@ -5875,6 +5880,11 @@ class Queue:
             if not state:
                 return
             row = session_row(item)
+            # Live choices can also be bound to a specific media rendition.
+            # Only the verified page aliases may reach navigation controls.
+            row.pop('sourcePage',None)
+            row.pop('originalPage',None)
+            row.update(navigation_pages(job_source(item)))
             row.update(item.get('resumeRecord',{}))
             if item.get('decision'):
                 row['mode'] = item['decision']['mode']
@@ -5898,6 +5908,26 @@ class Queue:
     def needs_recovery(self,state):
         # Waiting for a free slot in a running queue requires no user action.
         return state is not None and (state!='waiting' or self.paused)
+
+    def attention_items(self):
+        # Admitted tickets keep their individual pause and scheduling controls.
+        # After a restart no ticket survives, so pending choices need confirmation.
+        admitted = set(self.active)
+        admitted.update(job['id'] for job in self.waiting)
+        for job in reversed(self.failed.values()):
+            if job['id'] not in admitted and self.recovery_state(job)=='failed':
+                admitted.add(job['id'])
+                yield job,True
+        for item in self.pending_details():
+            if item['id'] not in admitted:
+                yield item,False
+
+    def attention_rows(self):
+        for item,live in self.attention_items():
+            row = self.recovery_row(item,live)
+            if live:
+                row['failure'] = item['state']
+            yield row
 
     def recovery_rows(self,include_scheduled=False):
         seen = set()
@@ -6036,7 +6066,7 @@ class Queue:
             pending = {item['id']:self.recovery_row(item) for item in self.pending_details()}
             for (choice,_),key in entries:
                 if not key or pending.get(choice['id'],{}).get('recoveryKey')!=key:
-                    raise Problem('Queue changed in another tab. Reopen Review & resume.')
+                    raise Problem('Queue changed in another tab. Reopen Resolve issues.')
         return [entry for entry,_ in entries]
 
     def recovery_action(self,data):
@@ -6044,6 +6074,10 @@ class Queue:
             if self.stopping or not self.config['rights'] or not self.session_path or self.session_error:
                 raise Problem('Check permission and private/session.json before recovering the queue.')
             if data['op']=='queueRecovery':
+                if type(data.get('attentionOnly',False)) is not bool:
+                    raise Problem(f"attentionOnly received {str(data['attentionOnly'])[:24]!r}. Use true or false.")
+                if data.get('attentionOnly'):
+                    return dict(rows=list(self.attention_rows()))
                 return dict(rows=list(self.recovery_rows(data.get('includeScheduled') is True)))
             if data['op']=='skipRecovery':
                 key = data.get('id')
@@ -6619,7 +6653,7 @@ class Queue:
                     raise Problem('Confirm permission before retrying')
                 prior = self.failed.get(data.get('id'))
                 if prior and prior['id'] in self.recovery_records:
-                    raise Problem('A newer selection is waiting. Review the saved queue before retrying.')
+                    raise Problem('A newer selection is waiting. Choose Resolve issues before retrying.')
                 if not prior or prior['ticket'] != data.get('ticket'):
                     note = 'This attempt was already handled'
                 elif self.stopping or len(self.waiting) >= 2*self.config['maxReview']:
@@ -6721,7 +6755,7 @@ class Queue:
                 if 'recoveryKey' in data and choice['id'] in self.pending:
                     current = next(item for item in self.pending_details() if item['id']==choice['id'])
                     if self.recovery_row(current)['recoveryKey']!=data['recoveryKey']:
-                        raise Problem('The saved choice changed. Reopen Review & resume.')
+                        raise Problem('The saved choice changed. Reopen Resolve issues.')
                 if choice in self.review_list() and data.get('pending')==self.review_list():
                     self.replace_pending({k:h for k,h in self.pending.items() if k!=choice['id']})
                     note = 'Saved choice forgotten. Current jobs and files kept.'
@@ -6820,11 +6854,11 @@ class Queue:
             unchanged = op=='status' and data.get('seenVersion')==self.seen_version
             if config['temporaryFolder']!=self.config['temporaryFolder']:
                 storage = dict(error='Temporary processing folder changed. Checking again…')
+            attention_count = sum(1 for _ in self.attention_items())
             return dict(settings=self.config, temporaryStorage=storage, discovery=True, scanBounds=SCAN_BOUNDS, embeddedComparison=True,
                         manualVerification=True,finishUpgrades=True,queueRecovery=bool(self.session_path),
                         unifiedRecovery=bool(self.session_path),
-                        canRecover=bool(self.pending or any(self.needs_recovery(self.recovery_state(j))
-                                       for j in itertools.chain(pending,self.failed.values()))),
+                        attentionCount=attention_count,canRecover=bool(attention_count),
                         reviewRecovery=True,reviewDraftAvailable=self.draft is not None or self.draft_error,
                         indexProgress=self.index_progress(),folderVersion=self.folder_version, helperVersion=VERSION, helperBuild=BUILD,
                         destination=location,
@@ -6889,8 +6923,11 @@ class Queue:
             data['sourceChecks'] = list(job['sourceChecks'])
         if (job.get('filename') or job.get('unverifiedPath')) and 'measuredWidth' in job:
             data.update(measuredHeight=job['measuredHeight'],measuredWidth=job['measuredWidth'])
-        if job.get('retry') and (page:=retry_page(job)):
-            data['sourcePage']=page
+        if job.get('info'):
+            source=job_source(job)
+            pages=navigation_pages(source)
+            if pages:
+                data.update(pages,sourceId=source['sourceId'])
         if 'location' in job and not job.get('filename'):
             data['destination'] = job['location']['path']
         if job['state']=='Queued':
@@ -6900,6 +6937,10 @@ class Queue:
             data.update(redirects=job['redirects'],redirectHostChanged=job.get('redirectHostChanged',False))
         if job.get('hls'):
             data.update(segments=job['hls'].segments,segmentsDone=job.get('segmentsDone',0))
+            if job['state']=='Downloading' and not job.get('retry'):
+                for field in ('projectedBytes','projectedVideoBytes'):
+                    if job.get(field):
+                        data[field] = job[field]
             if job.get('retried410'):
                 data['retried410'] = True
             if job.get('timingRetry'):
