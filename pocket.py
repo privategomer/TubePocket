@@ -200,8 +200,8 @@ def folder_issue(exc):
 
 DOWNLOAD_FOLDER_SETTING = 'Settings → Folders & filenames → Download folder'
 TAG_ROUTE_SETTING = 'Settings → Folders & filenames → Route downloads by tag'
-REVIEW_LIMIT_SETTING = 'Settings → Video quality & review → Maximum videos per review'
-RESERVE_SPACE_SETTING = 'Settings → Queue & speed → Reserve disk space before each download'
+REVIEW_LIMIT_SETTING = 'Settings → Video quality & review → Advanced → Maximum videos per review'
+RESERVE_SPACE_SETTING = 'Settings → Queue & speed → Advanced → Reserve disk space before each download'
 REFRESH_FOLDERS_SETTING = 'Settings → Duplicates & upgrades → Refresh'
 
 

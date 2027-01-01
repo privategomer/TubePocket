@@ -1725,7 +1725,7 @@ pocket.main('activated')
             queue.action(data)
         self.assertEqual(str(rejected.exception),
                          '380 videos exceed the limit of 250. Change Settings → Video quality & review → '
-                         'Maximum videos per review')
+                         'Advanced → Maximum videos per review')
         self.assertFalse(queue.waiting)
 
     def test_download_folder_unavailable(self):

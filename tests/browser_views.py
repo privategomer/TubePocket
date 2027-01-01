@@ -92,8 +92,18 @@ def check_action_accessibility(js, click, click_node, layout, request):
             click('settings')
             click_node(f'[data-art="{theme}"]')
             for width in (332,431,560):
-                layout(width,460)
+                layout(width,460 if width==431 else 330)
                 click('videos')
+                click('reviewActionButton')
+                pointer=js("""const trigger=$('reviewActionButton'), popup=$('reviewActions');
+                    const style=getComputedStyle(trigger);
+                    return [root.activeElement===trigger,popup.matches(':popover-open'),
+                        trigger.getAttribute('aria-expanded'),style.outlineStyle,parseFloat(style.outlineWidth),
+                        style.color,style.backgroundColor,style.outlineColor,
+                        getComputedStyle($('reviewMenus').closest('#reviewToolbar')).backgroundColor];""")
+                assert pointer[:4]==[True,True,'true','solid'] and pointer[4]>=2,(theme,width,pointer)
+                click('reviewActionButton')
+                assert js("return $('reviewActionButton').getAttribute('aria-expanded')==='false'")
                 trigger=js("const button=$('reviewActionButton');button.focus();return button")
                 request('/element/'+next(iter(trigger.values()))+'/value',dict(text='\ue007'))
                 key('\ue004')  # Tab
@@ -102,16 +112,26 @@ def check_action_accessibility(js, click, click_node, layout, request):
                 review=js("""const menu=$('reviewActions'), bounds=menu.getBoundingClientRect();
                     const disabled=$('skipMatches'), available=$('dismissQueued'), help=$('skipMatchesHelp');
                     const marker=help.querySelector('.actionUnavailable'), markerStyle=getComputedStyle(marker);
-                    const surface=getComputedStyle(menu).backgroundColor;
+                    const bg=element=>getComputedStyle(element).backgroundColor;
+                    const surface=element=>bg(element.closest('.actionGroup'));
                     const headings=[...menu.querySelectorAll('h2')];
                     return {headings:headings.map(heading=>{const style=getComputedStyle(heading);
                               return [heading.textContent,style.fontSize,style.fontWeight]}),
-                        separators:[...menu.children].slice(1).every(group=>getComputedStyle(group).borderTopStyle==='solid'),
-                        text:[...[disabled,available].map(button=>[getComputedStyle(button).color,
-                            getComputedStyle(button).backgroundColor]),...[marker,help,...headings].map(element=>[
-                            getComputedStyle(element).color,surface])],
+                        groups:[...menu.children].every(group=>group.getAttribute('role')==='group' &&
+                            group.getAttribute('aria-labelledby')===group.firstElementChild.id &&
+                            getComputedStyle(group).borderTopStyle==='solid' &&
+                            getComputedStyle(group).paddingTop==='10px'),
+                        compact:available.getBoundingClientRect().width<available.parentNode.clientWidth-20 &&
+                            !!available.querySelector('.actionCount'),
+                        expanded:$('reviewActionButton').getAttribute('aria-expanded')==='true',
+                        targets:[...menu.querySelectorAll('button')].every(button=>{
+                            const rect=button.getBoundingClientRect(); return rect.width>=24 && rect.height>=24;
+                        }),
+                        text:[...[disabled,available,available.querySelector('.actionCount')].map(control=>
+                            [getComputedStyle(control).color,bg(control)]),
+                            ...[marker,help,...headings].map(element=>[getComputedStyle(element).color,surface(element)])],
                         edges:[disabled,available,root.activeElement].map(button=>[button===root.activeElement?
-                            getComputedStyle(button).outlineColor:getComputedStyle(button).borderColor,surface]),
+                            getComputedStyle(button).outlineColor:getComputedStyle(button).borderColor,surface(button)]),
                         sizes:[disabled,available].map(button=>getComputedStyle(button).fontSize),
                         solid:[disabled,available].every(button=>getComputedStyle(button).borderStyle==='solid'),
                         focus:{id:root.activeElement?.id, keyboard:root.activeElement?.matches(':focus-visible'),
@@ -130,7 +150,7 @@ def check_action_accessibility(js, click, click_node, layout, request):
                         accent:getComputedStyle(headings[0]).color};
                 """)
                 assert all(review[key] for key in ('visible','unavailable','available','solid','description',
-                                                   'separators')),(theme,width,review)
+                                                   'groups','compact','expanded','targets')),(theme,width,review)
                 focus=review['focus']
                 assert all(focus[key] for key in ('keyboard','enabled','inside','outlineWidth')) and focus['outline']!='none',(
                     theme,width,focus)
@@ -146,7 +166,12 @@ def check_action_accessibility(js, click, click_node, layout, request):
                 key('\ue015')  # ArrowDown
                 assert js("""return root.activeElement===[...$('reviewActions').querySelectorAll('button:enabled')][1]""")
                 key('\ue00c')  # Escape
-                assert js("return !$('reviewActions').matches(':popover-open') && root.activeElement===$('reviewActionButton')")
+                assert js("""return !$('reviewActions').matches(':popover-open') &&
+                    root.activeElement===$('reviewActionButton') &&
+                    $('reviewActionButton').getAttribute('aria-expanded')==='false'""")
+                click('reviewActionButton')
+                click_node('#reviewToolbar')
+                assert js("return !$('reviewActions').matches(':popover-open')")
                 click('done')
                 click_node('#entries .queueMore > summary')
                 completed=js("""const row=$('entries').firstElementChild;
@@ -162,8 +187,10 @@ def check_action_accessibility(js, click, click_node, layout, request):
                 assert completed['warning'] and completed['visible'],(theme,width,completed)
                 click_node('#entries .queueMore > summary')
                 for simulation in ('standard','grayscale','deuteranopia'):
-                    text=min(contrast(rgb(fg),rgb(bg),simulation) for state in (review,completed) for fg,bg in state['text'])
-                    edge=min(contrast(rgb(fg),rgb(bg),simulation) for state in (review,completed) for fg,bg in state['edges'])
+                    text=min(contrast(rgb(fg),rgb(bg),simulation)
+                             for fg,bg in review['text']+completed['text']+[pointer[5:7]])
+                    edge=min(contrast(rgb(fg),rgb(bg),simulation)
+                             for fg,bg in review['edges']+completed['edges']+[pointer[7:9]])
                     assert text>=4.5 and edge>=3,(theme,width,simulation,text,edge)
                     results.append((text,edge))
     finally:

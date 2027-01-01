@@ -1672,7 +1672,7 @@ def check_scan_limits(js,click,web,request,url,tmp):
         def matches():
             return js("return [...$('results').querySelectorAll('.match')].map(n=>!n.hidden)")
         def enter_limit(name,value):
-            js("$('scanBounds').open=true")
+            js("$('advancedDuplicates').open=true")
             field=js(f"return $({json.dumps(name)})")
             target='/element/'+next(iter(field.values()))
             request(target+'/clear',{})
@@ -1980,7 +1980,7 @@ def check_duplicate_candidates(js,click,clickNode,web,request,url,tmp):
             assert match(two) and not match(one)
 
             click('settings')
-            field=js("$('settingsDuplicates').open=$('scanBounds').open=true;return $('scanDepth')")
+            field=js("$('settingsDuplicates').open=$('advancedDuplicates').open=true;return $('scanDepth')")
             field='/element/'+next(iter(field.values()))
             request(field+'/clear',{})
             request(field+'/value',{'text':'0'})

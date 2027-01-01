@@ -16,7 +16,7 @@ TubePocket looks for direct MP4, WebM and M4V files and complete, unencrypted on
 | **Actions → Dismiss → Below configured minimum** | Uses the current minimum. Across all filters, hide unchecked videos whose best confirmed quality falls below it, even with an incomplete source list. Unknown qualities and checked overrides stay visible. Use **Undo** to restore the last dismissed group in the current review. Dismissals apply only to this review and its draft. A fresh review shows the videos again |
 | **Collect tabs** / **Refresh** | Use the toolbar above the video list in a normal Firefox window, including grouped container tabs. **Refresh** updates a tab review. **Back to page** returns to the current page. A later session update can add missing tabs unchecked |
 | **Paste links** / **Review playlist** | Paste mixed single-video links, including public PH, SB, XV and XH pages. Open TubePocket or select **Videos** on a playlist to begin. Paste and Collect skip playlists |
-| **Settings → Video quality & review → Maximum videos per review** | A positive whole number, initially 250. An oversized review stops before individual page lookups. Increase the limit on the same page to retry. A playlist reporting 398 requires at least 398 even if fewer links are visible |
+| **Settings → Video quality & review → Advanced → Maximum videos per review** | A positive whole number, initially 250. An oversized review stops before individual page lookups. Increase the limit on the same page to retry. A playlist reporting 398 requires at least 398 even if fewer links are visible |
 | **All** / **Upgrades** / **Up to date** / **Selected** | The count beside **Download** includes checked videos hidden by the filter. Click **Show selected** to inspect them. **Select visible** changes only eligible videos in the current view. **Upgrades** has a separate selection and a **Review upgrades** button |
 | **Needs attention** | Check failed videos, unresolved destinations and uncertain matches. Use **View video** on a card or **Copy URLs** for outstanding links, including unvisited pages. Copied addresses may contain private information |
 | **Tags & metadata** / **Show details** | Expand **Tags & metadata** on one video and then **Diagnostics** to see its **Source**, including the media host and filename without the query string. **Show details** expands details across the review |
@@ -25,7 +25,7 @@ TubePocket looks for direct MP4, WebM and M4V files and complete, unencrypted on
 
 The filter menu shows a count for each view. **Actions** keeps the same four groups. **Quality & duplicates** checks files, reviews filename matches and starts upgrade review. **Selection → Uncheck matches** clears visible, checked comparison-folder matches that have no saved history. **Dismiss** hides eligible videos across filters. **Editing** contains review tags, the filename pattern and destination conflicts. Counts and inline explanations show which actions are available. Use the arrow keys to move through a menu, Enter to choose and Escape to close it. Progress, cancellation and Undo stay visible outside the menus. Review dialogs keep their actions, selection counts and warnings visible while you scroll through the choices.
 
-Video cards keep the title, selection, thumbnail, quality and source action together. Status messages appear below those controls. Use **View video** or click the thumbnail to return to its matching source tab. If there is no unique live match, TubePocket offers a choice or opens the validated source page in a new tab. If Firefox needs another click, choose **Open in new tab**. The review keeps its position and edits.
+Video cards keep the title, selection, thumbnail, quality and source action together. Status messages appear below those controls. Use **View video** or click the thumbnail to return to its matching source tab. If multiple tabs match, choose a tab. When no matching tab is available, TubePocket opens the validated source page in a new tab. If Firefox needs another click, choose **Open in new tab**. The review keeps its position and edits. Right-click the source action and choose **Copy URL** to copy the page address. If Firefox blocks clipboard access, press **Ctrl+C** on the selected address.
 
 Thumbnails are controlled by **Settings → Tabs & appearance → Show video thumbnails**. The default is off, and TubePocket makes no thumbnail requests while it is off. When enabled, the helper fetches verified images for visible and nearby cards over HTTPS without sending browser cookies. Each review requests up to two images at once and reuses them while you work. An unavailable image does not make a video unavailable. Artwork is not stored persistently.
 
@@ -37,7 +37,7 @@ Choose **Request download** to wait for checks and decisions on the current sele
 
 Changing a requested selection, source or permission can cancel the request. A restored review can resume checks and reconcile receipts. It never restores permission to submit the remaining videos.
 
-The helper allows two media reviews at once across tabs. **Settings → Video quality & review → Same-site lookup delay (seconds)** controls the interval between new page lookups on the same provider, including retries and resumed reviews. It defaults to 1 second and accepts 0.25 to 30 seconds. Different providers can overlap. Direct media links and reusable results skip the page delay. A provider refusal or required wait takes precedence.
+The helper allows two media reviews at once across tabs. **Settings → Video quality & review → Advanced → Same-site lookup delay (seconds)** controls the interval between new page lookups on the same provider, including retries and resumed reviews. It defaults to 1 second and accepts 0.25 to 30 seconds. Different providers can overlap. Direct media links and reusable results skip the page delay. A provider refusal or required wait takes precedence.
 
 Choose **Stop review** on a playlist, pasted links or collected tabs to work with the finished cards. The reviewed count includes cards you later download or dismiss. **Resume review** picks up unfinished entries in source order, including interrupted checks. You can switch panels or download all available results in the meantime. After a reload or restart, choose **Resume review** to recover the saved draft. TubePocket checks permission again before it resumes.
 
@@ -58,7 +58,7 @@ Folder matches appear as cards arrive during a playlist or group review. TubePoc
 | Setting or result | What to check |
 | --- | --- |
 | **Settings → Duplicates & upgrades → + Add folder** | Add up to eight existing folders. Filename checks start at the top level. Turn on **Include subfolders** for nested folders. Add other mounts separately |
-| **Settings → Duplicates & upgrades → Advanced folder scan limits → Maximum scan depth** or **Maximum entries per folder scan** | Defaults are 24 levels and 20,000 entries per root. Raise them independently to 128 and 100,000. The root is depth 0. Skipped entries count. Settings identifies limits reached |
+| **Settings → Duplicates & upgrades → Advanced → Maximum scan depth** or **Maximum entries per folder scan** | Defaults are 24 levels and 20,000 entries per root. Raise them independently to 128 and 100,000. The root is depth 0. Skipped entries count. Settings identifies limits reached |
 | **Check metadata** / **Check embedded tags** | Find renamed videos using adjacent TubePocket JSON or tags inside the media. Keep paired names together, such as `Echoes.mp4` and `Echoes.json`. A partial check can still find matches |
 | **Folder candidates** | Inspect full paths and match reasons. **Copy path** copies a filename with its path. **Open containing folder** requires a recent check and unchanged file and folder |
 | **Ignore matches** / **Use matches** | Exempt one row from folder matches in this review or restore those checks. Its quality and history still apply. **Uncheck matches** skips matching rows in bulk |
@@ -99,7 +99,7 @@ TubePocket checks the published file at the approved higher quality and rechecks
 5. The dialog closes immediately. Follow the current title, position and queued count in the panel. Choose **Skip video** during an availability check to move on. **Stop queueing** stops further submissions. A request already sent can still finish, and accepted downloads stay queued
 6. Expand **Upgrade issues** in Videos to see skipped videos and failed checks. A timed-out check leaves that video in review and the batch moves on. A lost connection, missing queue receipt or changed permission stops submission. Check Queue and Completed before retrying
 
-**Settings → Duplicates & upgrades → File review lifetime** accepts 10 to 1440 whole minutes and defaults to 120. The timer starts separately when each check finishes. Stream choices have a separate ten-minute lifetime. A stale quality stays visible for review. Check the affected file again before relying on it. The helper can reuse a recent measurement after reopening the same unchanged file for the same source. A new permission scope, changed file or expired measurement requires a fresh check.
+**Settings → Duplicates & upgrades → Advanced → File review lifetime (minutes)** accepts 10 to 1440 whole minutes and defaults to 120. The timer starts separately when each check finishes. Stream choices have a separate ten-minute lifetime. A stale quality stays visible for review. Check the affected file again before relying on it. The helper can reuse a recent measurement after reopening the same unchanged file for the same source. A new permission scope, changed file or expired measurement requires a fresh check.
 
 Bulk checks inspect at most two files at a time and use the existing folder access and scan limits. A cancelled, partial or failed check can leave some copies unmeasured. Check the reported issues before approving a replacement. TubePocket applies the same file verification and permanent-removal safeguards as for an individual upgrade. Completing an earlier upgrade can invalidate measurements of affected files. Unrelated valid measurements can still be used.
 
@@ -183,8 +183,8 @@ After a group submission, return to **Videos** to continue the same playlist, pa
 - To keep active transfers and saved choices, expand **List maintenance**. The clear button names the waiting jobs or past attempts it will remove and shows what stays. When clearing would cancel the same jobs as **Cancel entire queue**, only one action appears. If every attempt is cancelled, choose **Clear cancelled attempts**. You can also restart an individual cancelled attempt before clearing it
 - **Edit waiting tags** applies to the waiting jobs you select. Choose **Select all** or **Select none** to change the current selection. Jobs that join later stay unchecked. **Merge** adds tags and updates matching keys. **Replace** sets the entire list, including an empty list. **Remove** matches exact, case-sensitive tags and complete `key=value` pairs. If a selected ticket has started or left the queue, select the waiting jobs again
 - **Reset waiting tags** restores each selected job’s tags at queue entry, including any review edits. Its approved folder stays fixed. A helper restart retains the effective tags and ends the previous ticket’s reset history
-- **Simultaneous downloads** starts at two videos. **Stream segments per video** starts at two requests per stream. **Speed limit (KiB/s)** limits all transfers together. Zero means unlimited
-- **Reserve disk space before each download** can catch low space early. Allow extra space for assembly and embedding
+- **Simultaneous downloads** starts at two videos. **Queue & speed → Advanced → Stream segments per video** starts at two requests per stream. **Speed limit (KiB/s)** limits all transfers together. Zero means unlimited
+- **Queue & speed → Advanced → Reserve disk space before each download** can catch low space early. Allow extra space for assembly and embedding
 - **Settings → Queue & speed → When Firefox closes** lets the queue keep running by default, pause immediately or finish active downloads then pause. With Firefox closed, the helper can exit after 60 idle seconds
 
 For a stream, **Diagnostics** can identify a missing video or audio segment. A listed resolution means the page advertises it. If the server cannot deliver the segments, try **Restart** for a fresh source or review another available quality.
@@ -231,7 +231,7 @@ Check each identity and the listed differences in duration, tracks and metadata.
 
 ## Completed and history
 
-**Completed** shows the latest 100 results. **Open download folder** opens the current normal folder. For a remembered page, expand **Full source URL** or choose **Open source page**. Right-click **Open source page** and choose **Copy URL** to copy the selected address.
+**Completed** shows the latest 100 results. **Open download folder** opens the current normal folder. For a remembered page, expand **Full source URL** or choose **Open source page** to return to its matching tab or open the page in a new tab. Right-click **Open source page** and choose **Copy URL** to copy the selected address.
 
 The filter and available batch actions stay above the list as you scroll. Each filter counts matching saves across the full list. A save can appear in several filters.
 
@@ -259,11 +259,11 @@ Choose **Actions → Open file** to open the saved video in your default applica
 
 | Settings group | Controls |
 | --- | --- |
-| **Video quality & review** | Automatic quality checks, minimum resolution, per-video quality, review size, same-site lookup delay and playable unverified files |
+| **Video quality & review** | Automatic quality checks, minimum resolution, per-video quality and playable unverified files. Advanced controls review size and same-site lookup delay |
 | **Folders & filenames** | Download folder, filename pattern and length, tag-based destinations |
-| **Duplicates & upgrades** | Comparison folders, removal preference, file review lifetime and advanced folder scan limits |
+| **Duplicates & upgrades** | Comparison folders and removal preference. Advanced controls file review lifetime and folder scan limits |
 | **Tags & metadata** | Matching JSON, embedded tags and source URL inclusion |
-| **Queue & speed** | Simultaneous downloads, bandwidth, Firefox exit behavior, advanced stream limits, disk reservation and partial cleanup |
+| **Queue & speed** | Simultaneous downloads, bandwidth, Firefox exit behavior and partial cleanup. Advanced controls stream segments per video and disk reservation |
 | **Tabs & appearance** | Sticky panel, closing verified tabs, thumbnails and artwork |
 | **Privacy & diagnostics** | Site-name retry, private events, logging for the current page and log cleanup |
 

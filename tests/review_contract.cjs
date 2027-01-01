@@ -313,11 +313,11 @@ async function bulkReview(){
   assert.equal(view.bulkCopies(row)[0].linked,true);
   let expire;
   const buttons={rights:{checked:true},pattern:{checkValidity:()=>true}};
-  Object.assign(view,{el:()=>({}),scheduleProgress(){},upgradeBatch:null,routing:()=>false,settingErrors:new Map(),controlHelp(){}});
+  Object.assign(view,{el:(_tag,text)=>actionTestNode(text),scheduleProgress(){},upgradeBatch:null,routing:()=>false,settingErrors:new Map(),controlHelp(){}});
   vm.runInNewContext(section("function presentAction(","function visibleBulkRows("),view);
   Object.assign(view,{online:true,current:"page",location:{href:"page"},busy:false,inspectingCopies:0,
     reviewTags:{},displayedRows:()=>[row],matchLabel:()=>{},renderFolderCandidates:()=>{},
-    shadow:{querySelector:()=>null},$:key=>buttons[key]??={dataset:{},replaceChildren(){}},clearTimeout:()=>{},
+    shadow:{querySelector:()=>null},$:key=>buttons[key]??=actionTestNode(),clearTimeout:()=>{},
     setTimeout:(callback,ms)=>{assert.equal(ms,1000);expire=callback;}});
   Object.assign(view.snapshot,{candidateInspection:true,candidateUpgrade:true,destination:{path:"/test"},settings:{rights:true}});
   view.bulkCheck={review:view.reviewTags,href:"page",version:"one",total:2,done:2,failures:[]};
@@ -744,14 +744,19 @@ async function run(){
   await assert.rejects(review(input(1080)),{name:"AbortError"});
   console.log("PASS: review identity, cleanup at both tabs, unknown resolution, bounded retry, refusal and permission");
 }
+function actionTestNode(text=""){
+  return {textContent:text,dataset:{},classList:{add(){}},setAttribute(name,value){this[name]=value;},
+    append(...items){this.textContent+=items.map(item=>item.textContent??item).join("");},
+    replaceChildren(...items){this.textContent="";this.append(...items);}};
+}
 function compactReview(){
-  const nodes={},get=id=>nodes[id]??={dataset:{},replaceChildren(){},setAttribute(name,value){this[name]=value;}};
+  const nodes={},get=id=>nodes[id]??=actionTestNode();
   get("dismissCurrent").textContent="Up-to-date";
   get("dismissLow").textContent="Below configured minimum";
   get("dismissQueued").textContent="Already queued";
   const rows=Array.from({length:359},(_,i)=>({key:i,kind:i<73?"current":i<352?"attention":"new",
     check:{checked:i>=73 && (i<320 || i>=352)},card:{remove(){}}}));
-  const view={rows,$:get,el:()=>({}),click:(button,fn)=>button.click=fn,shadow:{},hlsRow:null,
+  const view={rows,$:get,el:(_tag,text)=>actionTestNode(text),click:(button,fn)=>button.click=fn,shadow:{},hlsRow:null,
     inQueue:new Map(),controlHelp:(id,text)=>get(id).textContent=text,bulkReady:()=>true,
     checkedFolderMatches:()=>[],reviewAccessIssue:()=>"",
     tagKey:r=>r.key,reviewIssue:()=>null,reviewClassification:r=>r.kind,duplicateEvidence:r=>r,
@@ -900,15 +905,33 @@ async function copySources(){
   const menu={style:{},items:[],setAttribute(){},hidePopover(){this.open=false;},showPopover(){this.open=true;},
     replaceChildren(...items){this.items=items;},append(item){this.items.push(item);},contains(b){return this.items.includes(b);},
     matches(){return this.open;},querySelector(){return this.items[0];}};
-  const anchor={href:address,getBoundingClientRect:()=>({left:1,top:1})};
+  const anchor={href:address,focus(){},getBoundingClientRect:()=>({left:1,top:1})};
   const event={isTrusted:true,target:{closest:()=>anchor},preventDefault(){}};
   const copied=[];
   const clipboard={writeText:async text=>copied.push(text)};
   const view={menu,el:(tag,text)=>({tag,text,focus(){},setAttribute(){},select(){this.selected=this.value;}}),
-    $:()=>anchor,navigator:{clipboard},click:(b,fn)=>b.click=fn,clamp:()=>0,innerWidth:332,innerHeight:600,
-    URL,videoPageURL:value=>new URL(value),providerPage:()=>false,xvId:()=>null,note(){}};
+    location:{href:address},rowMenuSource:null,rowMenuInvoker:null,navigator:{clipboard},click:(b,fn)=>b.click=fn,clamp:()=>0,innerWidth:332,innerHeight:600,
+    URL,videoPageURL:value=>new URL(value),providerPage:()=>false,xvId:()=>null,
+    playlistPage:url=>url.pathname.startsWith("/playlist/"),note(){}};
   vm.runInNewContext(section("function safeRecoveryPage(","function pastedPage(")+
-    section("function showRowMenu(",'$("reopenSaved").oncontextmenu='),view);
+    section("function videoAddress(","function viewPages(")+section("function videoLink(","async function videoTabs(")+section("function sourcePages(","const artworkTargets=")+
+    section("function validateSourceMenu(","shadow.addEventListener(\"pointerdown\"")+section("function showRowMenu(","function removeJob("),view);
+  assert.deepEqual([...view.sourcePages([address,address+"#t=12",undefined,
+    "https://example.org/video.mp4","https://example.org/watch/secret/token/123",
+    "https://example.org/playlist/test","https://example.org/watch/demo?signature=hidden",
+    "https://viewer:secret@example.org/watch/demo","https://example.org\\watch/demo",
+    " "+address,"javascript:alert(1)", "/watch/demo"])],[address]);
+  const originalElement=view.el;
+  view.el=(...args)=>Object.assign(originalElement(...args),{items:[],append(item){this.items.push(item);},addEventListener(){},replaceChildren(){}});
+  for(const missing of [undefined,null,"https://cdn.example.org/file.mp4","https://example.org/playlist/test"]){
+    const group=view.sourceControls(missing);
+    const [trigger,reason]=group.items;
+    assert.equal(trigger.tag,"button");
+    assert.equal(trigger.disabled,true);
+    assert.equal(trigger.text,"Open source");
+    assert.equal(reason.text,"Source page unavailable");
+  }
+  vm.runInNewContext("sourceMenus.set(anchor,()=>videoAddress(anchor.href))",Object.assign(view,{anchor}));
   const show=()=>view.showRowMenu(event,anchor);
   show();
   assert.equal(copied.length,0);
@@ -924,6 +947,9 @@ async function copySources(){
   await menu.items[0].click();
   assert.equal(menu.items[1].selected,anchor.href);
   assert.equal(menu.items[1].readOnly,true);
+  anchor.href=address;
+  view.validateSourceMenu();
+  assert.equal(menu.open,false);
   let deny;
   clipboard.writeText=()=>new Promise((resolve,reject)=>{deny=reject;});
   show();
@@ -1195,7 +1221,7 @@ async function transferControls(){
     recovery:"Link refreshed · 720p selected",sourceChecks:["Previous link expired · HTTP 410"],initialHeight:720};
   const view={shadow:{},resumeDialog:null,submitting:false,el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
     snapshot:{jobs:[job],completed:[],events:[],seen:{},settings:{rights:true}},
-    waitingTagTickets:new Set(),waitingTagBusy:false,inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},
+    waitingTagTickets:new Set(),waitingTagBusy:false,inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},validateSourceMenu(){},
     send:async data=>{sent.push(data);return {note:"ok"};},note(){}};
   vm.runInNewContext(section("function inactive(item)","function confirmQueueRemoval(")+
     section("function waitingJobs()","for(const all of [true,false])")+
