@@ -1278,6 +1278,35 @@ async function transferControls(){
   job.sourceChecks=[];
   view.renderQueue();
   assert(!find(".queueTechnical"));
+  job.transferDiagnostics={kind:"hls",track:"audio",bandwidthBps:0,activeReaders:2,
+    completed:false,networkReadMs:250,coordinationMs:0,url:"https://example.org/synthetic"};
+  view.renderQueue();
+  const diagnostics=()=>find(".transferDiagnostics").children.map(n=>n.textContent);
+  assert.deepEqual(diagnostics().slice(0,5),["Transfer type · HLS","Transfer track · Audio",
+    "Queue bandwidth limit · Unlimited","Active readers · 2","Recent transfer rate · 128 B/s"]);
+  assert(diagnostics().includes("Network reads · 250 ms"));
+  assert(diagnostics().includes("Reader coordination · 0 ms"));
+  assert(diagnostics().includes("Request setup · Unavailable"));
+  assert(diagnostics().includes("Disk writes · Unavailable"));
+  assert(!diagnostics().some(text=>text.includes("https://")));
+  const diagnosticFold=find(".queueTechnical");
+  diagnosticFold.open=true;
+  job.transferDiagnostics.networkReadMs=500;
+  job.bps=0;
+  view.renderQueue();
+  assert.equal(find(".queueTechnical"),diagnosticFold);
+  assert(diagnosticFold.open && diagnostics().includes("Network reads · 500 ms"));
+  assert(diagnostics().includes("Recent transfer rate · 0 B/s"));
+  Object.assign(job.transferDiagnostics,{kind:"direct",track:"file",completed:true,
+    bandwidthBps:2048,activeReaders:0});
+  job.bps=128;
+  view.renderQueue();
+  assert(diagnostics().includes("Queue bandwidth limit · 2.0 KiB/s"));
+  assert(diagnostics().includes("Completed transfer average · 128 B/s"));
+  assert(find(".figures").children.some(node=>node.textContent==="128 B/s avg"));
+  delete job.transferDiagnostics;
+  view.renderQueue();
+  assert(!find(".queueTechnical"));
   const stages=[
     ["waiting","Audio verification failed · Waiting for a download slot"],
     ["checking","Checking other 720p sources · Attempt 1 of 2"],

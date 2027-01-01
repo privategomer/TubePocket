@@ -6548,11 +6548,35 @@ function progress(item,compact){
     const total=units(item.total);
     if(total.endsWith(" "+unit)) parts[0]=received+" / "+total;
   }
-  if(!item.retry && item.bps!=null) parts.push(units(item.bps)+"/s");
+  if(!item.retry && item.bps!=null)
+    parts.push(units(item.bps)+"/s"+(item.transferDiagnostics?.completed?" avg":""));
   const figures=parts.map(text=>el("span",text,"measure"));
   if(!item.retry && !["Queued","Paused"].includes(item.state) && item.total>item.received)
     figures.push(eta(item));
   return figures;
+}
+function transferDiagnostics(item){
+  const data=item.transferDiagnostics;
+  const details=el("div");
+  details.className="transferDiagnostics";
+  const labels={direct:"Direct file",hls:"HLS"};
+  const tracks={file:"File",main:"Main stream",video:"Video",audio:"Audio"};
+  const unavailable="Unavailable";
+  const show=(label,text)=>details.append(el("small",label+" · "+text));
+  const rate=value=>Number.isFinite(value)?units(value)+"/s":unavailable;
+  show("Transfer type",labels[data.kind]||unavailable);
+  show("Transfer track",tracks[data.track]||unavailable);
+  show("Queue bandwidth limit",data.bandwidthBps===0?"Unlimited":rate(data.bandwidthBps));
+  show("Active readers",Number.isFinite(data.activeReaders)?String(data.activeReaders):unavailable);
+  show(data.completed?"Completed transfer average":"Recent transfer rate",
+    rate(item.retry && !data.completed?null:item.bps));
+  details.append(el("small","Time across readers for this transfer attempt. Overlapping waits are added."));
+  for(const [field,label] of [["requestSetupMs","Request setup"],["networkReadMs","Network reads"],
+    ["pacingMs","Application pacing"],["coordinationMs","Reader coordination"],["diskWriteMs","Disk writes"]]){
+    const ms=data[field];
+    show(label,Number.isFinite(ms)?ms.toLocaleString()+" ms":unavailable);
+  }
+  return details;
 }
 function reveal(ticket){
   if(!ticket || page!=="jobs") return;
@@ -8207,11 +8231,11 @@ function renderQueue(){
     const cached=old.get(item.ticket);
     const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
       selectingTags,waitingTagTickets.has(item.ticket),selectingTags?JSON.stringify(item.tags):""].join("/"):null;
-    const {received,total,segmentsDone,bps,idle,...transferFields}=item;
+    const {received,total,segmentsDone,bps,idle,transferDiagnostics:measurements,...transferFields}=item;
     const completedStamp=page==="completed"?JSON.stringify([item,online,snapshot.settings.rights,snapshot.manualVerification,snapshot.finishUpgrades]):null;
     // Resizing changes the figures, which can update without moving a focused action.
     const transferStamp=!queued && !item.retry && page==="jobs"?
-      JSON.stringify([transferFields,online,snapshot.browserHold,snapshot.solo]):null;
+      JSON.stringify([transferFields,!!measurements,online,snapshot.browserHold,snapshot.solo]):null;
     if((queued && cached?.waitingStamp===stamp) || (completedStamp && cached?.completedStamp===completedStamp)){
       list.push(cached);
       continue;
@@ -8340,12 +8364,12 @@ function renderQueue(){
         figures.append(value);
       }
       if(item.state==="Downloading" && item.idle>=5)
-        figures.append(el("span","No new data for "+item.idle+"s","pending"));
+        figures.append(el("span","No new data written for "+item.idle+"s","pending"));
       title.append(figures);
     }
     const timing=audioMeasurements(item);
     if(item.stageTimes || item.initialHeight!==undefined || item.sourceChecks?.length || item.listedHeights?.length ||
-       item.retried410 || item.timingRetry || timing || item.measuredWidth && item.measuredHeight){
+       item.retried410 || item.timingRetry || timing || item.measuredWidth && item.measuredHeight || measurements){
       const technical=el("details");
       technical.className="queueTechnical";
       technical.open=!!cached?.querySelector(".queueTechnical")?.open;
@@ -8353,6 +8377,7 @@ function renderQueue(){
       summary.dataset.queueFocus="technical";
       const measure=text=>technical.append(el("small",text,"measure"));
       technical.append(summary);
+      if(measurements && page==="jobs") technical.append(transferDiagnostics(item));
       if(item.manualVerified) technical.append(el("small","Original warning · "+item.unverifiedReason));
       for(const [field,label] of [["transferMs","Transfer"],["processingMs","Processing"],["recoveryMs","Recovery"]]){
         if(item[field]!=null) measure(label+" · "+(item[field]<1000?item[field]+" ms":elapsed(item[field])));
@@ -8491,7 +8516,7 @@ function renderQueue(){
       }
     }
     if(transferStamp && cached?.transferStamp===transferStamp){
-      for(const part of [".transfer",".figures"]){
+      for(const part of [".transfer",".figures",".transferDiagnostics"]){
         const previousPart=cached.querySelector(part),nextPart=line.querySelector(part);
         if(nextPart && previousPart) previousPart.replaceWith(nextPart);
         else if(nextPart) cached.append(nextPart);
