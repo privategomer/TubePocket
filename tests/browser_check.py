@@ -849,6 +849,44 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
         assert list(queue.pending)==[infos[2]['id']]
         assert js("return originalCard===$('results').firstElementChild && originalCard.querySelector('details.preview').open")
         print('PASS: unchanged download starts in two clicks while the excluded queue stays paused')
+
+        # Add two waiting rows behind the active pair and one unresolved saved choice.
+        queue.action(dict(op='submit',version=3,approved=True,destination=str(library),
+            rows=[dict(info=page_info(f'https://example.org/watch/wait{i}'),
+                       best=dict(height=1080,ext='mp4',url=f'https://cdn.example.org/wait{i}.mp4')) for i in range(2)]))
+        until(lambda:js("return !$('waitingTags').hidden"))
+        clickNode('#waitingTags summary')
+        until(lambda:js("return $('entries').querySelectorAll('.waitingTagPick').length===2"))
+        for width in (332,431,560):
+            layout_panel(js,width,620,'left')
+            assert js("""return [...$('entries').querySelectorAll('.waitingTagPick')].every(p=>{
+                const b=p.getBoundingClientRect(),text=p.nextElementSibling.getBoundingClientRect();
+                const tags=p.parentNode.nextElementSibling;
+                return text.left-b.right>=7 && Math.abs(text.top+10-b.top-b.height/2)<1 &&
+                  Math.abs(text.left-tags.getBoundingClientRect().left-parseFloat(getComputedStyle(tags).paddingLeft))<1 &&
+                  $('jobs').scrollWidth<=$('jobs').clientWidth+1;
+            })"""),width
+        click('waitingAll')
+        assert js("return $('waitingSelected').textContent==='2 of 2 selected' && $('entries').querySelectorAll('.waitingTagPick:checked').length===2")
+        click('waitingNone')
+        assert js("return $('waitingSelected').textContent==='0 of 2 selected' && !$('entries').querySelector('.waitingTagPick:checked')")
+        click('waitingAll')
+        first=queue.waiting[0]
+        with patch.object(queue,'run'):
+            queue.action(dict(op='now',ticket=first['ticket'],id=first['id']))
+        until(lambda:js("return $('waitingSelected').textContent==='0 of 1 selected'"))
+        assert js("return !$('entries').querySelector('.waitingTagPick:checked') && $('waitingTagForm').innerText.includes('Selection changed')")
+        clickNode('#waitingTags summary')
+        js("window.confirm=text=>{window.promptText=text;return false}")
+        click('cancelQueue')
+        assert js("return promptText.includes('3 active or paused') && promptText.includes('1 waiting') && promptText.includes('1 saved for recovery')")
+        assert len(queue.waiting)==1 and len(queue.pending)==1 and all(not j['cancel'].is_set() for j in queue.active.values())
+        js("window.confirm=()=>true")
+        click('cancelQueue')
+        until(lambda:js("return $('work').textContent==='Queue (0)' && $('cancelQueue').hidden"))
+        assert all(j['cancel'].is_set() for j in queue.active.values()) and not queue.waiting and not queue.pending
+        assert source.read_bytes()==b'original' and js("return originalCard===$('results').firstElementChild")
+        print('PASS: waiting selection, label geometry, changed membership and entire queue confirmation')
     finally:
         web.queue=previous
 
@@ -2686,8 +2724,8 @@ def check_queued_hls(js,click,clickNode,queue,net,request,url,capture):
     assert 'partial' not in failed and failed['id'] in queue.failed
     click('work')
     assert js("return $('entries').textContent.includes('Restart')")
+    assert js("return $('clear').textContent==='Clear attempts (1)'")
     click('clear')
-    click('keepActive')
     until(lambda:not queue.failed)
     queue.action(dict(op='settings',hlsParallel=parallel))
     until(lambda:js("return $('hlsParallel').value==="+json.dumps(str(parallel))))
@@ -7263,9 +7301,11 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                     until(lambda:js("return $('jobs').textContent.includes('Cancel')"))
                     click('jobAction')
                     until(lambda:js("return $('jobs').textContent.includes('Retry')"))
-                    js("window.confirm=()=>true")
+                    assert js("return $('queueState').textContent.includes('1 cancelled') && !$('queueState').textContent.includes('failed')")
+                    assert js("return $('clear').textContent==='Clear cancelled attempts (1)' && !root.querySelector('#clearActions')")
+                    js("window.confirm=message=>{window.clearText=message;return true}")
                     click('clear')
-                    click('clearAllJobs')
+                    assert js("return clearText.includes('1 cancelled') && !clearText.includes('Cancel active')")
                     until(lambda:js("return $('work').textContent==='Queue (0)'"))
                     assert calls.count('f')==1
                     assert js("return window.closeCalls===0")

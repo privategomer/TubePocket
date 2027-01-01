@@ -4723,6 +4723,15 @@ class Queue:
     def review_list(self):
         return [dict(id=key,height=height) for key,height in self.pending.items()]
 
+    def cancel_queue_revision(self):
+        # Transfer progress must not invalidate the confirmation. A new ticket
+        # or an edited saved choice from another panel must invalidate it.
+        tickets = [job['ticket'] for job in itertools.chain(self.active.values(),self.waiting,self.failed.values())
+                   if not job.get('discard') and not job.get('filename')]
+        choices = [self.recovery_epoch,tickets,list(self.pending_details()),self.recovery_records,
+                   self.recovery_stage[0][0] if self.recovery_stage else None]
+        return hashlib.sha256(json.dumps(choices,sort_keys=True).encode()).hexdigest()
+
     def replace_pending(self, items):
         if list(items.items()) != list(self.pending.items()):
             try:
@@ -4875,6 +4884,9 @@ class Queue:
             result['held']=held
         if self.failed:
             result['failed']=len(self.failed)
+            cancelled=sum(bool(j.get('userCancelled')) for j in self.failed.values())
+            if cancelled:
+                result['cancelled']=cancelled
         if self.pending:
             result['pending']=len(self.pending)
         return result
@@ -5909,6 +5921,9 @@ class Queue:
                 return self.resume_ticket(data)
             if data.get('op') in ('saveRecovery','queueRecovery','skipRecovery'):
                 return self.recovery_action(data)
+            if data.get('op')=='cancelQueue':
+                with self.admission:
+                    return self._action(data)
             if data.get('op')=='reviewReceipt':
                 # A lost reply can be reconciled while the request is still probing.
                 # Wait for admission before reporting that a key was never accepted.
@@ -6467,16 +6482,27 @@ class Queue:
                 note = self.delete_saved(data)
             elif op == 'clearPartials':
                 note = self.clear_partials(data)
-            elif op in ('clearQueue','clearInactive','clearCompleted'):
+            elif op in ('clearQueue','clearInactive','clearCompleted','cancelQueue'):
                 # A stale panel must not clear a new attempt in another tab.
-                tickets = set(data.get('tickets',[]))
+                if op=='cancelQueue':
+                    if data.get('approved') is not True:
+                        raise Problem('Confirm cancellation of the entire queue.')
+                    tickets = {j['ticket'] for j in itertools.chain(self.active.values(),self.waiting,self.failed.values())
+                               if not j.get('discard') and not j.get('filename')}
+                    if tickets or self.pending or self.recovery_stage:
+                        if data.get('revision')!=self.cancel_queue_revision():
+                            raise Problem('The queue changed. Check the list and confirm cancellation again.')
+                        self.replace_pending({})
+                        self.recovery_stage = None
+                else:
+                    tickets = set(data.get('tickets',[]))
                 if op == 'clearCompleted':
                     self.history = deque((j for j in self.history if j['ticket'] not in tickets), maxlen=100)
                     self.prune_publications()
                     note = 'Completed entries cleared. Files kept.'
                 else:
                     # A waiting attempt can start while the confirmation is open.
-                    active = self.active.values() if op=='clearQueue' else ()
+                    active = self.active.values() if op in ('clearQueue','cancelQueue') else ()
                     for job in [*self.waiting,*active,*self.failed.values()]:
                         if job['ticket'] not in tickets:
                             continue
@@ -6488,7 +6514,8 @@ class Queue:
                         if job['id'] not in self.active:
                             self.discard_partial(job)
                         self.event(job,'Cleared')
-                    note = ('Cleared waiting and failed entries. Active downloads kept.' if op=='clearInactive'
+                    note = ('Queue cancelled. Saved files and the Videos review kept.' if op=='cancelQueue' else
+                            'Cleared waiting and failed entries. Active downloads kept.' if op=='clearInactive'
                             else 'Removed the selected queue entries. Saved files kept.')
             elif op != 'status':
                 raise Problem('Unknown command')
@@ -6497,7 +6524,7 @@ class Queue:
             self.pump()
             if op not in ('status','settings','comparisonFolder','editWaitingTags'):
                 self.checkpoint()
-                if self.session_error and op in ('clearPending','forgetPending','clearCompleted','clearQueue','clearInactive'):
+                if self.session_error and op in ('clearPending','forgetPending','clearCompleted','clearQueue','clearInactive','cancelQueue'):
                     note = 'Session changes not saved. Removed entries may return after a restart.'
                 if self.session_error and op in ('deleteSaved','clearHistory'):
                     note += ' The private session file could not be refreshed. Check storage and retry the checkpoint.'
@@ -6546,6 +6573,7 @@ class Queue:
                         canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
                         sessionRetry=self.session_error and self.session_path is not None,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
+                        cancelQueueRevision=self.cancel_queue_revision(),
                         canClearInactive=True, canClearPartials=True, playbackMaster=True, reviewSeconds=hls.REVIEW_SECONDS, retainGroupReviews=True,
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
                         troubleshooting=self.debug_path is not None, hlsRetry=True, hlsRetry410=True,
@@ -6567,6 +6595,8 @@ class Queue:
     @staticmethod
     def summary(job,now=None):
         data = {k:job[k] for k in ('ticket','number','id','title','height','received','total','state')}
+        if job.get('userCancelled'):
+            data['userCancelled']=True
         if 'initialHeight' in job:
             data.update(initialHeight=job['initialHeight'],fixedQuality=job['fixedQuality'])
             if job['info'].get('heights'):
@@ -7314,6 +7344,9 @@ class Queue:
                     job['recovery']=f"{cause} · {job['height']}p selected"
                     self.event(job,job['recovery'])
                 if stale():
+                    # A failed request for the previous stream cannot describe
+                    # an expired replacement we never tried to transfer.
+                    failure=last_error=None
                     continue
                 return stage,attempt()
             except (Denied,ReservationError):
@@ -7333,6 +7366,13 @@ class Queue:
                 last_error=None
                 failure=exc
         if last_error:
+            # An unavailable alternative has no request evidence of its own.
+            # Keep the failed segment for Diagnostics and Restart decisions.
+            if not last_error.issue and failure and job.get('hls') and failure.issue:
+                last_error.args=(str(failure)+' · '+str(last_error),)
+                last_error.issue.update(failure.issue)
+                if hasattr(failure,'media'):
+                    last_error.media=failure.media
             raise last_error
         if failure and self.media_failure(failure):
             raise failure

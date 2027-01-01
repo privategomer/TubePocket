@@ -147,6 +147,9 @@ class QueueResume(unittest.TestCase):
             tokens=[self.inspected_copies([infos[1]])[0]['token']],remove=True))
         accepted, = self.q.action(cancel_request)['accepted']
         self.q.action(dict(op='cancel',id=cancelled['id'],ticket=accepted['ticket']))
+        status = self.q.action(dict(op='status'))
+        self.assertTrue(next(j for j in status['jobs'] if j['ticket']==accepted['ticket'])['userCancelled'])
+        self.assertEqual(self.q.action(dict(op='badge'))['cancelled'],1)
         self.restart()
 
         restored = self.recover()
@@ -648,4 +651,101 @@ class QueueResume(unittest.TestCase):
             self.assertFalse(job.get('run_paused'))
             self.assertIs(job,self.q.failed[job['id']] if failed else self.q.waiting[0])
             self.q.checkpoint()
+        self.fetch.assert_not_called()
+
+    def test_cancel_entire_queue_preserves_saved_files_and_draft_across_restart(self):
+        destination = self.destination()
+        completed,active,failed,waiting,approved,legacy = [self.info(i) for i in range(6)]
+        for index,info in enumerate((completed,active,failed,waiting),1):
+            self.q.action(self.submission(info,self.approved_row(info,destination),index))
+        published,transfer,retry = [self.q.waiting.popleft() for _ in range(3)]
+        stage = self.base/'verified.mp4'
+        stage.write_bytes(b'published fixture')
+        self.assertEqual(self.q.publish(published,stage,dict(height=1080,width=1920)),'Saved')
+        self.q.finish(published,'Saved')
+        saved_file = self.library/published['filename']
+
+        for job in (transfer,retry):
+            partial = TemporaryDirectory(dir=self.base)
+            self.addCleanup(partial.cleanup)
+            job['partial'] = partial
+            (Path(partial.name)/'video').write_bytes(b'partial')
+        active_partial = Path(transfer['partial'].name)
+        failed_partial = Path(retry['partial'].name)
+        transfer.update(state='Downloading',ready=Event(),manual_hold=True,run_paused=False)
+        self.q.active[transfer['id']] = transfer
+        self.q.finish(retry,'Network timeout')
+        self.q.replace_pending({legacy['id']:720})
+        self.q.action(self.approval([self.approved_row(approved,destination)]))
+        first,last = [self.approval([self.approved_row(self.info(i),destination)],batch='2'*32)
+                      for i in (7,8)]
+        self.assertEqual(self.q.action(dict(first,offset=0,total=2)),dict(staged=1))
+
+        get_draft = dict(op='reviewDraft')
+        draft = dict(version=1,id='d'*32,mode='group',items=[],
+                     rows=[dict(info=self.info(9),checked=True)])
+        self.q.action(dict(op='saveReviewDraft',revision=self.q.action(get_draft)['revision'],draft=draft))
+        status = self.q.action(dict(op='status'))
+        cancel = dict(op='cancelQueue',approved=True,revision=status['cancelQueueRevision'])
+        with self.assertRaises(pocket.Problem):
+            self.q.action(dict(cancel,approved=False))
+        self.assertEqual({row['id'] for row in self.recover()},
+                         {info['id'] for info in (active,failed,waiting,approved,legacy)})
+
+        self.q.action(cancel)
+        running = self.q
+        self.assertTrue(transfer['cancel'].is_set())
+        self.assertFalse(running.waiting or running.failed or running.pending)
+        self.assertFalse(failed_partial.exists())
+        with self.assertRaises(pocket.Problem):
+            running.action(dict(last,offset=1,total=2))
+
+        self.restart()
+        self.assertEqual(self.recover(),[])
+        self.assertEqual(self.q.action(get_draft)['draft'],draft)
+        restored = self.q.action(dict(op='status'))
+        self.assertFalse(restored['sessionError'])
+        self.assertEqual([row['id'] for row in restored['completed']],[completed['id']])
+        self.assertEqual(saved_file.read_bytes(),b'published fixture')
+        if running.active.pop(transfer['id'],None):
+            running.finish(transfer,'Cancelled')
+        self.assertFalse(active_partial.exists())
+        empty = dict(op='cancelQueue',approved=True,revision=restored['cancelQueueRevision'])
+        self.q.action(empty)
+        self.q.action(empty)
+        self.assertEqual(self.recover(),[])
+        self.fetch.assert_not_called()
+
+    def test_cancel_entire_queue_rejects_changed_tickets_and_pending_choices(self):
+        destination = self.destination()
+        one,two,three = [self.info(i) for i in range(3)]
+        first = self.approved_row(one,destination)
+        initial, = self.q.action(self.approval([first]))['rows']
+        self.q.action(self.submission(two,self.approved_row(two,destination),2))
+        stale = dict(op='cancelQueue',approved=True,
+                     revision=self.q.action(dict(op='status'))['cancelQueueRevision'])
+        self.q.action(self.submission(three,self.approved_row(three,destination),3))
+        with self.assertRaises(pocket.Problem):
+            self.q.action(stale)
+        tickets = [job['ticket'] for job in self.q.waiting]
+        self.assertEqual(len(tickets),2)
+
+        stale['revision'] = self.q.action(dict(op='status'))['cancelQueueRevision']
+        amended = dict(first,editedTags=['updated elsewhere'],recoveryKey=initial['recoveryKey'])
+        self.q.action(dict(self.approval([amended],batch='2'*32),revise=True))
+        with self.assertRaises(pocket.Problem):
+            self.q.action(stale)
+        self.assertEqual([job['ticket'] for job in self.q.waiting],tickets)
+        pending, = [row for row in self.recover() if row['id']==one['id']]
+        self.assertEqual(pending['editedTags'],['updated elsewhere'])
+
+        # A legacy choice changes the saved list without changing batch IDs.
+        legacy = self.info(4)['id']
+        self.q.replace_pending({**self.q.pending,legacy:720})
+        stale['revision'] = self.q.action(dict(op='status'))['cancelQueueRevision']
+        self.q.replace_pending({**self.q.pending,legacy:1080})
+        with self.assertRaises(pocket.Problem):
+            self.q.action(stale)
+        self.assertEqual(self.q.pending[legacy],1080)
+        self.assertEqual([job['ticket'] for job in self.q.waiting],tickets)
         self.fetch.assert_not_called()

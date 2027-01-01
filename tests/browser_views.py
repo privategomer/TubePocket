@@ -390,6 +390,20 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                     if view in ('progress','saved') and width==431:
                         capture(f'demo-{view}-entries','#entries')
                     if view=='progress':
+                        colors=js("""const row=$('entries').firstElementChild;
+                            const style=selector=>getComputedStyle(row.querySelector(selector));
+                            const pct=style('.percent'),meter=style('.meter');
+                            return {meter:[meter.backgroundColor,style('.meter i').backgroundColor,meter.height,
+                                pct.color,pct.fontSize,pct.fontWeight,pct.fontVariantNumeric],
+                                title:style('.queueTitle').color,
+                                quality:style('.transferDetails summary span').color,
+                                stats:[...row.querySelectorAll('.figures span')].map(n=>getComputedStyle(n).color),
+                                active:style('.transferDetails summary span:last-child').color,
+                                accent:style('.hold').color};""")
+                        assert colors['meter']==['rgb(36, 50, 71)','rgb(255, 218, 83)','16px',
+                            'rgb(255, 218, 83)','16px','750','tabular-nums'],(width,colors)
+                        assert colors['title']=='rgb(255, 255, 255)' and colors['active']==colors['accent'],(width,colors)
+                        assert colors['quality']=='rgb(156, 220, 255)' and set(colors['stats'])=={colors['quality']},(width,colors)
                         assert js("""const row=$('entries').firstElementChild;
                             return !row.querySelector('.transferDetails').open &&
                               row.innerText.includes('#1 · 1080p · Downloading') &&

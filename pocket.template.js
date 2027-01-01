@@ -905,7 +905,6 @@ label.item{cursor:pointer;font-size:var(--body);margin:9px 0}.item>div,.item>spa
 :host{--accent:#a0f3db;--download-accent:#81edce;--track:#243247;--fill:#ffda53;--edge:#90a5be}
 #jobs .item{align-items:flex-start;padding:12px 0}
 #jobs .item>div{font-weight:600}
-#jobs .item small{color:#d3deef}
 #spaceError{color:var(--fill);margin:3px 0 9px}
 #jobs .transfer{display:flex;align-items:center;gap:12px;margin:7px 0}
 .meter{display:block;flex:1;height:16px;border-radius:5px;background:var(--track);border:1px solid var(--edge);overflow:hidden}
@@ -922,6 +921,13 @@ label.item{cursor:pointer;font-size:var(--body);margin:9px 0}.item>div,.item>spa
 #reviewDefaults>details:not([open]){display:none}
 #reviewDefaults>details{margin:6px 0 0;padding:8px;background:var(--well);border-radius:var(--radius)}
 #waitingTags,.itemTagEditor{border:var(--outline);border-radius:var(--radius);padding:7px 9px}
+#waitingTags{margin-bottom:7px}
+#waitingSelection{display:flex;align-items:center;flex-wrap:wrap;gap:var(--gap);margin-top:7px}
+#waitingSelected{font-variant-numeric:tabular-nums;color:var(--accent)}
+.waitingTagLabel{display:flex;align-items:flex-start;gap:var(--space);cursor:pointer;
+  margin:6px 0 2px;min-height:22px;line-height:20px;color:var(--label)}
+.waitingTagLabel .waitingTagPick{margin-top:2px}
+.waitingTagLabel+.effectiveTags{padding-inline-start:calc(16px + var(--space))}
 .tagEditor,.routeFields{display:grid;min-width:0;gap:var(--gap);margin-top:7px}
 .tagEditor label,.routeFields label{display:grid;gap:var(--gap);min-width:0;font:600 var(--secondary)/1.4 system-ui;color:var(--label)}
 .tagEditor textarea,.tagEditor select,.routeFields input{min-width:0;max-width:100%;font:var(--body)/1.45 system-ui;color:var(--text);background:var(--input);border:var(--control-outline);border-radius:var(--radius);padding:var(--compact)}
@@ -1229,6 +1235,8 @@ section.short #reviewToolbar>.actionRow:has(>:not([hidden])){margin-block-start:
 section.short #videoContent>#detection{margin-top:4px}
 section.short #reviewContent>.toolbar button{min-height:26px;padding-block:3px}
 section.short :is(#reviewContent #videoList,#queueContent #jobs){min-height:64px}
+/* Leave room for the second row of queue actions when events are expanded. */
+section.short #queue:has(#queueTools:not([hidden])) #queueFooter{max-height:min(100px,calc(var(--panel-height)*.22))}
 section.short #settingsGroups>details:not(:first-child){margin-top:5px}
 section.short #settingsGroups>details>summary{padding-block:5px}
 #destination{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
@@ -1246,10 +1254,12 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 .figures span{white-space:nowrap}
 .figures .extra{flex-basis:100%}
 #entries .transferRow .transfer{margin:4px 0}
-#save,#batchSize,#jobs .elapsed,#jobs .transferRow{--accent:var(--download-accent)}
+#save,#batchSize,#jobs .elapsed{--accent:var(--download-accent)}
 #jobs .elapsed{color:var(--download-accent)}
+.transferRow .transferDetails>summary{color:var(--secondary-text)}
+.transferRow .transferDetails>summary>span:last-child{color:var(--accent);font-weight:650}
 /* A semantic value keeps its role even inside a card, a dialog or the launcher. */
-.videoCard>.item>span,.queueRecord:not(.transferRow) .queueTitle,.upgradeDialog :is(legend,code,strong),
+.videoCard>.item>span,.queueRecord .queueTitle,.upgradeDialog :is(legend,code,strong),
 #streamName,.bulkVideo>span,.matchPick>span,#unverifiedTickets summary{color:var(--bright)}
 .quality select:enabled,#hls select:enabled,.candidateEntry .measurement,.upgradeCopies>span,#reopenSaved{color:var(--measure)}
 [data-tone="title"]{color:var(--bright)!important}
@@ -1260,9 +1270,8 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 [data-tone="error"]{color:var(--error)!important}
 :is([data-tone="success"],[data-tone="pending"],[data-tone="error"]),
 .settingError,#patternError,.dialogWarning,.reviewIssue,#spaceError{font-weight:650}
-#jobs .item small:not(.figures):not([data-tone]){color:var(--secondary-text)}
 :is(#reviewActions,.queueMore) button[data-action-state="destructive"]:enabled,
-:is(#rowMenu .remove,#clearAllJobs,#clearPartials,#clearDebug,#forget,#clearPending,.permanent):enabled{
+:is(#rowMenu .remove,#entries [data-queue-focus="removeAttempt"],#clear[data-queue],#cancelQueue,#clearPartials,#clearDebug,#forget,#clearPending,.permanent):enabled{
   color:var(--error);border:1px solid var(--danger)}
 .actionFeedback[data-action-state="destructive"] .actionStatus,
 .manualCopy:has(:enabled),.bulkRemove,.removalChoice,.dialogWarning,#patternAction{color:var(--error)}
@@ -1595,13 +1604,9 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <select id="completedFilter" aria-label="Filter completed downloads"></select>
 <button id="reviewUnverified" hidden>Review unverified</button><button id="finishUpgrades" hidden>Finish upgrades</button><button id="openFolder" hidden disabled aria-describedby="openFolderPath openFolderHelp">Open download folder</button>
 </div>
-<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Resume saved queue</button></div>
+<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Resume saved queue</button><button id="cancelQueue" hidden>Cancel entire queue…</button></div>
 <small id="openFolderPath" hidden></small><small id="openFolderHelp" role="status" hidden></small>
 <div id="queueSummary"><small id="queueState"></small><small id="recentText" hidden></small></div>
-<div id="clearActions" popover role="group" aria-label="Clear queue">
-<button id="keepActive">Keep active downloads</button>
-<button id="clearAllJobs">Cancel active downloads too</button>
-</div>
 <small id="spaceError" role="alert" hidden></small>
 <details id="pendingLine" open hidden>
 <summary id="pendingSummary">Saved queue (0)</summary>
@@ -1614,7 +1619,9 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <div id="pendingItems"></div></details>
 <button id="resumeOthers" hidden>Resume others</button>
 <details id="waitingTags" hidden><summary>Edit waiting tags</summary>
-<small>Select waiting jobs below. Reset restores their tags at queue entry. Approved folders stay fixed.</small><div id="waitingTagForm"></div>
+<small>Select waiting jobs below. Reset restores their tags at queue entry. Approved folders stay fixed.</small>
+<div id="waitingSelection" class="tagActions"><button id="waitingAll">Select all</button><button id="waitingNone">Select none</button>
+<small id="waitingSelected" role="status"></small></div><div id="waitingTagForm"></div>
 </details>
 <div id="jobs"><div id="jobContent"><div id="entries"></div></div><div id="queueArt" class="panelArt" aria-hidden="true"></div></div>
 </div>
@@ -1698,7 +1705,10 @@ function trackTransfer(reply,session,context,direct=false,selected=[],previous){
     // action can then recheck exactly the submitted stream on this page.
     const job=reply.jobs.find(j=>j.ticket===ticket);
     const address=previous?.address || (direct?selected.find(row=>row.info.id===job?.id)?.best.url:hlsSource()?.url);
-    pageTransfers.set(ticket,{session,context:fields,direct,address});
+    // A review card can submit HLS too. Keep its UI route separate from
+    // the media type recorded for this attempt.
+    const hls=job?!!job.segments:previous?.hls??!direct;
+    pageTransfers.set(ticket,{session,context:fields,direct,hls,address});
   }
 }
 function observeTransfers(reply){
@@ -1710,13 +1720,13 @@ function observeTransfers(reply){
     if(!item || entry.finished || (!item.retry && !item.filename)) continue;
     entry.finished=true;
     entry.gone=item.directFailure?.status===410;
-    if(item.retry && !item.unverifiedPath){
+    if(item.retry && !item.userCancelled && !item.unverifiedPath){
       const message="Download #"+item.number+" failed · "+item.state;
       note(message,"jobs","error");
       note(message,"videos","error");
     }
     if(entry.session && entry.session===debugSession){
-      recordDebug(entry.session,entry.direct?"transfer_direct":"transfer_hls",{...entry.context,codec:item.hlsCodec,
+      recordDebug(entry.session,(item.segments || item.hlsFailure || entry.hls && !item.directFailure)?"transfer_hls":"transfer_direct",{...entry.context,codec:item.hlsCodec,
         redirects:item.redirects,redirectHostChanged:item.redirectHostChanged,
         retried410:item.retried410,timingRetry:item.timingRetry,measuredWidth:item.measuredWidth,
         ...item.audioEvidence,...item.directFailure,...item.hlsFailure,
@@ -1827,7 +1837,7 @@ click($("clearDebug"),async()=>{
   }
 });
 const icons=/*__ART_ICONS__*/{};
-// Keep the transfer figures and download controls on their original palette.
+// Keep Videos download controls and Completed timing on their original palette.
 const artColors={professional:["#a0f3db","#81edce"],oohlala:["#ffd0d5","#ffbfc4"],lololol:["#ffe59a","#ffda70"]};
 const artLabels={professional:"Professional",oohlala:"Ooh la la",lololol:"LOL"};
 let artName,posterRequest=0,loadingArt;
@@ -2133,7 +2143,7 @@ function displayState(){
   const state=online && snapshot;
   const jobs=state?.jobs||[],counts=new Map();
   function count(key,n=1){if(n) counts.set(key,(counts.get(key)||0)+n);}
-  for(const job of jobs) count(job.retry?"failed":job.state==="Paused"?"paused":
+  for(const job of jobs) count(job.userCancelled?"cancelled":job.retry?"failed":job.state==="Paused"?"paused":
     job.state==="Queued"?"waiting":"active");
   count("to review",state?.pending?.length);
   const summary=Array.from(counts,([label,n])=>n+" "+label).join(" · ");
@@ -2174,7 +2184,7 @@ function panelState() {
   debugControls();
   $("pause").disabled=!online;
   $("closePolicy").disabled=!online || !snapshot?.canStartNow;
-  if(!online){$("clear").disabled=$("clearPartials").disabled=$("forget").disabled=true;}
+  if(!online){$("cancelQueue").disabled=$("clear").disabled=$("clearPartials").disabled=$("forget").disabled=true;}
   $("reviewPanel").hidden=page!=="videos";
   const settings=page==="settings";
   $("settingsStatus").hidden=$("preferences").hidden=!settings;
@@ -2200,7 +2210,6 @@ function switchPanel(name,ticket){
   ++navigation;
   highlighted=ticket;
   menu.hidePopover();
-  $("clearActions").hidePopover();
   $("reviewFilters").hidePopover();
   $("reviewActions").hidePopover();
   if((page==="completed")!==(name==="completed"))
@@ -5488,9 +5497,14 @@ function itemTagEditor(row){
 const waitingTagTickets=new Set();
 let waitingTagBusy=false;
 function waitingTagControls(){
-  const showing=page==="jobs" && snapshot?.tagEditing && snapshot.jobs.some(j=>j.state==="Queued");
-  $("waitingTags").hidden=!showing;
-  const disabled=!showing || !online || waitingTagBusy || !waitingTagTickets.size;
+  const count=page==="jobs" && snapshot?.tagEditing?waitingJobs().length:0;
+  $("waitingTags").hidden=!count;
+  const locked=!count || !online || waitingTagBusy;
+  const disabled=locked || !waitingTagTickets.size;
+  $("waitingAll").disabled=locked || waitingTagTickets.size===count;
+  $("waitingNone").disabled=disabled;
+  const label=waitingTagTickets.size+" of "+count+" selected";
+  if($("waitingSelected").textContent!==label) $("waitingSelected").textContent=label;
   const extended=snapshot?.waitingTagReset===true;
   waitingTagEditor.mode.querySelector('[value="remove"]').disabled=!extended;
   waitingTagEditor.button.disabled=disabled || !extended && waitingTagEditor.mode.value==="remove";
@@ -5510,6 +5524,15 @@ async function editWaitingTags(edit){
 }
 const waitingTagEditor=tagEditor($("waitingTagForm"),editWaitingTags,{
   reset:()=>editWaitingTags({mode:"reset",tags:[]}),resetLabel:"Reset waiting tags"
+});
+function waitingJobs(){
+  return snapshot.jobs.filter(job=>job.state==="Queued" && !job.retry);
+}
+for(const all of [true,false]) click($(all?"waitingAll":"waitingNone"),()=>{
+  if(!online || waitingTagBusy || page!=="jobs" || !snapshot?.tagEditing) return;
+  waitingTagTickets.clear();
+  if(all) for(const job of waitingJobs()) waitingTagTickets.add(job.ticket);
+  renderQueue();
 });
 foldToggleCallbacks.set($("waitingTags"),renderQueue);
 
@@ -6380,11 +6403,11 @@ function units(n){
   return (i?n.toFixed(1):n)+" "+["B","KiB","MiB","GiB"][i];
 }
 function eta(item) {
-  if(item.idle>=5) return "ETA unavailable";
-  if(!(item.bps>0)) return "Estimating…";
+  if(item.idle>=5) return el("span","ETA unavailable","unavailable");
+  if(!(item.bps>0)) return el("span","Estimating…","pending");
   const seconds=Math.ceil((item.total-item.received)/item.bps);
   const h=Math.floor(seconds/3600),m=Math.floor(seconds/60)%60;
-  return "ETA "+(h?h+"h "+m+"m":(m?m+"m ":"")+seconds%60+"s");
+  return el("span","ETA "+(h?h+"h "+m+"m":(m?m+"m ":"")+seconds%60+"s"),"measure");
 }
 function elapsed(ms){
   if(ms<1000) return "<1s";
@@ -6394,8 +6417,8 @@ function elapsed(ms){
 function progress(item,compact){
   if(item.filename) return [item.received!=null && units(item.received),
     item.bps!=null && units(item.bps)+"/s avg",
-    item.elapsedMs!=null && "Saved in "+elapsed(item.elapsedMs)+(item.resumed?" after resume":"")].filter(Boolean);
-  if(!item.segments && item.state==="Connecting") return ["Waiting for file size…"];
+    item.elapsedMs!=null && "Saved in "+elapsed(item.elapsedMs)+(item.resumed?" after resume":"")].filter(Boolean).map(text=>el("span",text));
+  if(!item.segments && item.state==="Connecting") return [el("span","Waiting for file size…","pending")];
   if(!item.segments && !item.total) return [];
   const parts=item.segments?["HLS "+item.segmentsDone+"/"+item.segments,units(item.received)]:
     [units(item.received)+" / "+units(item.total)];
@@ -6405,10 +6428,10 @@ function progress(item,compact){
     if(total.endsWith(" "+unit)) parts[0]=received+" / "+total;
   }
   if(!item.retry && item.bps!=null) parts.push(units(item.bps)+"/s");
-  if(!item.retry && !item.filename && !["Queued","Paused"].includes(item.state) && item.total>item.received){
-    parts.push(eta(item));
-  }
-  return parts;
+  const figures=parts.map(text=>el("span",text,"measure"));
+  if(!item.retry && !["Queued","Paused"].includes(item.state) && item.total>item.received)
+    figures.push(eta(item));
+  return figures;
 }
 function reveal(ticket){
   if(!ticket || page!=="jobs") return;
@@ -6610,7 +6633,7 @@ async function retry(item){
   if(prior && href===location.href && href===current && !suspended && reply.added?.length){
     const context={...prior.context};
     trackTransfer(reply,session,context,prior.direct,[],prior);
-    recordDebug(session,prior.direct?"retry_direct":"retry_hls",{...context,result:"queued"});
+    recordDebug(session,prior.hls?"retry_hls":"retry_direct",{...context,result:"queued"});
     observeTransfers(reply);
   }
 }
@@ -7821,7 +7844,7 @@ function renderQueue(){
   const outstanding=done?shown.filter(needsVerification).length:0;
   $("reviewUnverified").hidden=page!=="completed" || !snapshot.manualVerification || !outstanding;
   $("reviewUnverified").textContent="Review unverified ("+outstanding+")";
-  const waiting=new Set(work.filter(j=>j.state==="Queued").map(j=>j.ticket));
+  const waiting=new Set(waitingJobs().map(j=>j.ticket));
   if([...waitingTagTickets].some(ticket=>!waiting.has(ticket))){
     waitingTagTickets.clear();
     waitingTagEditor.status.textContent="Selection changed. Select the waiting jobs again.";
@@ -7836,6 +7859,9 @@ function renderQueue(){
   }
   $("resumeSaved").hidden=page!=="jobs" || !snapshot.queueRecovery || !snapshot.canRecover || privateWindow();
   $("resumeSaved").disabled=!online || !snapshot.settings.rights || snapshot.sessionError || !!resumeDialog || submitting;
+  $("cancelQueue").hidden=page!=="jobs" || !snapshot.cancelQueueRevision || !(work.length || pending.length);
+  $("cancelQueue").textContent=pending.length || work.some(j=>!j.retry)?"Cancel entire queue…":clearQueueLabel(work)+"…";
+  $("cancelQueue").disabled=!online || submitting || waitingTagBusy || !!resumeDialog;
   $("pendingLine").hidden=page!=="jobs" || !pending.length;
   if(!$("pendingLine").hidden){
     const count=" ("+pending.length+")";
@@ -7852,13 +7878,18 @@ function renderQueue(){
       pages.value=String(Math.floor(Math.min(previous,pending.length-1)/limit)*limit);
     }
     const start=Number(pages.value)||0;
-    const labels=pending.slice(start,start+reviewLimit()).map(({id,height},i)=>
-      (start+i+1)+". "+(snapshot.pendingTitles?.[id]||"Saved item")+(height?" · "+height+"p":""));
+    const labels=pending.slice(start,start+reviewLimit()).map(({id,height})=>
+      [snapshot.pendingTitles?.[id]||"Saved item",height]);
     const list=$("pendingItems");
-    const stamp=JSON.stringify(labels);
+    const stamp=JSON.stringify([start,labels]);
     if(list.stamp!==stamp){
       list.stamp=stamp;
-      list.replaceChildren(...labels.map(text=>el("small",text)));
+      list.replaceChildren(...labels.map(([title,height],i)=>{
+        const label=el("small",(start+i+1)+". ");
+        label.append(el("span",title,"title"));
+        if(height) label.append(" · ",el("span",height+"p","measure"));
+        return label;
+      }));
       list.scrollTop=0;
     }
   }
@@ -7897,9 +7928,12 @@ function renderQueue(){
   if(filtered) $("forget").setAttribute("aria-describedby","historyScope");
   else $("forget").removeAttribute("aria-describedby");
   $("forget").disabled=!online || !count || filtered;
-  $("clear").textContent=filtered?"Clear visible ("+shown.length+")":done?"Clear completed":"Clear queue ▾";
-  $("keepActive").disabled=!snapshot.canClearInactive || !work.some(inactive);
-  $("clear").disabled=!online || !shown.length;
+  const removable=work.filter(inactive);
+  const clearLabel=removable.length?clearQueueLabel(removable)+" ("+removable.length+")":"No waiting jobs or attempts";
+  $("clear").textContent=filtered?"Clear visible ("+shown.length+")":done?"Clear completed":clearLabel;
+  if(done) $("clear").removeAttribute("data-queue");
+  else $("clear").setAttribute("data-queue","");
+  $("clear").disabled=!online || (done?!shown.length:!snapshot.canClearInactive || !removable.length);
   const target=$("entries"),focus=queueFocus(target);
   const compact=!$("wide").checked && panel.clientWidth<=415;
   const previous=$("jobs").scrollTop;
@@ -7918,7 +7952,7 @@ function renderQueue(){
   const old=new Map(Array.from(target.children,n=>[n.dataset.ticket,n]));
   if(!shown.length) list.push(el("small",filtered?"No matching completed downloads":page==="jobs"?(pending.length?"No active downloads":"No pending downloads"):"No completed downloads"));
   for(const item of shown) {
-    const queued=page==="jobs" && item.state==="Queued";
+    const queued=page==="jobs" && waiting.has(item.ticket);
     const nextUp=queued && first===item;
     const cached=old.get(item.ticket);
     const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
@@ -7961,13 +7995,13 @@ function renderQueue(){
       details.open=!!cached?.querySelector(".transferDetails")?.open;
       title.append(details);
     }
-    const meta=el(page==="jobs"?"summary":"small","#"+item.number+" · "+quality+" · "+state+(snapshot.solo===item.ticket?" · Running alone":""));
+    const meta=el(page==="jobs"?"summary":"small");
     meta.dataset.queueFocus="transferDetails";
-    if(done || queued || item.retry){
-      meta.replaceChildren("#"+item.number+" · ",el("span",quality,item.height || item.sample?"measure":"unavailable"),
-        " · ",el("span",state,unverified?"pending":item.retry || done && savedIssue(item)?"error":done?"success":nextUp?"":"pending"),
-        snapshot.solo===item.ticket?" · Running alone":"");
-    }
+    const awaiting=queued && !nextUp || item.state==="Paused" || item.recoveryStage==="waiting";
+    const tone=item.userCancelled?"unavailable":unverified?"pending":item.retry || done && savedIssue(item)?"error":
+      done?"success":awaiting?"pending":"";
+    meta.replaceChildren("#"+item.number+" · ",el("span",quality,item.height || item.sample?"measure":"unavailable"),
+      " · ",el("span",state,tone),snapshot.solo===item.ticket?" · Running alone":"");
     if(nextUp) meta.className="nextUp";
     details.append(meta);
     if(unverified){
@@ -8020,7 +8054,8 @@ function renderQueue(){
         waitingTagControls();
       };
       const label=el("label");
-      label.append(pick,"Select #"+item.number+" for tag editing");
+      label.className="waitingTagLabel";
+      label.append(pick,el("span","Select #"+item.number+" for tag editing"));
       const tags=el("small",item.tags?.length?"Tags · "+item.tags.join(", "):"Tags · none");
       tags.className="effectiveTags";
       title.append(label,tags);
@@ -8042,15 +8077,15 @@ function renderQueue(){
     if(stats.length){
       const figures=el("small");
       figures.className="figures"+(item.filename?" elapsed":"");
-      figures.append(...stats.map(text=>el("span",text)));
+      figures.append(...stats);
       if(item.state==="Downloading" && item.segments && item.hlsParallel){
-        const value=el("span","Up to "+item.hlsParallel+" at a time");
+        const value=el("span","Up to "+item.hlsParallel+" at a time","measure");
         value.className="extra";
         value.hidden=!$("wide").checked;
         figures.append(value);
       }
       if(item.state==="Downloading" && item.idle>=5)
-        figures.append(el("span","No new data for "+item.idle+"s"));
+        figures.append(el("span","No new data for "+item.idle+"s","pending"));
       title.append(figures);
     }
     const timing=audioMeasurements(item);
@@ -8260,6 +8295,28 @@ click($("forget"),async()=>{
   await command({op:"clearHistory",period:select.value});
 });
 function inactive(item){return item.retry || item.state==="Queued";}
+function clearQueueLabel(list){
+  if(list.every(j=>j.userCancelled)) return "Clear cancelled attempts";
+  if(list.every(j=>j.retry)) return "Clear attempts";
+  return list.some(j=>j.retry)?"Clear waiting jobs and attempts":"Clear waiting jobs";
+}
+function confirmQueueRemoval(list,pending,entire){
+  const counts=[[list.filter(j=>!inactive(j)).length,"active or paused"],
+    [list.filter(j=>j.state==="Queued").length,"waiting"],
+    [list.filter(j=>j.retry && !j.userCancelled).length,"failed"],
+    [list.filter(j=>j.retry && j.userCancelled).length,"cancelled"],[pending,"saved for recovery"]];
+  const summary=counts.filter(([n])=>n).map(([n,label])=>n+" "+label).join(" · ");
+  const action=entire && (pending || list.some(j=>!j.retry))?"Cancel the entire queue":clearQueueLabel(list);
+  const warning=entire?"":"Active transfers and saved choices stay in place. ";
+  return confirm(action+" across tabs?\n\n"+summary+"\n\n"+warning+
+    "Partial downloads for removed jobs will be discarded. Completed files, originals and the Videos review stay in place.");
+}
+click($("cancelQueue"),()=>{
+  if(page!=="jobs" || !online || submitting || waitingTagBusy || resumeDialog) return;
+  const {jobs,pending,cancelQueueRevision:revision}=snapshot;
+  if(revision && (jobs.length || pending.length) && confirmQueueRemoval(jobs,pending.length,true))
+    return command({op:"cancelQueue",approved:true,revision});
+});
 click($("clearPartials"),()=>{
   const partials=snapshot.jobs.filter(j=>j.partialBytes>0);
   const size=units(partials.reduce((sum,item)=>sum+item.partialBytes,0));
@@ -8268,19 +8325,16 @@ click($("clearPartials"),()=>{
     return command({op:"clearPartials",approved:true,tickets:partials.map(j=>j.ticket)});
 });
 click($("clear"),()=>{
-  if(page==="jobs") return $("clearActions").showPopover();
+  if(!online) return;
+  if(page==="jobs"){
+    const list=snapshot.jobs.filter(inactive);
+    if(snapshot.canClearInactive && list.length && confirmQueueRemoval(list,0,false))
+      return command({op:"clearInactive",tickets:list.map(j=>j.ticket)});
+    return;
+  }
   if(page!=="completed") return;
   const tickets=visibleCompleted().map(item=>item.ticket);
   if(tickets.length) return command({op:"clearCompleted",tickets});
-});
-for(const keep of [true,false]) click($(keep?"keepActive":"clearAllJobs"),()=>{
-  $("clearActions").hidePopover();
-  if(page!=="jobs" || !online) return;
-  const list=keep?snapshot.jobs.filter(inactive):snapshot.jobs;
-  const action=keep?"Remove waiting and failed downloads across tabs? Active downloads will continue.":
-    "Cancel active downloads and clear the whole queue across tabs?";
-  if(list.length && confirm(action+" Partial data for removed downloads will be discarded. Saved files will stay on disk."))
-    return command({op:keep?"clearInactive":"clearQueue",tickets:list.map(j=>j.ticket)});
 });
 function jobs(reply) {
   if(!reply.seen || !reply.destination || !reply.watch || !reply.canStartNow) throw new Error("Restart the updated TubePocket helper after your queue drains.");
@@ -8427,8 +8481,8 @@ function show(){
   previewPoster();
 }
 let firstView=true,newVisit=false,suspended=false,dismissed="",hostVisit="";
-for(const id of ["dismiss","clear","positionMenu","reviewFilterButton","reviewActionButton"]){
-  const trigger=$(id),popup=id==="clear"?$("clearActions"):trigger.popoverTargetElement;
+for(const id of ["dismiss","positionMenu","reviewFilterButton","reviewActionButton"]){
+  const trigger=$(id),popup=trigger.popoverTargetElement;
   popup.onbeforetoggle=e=>{
     if(e.newState!=="open") return;
     const rect=trigger.getBoundingClientRect(),style=popup.style;
@@ -8489,7 +8543,6 @@ function minimize(){
   $("reviewActions").hidePopover();
   menu.hidePopover();
   monitorPlayback(false);
-  $("clearActions").hidePopover();
   $("dismissActions").hidePopover();
   panel.hidden=true;$("toggle").hidden=false;clearInterval(timer);placePanel();
   refreshBadge();
@@ -9596,7 +9649,9 @@ async function refreshBadge(){
     if(b.active) part(b.active+" active");
     if(b.held) part(b.held+" held","pending");
     if(b.waiting) part(b.waiting+" waiting");
-    if(b.failed) part(b.failed+" failed","error");
+    const failed=(b.failed||0)-(b.cancelled||0);
+    if(failed) part(failed+" failed","error");
+    if(b.cancelled) part(b.cancelled+" cancelled","unavailable");
     if(b.pending) part(b.pending+" to review","pending");
     if(!parts.length) part("Queue idle");
     if(total) part(b.percent==null?b.saved+"/"+total+" saved":b.percent+"%",b.percent==null?"success":"");
@@ -11290,8 +11345,10 @@ async function submit(stream,confirmation,request){
     JSON.stringify(submissionRow(row))===JSON.stringify(selected[start+i])));
   if(!selected.length || (routing() && selected.some(item=>!item.route)))
     return declined("Review the selected quality and destination again.");
-  const session=debugSession,event=stream?"submit_hls":"submit_direct";
-  const context=stream?debugSource(selected[0].best.height):{};
+  const hlsOnly=selected.every(item=>item.best?.kind==="hls");
+  const session=debugSession,event=hlsOnly?"submit_hls":"submit_direct";
+  const context=stream?debugSource(selected[0].best.height):
+    hlsOnly && selected.length===1?{height:selected[0].best.height}:{};
   if(stream && snapshot.hlsRetry){
     context.variant=hlsOptions.length?$("hlsVariant").selectedIndex+1:undefined;
     context.override=selected[0].override;

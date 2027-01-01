@@ -857,6 +857,14 @@ async function waitingEditor(){
     section("const waitingTagTickets=",'foldToggleCallbacks.set($("waitingTags"),')+
     'waitingTagTickets.add("one");globalThis.editor=waitingTagEditor;waitingTagControls();',view);
   const {mode,input,button,clear}=view.editor;
+  view.renderQueue=()=>view.waitingTagControls();
+  view.snapshot.jobs.push({ticket:"active",state:"Downloading"},{ticket:"failed",state:"Queued",retry:true});
+  get("waitingNone").click();
+  assert.equal(get("waitingSelected").textContent,"0 of 1 selected");
+  assert.equal(button.disabled,true);
+  get("waitingAll").click();
+  assert.equal(get("waitingSelected").textContent,"1 of 1 selected");
+  assert.equal(get("waitingAll").disabled,true);
   assert.deepEqual(mode.options.map(o=>o.text),["Merge","Replace","Remove"]);
   assert.equal(mode.options[2].disabled,true);
   assert.equal(clear.disabled,true);
@@ -1131,10 +1139,31 @@ function typedOpaquePlayerSources(){
   console.log("PASS: typed opaque MP4s require a live player binding and verified URL to inherit decoded height");
 }
 
+function streamCardDiagnostics(){
+  const session={attempt:0,links:new Map()},events=[];
+  const view={debugSession:session,current:"page",location:{href:"page"},suspended:false,pageToken:"tab",
+    note(){},recordDebug:(owner,event,fields)=>events.push([event,fields])};
+  vm.runInNewContext(section("const pageTransfers=new Map();","function debugControls("),view);
+  const jobs=[{id:"stream",ticket:"a",height:1080,segments:195},{id:"file",ticket:"b",height:720}];
+  const reply={added:["a","b"],jobs,completed:[],tabDiagnostics:true,hlsOutcomes:true};
+  view.trackTransfer(reply,session,{},true,[
+    {info:{id:"stream"},best:{kind:"hls",choice:"private-choice"}},
+    {info:{id:"file"},best:{url:"https://example.org/private"}}]);
+  Object.assign(jobs[0],{retry:true,segmentsDone:0,hlsFailure:{status:404,stage:"video_segment",segment:1}});
+  Object.assign(jobs[1],{retry:true,directFailure:{status:410,stage:"direct_file"}});
+  view.observeTransfers(reply);
+  view.observeTransfers(reply);
+  assert.deepEqual(events.map(([event,fields])=>[event,fields.attempt,fields.status]),
+    [["transfer_hls",1,404],["transfer_direct",2,410]]);
+  assert.equal(events[0][1].segment,1);
+  assert(!JSON.stringify(events).includes("private"));
+  console.log("PASS: mixed review card diagnostics follow the transfer type and omit private addresses");
+}
+
 async function transferControls(){
   const nodes={},sent=[];
-  function el(tag,textContent=""){
-    return {tag,textContent,style:{},dataset:{},children:[],
+  function el(tag,textContent="",tone){
+    return {tag,textContent,style:{},dataset:{tone},children:[],
       replaceWith(node){
         const parent=this.parent;
         node.remove();
@@ -1148,7 +1177,11 @@ async function transferControls(){
         child.remove();child.parent=this;this.children.push(child);
       }},
       insertBefore(child){this.append(child);},
-      replaceChildren(...items){this.children=[];this.append(...items);},
+      replaceChildren(...items){
+        this.children=[];
+        this.textContent=items.map(n=>typeof n==="string"?n:n.textContent).join("");
+        this.append(...items);
+      },
       querySelectorAll(selector){
         return this.children.flatMap(child=>[
           ...(selector.split(",").includes("."+child.className)?[child]:[]),...child.querySelectorAll(selector)]);
@@ -1162,9 +1195,11 @@ async function transferControls(){
     recovery:"Link refreshed · 720p selected",sourceChecks:["Previous link expired · HTTP 410"],initialHeight:720};
   const view={shadow:{},resumeDialog:null,submitting:false,el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
     snapshot:{jobs:[job],completed:[],events:[],seen:{},settings:{rights:true}},
-    waitingTagTickets:new Set(),inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},
+    waitingTagTickets:new Set(),waitingTagBusy:false,inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},
     send:async data=>{sent.push(data);return {note:"ok"};},note(){}};
-  vm.runInNewContext(section("function presentAction(","function reviewAction(")+section("function units(","function reveal(ticket)")+
+  vm.runInNewContext(section("function inactive(item)","function confirmQueueRemoval(")+
+    section("function waitingJobs()","for(const all of [true,false])")+
+    section("function presentAction(","function reviewAction(")+section("function units(","function reveal(ticket)")+
     section("function audioMeasurements(",'for(const [id,name] of Object.entries({videos:'),view);
   const find=selector=>get("entries").querySelector(selector);
   view.renderQueue();
@@ -1172,6 +1207,12 @@ async function transferControls(){
   assert.equal(details.open,false);
   assert.equal(details.children[0].textContent,"#13 · 720p · Downloading");
   assert.equal(details.children[1].textContent,job.recovery);
+  assert.equal(details.children[0].children[0].dataset.tone,"measure");
+  assert.deepEqual(find(".figures").children.map(n=>n.dataset.tone),["measure","measure","measure"]);
+  job.idle=7;
+  view.renderQueue();
+  assert.deepEqual(find(".figures").children.slice(-2).map(n=>n.dataset.tone),["unavailable","pending"]);
+  delete job.idle;
   assert.equal(details.querySelector(".routePath").textContent,"Save to "+job.destination);
   assert.equal(technical.parent,details);
   assert.equal(technical.children[0].textContent,"Diagnostics");
@@ -1210,6 +1251,7 @@ async function transferControls(){
   job.state="Paused";
   view.renderQueue();
   assert.equal(find(".transferDetails").children[0].textContent,"#13 · 720p · Paused");
+  assert.equal(find(".transferDetails").children[0].children[1].dataset.tone,"pending");
   assert.deepEqual(find(".queueActions").children.map(n=>n.textContent),["Resume","Cancel"]);
   delete job.recoveryStage;
   delete job.recoveryStatus;
@@ -1806,6 +1848,6 @@ process.on("beforeExit",()=>{
   if(!complete && !process.exitCode) assert.fail("Review contract sequence stopped before completing");
 });
 run().then(queueRecovery).then(downloadIntents).then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
-  .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(typedOpaquePlayerSources).then(transferControls)
+  .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(typedOpaquePlayerSources).then(streamCardDiagnostics).then(transferControls)
   .then(require("./scheduler_contract.cjs")).then(()=>{require("./tab_contract.cjs");complete=true;})
   .catch(error=>{console.error(error);process.exitCode=1});
