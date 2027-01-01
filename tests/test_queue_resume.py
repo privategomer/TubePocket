@@ -1,5 +1,6 @@
 """Queue recovery through the helper API with disposable local files."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -850,6 +851,24 @@ class QueueResume(unittest.TestCase):
                 self.assertNotIn('sourcePage',self.q.summary(job))
         with patch.dict(job,url=page+'?signature=private'):
             self.assertNotIn('sourcePage',self.q.summary(job))
+
+    def test_rendition_bound_page_can_open_only_while_verifiable(self):
+        page = 'https://example.org/watch/item'
+        key = 'web'+hashlib.sha256((page+'\n'+SIGNED_MEDIA).encode()).hexdigest()[:61]
+        info = dict(page_info(page),id=key)
+        self.q.action(self.submission(info,self.approved_row(info,self.destination()),1))
+        job = self.q.waiting.popleft()
+        self.q.finish(job,'Network timeout')
+        row, = self.q.action(dict(op='queueRecovery',attentionOnly=True))['rows']
+        self.assertEqual(row['sourcePage'],page)
+        self.assertEqual(row['sourceId'],info['sourceId'])
+        self.assertFalse(row.get('multiple') or row.get('sourceWithheld'))
+        self.assertNotIn(SIGNED_MEDIA,json.dumps(row))
+        stored = pocket.session_row(job)
+        self.assertTrue(stored['sourceWithheld'])
+        self.assertNotIn('sourcePage',stored)
+        with patch.dict(job['info'],multiple=True):
+            self.assertNotIn('sourcePage',self.q.recovery_row(job,True))
 
     def test_failed_redirect_has_the_same_public_aliases_in_status_and_attention(self):
         original = f'https://{HOSTS["sb"]}/a/video/'

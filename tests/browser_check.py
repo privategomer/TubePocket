@@ -1033,7 +1033,9 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
             assert js("""return [...$('entries').querySelectorAll('.waitingTagPick')].every(p=>{
                 const b=p.getBoundingClientRect(),text=p.nextElementSibling.getBoundingClientRect();
                 const tags=p.parentNode.nextElementSibling;
-                return text.left-b.right>=7 && Math.abs(text.top+10-b.top-b.height/2)<1 &&
+                const row=p.closest('.queueRecord'),stats=row.querySelector('.figures');
+                return stats.parentNode===row && stats.offsetWidth>row.clientWidth-30 &&
+                  stats.lastElementChild.textContent==='ETA pending' && text.left-b.right>=7 && Math.abs(text.top+10-b.top-b.height/2)<1 &&
                   Math.abs(text.left-tags.getBoundingClientRect().left-parseFloat(getComputedStyle(tags).paddingLeft))<1 &&
                   $('jobs').scrollWidth<=$('jobs').clientWidth+1;
             })"""),width

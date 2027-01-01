@@ -5884,7 +5884,11 @@ class Queue:
             # Only the verified page aliases may reach navigation controls.
             row.pop('sourcePage',None)
             row.pop('originalPage',None)
-            row.update(navigation_pages(job_source(item)))
+            source = job_source(item)
+            if pages := navigation_pages(source):
+                row.pop('multiple',None)
+                row.pop('sourceWithheld',None)
+                row.update(pages,sourceId=source['sourceId'])
             row.update(item.get('resumeRecord',{}))
             if item.get('decision'):
                 row['mode'] = item['decision']['mode']

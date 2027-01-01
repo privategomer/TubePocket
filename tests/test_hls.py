@@ -1268,6 +1268,29 @@ class Reviews(unittest.TestCase):
             b''.join(f'#EXTINF:1,\np{i}.ts\n'.encode() for i in range(count))+b'#EXT-X-ENDLIST\n')
         return list(hls.parse(self.net.files[self.mid],self.mid).segments)
 
+    def test_video_eta_does_not_predict_audio_lengths(self):
+        estimates = []
+        queue = self.queue
+        class Part(Response):
+            def read1(self,n):
+                job, = queue.active.values()
+                row = queue.summary(job)
+                estimates.append((row.get('projectedVideoBytes'),row.get('projectedBytes')))
+                return super().read1(n)
+        playlist = TRACK.replace(b'../segment.m4s',b'p0.m4s\n#EXTINF:1.5,\np1.m4s\n#EXTINF:1.5,\np2.m4s')
+        for url,sizes in ((self.mid,(4,100,200,60)),(self.audio,(3,10,20,6))):
+            self.net.files[url] = playlist
+            track = hls.parse(playlist,url)
+            for piece,size in zip((track.init,*track.segments),sizes):
+                self.net.files[piece] = lambda size=size:Part(b'x'*size)
+        queue.action(dict(op='settings',hlsParallel=1))
+        queue.action(self.submit(self.select()))
+        with patch.object(hls,'run_assembly',side_effect=OSError):
+            job = self.run_next()
+        self.assertEqual(estimates,[(None,None),(304,None),(454,None),(364,None),
+                                    (None,None),(None,397),(None,412),(None,403)])
+        self.assertEqual(job['received'],403)
+
     def test_estimated_size_uses_segment_headers_without_counting_inflight_bytes_twice(self):
         urls = self.segment_fixture(3)
         projections = []

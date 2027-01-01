@@ -1262,9 +1262,10 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 #comparisonAdd{margin:12px 0}
 #comparisonList{margin-top:12px}
 #comparisonList span{min-width:0;overflow-wrap:anywhere;flex:1}
-#entries .item.transferRow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 6px}
+#entries .item.waitingRow{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:3px 6px}
+#entries .item.failedRow,#entries .item.transferRow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 6px}
 .transferRow .queueActions{flex-direction:row}
-.transferRow .full{grid-column:1/-1}
+.queueRecord>.full{grid-column:1/-1}
 #jobs .figures{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.1fr);gap:3px 6px;
   font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .figures span:nth-child(2){text-align:center}
@@ -6595,6 +6596,7 @@ function units(n){
   return (i?n.toFixed(1):n)+" "+["B","KiB","MiB","GiB"][i];
 }
 function eta(item) {
+  if(item.state==="Queued") return el("span","ETA pending","unavailable");
   const total=item.segments?(item.projectedBytes ?? item.projectedVideoBytes):item.total;
   if(!(total>item.received) || item.idle>=5 || item.retry || item.state==="Paused")
     return el("span","ETA unavailable","unavailable");
@@ -8324,7 +8326,8 @@ function renderQueue(){
     const completedStamp=page==="completed"?JSON.stringify([item,online,snapshot.settings.rights,snapshot.manualVerification,snapshot.finishUpgrades]):null;
     // Resizing changes the figures, which can update without moving a focused action.
     const transferStamp=!queued && page==="jobs"?
-      JSON.stringify([transferFields,!!measurements,online,snapshot.browserHold,snapshot.solo]):null;
+      JSON.stringify([transferFields,!!measurements,online,snapshot.browserHold,snapshot.solo,
+        item.retry && snapshot.settings.rights]):null;
     if((queued && cached?.waitingStamp===stamp) || (completedStamp && cached?.completedStamp===completedStamp)){
       list.push(cached);
       continue;
@@ -8598,9 +8601,10 @@ function renderQueue(){
       more.append(summary,controls);
       line.append(more);
     }else line.append(controls);
-    if(!queued && !item.retry && page==="jobs"){
-      line.classList.add("transferRow");
-      for(const detail of title.querySelectorAll(".transferDetails,.transfer,.figures")){
+    if(page==="jobs"){
+      line.classList.add(queued?"waitingRow":item.retry?"failedRow":"transferRow");
+      const full=queued || item.retry?".transfer,.figures":".transferDetails,.transfer,.figures";
+      for(const detail of title.querySelectorAll(full)){
         detail.classList.add("full");
         line.append(detail);
       }

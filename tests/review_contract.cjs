@@ -1254,7 +1254,9 @@ async function transferControls(){
     snapshot:{jobs:[job],completed:[],events:[],seen:{},settings:{rights:true}},
     waitingTagTickets:new Set(),waitingTagBusy:false,inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},validateSourceMenu(){},
     send:async data=>{sent.push(data);return {note:"ok"};},note(){}};
-  vm.runInNewContext(section("function inactive(item)","function confirmQueueRemoval(")+
+  view.settingPath=key=>key;
+  vm.runInNewContext(section("function retryLabel(","function queueTools(")+
+    section("function inactive(item)","function confirmQueueRemoval(")+
     section("function waitingJobs()","for(const all of [true,false])")+
     section("function presentAction(","function reviewAction(")+section("function units(","function reveal(ticket)")+
     section("function audioMeasurements(",'for(const [id,name] of Object.entries({videos:'),view);
@@ -1371,6 +1373,19 @@ async function transferControls(){
   job.state="Checking alternatives";
   view.renderQueue();
   assert(!find(".transfer") && !find(".figures"),"Legacy discovery has stale transfer measurements too");
+  Object.assign(job,{retry:true,pausable:false,state:"Network timeout"});
+  view.renderQueue();
+  const retryButton=()=>find(".queueActions").children.at(-1);
+  assert.equal(retryButton().textContent,"Retry");
+  const held=retryButton();
+  view.renderQueue();
+  assert.equal(retryButton(),held);
+  view.snapshot.settings.rights=false;
+  view.renderQueue();
+  assert.equal(retryButton().disabled,true,"A permission change must disable an existing retry");
+  view.snapshot.settings.rights=true;
+  view.renderQueue();
+  assert(!retryButton().disabled);
   view.page="completed";
   get("completedFilter").value="all";
   const saved={ticket:job.ticket,filename:"Example.mp4",state:"Saved",number:13,canDelete:true};
