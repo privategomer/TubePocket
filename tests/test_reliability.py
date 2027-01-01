@@ -743,6 +743,27 @@ class Reliability(unittest.TestCase):
         self.assertIn('filename',job)
         self.assertIn('incomplete segment',' '.join(job['sourceChecks']))
 
+    def test_unavailable_fixed_stream_preserves_failed_request_and_refreshes_on_restart(self):
+        from test_hls import FakeHTTPS,Response
+        base='https://cdn.example.org/'
+        url=base+'source.m3u8'
+        track=b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nmissing.ts\n#EXT-X-ENDLIST\n'
+        net=FakeHTTPS({url:track,base+'missing.ts':lambda:Response(b'',404)})
+        result=dict(files=[],streams=[dict(url=base+'low.m3u8',height=720)])
+        net.files[base+'low.m3u8']=track
+        with patch.object(pocket,'DirectConnection',net),patch.object(self.q,'discover',return_value=result):
+            ticket=self.queue_stream(url,fixed=True)
+            job=self.run_job()
+        summary=self.q.summary(job)
+        self.assertEqual(summary['received'],0)
+        self.assertIn('Explicit quality',summary['state'])
+        self.assertIn('HTTP 404',summary['state'])
+        issue=summary['hlsFailure']
+        self.assertEqual((issue['stage'],issue['status'],issue['segment']),('video_segment',404,1))
+        self.assertNotIn('example.org',str(issue))
+        self.q.action(dict(op='retry',version=3,id=job['id'],ticket=ticket))
+        self.assertTrue(self.q.waiting[0]['refreshOnRetry'])
+
     def test_missing_segment_and_rejected_alternative_are_both_visible(self):
         from test_hls import FakeHTTPS,Response
         base='https://cdn.example.org/'

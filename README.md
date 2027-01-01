@@ -4,7 +4,7 @@ Review a video, a playlist or a whole group of tabs without leaving Firefox. Tub
 
 - Spot possible duplicates in your history and folders. Check qualities together and [approve upgrades in one review](docs/guide.md#check-and-upgrade-several-duplicates)
 - Remove tags across a review, preview filenames and choose a destination once for videos that match the same folders
-- Merge saved choices into an open review without losing edits. Check the differences on overlapping videos before you download
+- Resume an approved batch from Queue without disturbing the videos you are reviewing
 - Let the local Linux helper finish the queue even after Firefox closes. It checks each file and numbers new copies to keep existing files intact
 
 [Install](#install) · [Update](#update) · [Common tasks](#common-tasks) · [Reference](docs/guide.md) · [Troubleshooting](docs/troubleshooting.md)
@@ -93,7 +93,7 @@ Keep `.tubepocket/` as private as `private/`. If the installation is a Git check
 | --- | --- |
 | Review several pages | Choose **Collect tabs** for normal Firefox windows or **Paste links** for mixed public video links. Open a playlist in its own tab and choose **Videos** |
 | Skip likely copies | Add folders with **Settings → Duplicates & upgrades → + Add folder**. Check **Needs attention** for uncertain matches. Use **Actions → Dismiss → Up-to-date** for confirmed duplicates or **Already queued** for active and waiting jobs. **Undo** restores the last dismissal |
-| Upgrade a local video | In **Folder candidates**, click **Check quality**, then **Upgrade to 1080p** if offered. By default, TubePocket removes selected older copies after verifying the upgrade. Uncheck the removal option to keep both versions. [See the safeguards](docs/guide.md#upgrade-an-existing-video) |
+| Upgrade a local video | In **Folder candidates**, click **Check quality**, then **Upgrade to 1080p** if offered. By default, TubePocket removes selected older copies after verifying the upgrade. Uncheck the removal option to keep both versions. When you verify a playable save later, the same choice applies. Check the permanent count first and use **Completed → Finish upgrades** for exceptions. [See the safeguards](docs/guide.md#upgrade-an-existing-video) |
 | Check and upgrade several copies | Choose **Videos → Actions → Review upgrades** to start missing checks. Confirm the matches you recognize, check destinations and the permanent removal count, then choose **Queue selected upgrades** |
 | Link an existing file to its page | In **Folder candidates**, choose [Add source tags](docs/guide.md#add-source-tags-to-an-existing-video). Confirm one file to replace it with a verified tagged copy. No backup is kept |
 | Name files consistently | Under **Videos → Actions → Filename pattern**, try `{author\|\|uploader\|\|site} - {title}{? ({date})} [{quality}]`. Missing dates omit their parentheses and spacing |
@@ -102,7 +102,8 @@ Keep `.tubepocket/` as private as `private/`. If the installation is a Git check
 | Return to the player | Choose **View video** or click the thumbnail. If several matching tabs are open, select one |
 | Resume an interrupted review | In **Videos**, choose **Resume review** to recover progress and edits. Recheck sources and grant any replacement approval again |
 | Keep a playable file that failed verification | Under **Settings → Video quality & review → Playable unverified files**, choose **Save separately** for a copy listed in Queue or **Save normally with a warning** for a regular save listed in Completed. [Compare the three choices](docs/guide.md#playable-unverified-files) |
-| Recover unfinished choices | Expand **Queue → Saved queue**, then choose **Review saved queue**. Use **Merge into review** to keep your work or **Replace review** to discard the current review edits. Recheck recovered items before downloading |
+| Resume unfinished downloads | Choose **Queue → Review & resume**, check the selection and permanent removal count, then **Start selected**. [See what carries over](docs/guide.md#queue-and-recovery) |
+| Choose where downloads are processed | In **Settings → Folders & filenames**, check **Temporary processing folder** and available space. Clear the field for automatic selection |
 | Retry a failed review | Choose **Retry** on a recoverable video card. Use **Open source** if the page needs playback or another action in Firefox |
 | Retry a failed stream | In **Queue**, choose **Restart**. TubePocket can [refresh expired streams](docs/guide.md#queue-and-recovery) with the original tab closed |
 | Revisit a video | Choose **Open source page** on a failed item in **Queue** or a saved item in **Completed** when a public address is available |

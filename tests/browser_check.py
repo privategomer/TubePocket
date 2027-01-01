@@ -378,6 +378,11 @@ class Fixture(pocket.LocalHandler):
                         window.finishSubmit=()=>opts.onload(reply);
                         return;
                     }
+                    if(op==='reviewDirect' && window.deferDirect){
+                        window.deferDirect=false;
+                        window.finishDirect=()=>opts.onload(reply);
+                        return;
+                    }
                     if(op==='reviewHls' && window.deferHls){
                         window.finishReview=()=>opts.onload(reply);
                         return;
@@ -639,6 +644,13 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     click('filterAll')
     click('all')
     assert len(q.pending)==42 and not q.waiting and not q.active
+    # A different panel admits one saved choice. Preserve this review's other
+    # selections and the changed source while retiring only that saved card.
+    independent=dict(info=dict(id='tab1',title='Open 1'),best=dict(height=720,ext='mp4',
+                     url='https://cdn.example.org/alternate.mp4'))
+    q.action(dict(op='submit',version=3,approved=True,destination=str(q.library),rows=[independent]))
+    until(lambda:js("return $('results').children.length===41 && $('results').querySelectorAll('input:checked').length===40"))
+    assert js("return $('results').textContent.includes('Item changed')")
     click('save')
     until(lambda:len(q.waiting)==41)
     assert q.pending=={'moved':720} and not q.active
@@ -744,6 +756,321 @@ def check_saved_redirects(js,click,web,request,url,tmp):
         for(const id of window.testTabIds) localStorage.removeItem('mockTab-'+id)""")
     web.queue=original
     print('PASS · saved queue canonical pages, activated tabs, changed identity, off-site block and rate limit')
+
+def check_mixed_recovery(js,click,clickNode,web,request,url,tmp):
+    """A refused admission must leave exactly one retryable choice among 66 items."""
+    from test_candidate_tagging import page_info
+    previous=web.queue
+    library=tmp/'mixed-recovery'/'output'
+    library.mkdir(parents=True)
+    prefs=library.parent/'settings.json'
+    queue=pocket.Queue(library,prefs=prefs)
+    queue.action(dict(op='settings',rights=True,parallel=2))
+    queue.action(dict(op='pause',paused=True))
+    pages=[f'https://example.org/watch/mixed{i}' for i in range(66)]
+    infos=[dict(page_info(page),title=f'Mixed fixture {i:02d}') for i,page in enumerate(pages)]
+    def media(i):
+        return dict(height=1080,ext='mp4',url=f'https://cdn.example.org/mixed{i}.mp4')
+    destination=queue.action(dict(op='status'))['destination']
+    queue.action(dict(op='saveRecovery',version=1,batchId='b'*32,approved=True,
+                      folderVersion=queue.folder_version,rows=[
+                          dict(info,height=1080,fixedQuality=True,destination=destination) for info in infos[35:]]))
+    web.queue=queue=pocket.Queue(library,prefs=prefs,browser=lambda:True)
+    queue.action(dict(op='submit',version=3,approved=True,destination=str(library),
+                      rows=[dict(info=info,best=media(i)) for i,info in enumerate(infos[:35])]))
+    # Occupy both transfer slots without any network access. One job is paused,
+    # the other runs and one waiting job has already been scheduled.
+    with queue.guard:
+        for i in range(2):
+            job=queue.waiting.popleft()
+            job.update(state='Downloading',ready=threading.Event(),run_paused=i==0)
+            queue.active[job['id']]=job
+        queue.sync_holds()
+        for i in range(7):
+            queue.finish(queue.waiting.popleft(),'Network timeout')
+        queue.waiting[0]['run_paused']=True
+    assert (len(queue.active),len(queue.waiting),len(queue.failed),len(queue.pending))==(2,26,7,31)
+    original=queue.action
+    refused=infos[45]['id']
+    failures=[]
+    attempts=[]
+    def synthetic(data):
+        op=data['op']
+        if op=='discover':
+            i=pages.index(data['url'])
+            return dict(page=pages[i],title=infos[i]['title'],streams=[],files=[media(i)])
+        if op=='reviewDirect':
+            return dict(available=True)
+        if op=='queueRecovery' and failures:
+            raise pocket.Problem(failures.pop())
+        if op=='resumeTicket':
+            attempts.append(data['id'])
+        if op=='submit':
+            key=data['rows'][0]['info']['id']
+            attempts.append(key)
+            if key==refused and attempts.count(key)==1:
+                raise pocket.Problem('Fixture admission refused')
+        return original(data)
+    queue.action=synthetic
+    def review():
+        until(lambda:js("return !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
+        click('resumeSaved')
+        until(lambda:js("return $('startSelected') && !$('startSelected').disabled"),seconds=45)
+        return js("""return [...root.querySelectorAll('.resumeChoice input')].map(box=>
+            [box.checked,box.disabled,box.closest('fieldset').textContent])""")
+    try:
+        request('/url',{'url':url+'/a/video/title'})
+        click('toggle')
+        until(lambda:js("return $('work').textContent==='Queue (66)' && $('results').children.length===1"))
+        js("window.keptCard=$('results').firstElementChild")
+        click('work')
+        rows=review()
+        assert len(rows)==66 and sum(picked for picked,_,_ in rows)==64,rows
+        locked=[label.lower() for picked,disabled,label in rows if disabled and not picked]
+        assert len(locked)==2 and any('running' in label for label in locked) and any('scheduled' in label for label in locked),locked
+        assert sum('Network timeout' in label for _,_,label in rows)==7
+        assert not attempts
+        click('startSelected')
+        until(lambda:js("return !!root.querySelector('.resumeDialog .resumeRetry:enabled')") and len(attempts)==64,seconds=45)
+        assert len(set(attempts))==64 and infos[0]['id'] not in attempts and infos[9]['id'] not in attempts
+        assert list(queue.pending)==[refused] and not queue.failed
+        until(lambda:js("return root.querySelector('.resumeDialog .dialogFooter').textContent.includes('Started 63 of 64')"))
+        assert js("return root.querySelector('.resumeRetry:enabled').closest('fieldset').textContent.includes('Fixture admission refused')")
+        failures.append('Temporary receipt failure')
+        clickNode('.resumeDialog .resumeRetry')
+        until(lambda:js("return root.querySelector('.resumeDialog').textContent.includes('Temporary receipt failure')"))
+        clickNode('.resumeDialog .resumeRetry')
+        until(lambda:js("return !$('startSelected').disabled && root.querySelectorAll('.resumeChoice input:enabled:checked').length===1"))
+        assert len(attempts)==64 and list(queue.pending)==[refused]
+        clickNode('.resumeDialog .dialogFooter .actionRow button:first-child')
+        rows=review()
+        assert len(rows)==66 and sum(disabled for _,disabled,_ in rows)==65
+        assert [picked for picked,_,label in rows if 'Mixed fixture 45' in label]==[True]
+        assert len(attempts)==64
+        click('startSelected')
+        until(lambda:not queue.pending and js("return !root.querySelector('.resumeDialog')"))
+        assert attempts[-1]==refused and len(attempts)==65 and attempts.count(refused)==2
+        assert queue.paused and len(queue.active)==2 and len(queue.waiting)==64
+        assert set(queue.active).union(job['id'] for job in queue.waiting)=={info['id'] for info in infos}
+        assert js("return keptCard===$('results').firstElementChild && !$('mergeSavedReview').checkVisibility()")
+        until(lambda:js("return $('resumeSaved').hidden && $('pendingLine').hidden"))
+        # The same tickets stay scheduled when the global pause is lifted.
+        for paused in (False,True,False):
+            click('pause')
+            until(lambda:js("return $('pause').getAttribute('aria-pressed')") == str(paused).lower())
+            assert js("return $('resumeSaved').hidden") == (not paused)
+        assert len(attempts)==65 and len(queue.active)==2 and len(queue.waiting)==64
+        print('PASS · 66 mixed items, one resubmission and Review & resume only when actionable')
+    finally:
+        web.queue=previous
+
+
+def check_queue_resume(js,click,clickNode,web,request,url,tmp):
+    from test_candidate_tagging import page_info
+    from browser_views import layout_panel,check_dialog_layout
+    previous=web.queue
+    library=tmp/'resume-output'
+    library.mkdir()
+    prefs=tmp/'resume-state'/'limits.json'
+    prefs.parent.mkdir()
+    queue=pocket.Queue(library,prefs=prefs)
+    queue.action(dict(op='settings',rights=True))
+    queue.action(dict(op='pause',paused=True))
+    pages=[f'https://example.org/watch/queue{i}' for i in range(3)]
+    infos=[dict(page_info(page),title=f'Resume fixture {i}') for i,page in enumerate(pages)]
+    destination=queue.action(dict(op='status'))['destination']
+    approved=[dict(info,height=1080,editedTags=['saved'],fixedQuality=True,destination=destination) for info in infos]
+    archive=tmp/'resume-archive'
+    archive.mkdir()
+    source=archive/(infos[1]['title']+'.mp4')
+    source.write_bytes(b'original')
+    queue.action(dict(op='comparisonFolder',path=str(archive),approved=True,add=True))
+    hit,=queue.action(dict(op='compareNames',names=[[infos[1]['title']]],includeCandidates=True))['candidates'][0]
+    measurement=(dict(quality=720,exact=True,blocked=''),[],{})
+    with patch.object(pocket,'inspect_media',return_value=measurement):
+        queue.action(dict(op='inspectCandidate',version=3,info=infos[1],token=hit['token'],folderVersion=queue.folder_version))
+    approved[1]['upgrade']=dict(tokens=[hit['token']],remove=True)
+    queue.action(dict(op='saveRecovery',version=1,batchId='f'*32,approved=True,
+                      folderVersion=queue.folder_version,rows=approved))
+    # A helper restart discards live approvals. The newly detected page stays in Videos.
+    web.queue=queue=pocket.Queue(library,prefs=prefs,browser=lambda:True)
+    requests=[]
+    original=queue.action
+    def synthetic(data):
+        op=data['op']
+        if op=='discover':
+            i=pages.index(data['url'])
+            return dict(page=pages[i],title=infos[i]['title'],streams=[],files=[
+                dict(height=720 if i==2 else 1080,ext='mp4',url=f'https://cdn.example.org/{i}.mp4')])
+        if op=='reviewDirect':
+            return dict(available=True)
+        if op=='inspectCandidate':
+            with patch.object(pocket,'inspect_media',return_value=measurement):
+                return original(data)
+        if op in ('submit','upgrade','resumeTicket'):
+            requests.append(data)
+        return original(data)
+    queue.action=synthetic
+    def dialog():
+        return js("return root.querySelector('.resumeDialog')?.textContent")
+    def ready():
+        until(lambda:js("return root.querySelector('.resumeDialog .dialogFooter')?.textContent.includes('permanent removal')"))
+        assert js("return !root.querySelector('#startSelected').disabled"),dialog()
+    try:
+        request('/url',{'url':url+'/a/video/title'})
+        # Finish the automatic page check only after the user switches to Queue.
+        js("window.deferDirect=true;window.oldAuto=localStorage.getItem('autoHls');GM_setValue('autoHls',true)")
+        click('toggle')
+        until(lambda:js("return root && $('rights').checked && $('results').children.length===1 && !!window.finishDirect"))
+        js("window.originalCard=$('results').firstElementChild;originalCard.querySelector('details.preview').open=true")
+        click('work')
+        js("window.finishDirect()")
+        until(lambda:js("return !$('save').disabled"))
+        assert js("return originalCard===$('results').firstElementChild && originalCard.querySelector('details.preview').open")
+        assert js("""return $('resumeSaved').textContent.includes('Review & resume') &&
+            !$('reviewPending').checkVisibility() && !$('resumeSaved').hidden && !$('clearPending').hidden &&
+            $('clearPending').textContent.includes('Forget saved choices') && $('cancelQueue').hidden &&
+            $('pendingLine').textContent.includes('Unfinished downloads')""")
+        js("$('pendingLine').open=false")
+        layout_panel(js,431,460)
+        click('resumeSaved')
+        ready()
+        assert '1 download · 1 upgrade' in dialog() and '1080p unavailable' in dialog(),dialog()
+        assert '1 permanent removal' in dialog() and js("return root.querySelector('.resumeRemove input').checked")
+        assert 'Single title' not in dialog() and not requests and not queue.waiting
+        assert js("return [...root.querySelectorAll('.resumeDialog fieldset')].some(f=>f.textContent.includes('1080p unavailable') && f.querySelector('.resumeForget') && f.querySelector('.resumeRetry'))")
+        check_dialog_layout(js,'.resumeDialog',431,overflow=True)
+        clickNode('.resumeDialog .dialogFooter .actionRow button:first-child')
+        until(lambda:js("return !$('resumeSaved').disabled"))
+        assert not requests and not queue.active
+        click('resumeSaved')
+        ready()
+        clickNode('.resumeChoice input')
+        clickNode('.resumeRemove input')
+        assert '0 downloads · 1 upgrade' in dialog() and '0 permanent removals' in dialog(),dialog()
+        with patch.object(queue,'start_job',wraps=queue.start_job) as start,patch.object(queue,'run'):
+            click('startSelected')
+            until(lambda:not dialog() or js("return !!root.querySelector('.resumeDialog .resumeRetry:enabled') && !$('startSelected').disabled"))
+            assert not dialog(),dialog()
+            assert start.call_count==1
+        assert len(requests)==1 and requests[0]['rows'][0]['info']['id']==infos[1]['id']
+        assert list(queue.active)==[infos[1]['id']] and queue.active[infos[1]['id']]['ready'].is_set()
+        assert list(queue.pending)==[infos[0]['id'],infos[2]['id']]
+        assert requests[0]['op']=='upgrade' and requests[0]['upgrade']['tokens']!=[hit['token']]
+        assert queue.active[infos[1]['id']]['removeCopies'] is False and source.read_bytes()==b'original'
+        restored=pocket.Queue(library,prefs=prefs).action(dict(op='queueRecovery'))['rows']
+        assert restored[0]['id']==infos[1]['id'] and restored[0]['remove'] is False
+        assert js("return originalCard===$('results').firstElementChild && originalCard.querySelector('details.preview').open")
+        print('PASS: folded Queue, independent restart checks, cancellation, quality change, exclusions and Start selected')
+
+        # The live ticket still holds Remove when admission fails. A fresh
+        # check must carry Keep forward until the helper accepts the change.
+        job=queue.active[infos[1]['id']]
+        with queue.guard:
+            job['removeCopies']=True
+            queue.pause_queue(True,force=True)
+        choices=[]
+        def refuse_once(data):
+            if data['op']=='resumeTicket':
+                choices.append(data['upgrade']['remove'])
+                if len(choices)==1:
+                    raise pocket.Problem('Retry this live upgrade')
+                return original(data)
+            return synthetic(data)
+        with patch.object(queue,'action',side_effect=refuse_once):
+            until(lambda:js("return !$('resumeSaved').disabled"))
+            click('resumeSaved')
+            ready()
+            assert js("return root.querySelector('.resumeRemove input').checked")
+            clickNode('.resumeDialog fieldset:not(:has(.resumeRemove)) .resumeChoice input:checked')
+            clickNode('.resumeRemove input')
+            click('startSelected')
+            until(lambda:'Retry this live upgrade' in (dialog() or ''))
+            clickNode('.resumeDialog fieldset:has(.resumeRemove) .resumeRetry')
+            until(lambda:js("return !$('startSelected').disabled && !!root.querySelector('.resumeRemove input')"))
+            assert not js("return root.querySelector('.resumeRemove input').checked")
+            click('startSelected')
+            until(lambda:not dialog())
+            assert choices==[False,False] and not job['removeCopies'] and job['ready'].is_set()
+        print('PASS: Keep remains in force after live upgrade refusal and retry')
+
+        # Two clicks, with the other video's missing quality left unresolved.
+        until(lambda:js("return !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
+        click('resumeSaved')
+        ready()
+        assert '1 download · 0 upgrades' in dialog() and '1080p unavailable' in dialog(),dialog()
+        assert len(requests)==1 and list(queue.active)==[infos[1]['id']]
+        with patch.object(queue,'run'):
+            click('startSelected')
+            until(lambda:not dialog() or js("return !!root.querySelector('.resumeDialog .resumeRetry:enabled') && !$('startSelected').disabled"))
+            assert not dialog(),dialog()
+        assert len(requests)==2 and requests[1]['op']=='submit'
+        assert requests[1]['rows'][0]['info']['id']==infos[0]['id']
+        assert queue.paused and queue.active[infos[0]['id']]['ready'].is_set()
+        assert list(queue.pending)==[infos[2]['id']]
+        assert js("return originalCard===$('results').firstElementChild && originalCard.querySelector('details.preview').open")
+        print('PASS: unchanged download starts in two clicks while the excluded queue stays paused')
+
+        # Add two waiting rows behind the active pair and one unresolved saved choice.
+        queue.action(dict(op='submit',version=3,approved=True,destination=str(library),
+            rows=[dict(info=page_info(f'https://example.org/watch/wait{i}'),
+                       best=dict(height=1080,ext='mp4',url=f'https://cdn.example.org/wait{i}.mp4')) for i in range(2)]))
+        until(lambda:js("return !$('waitingTags').hidden"))
+        clickNode('#waitingTags summary')
+        until(lambda:js("return $('entries').querySelectorAll('.waitingTagPick').length===2"))
+        for width in (332,431,560):
+            layout_panel(js,width,620,'left')
+            assert js("""return [...$('entries').querySelectorAll('.waitingTagPick')].every(p=>{
+                const b=p.getBoundingClientRect(),text=p.nextElementSibling.getBoundingClientRect();
+                const tags=p.parentNode.nextElementSibling;
+                return text.left-b.right>=7 && Math.abs(text.top+10-b.top-b.height/2)<1 &&
+                  Math.abs(text.left-tags.getBoundingClientRect().left-parseFloat(getComputedStyle(tags).paddingLeft))<1 &&
+                  $('jobs').scrollWidth<=$('jobs').clientWidth+1;
+            })"""),width
+        click('waitingAll')
+        assert js("return $('waitingSelected').textContent==='2 of 2 selected' && $('entries').querySelectorAll('.waitingTagPick:checked').length===2")
+        click('waitingNone')
+        assert js("return $('waitingSelected').textContent==='0 of 2 selected' && !$('entries').querySelector('.waitingTagPick:checked')")
+        click('waitingAll')
+        first=queue.waiting[0]
+        with patch.object(queue,'run'):
+            queue.action(dict(op='now',ticket=first['ticket'],id=first['id']))
+        until(lambda:js("return $('waitingSelected').textContent==='0 of 1 selected'"))
+        assert js("return !$('entries').querySelector('.waitingTagPick:checked') && $('waitingTagForm').innerText.includes('Selection changed')")
+        clickNode('#waitingTags summary')
+        assert js("""return !$('queueMaintenance').open && $('queueMaintenance').contains($('cancelQueue')) &&
+            !$('queueTools').contains($('cancelQueue')) && !$('queueMaintenance').innerText.includes('Cancel entire queue')""")
+        clickNode('#queueMaintenance > summary')
+        assert js("""return !$('clear').hidden && !$('cancelQueue').hidden &&
+            $('clearHelp').textContent.includes('3 active or paused') && $('cancelHelp').textContent.includes('saved')""")
+        js("window.confirm=text=>{window.promptText=text;return false}")
+        click('cancelQueue')
+        assert js("return promptText.includes('3 active or paused') && promptText.includes('1 waiting') && promptText.includes('1 saved for recovery')")
+        assert len(queue.waiting)==1 and len(queue.pending)==1 and all(not j['cancel'].is_set() for j in queue.active.values())
+        click('clear')
+        assert js("return promptText.includes('1 waiting') && promptText.includes('stay in place')")
+        assert len(queue.waiting)==1 and len(queue.pending)==1
+        js("window.confirm=()=>true")
+        click('pendingSummary')
+        click('clearPending')
+        until(lambda:js("return $('pendingLine').hidden && !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
+        assert len(queue.waiting)==1 and not queue.pending and all(not j['cancel'].is_set() for j in queue.active.values())
+        assert js("return !$('reviewJobs') || !$('reviewJobs').checkVisibility()")
+        request_count=len(requests)
+        click('resumeSaved')
+        until(lambda:dialog() and 'Review & resume' in dialog())
+        clickNode('.resumeDialog .dialogFooter .actionRow button:first-child')
+        until(lambda:js("return !$('cancelQueue').disabled"))
+        assert len(requests)==request_count
+        click('cancelQueue')
+        until(lambda:js("return $('work').textContent==='Queue (0)' && $('cancelQueue').hidden && $('queueMaintenance').hidden"))
+        assert all(j['cancel'].is_set() for j in queue.active.values()) and not queue.waiting and not queue.pending
+        assert source.read_bytes()==b'original' and js("return originalCard===$('results').firstElementChild")
+        print('PASS: waiting selection, saved choices, distinct maintenance actions and entire queue confirmation')
+    finally:
+        js("if(window.oldAuto===null) localStorage.removeItem('autoHls');else if(window.oldAuto!=null) localStorage.setItem('autoHls',window.oldAuto)")
+        web.queue=previous
+
 
 def check_saved_review_merge(js,click,clickNode,web,request,url,tmp):
     original=web.queue
@@ -1138,6 +1465,139 @@ def check_presentation(js,click,clickNode,web,request,url,tmp):
     js("localStorage.removeItem('panelPixels')")
     web.queue=original
     print('PASS · live Queue and Completed artwork after long lists, proportional 332px pinned and floating fit, authenticated folder opening and stale capability')
+
+def check_panel_footers(js,click,clickNode,web,request,url,tmp,capture):
+    """Check that expanding a footer cannot push its controls or list out of reach."""
+    from browser_views import REVIEW_WIDTHS, layout_panel
+
+    original=web.queue
+    rect=request('/window/rect',method='GET')
+    destination=tmp/'footer-layout'
+    destination.mkdir()
+    web.queue=q=pocket.Queue(destination)
+    q.action(dict(op='settings',rights=True,diagnostics=True,dock='float',wide=False))
+    q.action(dict(op='pause',paused=True))
+    q.action(dict(op='submit',approved=True,rows=[row(f'footer{i}') for i in range(12)]))
+    with q.guard:
+        q.events.extend(f'Fixture helper event {i:02d} · Waiting for the queue' for i in range(24))
+        q.history.extend(dict(id=f'completed{i}',ticket=f'completed{i}',number=i+1,
+            filename=f'Completed fixture {i}.mp4',state='Saved',height=720,received=1024)
+            for i in range(12))
+    previous={}
+    try:
+        request('/window/rect',dict(width=1140,height=700))
+        request('/url',{'url':url+'/live/video/title'})
+        previous=js("""return Object.fromEntries(['panelPixels','artwork','autoHls','stickyPanel']
+            .map(key=>[key,localStorage.getItem(key)]))""")
+        js("GM_setValue('autoHls',false);GM_setValue('stickyPanel',false)")
+        until(lambda:js("return typeof window.openPocket==='function'"))
+        if js("return !root || !$('toggle').hidden"):
+            click('toggle')
+        until(lambda:js("return $('work').textContent==='Queue (12)' && "
+                        "$('done').textContent==='Completed (12)' && !$('save').disabled"))
+        js("$('videoContent').style.minHeight='620px'")
+
+        click('settings')
+        assert js("""return Array.from($('settingsGroups').querySelectorAll('details details'))
+            .every(fold=>!fold.open) && $('options').parentElement.id==='filenameSettings'""")
+        click('expandSettings')
+        assert js("return $('options').open && $('settingsFolders').open")
+        click('work')
+        assert js("return !$('log').hidden")
+        clickNode('#log > summary')
+        assert js("return $('resumeSaved').hidden && $('clear').hidden && !$('cancelQueue').hidden")
+        clickNode('#queueMaintenance > summary')
+        click('done')
+        clickNode('#historyControls > summary')
+
+        layouts=(
+            ('videos','videoList','videoArt','reviewFooter','save'),
+            ('work','jobs','queueArt','queueFooter','cancelQueue'),
+            ('done','jobs','queueArt','queueFooter','clear'),
+            ('settings','preferences','poster','settingsStatus','saved'),
+        )
+        shared_style=None
+        checked=0
+        for dock in ('float','right'):
+            if dock=='right':
+                chrome=js("return outerHeight-innerHeight")
+                request('/window/rect',dict(width=1140,height=460+chrome))
+                until(lambda:js("return innerHeight===460"))
+            clickNode(f'button[data-dock="{dock}"]')
+            until(lambda:q.config['dock']==dock)
+            for name in ('professional','oohlala','lololol'):
+                click('settings')
+                clickNode(f'[data-art="{name}"]')
+                until(lambda:js(f"return $('posterImage').dataset.name==='{name}' && !$('posterImage').hidden"))
+                for width in REVIEW_WIDTHS:
+                    layout_panel(js,width,460,dock)
+                    for tab,list_id,art_id,footer_id,last_control in layouts:
+                        click(tab)
+                        geometry=js(f"const [tab,listId,artId,footerId,lastId]={json.dumps([tab,list_id,art_id,footer_id,last_control])};"+"""
+                            const panel=root.querySelector('section'), list=$(listId), footer=$(footerId), art=$(artId);
+                            const poster=$('posterImage'), last=$(lastId), style=getComputedStyle(footer);
+                            const p=panel.getBoundingClientRect(), before=footer.getBoundingClientRect();
+                            const contained=(inner,outer)=>inner.top>=outer.top-1 && inner.bottom<=outer.bottom+1 &&
+                                inner.left>=outer.left-1 && inner.right<=outer.right+1 && inner.width>0 && inner.height>0;
+                            list.scrollTop=0;
+                            footer.scrollTop=0;
+                            const outerScroll=panel.scrollTop;
+                            const folderTools=['completedFilter','openFolder','reviewUnverified','finishUpgrades'];
+                            const tools=tab!=='done' || folderTools.every(id=>{
+                                const control=$(id);
+                                return $('completedTools').contains(control) && (control.hidden ||
+                                  (contained(control.getBoundingClientRect(),p) &&
+                                   control.getBoundingClientRect().bottom<=list.getBoundingClientRect().top+1));
+                            });
+                            const folds=tab==='work'?footer.contains($('log')) && $('log').open && $('queueMaintenance').open:
+                                tab==='done'?footer.contains($('historyControls')) && $('historyControls').open && $('queueMaintenance').open:
+                                tab==='settings'?footer.contains($('online')) && $('options').open:
+                                footer.contains($('count')) && footer.contains($('saveHelp')) && footer.contains($('exceptionSummary'));
+                            list.scrollTop=list.scrollHeight;
+                            const v=list.getBoundingClientRect(), a=poster.getBoundingClientRect();
+                            const relativeLast=last.offsetHeight;
+                            last.scrollIntoView({block:'nearest',inline:'nearest'});
+                            const after=footer.getBoundingClientRect();
+                            const state={panel:[p.width,p.height], list:[list.clientHeight,list.scrollTop,list.scrollWidth-list.clientWidth],
+                                footer:[footer.clientHeight,footer.scrollHeight,footer.scrollTop,footer.scrollWidth-footer.clientWidth],
+                                style:[style.borderTopWidth,style.borderTopColor,style.paddingTop,style.paddingRight],
+                                aligned:Math.abs(v.left-after.left)<=1 && Math.abs(v.right-after.right)<=1,
+                                separated:v.bottom<=after.top+1 && contained(after,p) && !footer.contains(list),
+                                vertical:[p.top,v.top,v.bottom,after.top,after.bottom,p.bottom],
+                                posterLast:list.lastElementChild===art && art.lastElementChild===poster,
+                                posterFits:contained(a,v) && Math.abs(a.width/a.height-560/512)<.015,
+                                footerStable:before.top===after.top && before.bottom===after.bottom && outerScroll===panel.scrollTop,
+                                reachable:relativeLast>0 && contained(last.getBoundingClientRect(),after),
+                                tools,folds};
+                            footer.scrollTop=0;
+                            return state;
+                        """)
+                        context=(dock,name,width,tab,geometry)
+                        assert geometry['panel']==[width,460],context
+                        assert geometry['list'][0]>=64 and geometry['list'][1]>0 and geometry['list'][2]<=1,context
+                        assert 0<geometry['footer'][0]<=139 and geometry['footer'][3]<=1,context
+                        if tab=='work':
+                            assert geometry['footer'][1]>geometry['footer'][0] and geometry['footer'][2]>0,context
+                        if shared_style is None:
+                            shared_style=geometry['style']
+                        assert geometry['style']==shared_style and shared_style[0]=='1px',context
+                        for check in ('aligned','separated','posterLast','posterFits','footerStable','reachable','tools','folds'):
+                            assert geometry[check],(check,context)
+                        if width==431:
+                            capture(f'footer-{dock}-{name}-{tab}')
+                        checked+=1
+        assert checked==96
+        print(f'PASS · {checked} 460px-high footer layouts across four tabs, three artworks, two panel positions and four widths')
+    finally:
+        if previous:
+            js(f"""for(const [key,value] of Object.entries({json.dumps(previous)})){{
+                if(value===null) localStorage.removeItem(key);
+                else localStorage.setItem(key,value);
+                dispatchEvent(new StorageEvent('storage',{{key,newValue:value}}));
+            }}""")
+        request('/window/rect',rect)
+        web.queue=original
+
 
 def check_index_progress(js,click,web,request,url,tmp):
     archive=tmp/'Progress fixture'
@@ -1804,7 +2264,7 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     click('refreshFolders')
     until(lambda:js("return $('folderState').textContent.startsWith('Last check')"))
     click('videos')
-    assert js("return $('results').firstChild.querySelector('input').checked && getComputedStyle($('results').firstChild.querySelector('.match')).color==='rgb(255, 218, 83)'")
+    assert js("return $('results').firstChild.querySelector('input').checked && getComputedStyle($('results').firstChild.querySelector('.match')).color==='rgb(255, 229, 168)'")
     clickNode('#results article:last-child input')
     assert js("return $('save').textContent==='Download 1 ready' && $('results').lastChild.querySelector('.match').textContent.includes('Archive')")
     # Needs attention moves actionable cards ahead of the hidden selections.
@@ -1970,13 +2430,28 @@ def check_quality_history(js,click,clickNode,web,request,url,tmp):
     request('/url',{'url':url+'/web/empty#idle'})
     click('toggle')
     click('work')
-    until(lambda:js("return !$('reviewPending').disabled && !$('pendingLine').hidden"))
+    until(lambda:js("return !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
     js("window.GM_getTabs=cb=>cb({})")
     before=len(web.requests)
-    replace_saved_review(js,click)
-    until(lambda:js("return $('results').querySelector('a')?.href") == other)
+    click('resumeSaved')
+    until(lambda:js("return !!root.querySelector('.resumeDialog .resumeRetry')"))
+    assert js("return $('startSelected').disabled && !!root.querySelector('.resumeDialog .resumeForget')")
     assert web.requests[before:]==[] and not q.waiting and not q.active and not q.receipts
-    assert js("return $('save').disabled")
+    assert q.pending_sources[pending['id']]['sourcePage']==other
+    clickNode('.resumeDialog .resumeRetry + button')
+    assert js("return !root.querySelector('.resumeDialog fieldset')") and list(q.pending)==[pending['id']]
+    clickNode('.resumeDialog .dialogFooter .actionRow button:first-child')
+    until(lambda:js("return !$('resumeSaved').disabled && !root.querySelector('.resumeDialog')"))
+    click('resumeSaved')
+    until(lambda:js("return !!root.querySelector('.resumeDialog .resumeForget')"))
+    js("window.confirm=()=>false")
+    clickNode('.resumeDialog .resumeForget')
+    assert list(q.pending)==[pending['id']]
+    js("window.confirm=()=>true")
+    clickNode('.resumeDialog .resumeForget')
+    until(lambda:not q.pending)
+    if js("return !!root.querySelector('.resumeDialog[open]')"):
+        clickNode('.resumeDialog .dialogFooter .actionRow button:first-child')
     web.queue=original
     print('PASS · restarted quality history, exact query paste and tab identities, verified upgrade refusal and individual repeat')
 
@@ -2104,7 +2579,8 @@ def check_history_address(js,click,clickNode,web,request,url,tmp,queue_mouse):
             until(lambda:len(q.waiting)==1)
             job,=q.waiting
             q.action(dict(op='now',id=job['id'],ticket=job['ticket']))
-            until(lambda:job.get('filename'))
+            # The file is published before its history entry is recorded.
+            until(lambda:job.get('filename') and q.details.get(job['id']))
             assert q.details[job['id']][-1]['sourcePage']==address
         until(lambda:js("return $('done').textContent==='Completed (2)'"))
         click('done')
@@ -2446,9 +2922,20 @@ def check_queued_hls(js,click,clickNode,queue,net,request,url,capture):
     assert 'partial' not in failed and failed['id'] in queue.failed
     click('work')
     assert js("return $('entries').textContent.includes('Restart')")
+    assert js("return $('clear').textContent==='Clear failed attempts (1)' && !$('clear').hidden && $('cancelQueue').hidden")
+    # With a saved choice, clearing an attempt and cancelling the queue have different effects.
+    with queue.guard:
+        queue.replace_pending({'missing':1080})
+    until(lambda:js("return !$('pendingLine').hidden"))
+    assert js("""return !$('clear').hidden && !$('cancelQueue').hidden &&
+        !$('clearHelp').hidden && $('clearHelp').textContent.includes('saved choices')""")
     click('clear')
-    click('keepActive')
     until(lambda:not queue.failed)
+    assert queue.pending=={'missing':1080}
+    until(lambda:js("return $('clear').hidden && $('cancelQueue').hidden && !$('pendingLine').hidden"))
+    click('pendingSummary')
+    click('clearPending')
+    until(lambda:not queue.pending)
     queue.action(dict(op='settings',hlsParallel=parallel))
     until(lambda:js("return $('hlsParallel').value==="+json.dumps(str(parallel))))
     # A new recording may observe an unrelated result in the shared Queue.
@@ -3635,7 +4122,7 @@ def check_streams(js,click,clickNode,queue,net):
     until(lambda:js("return !$('reviewHls').disabled && $('hlsSource').options.length===4"))
     labels=js("return Array.from($('hlsSource').options,o=>o.text.split(' · ')[0])")
     assert labels==['1080p','720p','480p','Unknown quality'],labels
-    assert js("return getComputedStyle($('hlsSource')).color===getComputedStyle(root.querySelector('section')).color")
+    assert js("return getComputedStyle($('hlsSource')).color==='rgb(156, 220, 255)'")
     assert js("return $('reviewHls').textContent==='Check 1080p' && $('save').disabled && $('save').textContent==='Download selected'")
     assert js("return !$('directHeading') && $('results').firstElementChild===$('hls') && $('results').children.length===2 && $('results').textContent.includes('Available resolutions')")
     assert js("return !$('detection').open && !$('options').open && $('player').hidden")
@@ -4376,7 +4863,7 @@ def check_tab_refresh(js, click, clickNode):
     assert js("return root.activeElement===window.firstCheck && firstCheck.isConnected")
     clickNode('.quality option[value="480"]')
     assert cards()==[['b',True,''],['a',False,'480'],['d',False,'']],cards()
-    assert js("return root.activeElement===$('results').children[1].querySelector('.quality select') && getComputedStyle($('results').children[1].querySelector('.exclusion')).color==='rgb(255, 218, 83)'")
+    assert js("return root.activeElement===$('results').children[1].querySelector('.quality select') && getComputedStyle($('results').children[1].querySelector('.exclusion')).color==='rgb(255, 229, 168)'")
     clickNode('#results article:nth-child(2) input')
     assert cards()==[['a',True,'480'],['b',True,''],['d',False,'']],cards()
     clickNode('.quality option[value="720"]')
@@ -5554,17 +6041,15 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
         visit(visit_path)
         js(f"window.batchTabs={{a:GM_getValue('mockTab-{a}'),b:GM_getValue('mockTab-{b}')}}")
         click('work')
-        until(lambda:js("return !$('pendingLine').hidden && !$('reviewPending').disabled"))
-        replace_saved_review(js,click)
-        until(lambda:js("return $('note').textContent.startsWith('Reviewed 2 of 2 saved choices')"))
-        assert effective()==['Effective tags · '+', '.join(expected[key]) for key in (a,b)],effective()
-        click('all')
-        click('save')
-        until(lambda:len(q.waiting)==3)
-        assert queue_tags(q)==expected and not q.pending_tags
-        click('work')
-        click('pause')
+        until(lambda:js("return !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
+        click('resumeSaved')
+        until(lambda:js("return $('startSelected') && !$('startSelected').disabled"))
+        dialog=js("return root.querySelector('.resumeDialog').textContent")
+        assert all('Edited tags · '+', '.join(expected[key]) in dialog for key in (a,b)),dialog
+        assert js("return root.querySelectorAll('.resumeChoice input:checked').length===3")
+        click('startSelected')
         until(lambda:len(q.history)==3)
+        assert not q.pending_tags and q.paused
         for job in q.history:
             tags=expected[job['id']]
             assert job['filename']==', '.join(tags)+'.mp4'
@@ -5798,7 +6283,7 @@ def check_tag_routing(js,click,clickNode,web,request,url,tmp):
             click('pause')
             until(lambda:len(queue.history)==6)
             for i,(folder,name) in enumerate(zip(expected,names)):
-                assert stages[f'tag00{i}']==folder.parent
+                assert stages[f'tag00{i}']==Path(os.environ.get('TMPDIR') or '/var/tmp').resolve()
                 assert (folder/(name+'.mp4')).read_bytes()==(tmp/'test.mp4').read_bytes()
                 metadata=json.loads((folder/(name+'.json')).read_text())
                 assert metadata['id']==f'tag00{i}'
@@ -6239,9 +6724,17 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 until(lambda:js("return root && !$('rights').disabled"))
                 check_settings(js,click,clickNode,request,web.queue,until,capture,preview=True)
                 return check_review_limit(js,click,clickNode,request,url,web.queue,until)
+            if sys.argv[1:]==['--footers-only']:
+                prepare_paired(web,tmp)
+                check_panel_footers(js,click,clickNode,web,request,url,tmp,capture)
+                return check_presentation(js,click,clickNode,web,request,url,tmp)
             if sys.argv[1:]==['--unified-only']:
                 prepare_paired(web,tmp)
                 return check_unified(js,click,clickNode,web,net,request,url,tmp,capture,queue_mouse)
+            if sys.argv[1:]==['--resume-only']:
+                prepare_paired(web,tmp)
+                check_queue_resume(js,click,clickNode,web,request,url,tmp)
+                return check_mixed_recovery(js,click,clickNode,web,request,url,tmp)
             if sys.argv[1:]==['--review-only']:
                 prepare_paired(web,tmp)
                 check_saved_review_merge(js,click,clickNode,web,request,url,tmp)
@@ -6276,10 +6769,13 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return window.helperCalls") == 0
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
             check_presentation(js,click,clickNode,web,request,url,tmp)
+            check_panel_footers(js,click,clickNode,web,request,url,tmp,capture)
             check_group_review(js,click,web,request,url,tmp)
             check_review_retention(js,click,clickNode,web,request,url,tmp)
             check_saved_redirects(js,click,web,request,url,tmp)
             check_saved_review_merge(js,click,clickNode,web,request,url,tmp)
+            check_queue_resume(js,click,clickNode,web,request,url,tmp)
+            check_mixed_recovery(js,click,clickNode,web,request,url,tmp)
             check_index_progress(js,click,web,request,url,tmp)
             check_scan_limits(js,click,web,request,url,tmp)
             check_duplicate_candidates(js,click,clickNode,web,request,url,tmp)
@@ -6536,6 +7032,10 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return $('results').textContent.includes('first.mp4') && $('save').textContent==='Download 1'")
             assert js("return !$('results').textContent.includes('token=test')")
             assert not web.requests[before:] and not calls
+            # Reviewing the choices leaves them saved. Keep later Queue cases independent.
+            with web.queue.guard:
+                assert web.queue.pending=={job['id']:720,'missing':1080}
+                web.queue.replace_pending({})
             request('/url',{'url':url+'/web/cards'})
             check_cards(js,click,clickNode,web.queue)
             js("localStorage.removeItem('autoHls');localStorage.removeItem('retryHls')")
@@ -7014,9 +7514,11 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                     until(lambda:js("return $('jobs').textContent.includes('Cancel')"))
                     click('jobAction')
                     until(lambda:js("return $('jobs').textContent.includes('Retry')"))
-                    js("window.confirm=()=>true")
+                    assert js("return $('queueState').textContent.includes('1 cancelled') && !$('queueState').textContent.includes('failed')")
+                    assert js("return $('clear').textContent==='Clear cancelled attempts (1)' && !root.querySelector('#clearActions')")
+                    js("window.confirm=message=>{window.clearText=message;return true}")
                     click('clear')
-                    click('clearAllJobs')
+                    assert js("return clearText.includes('1 cancelled') && !clearText.includes('Cancel active')")
                     until(lambda:js("return $('work').textContent==='Queue (0)'"))
                     assert calls.count('f')==1
                     assert js("return window.closeCalls===0")

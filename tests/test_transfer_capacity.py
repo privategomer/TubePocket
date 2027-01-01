@@ -70,9 +70,11 @@ class TransferCapacity(unittest.TestCase):
     def fetch(self, job, path, pacer):
         number = 'replacement' if job.get('recovery') else str(job['number'])
         job['state'] = 'Downloading'
+        job['meter'].begin()
         self.block('fetch'+number)
         size = path.write_text(number)
         job.update(received=size,total=size)
+        job['meter'].record(size)
 
     def verify(self, path, *args, **kwargs):
         number = path.read_text()
@@ -161,7 +163,7 @@ class TransferCapacity(unittest.TestCase):
 
     def test_pending_recovery_precedes_new_transfer_without_oversubscription(self):
         self.damaged = True
-        self.submit(4)
+        self.submit(4,first=row(url=NEW,fixed=True))
         self.expect('fetch1','fetch2')
         self.release('fetch1',3)
         self.expect('verify1','fetch3')
@@ -169,12 +171,28 @@ class TransferCapacity(unittest.TestCase):
         self.wait_for_stage(1,'Checking alternatives')
         with self.q.guard:
             self.assertEqual([job['number'] for job in self.q.recoveries],[1])
+            recovered = self.q.active[self.ids[0]]
+            self.assertIsNotNone(recovered['meter'].read(recovered['received'])[0])
+            waiting = self.q.summary(recovered)
+            self.assertEqual(waiting['recoveryStage'],'waiting')
+            self.assertEqual(waiting['recoveryStatus'],'Media verification failed · Waiting for a download slot')
+            self.assertIsNone(waiting['bps'])
+            self.assertIsNone(waiting['idle'])
             self.assertNotIn('discovery',self.gates)
             self.assertEqual([job['number'] for job in self.q.waiting],[4])
         self.release('fetch2',9)
         self.expect('verify2','discovery')
+        checking = self.q.summary(self.q.active[self.ids[0]])
+        self.assertEqual(checking['recoveryStage'],'checking')
+        self.assertEqual(checking['recoveryStatus'],
+                         'Media verification failed · Checking other 1080p sources · Attempt 1 of 2')
+        self.assertIsNone(checking['bps'])
         self.release('discovery',10)
         self.expect('fetchreplacement')
+        downloading = self.q.summary(self.q.active[self.ids[0]])
+        self.assertEqual(downloading['recoveryStage'],'downloading')
+        self.assertEqual(downloading['recoveryStatus'],'Downloading another 1080p version')
+        self.assertEqual(downloading['received'],0)
         self.assertEqual([job['number'] for job in self.q.waiting],[4])
         self.release('fetchreplacement',12)
         self.expect('verifyreplacement','fetch4')

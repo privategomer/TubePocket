@@ -324,10 +324,38 @@ async function bulkReview(){
   view.showBulkActions();
   assert.match(buttons.bulkProgress.textContent,/1 eligible/);
   assert.equal(buttons.bulkUpgrade.disabled,false);
+  high.data=measurement;
+  view.showBulkActions();
+  assert.equal(buttons.checkDuplicates.dataset.actionState,"completed");
+  const added={token:"new",path:"/new"};
+  row.folderCandidates.push(added);
+  view.showBulkActions();
+  assert.notEqual(buttons.checkDuplicates.dataset.actionState,"completed",
+    "The completed run did not check this newly visible candidate");
+  row.folderCandidates.pop();
+  view.busy=true;
+  view.showBulkActions();
+  assert.equal(buttons.checkDuplicates.dataset.actionState,"unavailable");
+  assert(buttons.checkDuplicates.disabled);
+  view.busy=false;
+  view.bulkCheck.running=true;
+  view.showBulkActions();
+  assert.equal(buttons.checkDuplicates.dataset.actionState,"running");
+  view.bulkCheck.running=false;
+  view.bulkCheck.done=1;
+  view.showBulkActions();
+  assert.notEqual(buttons.checkDuplicates.dataset.actionState,"completed");
+  view.bulkCheck.done=2;
+  high.data={...measurement,blocked:"Conflicting identity"};
+  view.showBulkActions();
+  assert.notEqual(buttons.checkDuplicates.dataset.actionState,"completed");
+  high.data=measurement;
   view.scheduleCandidateExpiry(low.expires);
   now=2000;
   expire();
+  assert.notEqual(buttons.checkDuplicates.dataset.actionState,"completed","Expired checks need to run again");
   assert.match(buttons.bulkProgress.textContent,/0 eligible/);
+  assert.doesNotMatch(buttons.bulkProgress.textContent,/file checks complete/);
   assert.equal(buttons.bulkUpgrade.disabled,true);
   view.snapshot.folderVersion="changed";
   view.showBulkActions();
@@ -633,9 +661,10 @@ async function run(){
   // No real waiting. Simulate local contention separately from HTTP refusals.
   let elapsed=0,active=true;
   const budgets=[],waits=[];
-  Object.assign(context,{busy:false,notices:{videos:"Ready"},note:text=>context.notices.videos=text,
+  Object.assign(context,{busy:false,notices:{videos:{text:"Ready",tone:"success"}},page:"videos",renderNotice(){},
     Math:Object.assign(Object.create(Math),{random:()=>0.5}),performance:{now:()=>elapsed},
     setTimeout:(resume,delay)=>{waits.push(delay);elapsed+=delay;resume();}});
+  vm.runInNewContext(section("function note(","function el("),context);
   const occupied=new Error("Two media reviews in progress. Try again shortly");
   context.send=async data=>{
     budgets.push(data.budgetMs);
@@ -646,7 +675,8 @@ async function run(){
   await lookup(1000);
   assert.deepEqual(budgets,[1000,875,625]);
   assert.deepEqual(waits,[125,250]);
-  assert.equal(context.notices.videos,"Ready");
+  assert.equal(context.notices.videos.text,"Ready");
+  assert.equal(context.notices.videos.tone,"success");
   let refused=0;
   context.send=async()=>{refused++;throw occupied};
   await assert.rejects(lookup(elapsed+100),{reviewBusy:true});
@@ -816,7 +846,7 @@ function compactReview(){
 
 async function waitingEditor(){
   const nodes={},get=id=>nodes[id]??=el();
-  function el(){return {options:[],append(){},setAttribute(){},add(o){this.options.push(o);},
+  function el(){return {options:[],dataset:{},append(){},setAttribute(){},add(o){this.options.push(o);},
     querySelector(){return this.options.find(o=>o.value==="remove");}};}
   let finish,sent;
   const view={el,$:get,click:(b,fn)=>b.click=fn,reviewTagControls(){},
@@ -827,6 +857,14 @@ async function waitingEditor(){
     section("const waitingTagTickets=",'foldToggleCallbacks.set($("waitingTags"),')+
     'waitingTagTickets.add("one");globalThis.editor=waitingTagEditor;waitingTagControls();',view);
   const {mode,input,button,clear}=view.editor;
+  view.renderQueue=()=>view.waitingTagControls();
+  view.snapshot.jobs.push({ticket:"active",state:"Downloading"},{ticket:"failed",state:"Queued",retry:true});
+  get("waitingNone").click();
+  assert.equal(get("waitingSelected").textContent,"0 of 1 selected");
+  assert.equal(button.disabled,true);
+  get("waitingAll").click();
+  assert.equal(get("waitingSelected").textContent,"1 of 1 selected");
+  assert.equal(get("waitingAll").disabled,true);
   assert.deepEqual(mode.options.map(o=>o.text),["Merge","Replace","Remove"]);
   assert.equal(mode.options[2].disabled,true);
   assert.equal(clear.disabled,true);
@@ -841,6 +879,7 @@ async function waitingEditor(){
   assert.equal(clear.disabled,true);
   finish({note:"Removed"});
   await apply;
+  assert.equal(view.editor.status.dataset.tone,"success");
   const reset=clear.click();
   assert.equal(sent.edit.mode,"reset");
   assert.equal(sent.edit.tags.length,0);
@@ -1030,10 +1069,101 @@ async function incompleteQuality(){
   console.log("PASS: single playlist retry, complete low quality, fixed choice, changed identity, tab evidence and cancellation");
 }
 
+function typedOpaquePlayerSources(){
+  const path="https://example.org/watch/sample";
+  const media="https://cdn.example.org/media-2160p.480?sig=exact";
+  const alternate="https://cdn.example.org/other-1080p";
+  const push=(url,type="video/mp4")=>`sources.push({type:'${type}',src:'${url}',engine:'html5'});`;
+  const setup=(pushes,selector="player6")=>`var sources = [];
+    ${pushes.join("\n")}
+    $_Player = new VideoPlayer({key:'sample',relatedSelector:'#player-related',splash:true,
+      sources: sources,timelineUrl:'https://example.org/sprite.jpg',playerContainerSelector:'.embed',
+      playerSelector:'#${selector}',autoplay:false,late:computeValue()});`;
+  const view={URL,primaryMetadata:()=>({}),permittedReview:()=>true,
+    $:()=>({validity:{valid:true},valueAsNumber:720})};
+  vm.runInNewContext(section("const tidy =","const box =")+section("function meetsMinimum(","function chosenFile("),view);
+  function files(code,{currentSrc=media,other=false,preview=false,ad=false,duplicate=false,detached=false,type}={}){
+    const node=(name,attrs={})=>({localName:name,dataset:{},currentSrc:"",videoHeight:0,videoWidth:0,
+      getAttribute:key=>attrs[key]??null,closest:()=>null,querySelector:()=>null,querySelectorAll:()=>[],
+      matches:()=>false,contains:()=>false});
+    const player=Object.assign(node("video"),{currentSrc,videoHeight:480,videoWidth:854,
+      closest:selector=>selector.includes("[data-preview]") && preview || selector===".ad,.related" && ad ? player:null});
+    const player2=Object.assign(node("video"),{currentSrc:alternate,videoHeight:2160,videoWidth:3840});
+    const container=Object.assign(node("div"),{contains:value=>value===player});
+    const script=Object.assign(node("script",{type}),{textContent:code});
+    const doc={baseURI:path,title:"Fixture",documentElement:{lang:""},querySelector:()=>null,
+      querySelectorAll(selector){
+        if(selector==="video") return other?[player,player2]:[player];
+        if(selector.startsWith("script:not")) return [script];
+        if(selector==="#player6") return duplicate?[container,node("div")]:[container];
+        if(selector==="#player") return [player];
+        if(selector==="#other") return [player2];
+        return [];
+      }};
+    view.document=detached?{}:doc;
+    const evidence=view.inspectPage(doc,path);
+    return Array.from(evidence.videos).flatMap(row=>row.best?[row.best,...row.alternates]:[]);
+  }
+  const block=setup([push(media),push(alternate)]);
+  const matched=files(`start();\n${block}\nafter();\n${push("https://cdn.example.org/decoy")}`);
+  assert.deepEqual(matched.map(f=>[f.url,f.ext,f.height]),[[media,"mp4",480],[alternate,"mp4",0]]);
+  assert(matched.every(f=>f.via==="Player list"),"Opaque choices must use the existing direct diagnostic vocabulary");
+  assert(matched.every(f=>!view.meetsMinimum(f)),"The measured 480p source and unknown alternate are below 720p");
+  for(const currentSrc of ["","blob:https://example.org/session"]){
+    const listed=files(setup([push(media)],"player"),{currentSrc});
+    assert.deepEqual(listed.map(f=>[f.url,f.height]),[[media,0]]);
+  }
+  const mismatched=files(setup([push(media)],"player"),{currentSrc:media.replace("exact","different")});
+  assert.deepEqual(mismatched,[],"Different signed request must not supply a decoded height or authorize a mismatch");
+  assert.deepEqual(files(setup([push(media)],"other"),{other:true}),[],"A different player must not get the source");
+  assert.deepEqual(files(block,{duplicate:true}),[],"A nonunique player selector is ambiguous");
+  assert.deepEqual(files(block,{preview:true}),[],"A preview player must not be promoted");
+  assert.deepEqual(files(block,{ad:true}),[],"An ad player must not be promoted");
+  assert.deepEqual(files(block,{detached:true}),[],"Detached HTML has no live player binding");
+  assert.deepEqual(files(block,{type:"text/plain"}),[],"An inert script element cannot initialize a player");
+  const tutorial='const example = `outer ${`\n'+block+'\n`}`;';
+  assert.deepEqual(files(tutorial+"\n"+setup([push(media)])),matched.slice(0,1),
+    "Nested template examples must not conceal the real settings that follow");
+  for(const bad of [
+    tutorial,
+    `/*\n${block}\n*/`,`const example = \`${block}\`;`,
+    block.replace("sources: sources","sources: otherSources"),
+    block.replace("sources: sources","sources: true"),
+    block.replace("var sources = [];","var sources = getSources();"),
+    block.replace("$_Player","sources.splice(0,1); $_Player"),
+    setup([push(media,"audio/mp4")]),
+    setup([push("https://name:secret@cdn.example.org/a")]),
+    setup([push("http://cdn.example.org/a")]),
+    setup([push("https://cdn.example.org/preview/a")])
+  ]) assert.deepEqual(files(bad,{currentSrc:"blob:https://example.org/session"}),[],bad);
+  console.log("PASS: typed opaque MP4s require a live player binding and verified URL to inherit decoded height");
+}
+
+function streamCardDiagnostics(){
+  const session={attempt:0,links:new Map()},events=[];
+  const view={debugSession:session,current:"page",location:{href:"page"},suspended:false,pageToken:"tab",
+    note(){},recordDebug:(owner,event,fields)=>events.push([event,fields])};
+  vm.runInNewContext(section("const pageTransfers=new Map();","function debugControls("),view);
+  const jobs=[{id:"stream",ticket:"a",height:1080,segments:195},{id:"file",ticket:"b",height:720}];
+  const reply={added:["a","b"],jobs,completed:[],tabDiagnostics:true,hlsOutcomes:true};
+  view.trackTransfer(reply,session,{},true,[
+    {info:{id:"stream"},best:{kind:"hls",choice:"private-choice"}},
+    {info:{id:"file"},best:{url:"https://example.org/private"}}]);
+  Object.assign(jobs[0],{retry:true,segmentsDone:0,hlsFailure:{status:404,stage:"video_segment",segment:1}});
+  Object.assign(jobs[1],{retry:true,directFailure:{status:410,stage:"direct_file"}});
+  view.observeTransfers(reply);
+  view.observeTransfers(reply);
+  assert.deepEqual(events.map(([event,fields])=>[event,fields.attempt,fields.status]),
+    [["transfer_hls",1,404],["transfer_direct",2,410]]);
+  assert.equal(events[0][1].segment,1);
+  assert(!JSON.stringify(events).includes("private"));
+  console.log("PASS: mixed review card diagnostics follow the transfer type and omit private addresses");
+}
+
 async function transferControls(){
   const nodes={},sent=[];
-  function el(tag,textContent=""){
-    return {tag,textContent,style:{},dataset:{},children:[],
+  function el(tag,textContent="",tone){
+    return {tag,textContent,style:{},dataset:{tone},children:[],
       replaceWith(node){
         const parent=this.parent;
         node.remove();
@@ -1047,7 +1177,11 @@ async function transferControls(){
         child.remove();child.parent=this;this.children.push(child);
       }},
       insertBefore(child){this.append(child);},
-      replaceChildren(...items){this.children=[];this.append(...items);},
+      replaceChildren(...items){
+        this.children=[];
+        this.textContent=items.map(n=>typeof n==="string"?n:n.textContent).join("");
+        this.append(...items);
+      },
       querySelectorAll(selector){
         return this.children.flatMap(child=>[
           ...(selector.split(",").includes("."+child.className)?[child]:[]),...child.querySelectorAll(selector)]);
@@ -1059,18 +1193,46 @@ async function transferControls(){
   const job={ticket:"1".repeat(16),number:13,title:"Example",state:"Downloading",height:720,
     received:1024,total:2048,bps:128,pausable:true,destination:"/Downloads/"+"long".repeat(100),
     recovery:"Link refreshed · 720p selected",sourceChecks:["Previous link expired · HTTP 410"],initialHeight:720};
-  const view={shadow:{},el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
+  const view={shadow:{},resumeDialog:null,submitting:false,el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
     snapshot:{jobs:[job],completed:[],events:[],seen:{},settings:{rights:true}},
-    waitingTagTickets:new Set(),inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},
+    waitingTagTickets:new Set(),waitingTagBusy:false,inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},
     send:async data=>{sent.push(data);return {note:"ok"};},note(){}};
-  vm.runInNewContext(section("function presentAction(","function reviewAction(")+section("function units(","function reveal(ticket)")+
+  vm.runInNewContext(section("function inactive(item)","function confirmQueueRemoval(")+
+    section("function waitingJobs()","for(const all of [true,false])")+
+    section("function presentAction(","function reviewAction(")+section("function units(","function reveal(ticket)")+
     section("function audioMeasurements(",'for(const [id,name] of Object.entries({videos:'),view);
+  const waiting={state:"Queued"},past={retry:true},cancelled={retry:true,userCancelled:true};
+  function controls(jobs,saved=0,modern=true){
+    const {cancel,clear,review,savedQueue}=view.queueOptions({
+      jobs,pending:Array(saved),cancelQueueRevision:modern?"revision":null,canClearInactive:true,
+      canRecover:!!saved || jobs.some(item=>!item.userCancelled),queueRecovery:true
+    });
+    return [cancel,clear,review,savedQueue];
+  }
+  // Waiting and retryable rows are live tickets, not a second saved queue.
+  assert.deepEqual(controls([job,job,job,...Array(70).fill(waiting),past]),[true,true,true,false]);
+  assert.equal(view.clearQueueLabel([waiting,past]),"Clear waiting and failed jobs");
+  assert.equal(view.clearQueueLabel([past,cancelled]),"Clear failed and cancelled attempts");
+  assert.equal(view.clearQueueLabel([waiting,cancelled]),"Clear waiting jobs and past attempts");
+  assert.deepEqual(controls([waiting,past]),[true,false,true,false]);
+  assert.deepEqual(controls([waiting],1),[true,true,false,true]);
+  assert.deepEqual(controls([],1),[false,false,false,true]);
+  assert.deepEqual(controls([cancelled]),[false,true,false,false]);
+  assert.deepEqual(controls([past]),[false,true,true,false]);
+  assert.deepEqual(controls([waiting],0,false),[false,true,true,false]);
+  assert.deepEqual(controls([]),[false,false,false,false]);
   const find=selector=>get("entries").querySelector(selector);
   view.renderQueue();
   const details=find(".transferDetails"),technical=find(".queueTechnical");
   assert.equal(details.open,false);
   assert.equal(details.children[0].textContent,"#13 · 720p · Downloading");
   assert.equal(details.children[1].textContent,job.recovery);
+  assert.equal(details.children[0].children[0].dataset.tone,"measure");
+  assert.deepEqual(find(".figures").children.map(n=>n.dataset.tone),["measure","measure","measure"]);
+  job.idle=7;
+  view.renderQueue();
+  assert.deepEqual(find(".figures").children.slice(-2).map(n=>n.dataset.tone),["unavailable","pending"]);
+  delete job.idle;
   assert.equal(details.querySelector(".routePath").textContent,"Save to "+job.destination);
   assert.equal(technical.parent,details);
   assert.equal(technical.children[0].textContent,"Diagnostics");
@@ -1090,7 +1252,34 @@ async function transferControls(){
   job.sourceChecks=[];
   view.renderQueue();
   assert(!find(".queueTechnical"));
+  const stages=[
+    ["waiting","Audio verification failed · Waiting for a download slot"],
+    ["checking","Checking other 720p sources · Attempt 1 of 2"],
+    ["retaining","No usable alternative · Keeping playable copy for review"],
+    ["reuse","Reusing downloaded video · Downloading replacement audio"],
+    ["downloading","Downloading another 720p version"]
+  ];
+  for(const [recoveryStage,recoveryStatus] of stages){
+    const transferring=["reuse","downloading"].includes(recoveryStage);
+    Object.assign(job,{recoveryStage,recoveryStatus,state:transferring?"Downloading":"Checking alternatives"});
+    view.renderQueue();
+    assert.equal(find(".transferDetails").children[0].textContent,"#13 · 720p · "+recoveryStatus);
+    assert.equal(!!find(".transfer"),transferring);
+    assert.equal(!!find(".figures"),transferring);
+    if(transferring) assert.equal(find(".percent").textContent,"75.0%");
+  }
+  job.state="Paused";
+  view.renderQueue();
+  assert.equal(find(".transferDetails").children[0].textContent,"#13 · 720p · Paused");
+  assert.equal(find(".transferDetails").children[0].children[1].dataset.tone,"pending");
+  assert.deepEqual(find(".queueActions").children.map(n=>n.textContent),["Resume","Cancel"]);
+  delete job.recoveryStage;
+  delete job.recoveryStatus;
+  job.state="Checking alternatives";
+  view.renderQueue();
+  assert(!find(".transfer") && !find(".figures"),"Legacy discovery has stale transfer measurements too");
   view.page="completed";
+  get("completedFilter").value="all";
   const saved={ticket:job.ticket,filename:"Example.mp4",state:"Saved",number:13,canDelete:true};
   view.snapshot.completed=[saved];
   view.renderQueue();
@@ -1418,7 +1607,8 @@ async function checkpointScale(){
     performance:{now:()=>0},inspectingCopies:0,hlsRequest:null,panel:{hidden:false},bulkCheck:null,bulkScope:()=>true,
     showBulkActions(){},renderFolderCandidates(){},matchLabel(){},selection(){},recordDebug(){},debugSession:null
   };
-  vm.runInNewContext(section("function needsUpgradeSource(","function finishDecision(")+
+  vm.runInNewContext(section("function admittedChoices(","function jobs(")+
+    section("function needsUpgradeSource(","function finishDecision(")+
     section("function safeRecoveryPage(","function pastedPage(")+
     section("const providerRefusalStatuses=","function approvedFile(")+
     section("function acceptedRows(","function acceptedFromQueue("),view);
@@ -1482,6 +1672,7 @@ async function checkpointScale(){
   assert.equal(writes.length,1,"unchanged checkpoint must not rewrite the draft");
   // Reattach saved edits only when the helper still identifies this source.
   Object.assign(view.snapshot,{
+    jobs:[{id:"demo9"}],completed:[{id:"demo10"},{id:"demo1"}],
     pending:[1,3,4].map(i=>({id:"demo"+i,height:720})),
     pendingSources:{demo1:{sourceId:sourceId(1),sourcePage:entries[1].url},
       demo3:{sourceId:sourceId(1)},demo4:{sourceId:sourceId(4),sourcePage:entries[3].url}},
@@ -1490,6 +1681,7 @@ async function checkpointScale(){
   view.applyPlaylist=()=>{};
   view.reviewDraft={write:Promise.resolve(),pending:{...draft,mode:"saved"},revision:"two"};
   await view.resumeReviewDraft();
+  assert(!view.rows.some(row=>["demo9","demo10"].includes(row.info.id)));
   assert.equal(view.rows[0].recovery.height,720);
   assert.equal(view.rows[0].deferred.height,720);
   const restored=view.rows[0];
@@ -1628,11 +1820,57 @@ function downloadIntents(){
   console.log("PASS: request coalescing, frozen membership and invalidation on changed source, destination, selection or access");
 }
 
+async function queueRecovery(){
+  const destination={path:"/Downloads",folderId:"3:5"};
+  const records=[],parts=[];
+  let now=0;
+  const entries=Array.from({length:100},(_,i)=>({
+    item:{info:{id:String(i),title:"Fixture "+i},best:{height:1080,url:"https://media.example.org/"+i+"?value="+"x".repeat(44000)},
+      fixedQuality:true,editedTags:["saved "+i],playlistMeta:{title:"Group",tags:[]}},
+    upgrade:{remove:i%2===0,tokens:["original"+i]}
+  }));
+  const view={Blob,snapshot:{destination,folderVersion:"scope",retainGroupReviews:true,reviewSeconds:600},
+    newPageToken:()=>"a".repeat(32),current:"page",location:{href:"page"},rows:[],panel:{hidden:false},
+    resumeDialog:{recoveryEntries:entries.map((_,i)=>({row:{best:{choice:String(i),rendition:"bound"}}}))},
+    performance:{now:()=>now},$:()=>({checked:true}),reviewLimit:()=>64,
+    send:async data=>{
+      assert.equal(data.op,"saveRecovery");
+      assert.equal(data.approved,true);
+      assert.equal(data.offset,records.length);
+      assert.equal(data.total,100);
+      assert(new Blob([JSON.stringify(data)]).size<4000000);
+      parts.push(data.rows.length);
+      records.push(...data.rows);
+      return records.length<100?{staged:records.length}:{rows:records.map(r=>({id:r.id,recoveryKey:"key"+r.id}))};
+    }};
+  vm.runInNewContext(section("async function saveApprovedBatch(","function submissionRow(")+
+    section("function batchEnd(","function acceptedRows(")+
+    section("let nextReviewPoll=","async function status()"),view);
+  const saved=await view.saveApprovedBatch(entries);
+  assert.deepEqual(parts,[64,36]);
+  assert.equal(saved[99].recoveryKey,"key99");
+  assert.equal(records[37].upgrade.remove,false);
+  assert.equal(records[38].upgrade.remove,true);
+  assert.equal(records[37].destination.folderId,"3:5");
+  assert.equal(records[37].editedTags[0],"saved 37");
+  assert.equal(records[37].playlistMeta.title,"Group");
+  for(const time of [0,301000,602000]){
+    now=time;
+    const renewed=[...view.groupReviewChoices(),...view.groupReviewChoices()];
+    assert.deepEqual(renewed,entries.map(e=>e.item.info.id));
+    assert.equal(view.groupReviewChoices(),undefined);
+  }
+  view.resumeDialog=null;
+  now+=602000;
+  assert.equal(view.groupReviewChoices(),undefined);
+  console.log("PASS: complete 100-upgrade checkpoint over the request limit, choice renewal over 600 seconds and dialog closure");
+}
+
 let complete=false;
 process.on("beforeExit",()=>{
   if(!complete && !process.exitCode) assert.fail("Review contract sequence stopped before completing");
 });
-run().then(downloadIntents).then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
-  .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(transferControls)
+run().then(queueRecovery).then(downloadIntents).then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
+  .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(typedOpaquePlayerSources).then(streamCardDiagnostics).then(transferControls)
   .then(require("./scheduler_contract.cjs")).then(()=>{require("./tab_contract.cjs");complete=true;})
   .catch(error=>{console.error(error);process.exitCode=1});

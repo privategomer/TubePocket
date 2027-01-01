@@ -157,6 +157,7 @@ class Player(HTMLParser):
         self.title=''
         self.canonical=[]
         self.preloads=[]
+        self.player_ids={}
         self.videos=[]
         self.posters=[]
         self.page_fields={}
@@ -173,6 +174,7 @@ class Player(HTMLParser):
         self.playlist=playlist
         self.links=[]
         self.linked_data=set()
+        self.javascript=set()
         self.link=None
 
     def handle_starttag(self,tag,attrs):
@@ -214,6 +216,9 @@ class Player(HTMLParser):
                 scope=scope|{'pager'}
         if tag not in ('link','meta','source','input','img','br','hr','track','area','base','col','embed','param','wbr'):
             self.context.append((tag,blocked,scope))
+        if re.fullmatch(r'player[0-9]*',a.get('id') or ''):
+            name = a['id']
+            self.player_ids[name] = not blocked and name not in self.player_ids
         if blocked:
             return
         if self.playlist and tag in ('a','link') and a.get('href'):
@@ -267,7 +272,10 @@ class Player(HTMLParser):
         if tag in ('source','video') and self.media is not None:
             self.media.append((a.get('src') or a.get('data-src'),a.get('data-quality') or a.get('label') or a.get('height')))
         if tag=='script' and not a.get('src'):
-            if (a.get('type') or '').split(';')[0].strip().lower()=='application/ld+json':
+            kind=(a.get('type') or '').split(';')[0].strip().lower()
+            if kind in ('','text/javascript','application/javascript','module'):
+                self.javascript.add(len(self.scripts))
+            if kind=='application/ld+json':
                 self.linked_data.add(len(self.scripts))
             self.scripts.append('')
 
@@ -404,6 +412,36 @@ def configuration(script):
 XV_SETTING = re.compile(r'''(?:^|[;\n])\s*html5player\.set(VideoTitle|VideoUrlLow|VideoUrlHigh|VideoHLS|ThumbUrl169|ThumbUrl)\s*\(\s*((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'))\s*\)''')
 
 
+MP4_PUSH = re.compile(
+    r"\s*sources\.push\(\{type:'video/mp4',src:'(https://[^'\\\s]{1,8192})',engine:'html5'\}\);")
+PLAYER_BINDING = re.compile(
+    r"\s*\$_Player\s*=\s*new VideoPlayer\(\{\s*key:\s*'[^'\\]*',\s*relatedSelector:\s*'[^'\\]*',"
+    r"\s*splash:\s*true,\s*sources:\s*sources,\s*timelineUrl:\s*'[^'\\]*',"
+    r"\s*playerContainerSelector:\s*'[^'\\]*',\s*playerSelector:\s*'#(player[0-9]*)',")
+
+
+def typed_player_files(parser):
+    # Only adjacent literal pushes consumed by the identified player count.
+    # Pages also build ad and preview arrays in the same script.
+    groups = []
+    for index,script in enumerate(parser.scripts):
+        if index not in parser.javascript or 'VideoPlayer' not in script:
+            continue
+        for start in re.finditer(r'(?m)^[ \t]*var sources\s*=\s*\[\];',script):
+            # Decline ambiguous multiline literals and comments in this narrow fallback.
+            if re.search(r'/\*|\x60|\\[\r\n]',script[:start.start()]):
+                break
+            position = start.end()
+            files = []
+            while len(files)<64 and (item:=MP4_PUSH.match(script,position)):
+                files.append(item[1])
+                position = item.end()
+            binding = PLAYER_BINDING.match(script,position)
+            if files and binding and parser.player_ids.get(binding[1]):
+                groups.append(files)
+    return groups[0] if len(groups)==1 else []
+
+
 def xv_settings(scripts):
     settings={}
     for script in scripts:
@@ -469,7 +507,7 @@ def extract(page,source,read_page):
     categories=[item for field in ('genre','category') for item in values(structured.get(field))]
     parser.tags.extend(keywords(structured))
     endpoints={}
-    def add(value,label=None,kind=None,attrs=None):
+    def add(value,label=None,kind=None,attrs=None,*,opaque=False):
         if not isinstance(value,str) or not value.startswith(('https://','/','./','../')):
             return False
         media=public_reference(page,value)
@@ -480,7 +518,7 @@ def extract(page,source,read_page):
         ext=match[1].lower() if match else kind
         if ext not in ('mp4','webm','m4v','m3u8','hls') or len(found)>=128:
             return False
-        item=dict(url=value,height=height(label) or (height(media.path) if ',' not in media.path else None),ext='m3u8' if ext=='hls' else ext)
+        item=dict(url=value,height=None if opaque else height(label) or (height(media.path) if ',' not in media.path else None),ext='m3u8' if ext=='hls' else ext)
         if attrs:
             for key,field in [('fps','fps'),('frameRate','fps'),('averageBitrate','average')]:
                 if type(attrs.get(key)) in (int,float) and 0<attrs[key]<1e10:
@@ -596,6 +634,9 @@ def extract(page,source,read_page):
     if expected and expected[0]==HOSTS['xh'] and len(set(parser.preloads))==1:
         add(parser.preloads[0])
     players=main or [items for _,items in parser.videos if any(v for v,_ in items)]
+    if not expected and not players and not found:
+        for value in typed_player_files(parser):
+            add(value,kind='mp4',opaque=True)
     if not found and len(players)>1:
         raise Problem('Multiple players. Open the page to choose a video')
     if len(players)==1 and (main or not found):

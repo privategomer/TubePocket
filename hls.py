@@ -677,20 +677,23 @@ def sample_segment(path, fmt):
 
 def check_prefix(client, output, pieces):
     # A same-size edit is enough to corrupt a remux. Verify each complete
-    # response, including initialization, before appending to this track.
+    # response, including initialization, before using the downloaded track.
+    def changed():
+        return Problem('Partial HLS track changed. Restart the download',reason='checkpoint_changed')
+
     info = os.fstat(output.fileno())
     if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size!=pieces[-1][0]:
-        raise Problem('Partial HLS track changed. Restart the download')
+        raise changed()
     for end,expected in pieces:
         digest = hashlib.sha256()
         while output.tell()<end:
             client.check()
             data = output.read(min(end-output.tell(),1024*1024))
             if not data:
-                raise Problem('Partial HLS track changed. Restart the download')
+                raise changed()
             digest.update(data)
         if digest.digest()!=expected:
-            raise Problem('Partial HLS track changed. Restart the download')
+            raise changed()
 
 
 def interrupted(issue):
@@ -943,6 +946,8 @@ def aac_rate(args, path):
         rate = int(audio['sample_rate'])
         if audio['codec_name']=='aac' and audio['time_base']==f'1/{TS_HZ}' and 8000<=rate<=96000:
             return rate
+    except subprocess.TimeoutExpired:
+        raise processing_timeout() from None
     except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
         pass
     return None
@@ -1107,6 +1112,20 @@ def clock_repair(lines, ends, detail, check, rate=None):
     return ClockRepair('segments')
 
 
+def processing_timeout():
+    return Problem('Local media processing timed out. Check storage and system load before retrying.',
+                   reason='processing_timeout',stage='verification')
+
+
+def packet_timer(proc):
+    # EOF after a deadline kill is not evidence of a truncated source.
+    expired = threading.Event()
+    def expire():
+        expired.set()
+        proc.kill()
+    return threading.Timer(120,expire),expired
+
+
 def inspect_clocks(path, pieces, detail, check):
     args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist','mpegts',
             '-f','mpegts','-max_streams','16']
@@ -1115,7 +1134,7 @@ def inspect_clocks(path, pieces, detail, check):
     args.extend(['-show_entries','packet=codec_type,stream_index,dts,duration,pos','-of','csv=p=0',path])
     try:
         with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
-            timer = threading.Timer(120,proc.kill)
+            timer,expired = packet_timer(proc)
             try:
                 timer.start()
                 ends = [end for end,_ in pieces]
@@ -1126,6 +1145,10 @@ def inspect_clocks(path, pieces, detail, check):
                 timer.cancel()
                 if proc.poll() is None:
                     proc.kill()
+                if expired.is_set():
+                    raise processing_timeout()
+    except subprocess.TimeoutExpired:
+        raise processing_timeout() from None
     except (OSError,ValueError,subprocess.SubprocessError):
         return None
 
@@ -1162,7 +1185,7 @@ def copy_rate_corrected_audio(inputs, output, frames, check):
     args = [*inputs,'-map','0:a:0','-c','copy','-bsf:a',f'setts=ts=N*{AAC_SAMPLES}/48000/TB',
             '-f','data','pipe:1']
     with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
-        timer = threading.Timer(120,proc.kill)
+        timer,expired = packet_timer(proc)
         try:
             timer.start()
             if not correct_adts(proc.stdout,output,frames,check) or proc.wait(timeout=10):
@@ -1173,6 +1196,8 @@ def copy_rate_corrected_audio(inputs, output, frames, check):
             timer.cancel()
             if proc.poll() is None:
                 proc.kill()
+            if expired.is_set():
+                raise processing_timeout()
 
 
 def assemble(job, stage, inputs, tracks, check, timing):
@@ -1199,7 +1224,7 @@ def assemble(job, stage, inputs, tracks, check, timing):
     check()
     job['timingRetry'] = True
     if mode=='rate':
-        with tempfile.NamedTemporaryFile(dir=stage.parent) as audio:
+        with tempfile.NamedTemporaryFile(dir=stage.parent,prefix='audio-') as audio:
             copy_rate_corrected_audio(source,audio,repair.frames,check)
             capacity(stage,job['received'])
             check()
@@ -1232,22 +1257,102 @@ def assemble(job, stage, inputs, tracks, check, timing):
     return repair or ClockRepair('packet')
 
 
-def transfer(client, job, stage, pacer, *, reserve):
+def track_manifest(choice, index):
+    return next((ref for ref in choice.manifests if ref[0]==choice.variant.urls[index]),None)
+
+
+def video_request_scope(choice, track, client, playlist_site):
+    # Only grants affecting the video belong in this key. In particular, a
+    # first-segment retry can change the effective media headers after review.
+    recipients = hosts(chain((track.init,) if track.init else (),track.segments))
+    return playlist_site,choice.segment_origin,tuple((host,client.site_for(host)) for host in recipients)
+
+
+@dataclass(frozen=True)
+class CompleteVideo:
+    manifest: tuple
+    audio_manifest: tuple
+    scope: tuple
+    dimensions: tuple
+    pieces: tuple
+
+    def matches(self, choice):
+        return (choice is not None and len(choice.variant.urls)==2
+                and self.manifest==track_manifest(choice,0)
+                and self.audio_manifest!=track_manifest(choice,1)
+                and self.dimensions==(choice.variant.height,choice.variant.width,choice.variant.codec))
+
+    def revalidate(self, path, client, track, scope):
+        if self.scope!=scope or len(self.pieces)!=len(track.segments)+bool(track.init):
+            return None
+        try:
+            stamp = SourceTiming.file_stamp(path)
+            with open(path,'rb',buffering=0,opener=lambda p,f:os.open(p,f|os.O_NOFOLLOW|os.O_NONBLOCK)) as video:
+                info = os.fstat(video.fileno())
+                if stamp[:2]!=(info.st_dev,info.st_ino):
+                    return None
+                check_prefix(client,video,self.pieces)
+            if SourceTiming.file_stamp(path)==stamp:
+                return stamp
+        except OSError:
+            return None
+        except Problem as exc:
+            if exc.issue.get('reason')!='checkpoint_changed':
+                raise
+        return None
+
+
+def transfer(client, job, stage, pacer, *, reserve, recovery_started=None):
     if not job.get('checkpoints'):
         job.update(received=0,segmentsDone=0)
-    tracks = client.recheck(job['hls'])
+    choice = job['hls']
+    tracks = client.recheck(choice)
+    video_path = stage.with_name('track0')
+    video_site = client.site_for(urlsplit(choice.variant.urls[0]).hostname)
+    reused_stamp = None
     if job.get('retried410'):
         # A retained prefix resumes with the same media scope. Playlist
         # rechecks above still use their original headers.
-        client.retry_origin = job['hls'].segment_origin
-        client.shared_hosts.add(urlsplit(job['hls'].variant.urls[0]).hostname)
+        client.retry_origin = choice.segment_origin
+        client.shared_hosts.add(urlsplit(choice.variant.urls[0]).hostname)
+    if job.pop('videoReusePending',False):
+        retained = job.pop('completeVideo')
+        if len(tracks)==2 and retained.matches(choice):
+            scope = video_request_scope(choice,tracks[0],client,video_site)
+            reused_stamp = retained.revalidate(video_path,client,tracks[0],scope)
+        if reused_stamp is None:
+            video_path.unlink(missing_ok=True)
+            job.pop('checkpoints',None)
+        else:
+            job.update(checkpoints={0:list(retained.pieces)},received=retained.pieces[-1][0],
+                       segmentsDone=len(tracks[0].segments))
     job['state'] = 'Downloading'
     job['meter'].begin(job['received'])
+    if recovery_started:
+        recovery_started(reused_stamp is not None)
+
+    def check_reused_video():
+        if reused_stamp is not None:
+            try:
+                if SourceTiming.file_stamp(video_path)==reused_stamp:
+                    return
+            except OSError:
+                pass
+            raise Problem('Reused video changed during download. Retry from the beginning',
+                          reason='checkpoint_changed')
 
     inputs, formats = [], {}
     for index, track in enumerate(tracks):
         path = stage.with_name('track'+str(index))
-        download_track(client,job,stage,pacer,reserve,track,path,index)
+        if index or reused_stamp is None:
+            download_track(client,job,stage,pacer,reserve,track,path,index)
+        if index==0 and len(tracks)==2:
+            parts = job['checkpoints'][0]
+            if len(parts)==len(track.segments)+bool(track.init):
+                job['completeVideo'] = CompleteVideo(
+                    track_manifest(choice,0),track_manifest(choice,1),
+                    video_request_scope(choice,track,client,video_site),
+                    (choice.variant.height,choice.variant.width,choice.variant.codec),tuple(parts))
         if index==len(tracks)-1 and job['segmentsDone']==job['hls'].segments:
             if complete:=job.get('transferComplete'):
                 complete()
@@ -1259,10 +1364,15 @@ def transfer(client, job, stage, pacer, *, reserve):
         raise Problem('Incomplete HLS tracks')
     capacity(stage,job['received'])
     job['state'] = 'Assembling'
+    if report:=job.get('reportStage'):
+        report('assembly')
     timing = {}
     try:
+        check_reused_video()
         repair = assemble(job,stage,inputs,tracks,client.check,timing)
+        check_reused_video()
     except (OSError,subprocess.SubprocessError) as exc:
+        check_reused_video()
         if isinstance(exc,subprocess.CalledProcessError):
             kind = assembly_error(exc.stderr)
             formats['ffmpegExit'] = exc.returncode
@@ -1285,7 +1395,8 @@ def transfer(client, job, stage, pacer, *, reserve):
             message += f" · {timing['track']} segment {timing['segment']}"
         raise Problem('Could not assemble HLS · '+message,
                       reason='assembly_failed',stage='assembly',assembly=kind,**formats) from None
-    return SourceTiming(stage,tracks,formats,job['checkpoints'],client.check,job.get('mediaRecovery',False),repair)
+    require_audio_proof = reused_stamp is not None or job.get('mediaRecovery',False)
+    return SourceTiming(stage,tracks,formats,job['checkpoints'],client.check,require_audio_proof,repair)
 
 
 def flagged_fragment_copy(stage,track,client,job):
@@ -1382,7 +1493,7 @@ def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,phase='asse
         return error
 
     with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
-        timer = threading.Timer(120,proc.kill)
+        timer,expired = packet_timer(proc)
         try:
             timer.start()
             for line in proc.stdout:
@@ -1446,6 +1557,8 @@ def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,phase='asse
             timer.cancel()
             if proc.poll() is None:
                 proc.kill()
+            if expired.is_set():
+                raise processing_timeout()
 
 
 def packet_timeline(path,fmt,selector,check,*,ends=(),frame_seconds=None,repair=None,all_segments=False,
@@ -1539,7 +1652,7 @@ def decode_streams(path,fmt,selectors,check):
             while proc.poll() is None:
                 check()
                 if time.monotonic()>=deadline:
-                    raise Problem('Media decode timed out',reason='verification_failed')
+                    raise processing_timeout()
                 try:
                     proc.wait(timeout=.25)
                 except subprocess.TimeoutExpired:
@@ -1669,6 +1782,8 @@ class SourceTiming:
                     or audio_hash(audio,afmt,codecs['audio'])!=audio_hash(path,'mov',codecs['audio'])):
                 raise Problem('Assembled content differs from the source',reason='verification_failed')
             return codecs
+        except subprocess.TimeoutExpired:
+            raise processing_timeout() from None
         except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
             raise Problem('Incomplete assembled media cannot be kept',reason='verification_failed') from None
 
@@ -1854,6 +1969,8 @@ def verify_direct_audio(path,ext,check):
         if (abs(video.start-audio.start)>.25 or abs(video.end-audio.end)>.25 or abs(audio.gap)>.01
                 or abs(audio.drift)>.025 or audio.duration_error>.01):
             raise ValueError
+    except subprocess.TimeoutExpired:
+        raise processing_timeout() from None
     except (ValueError,KeyError,IndexError,TypeError,subprocess.SubprocessError):
         raise Problem('Incomplete audio · alternative file has no verifiable continuous audio track',
                       stage='verification',reason='incomplete_audio',track='audio') from None
@@ -1880,11 +1997,13 @@ def quiet_audio_tail(path, video, audio, duration, *, source_proof=False):
             timeout=30,stderr=subprocess.DEVNULL)
         size = round(tail*rate)*channels*2
         return len(pcm)>=size and all(abs(sample)<=32 for sample, in struct.iter_unpack('<h',pcm))
+    except subprocess.TimeoutExpired:
+        raise processing_timeout() from None
     except (OSError,subprocess.SubprocessError,ValueError,TypeError,KeyError):
         return False
 
 
-def verify(path, height, duration, expected_codec=None, expected_width=None, *, aac_frames_48=None):
+def verify(path, height, duration, expected_codec=None, expected_width=None, *, aac_frames_48=None, headers=None):
     # MP4 sample durations can absorb a missing interior segment. Check every
     # packet as well as both stream timelines, without buffering a packet dump.
     source = duration if isinstance(duration,SourceTiming) else None
@@ -1892,9 +2011,11 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
         duration = source.tracks[0].duration
     args = ['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file','-format_whitelist','mov','-f','mov']
     try:
-        data = subprocess.check_output([*args,'-show_entries','stream=codec_type,codec_name,width,height,duration,start_time,sample_rate,nb_frames,channels',
-                                        '-of','json',path],timeout=40,stderr=subprocess.DEVNULL)
-        streams = json.loads(data)['streams']
+        streams = headers
+        if streams is None:
+            data = subprocess.check_output([*args,'-show_entries','stream=codec_type,codec_name,width,height,duration,start_time,sample_rate,nb_frames,channels',
+                                            '-of','json',path],timeout=40,stderr=subprocess.DEVNULL)
+            streams = json.loads(data)['streams']
         if len(streams)==1 and streams[0].get('codec_type')=='video':
             raise Problem('No assembled audio track found',reason='missing_audio',track='audio')
         video, audio = streams
@@ -1931,6 +2052,8 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
                 try:
                     source.verify_audio(path,video,audio,delta,exception or fmp4)
                     source.verify_picture(path,video['codec_name'],exception)
+                except subprocess.TimeoutExpired:
+                    raise processing_timeout() from None
                 except (ValueError,KeyError,TypeError,IndexError,subprocess.SubprocessError) as exc:
                     raise Problem('Source or assembled packet evidence could not be measured',
                                   reason='verification_failed') from exc
@@ -1976,7 +2099,7 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
             cadence = None
             audio_first = None
             audio_count = 0
-            timer = threading.Timer(120,proc.kill)
+            timer,expired = packet_timer(proc)
             timer.start()
             try:
                 for line in proc.stdout:
@@ -2015,5 +2138,9 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
                 timer.cancel()
                 if proc.poll() is None:
                     proc.kill()
+                if expired.is_set():
+                    raise processing_timeout()
+    except subprocess.TimeoutExpired:
+        raise processing_timeout() from None
     except (OSError,subprocess.SubprocessError,ValueError,KeyError,IndexError,TypeError):
         raise Problem('Could not verify HLS video and audio',reason='verification_failed') from None

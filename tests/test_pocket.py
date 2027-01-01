@@ -925,11 +925,11 @@ class Checks(unittest.TestCase):
             finish(job,state)
             finished.set()
         q.finish=done
-        q.action(batch('a'))
+        q.action(batch('a',temporaryFolder=str(self.base)))
         self.assertTrue(finished.wait(8))
         self.assertIn('480p',q.failed['a']['state'])
         self.assertFalse(self.lib.exists())
-        self.assertFalse(list(self.base.glob('.tube-stage-*')))
+        self.assertFalse(list(self.base.glob(app.STAGE_PREFIX+'*')))
 
     def test_bad_media(self):
         path=self.base/'bad.mp4'
@@ -2331,6 +2331,25 @@ pocket.main('activated')
         q.action(dict(op='settings',preallocate=True))
         self.assertTrue(app.Queue(self.lib,Mock(),prefs).config['preallocate'])
 
+    def test_space_rechecked_even_when_read_straddles_threshold(self):
+        path=self.base/'stage'
+        job=app.validate(row(),app.settings(batch()))
+        threshold=16*1024*1024
+        total=threshold*2
+        pacer=Mock()
+        pacer.reserve.return_value=(1024*1024+6000,0)
+        with patch.object(app,'DirectConnection') as ctor,patch.object(app,'free_bytes',side_effect=[total,0]) as free:
+            response=ctor.return_value.getresponse.return_value
+            response.headers.get_content_type.return_value='video/mp4'
+            response.getheader.side_effect={'Content-Length':str(total),'ETag':'"v1"'}.get
+            response.status=200
+            response.read.side_effect=lambda size:bytes(min(size,total-job['received']))
+            with self.assertRaises(app.ReservationError):
+                app.transfer(job,path,pacer)
+            self.assertEqual(free.call_count,2)
+            self.assertEqual(job['received'],threshold+16*6000)
+            self.assertEqual(path.stat().st_size,job['received'])
+
     def test_preallocate_before_read_and_resume(self):
         path=self.base/'stage'
         job=app.validate(row(),app.settings(batch()))
@@ -2465,7 +2484,7 @@ pocket.main('activated')
                     return data[:split]
                 raise TimeoutError()
             r.read.side_effect=read
-            q.action(batch('a',embeddingMode='off'))
+            q.action(batch('a',temporaryFolder=str(self.base),embeddingMode='off'))
             self.assertTrue(done.wait(8))
             first=q.action(dict(op='status'))['jobs'][0]
             self.assertTrue(first['resumable'])
@@ -2489,7 +2508,7 @@ pocket.main('activated')
             self.assertEqual(q.history[0]['elapsedMs'],252000)
             self.assertEqual(q.history[0]['transferMs'],250000)
             self.assertEqual(q.history[0]['processingMs'],3000)
-            self.assertFalse(list(self.base.glob('.tube-stage-*')))
+            self.assertFalse(list(self.base.glob(app.STAGE_PREFIX+'*')))
 
     def test_resume_validation(self):
         with patch.object(app,'DirectConnection') as ctor:
@@ -2530,14 +2549,14 @@ pocket.main('activated')
                     r.read.side_effect=[b'1234',b'']
                     q=app.Queue(self.lib)
                     with patch.object(q,'pump'):
-                        q.action(batch('a'))
+                        q.action(batch('a',temporaryFolder=str(self.base)))
                         j=q.waiting.popleft()
                         q.active['a']=j
                         q.run(j)
                         self.assertEqual(q.summary(j)['resumable'],expected)
-                        self.assertEqual(bool(list(self.base.glob('.tube-stage-*'))),expected)
+                        self.assertEqual(bool(list(self.base.glob(app.STAGE_PREFIX+'*'))),expected)
                         q.action(dict(op='clearQueue',tickets=[j['ticket']]))
-                        self.assertFalse(list(self.base.glob('.tube-stage-*')))
+                        self.assertFalse(list(self.base.glob(app.STAGE_PREFIX+'*')))
 
     def test_clear_direct_partial_keeps_retry_but_drops_range(self):
         q=app.Queue(self.lib)
@@ -2547,7 +2566,7 @@ pocket.main('activated')
             r.headers.get_content_type.return_value='video/mp4'
             r.getheader.side_effect={'Content-Length':'8','ETag':'"v1"'}.get
             r.read.side_effect=[b'1234',b'',b'']
-            q.action(batch('a'))
+            q.action(batch('a',temporaryFolder=str(self.base)))
             j=q.waiting.popleft()
             q.active['a']=j
             q.run(j)
@@ -2557,7 +2576,7 @@ pocket.main('activated')
             self.assertTrue(row['retry'] and reply['canClearPartials'])
             self.assertFalse(row['resumable'] or row['partialBytes'] or row['received'])
             self.assertNotIn('etag',j)
-            self.assertFalse(list(self.base.glob('.tube-stage-*')))
+            self.assertFalse(list(self.base.glob(app.STAGE_PREFIX+'*')))
             q.action(dict(op='retry',id='a',ticket=j['ticket']))
             j=q.waiting.popleft()
             q.active['a']=j
@@ -3466,38 +3485,33 @@ pocket.main('activated')
             with self.assertRaisesRegex(app.Problem,'nameLimit'):
                 q.action(dict(op='settings',nameLimit=limit))
 
-    def test_staging_parent_false_positive(self):
+    def test_staging_never_uses_destination_as_an_implicit_fallback(self):
         source = self.base/'source.mp4'
         clip(source)
         self.lib.mkdir()
-        make_dir = tempfile.TemporaryDirectory
-        parents = []
-        def create(**kwargs):
-            parents.append(kwargs['dir'])
-            if kwargs['dir']==self.base:
-                raise PermissionError('private parent details')
-            return make_dir(**kwargs)
-        def local(job, path, pace):
-            self.assertEqual(path.parent.parent, self.lib)
+        root = self.base/'processing'
+        root.mkdir()
+        paths = []
+        def local(job,path,pace):
+            paths.append(path)
             shutil.copyfile(source,path)
-        q=app.Queue(self.lib,local)
-        with patch.object(tempfile,'TemporaryDirectory',side_effect=create):
-            result=self.complete(q,batch('a',diagnostics=True,embeddingMode='off'))
-        self.assertEqual(parents,[self.base,self.lib])
+        q = app.Queue(self.lib,local)
+        with patch.dict(os.environ,TMPDIR=str(root)):
+            result = self.complete(q,batch('a',diagnostics=True,embeddingMode='off'))
+        self.assertEqual(paths[0].parent.parent,root)
+        self.assertFalse(paths[0].parent.exists())
         self.assertEqual((self.lib/result['filename']).read_bytes(),source.read_bytes())
-        self.assertFalse(list(self.lib.glob('.tube-stage-*')))
-        self.assertTrue(any('inside download folder' in e for e in q.events))
-        self.assertNotIn('private parent details',str(q.events))
+        self.assertTrue(any('Temporary processing · TMPDIR' in e for e in q.events))
 
-    def test_staging_both_denied(self):
+    def test_staging_denied_before_connecting(self):
         self.lib.mkdir()
         q=app.Queue(self.lib,Mock())
-        with patch.object(threading,'Thread'), patch.object(tempfile,'TemporaryDirectory',
-                                                         side_effect=PermissionError('private path')):
-            q.action(batch('a',diagnostics=True))
+        with patch.object(threading,'Thread'),patch.object(tempfile,'mkdtemp',side_effect=PermissionError('private path')) as make:
+            q.action(batch('a',diagnostics=True,temporaryFolder=str(self.base)))
             q.run(q.active['a'])
+        make.assert_called_once_with(prefix=app.STAGE_PREFIX,dir=self.base)
         q.fetch.assert_not_called()
-        self.assertIn('temporary folder',q.failed['a']['state'])
+        self.assertIn('temporary processing folder',q.failed['a']['state'])
         self.assertNotIn('private path',str(q.events))
         self.assertFalse(any('Connecting' in e for e in q.events))
         self.assertEqual(q.failed['a']['received'],0)
