@@ -1372,9 +1372,19 @@ function unavailableReviewDismissal(){
   assert(copied().includes(addresses.get("stream")));
   assert(!copied().includes(stale));
 
-  const liveStream=create("liveStream",{sourceUnavailable:true});
+  const liveStream=create("liveStream");
   Object.assign(view,{rows:[],hlsRow:liveStream,hlsBlock:()=>null,hlsOptions:[],
     hlsSources:[liveStream],hlsReady:null,$:()=>({hidden:false})});
+  const streamPage=addresses.get("liveStream");
+  view.manualReviewLinks.set(streamPage,{page:streamPage,reason:"Open TubePocket on this tab to review the stream."});
+  assert(copied().includes(streamPage),"an unchecked HLS tab must keep its collected source URL");
+  assert(view.attentionLinksValue().entries.some(([url])=>url===streamPage));
+
+  liveStream.sourceUnavailable=true;
+  assert(copied().includes(streamPage));
+  assert(!view.attentionLinksValue().entries.some(([url])=>url===streamPage),
+    "the failed HLS card represents its own copyable source");
+
   assert.equal(view.canDismissUnavailable(liveStream),true);
   view.hlsOptions=[{height:720}];
   assert.equal(view.canDismissUnavailable(liveStream),false);

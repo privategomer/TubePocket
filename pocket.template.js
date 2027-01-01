@@ -9681,7 +9681,8 @@ function attentionLinksValue(){
   const issues=new Map(manualReviewLinks);
   const cardLinks=new Map();
   const representedPages=new Set([...issues].map(([,issue])=>issue.page));
-  for(const row of displayedRows()){
+  // A passive HLS card cannot stand in for Collect tabs' source link.
+  for(const row of hlsRow?.sourceUnavailable?displayedRows():rows){
     for(const url of attentionRowPages(row)) if(!cardLinks.has(url)) cardLinks.set(url,row);
     const url=row.reviewPage || row.recovery?.url || (row.sourceUnavailable && row.info?.sourcePage);
     if(url && (row.error || row.sourceUnavailable) && !issues.has(url) && !representedPages.has(url))
