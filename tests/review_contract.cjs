@@ -661,9 +661,10 @@ async function run(){
   // No real waiting. Simulate local contention separately from HTTP refusals.
   let elapsed=0,active=true;
   const budgets=[],waits=[];
-  Object.assign(context,{busy:false,notices:{videos:"Ready"},note:text=>context.notices.videos=text,
+  Object.assign(context,{busy:false,notices:{videos:{text:"Ready",tone:"success"}},page:"videos",renderNotice(){},
     Math:Object.assign(Object.create(Math),{random:()=>0.5}),performance:{now:()=>elapsed},
     setTimeout:(resume,delay)=>{waits.push(delay);elapsed+=delay;resume();}});
+  vm.runInNewContext(section("function note(","function el("),context);
   const occupied=new Error("Two media reviews in progress. Try again shortly");
   context.send=async data=>{
     budgets.push(data.budgetMs);
@@ -674,7 +675,8 @@ async function run(){
   await lookup(1000);
   assert.deepEqual(budgets,[1000,875,625]);
   assert.deepEqual(waits,[125,250]);
-  assert.equal(context.notices.videos,"Ready");
+  assert.equal(context.notices.videos.text,"Ready");
+  assert.equal(context.notices.videos.tone,"success");
   let refused=0;
   context.send=async()=>{refused++;throw occupied};
   await assert.rejects(lookup(elapsed+100),{reviewBusy:true});
@@ -844,7 +846,7 @@ function compactReview(){
 
 async function waitingEditor(){
   const nodes={},get=id=>nodes[id]??=el();
-  function el(){return {options:[],append(){},setAttribute(){},add(o){this.options.push(o);},
+  function el(){return {options:[],dataset:{},append(){},setAttribute(){},add(o){this.options.push(o);},
     querySelector(){return this.options.find(o=>o.value==="remove");}};}
   let finish,sent;
   const view={el,$:get,click:(b,fn)=>b.click=fn,reviewTagControls(){},
@@ -855,6 +857,14 @@ async function waitingEditor(){
     section("const waitingTagTickets=",'foldToggleCallbacks.set($("waitingTags"),')+
     'waitingTagTickets.add("one");globalThis.editor=waitingTagEditor;waitingTagControls();',view);
   const {mode,input,button,clear}=view.editor;
+  view.renderQueue=()=>view.waitingTagControls();
+  view.snapshot.jobs.push({ticket:"active",state:"Downloading"},{ticket:"failed",state:"Queued",retry:true});
+  get("waitingNone").click();
+  assert.equal(get("waitingSelected").textContent,"0 of 1 selected");
+  assert.equal(button.disabled,true);
+  get("waitingAll").click();
+  assert.equal(get("waitingSelected").textContent,"1 of 1 selected");
+  assert.equal(get("waitingAll").disabled,true);
   assert.deepEqual(mode.options.map(o=>o.text),["Merge","Replace","Remove"]);
   assert.equal(mode.options[2].disabled,true);
   assert.equal(clear.disabled,true);
@@ -869,6 +879,7 @@ async function waitingEditor(){
   assert.equal(clear.disabled,true);
   finish({note:"Removed"});
   await apply;
+  assert.equal(view.editor.status.dataset.tone,"success");
   const reset=clear.click();
   assert.equal(sent.edit.mode,"reset");
   assert.equal(sent.edit.tags.length,0);
@@ -1128,10 +1139,31 @@ function typedOpaquePlayerSources(){
   console.log("PASS: typed opaque MP4s require a live player binding and verified URL to inherit decoded height");
 }
 
+function streamCardDiagnostics(){
+  const session={attempt:0,links:new Map()},events=[];
+  const view={debugSession:session,current:"page",location:{href:"page"},suspended:false,pageToken:"tab",
+    note(){},recordDebug:(owner,event,fields)=>events.push([event,fields])};
+  vm.runInNewContext(section("const pageTransfers=new Map();","function debugControls("),view);
+  const jobs=[{id:"stream",ticket:"a",height:1080,segments:195},{id:"file",ticket:"b",height:720}];
+  const reply={added:["a","b"],jobs,completed:[],tabDiagnostics:true,hlsOutcomes:true};
+  view.trackTransfer(reply,session,{},true,[
+    {info:{id:"stream"},best:{kind:"hls",choice:"private-choice"}},
+    {info:{id:"file"},best:{url:"https://example.org/private"}}]);
+  Object.assign(jobs[0],{retry:true,segmentsDone:0,hlsFailure:{status:404,stage:"video_segment",segment:1}});
+  Object.assign(jobs[1],{retry:true,directFailure:{status:410,stage:"direct_file"}});
+  view.observeTransfers(reply);
+  view.observeTransfers(reply);
+  assert.deepEqual(events.map(([event,fields])=>[event,fields.attempt,fields.status]),
+    [["transfer_hls",1,404],["transfer_direct",2,410]]);
+  assert.equal(events[0][1].segment,1);
+  assert(!JSON.stringify(events).includes("private"));
+  console.log("PASS: mixed review card diagnostics follow the transfer type and omit private addresses");
+}
+
 async function transferControls(){
   const nodes={},sent=[];
-  function el(tag,textContent=""){
-    return {tag,textContent,style:{},dataset:{},children:[],
+  function el(tag,textContent="",tone){
+    return {tag,textContent,style:{},dataset:{tone},children:[],
       replaceWith(node){
         const parent=this.parent;
         node.remove();
@@ -1145,7 +1177,11 @@ async function transferControls(){
         child.remove();child.parent=this;this.children.push(child);
       }},
       insertBefore(child){this.append(child);},
-      replaceChildren(...items){this.children=[];this.append(...items);},
+      replaceChildren(...items){
+        this.children=[];
+        this.textContent=items.map(n=>typeof n==="string"?n:n.textContent).join("");
+        this.append(...items);
+      },
       querySelectorAll(selector){
         return this.children.flatMap(child=>[
           ...(selector.split(",").includes("."+child.className)?[child]:[]),...child.querySelectorAll(selector)]);
@@ -1157,11 +1193,13 @@ async function transferControls(){
   const job={ticket:"1".repeat(16),number:13,title:"Example",state:"Downloading",height:720,
     received:1024,total:2048,bps:128,pausable:true,destination:"/Downloads/"+"long".repeat(100),
     recovery:"Link refreshed · 720p selected",sourceChecks:["Previous link expired · HTTP 410"],initialHeight:720};
-  const view={shadow:{},el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
+  const view={shadow:{},resumeDialog:null,submitting:false,el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
     snapshot:{jobs:[job],completed:[],events:[],seen:{},settings:{rights:true}},
-    waitingTagTickets:new Set(),inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},
+    waitingTagTickets:new Set(),waitingTagBusy:false,inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},
     send:async data=>{sent.push(data);return {note:"ok"};},note(){}};
-  vm.runInNewContext(section("function presentAction(","function reviewAction(")+section("function units(","function reveal(ticket)")+
+  vm.runInNewContext(section("function inactive(item)","function confirmQueueRemoval(")+
+    section("function waitingJobs()","for(const all of [true,false])")+
+    section("function presentAction(","function reviewAction(")+section("function units(","function reveal(ticket)")+
     section("function audioMeasurements(",'for(const [id,name] of Object.entries({videos:'),view);
   const find=selector=>get("entries").querySelector(selector);
   view.renderQueue();
@@ -1169,6 +1207,12 @@ async function transferControls(){
   assert.equal(details.open,false);
   assert.equal(details.children[0].textContent,"#13 · 720p · Downloading");
   assert.equal(details.children[1].textContent,job.recovery);
+  assert.equal(details.children[0].children[0].dataset.tone,"measure");
+  assert.deepEqual(find(".figures").children.map(n=>n.dataset.tone),["measure","measure","measure"]);
+  job.idle=7;
+  view.renderQueue();
+  assert.deepEqual(find(".figures").children.slice(-2).map(n=>n.dataset.tone),["unavailable","pending"]);
+  delete job.idle;
   assert.equal(details.querySelector(".routePath").textContent,"Save to "+job.destination);
   assert.equal(technical.parent,details);
   assert.equal(technical.children[0].textContent,"Diagnostics");
@@ -1207,6 +1251,7 @@ async function transferControls(){
   job.state="Paused";
   view.renderQueue();
   assert.equal(find(".transferDetails").children[0].textContent,"#13 · 720p · Paused");
+  assert.equal(find(".transferDetails").children[0].children[1].dataset.tone,"pending");
   assert.deepEqual(find(".queueActions").children.map(n=>n.textContent),["Resume","Cancel"]);
   delete job.recoveryStage;
   delete job.recoveryStatus;
@@ -1214,6 +1259,7 @@ async function transferControls(){
   view.renderQueue();
   assert(!find(".transfer") && !find(".figures"),"Legacy discovery has stale transfer measurements too");
   view.page="completed";
+  get("completedFilter").value="all";
   const saved={ticket:job.ticket,filename:"Example.mp4",state:"Saved",number:13,canDelete:true};
   view.snapshot.completed=[saved];
   view.renderQueue();
@@ -1751,11 +1797,57 @@ function downloadIntents(){
   console.log("PASS: request coalescing, frozen membership and invalidation on changed source, destination, selection or access");
 }
 
+async function queueRecovery(){
+  const destination={path:"/Downloads",folderId:"3:5"};
+  const records=[],parts=[];
+  let now=0;
+  const entries=Array.from({length:100},(_,i)=>({
+    item:{info:{id:String(i),title:"Fixture "+i},best:{height:1080,url:"https://media.example.org/"+i+"?value="+"x".repeat(44000)},
+      fixedQuality:true,editedTags:["saved "+i],playlistMeta:{title:"Group",tags:[]}},
+    upgrade:{remove:i%2===0,tokens:["original"+i]}
+  }));
+  const view={Blob,snapshot:{destination,folderVersion:"scope",retainGroupReviews:true,reviewSeconds:600},
+    newPageToken:()=>"a".repeat(32),current:"page",location:{href:"page"},rows:[],panel:{hidden:false},
+    resumeDialog:{recoveryEntries:entries.map((_,i)=>({row:{best:{choice:String(i),rendition:"bound"}}}))},
+    performance:{now:()=>now},$:()=>({checked:true}),reviewLimit:()=>64,
+    send:async data=>{
+      assert.equal(data.op,"saveRecovery");
+      assert.equal(data.approved,true);
+      assert.equal(data.offset,records.length);
+      assert.equal(data.total,100);
+      assert(new Blob([JSON.stringify(data)]).size<4000000);
+      parts.push(data.rows.length);
+      records.push(...data.rows);
+      return records.length<100?{staged:records.length}:{rows:records.map(r=>({id:r.id,recoveryKey:"key"+r.id}))};
+    }};
+  vm.runInNewContext(section("async function saveApprovedBatch(","function submissionRow(")+
+    section("function batchEnd(","function acceptedRows(")+
+    section("let nextReviewPoll=","async function status()"),view);
+  const saved=await view.saveApprovedBatch(entries);
+  assert.deepEqual(parts,[64,36]);
+  assert.equal(saved[99].recoveryKey,"key99");
+  assert.equal(records[37].upgrade.remove,false);
+  assert.equal(records[38].upgrade.remove,true);
+  assert.equal(records[37].destination.folderId,"3:5");
+  assert.equal(records[37].editedTags[0],"saved 37");
+  assert.equal(records[37].playlistMeta.title,"Group");
+  for(const time of [0,301000,602000]){
+    now=time;
+    const renewed=[...view.groupReviewChoices(),...view.groupReviewChoices()];
+    assert.deepEqual(renewed,entries.map(e=>e.item.info.id));
+    assert.equal(view.groupReviewChoices(),undefined);
+  }
+  view.resumeDialog=null;
+  now+=602000;
+  assert.equal(view.groupReviewChoices(),undefined);
+  console.log("PASS: complete 100-upgrade checkpoint over the request limit, choice renewal over 600 seconds and dialog closure");
+}
+
 let complete=false;
 process.on("beforeExit",()=>{
   if(!complete && !process.exitCode) assert.fail("Review contract sequence stopped before completing");
 });
-run().then(downloadIntents).then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
-  .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(typedOpaquePlayerSources).then(transferControls)
+run().then(queueRecovery).then(downloadIntents).then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
+  .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(typedOpaquePlayerSources).then(streamCardDiagnostics).then(transferControls)
   .then(require("./scheduler_contract.cjs")).then(()=>{require("./tab_contract.cjs");complete=true;})
   .catch(error=>{console.error(error);process.exitCode=1});

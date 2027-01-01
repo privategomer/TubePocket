@@ -4,7 +4,7 @@ Review a video, a playlist or a whole group of tabs without leaving Firefox. Tub
 
 - Spot possible duplicates in your history and folders. Check qualities together and [approve upgrades in one review](docs/guide.md#check-and-upgrade-several-duplicates)
 - Remove tags across a review, preview filenames and choose a destination once for videos that match the same folders
-- Merge saved choices into an open review without losing edits. Check the differences on overlapping videos before you download
+- Resume an approved batch from Queue without disturbing the videos you are reviewing
 - Let the local Linux helper finish the queue even after Firefox closes. It checks each file and numbers new copies to keep existing files intact
 
 [Install](#install) · [Update](#update) · [Common tasks](#common-tasks) · [Reference](docs/guide.md) · [Troubleshooting](docs/troubleshooting.md)
@@ -102,7 +102,8 @@ Keep `.tubepocket/` as private as `private/`. If the installation is a Git check
 | Return to the player | Choose **View video** or click the thumbnail. If several matching tabs are open, select one |
 | Resume an interrupted review | In **Videos**, choose **Resume review** to recover progress and edits. Recheck sources and grant any replacement approval again |
 | Keep a playable file that failed verification | Under **Settings → Video quality & review → Playable unverified files**, choose **Save separately** for a copy listed in Queue or **Save normally with a warning** for a regular save listed in Completed. [Compare the three choices](docs/guide.md#playable-unverified-files) |
-| Recover unfinished choices | Expand **Queue → Saved queue**, then choose **Review saved queue**. Use **Merge into review** to keep your work or **Replace review** to discard the current review edits. Recheck recovered items before downloading |
+| Resume unfinished downloads | Choose **Queue → Resume saved queue**, check the selection and permanent removal count, then **Start selected**. [See what carries over](docs/guide.md#queue-and-recovery) |
+| Merge saved choices into Videos | Expand **Queue → Saved queue** and choose **Review saved queue**. **Merge into review** keeps your edits. **Replace review** discards the open review |
 | Retry a failed review | Choose **Retry** on a recoverable video card. Use **Open source** if the page needs playback or another action in Firefox |
 | Retry a failed stream | In **Queue**, choose **Restart**. TubePocket can [refresh expired streams](docs/guide.md#queue-and-recovery) with the original tab closed |
 | Revisit a video | Choose **Open source page** on a failed item in **Queue** or a saved item in **Completed** when a public address is available |

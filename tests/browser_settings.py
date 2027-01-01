@@ -24,22 +24,15 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
     def check_control_group():
         geometry=js("""
             const fixed=$('settingsStatus'), list=$('preferences'), connection=$('connection');
-            const style=getComputedStyle(fixed), tokens=getComputedStyle(root.host);
-            const sample=document.createElement('span');
-            sample.style.backgroundColor='var(--card)';
-            fixed.append(sample);
-            const card=getComputedStyle(sample).backgroundColor;
-            sample.remove();
-            return {background:style.backgroundColor, card,
-                listBackground:getComputedStyle($('settingsDownloads')).backgroundColor,
-                border:style.borderColor, listBorder:getComputedStyle($('settingsDownloads')).borderColor,
-                gap:list.getBoundingClientRect().top-fixed.getBoundingClientRect().bottom,
-                gapToken:parseFloat(tokens.getPropertyValue('--gap')),
-                separate:!fixed.contains(list) && list.contains(connection) && fixed.contains($('online'))};
+            const bar=fixed.getBoundingClientRect(), pane=list.getBoundingClientRect();
+            const style=getComputedStyle(fixed);
+            return {paneBottom:pane.bottom, barTop:bar.top, leftDelta:bar.left-pane.left,
+                divider:style.borderTopWidth==='1px',
+                separate:!fixed.contains(list) && list.contains(connection) &&
+                    fixed.contains($('online')) && fixed.contains($('saved'))};
         """)
-        assert geometry['background']==geometry['card']!=geometry['listBackground'],geometry
-        assert geometry['border']==geometry['listBorder'] and abs(geometry['gap']-geometry['gapToken'])<0.1,geometry
-        assert geometry['separate'],geometry
+        assert geometry['paneBottom']<=geometry['barTop']+1 and abs(geometry['leftDelta'])<1,geometry
+        assert geometry['divider'] and geometry['separate'],geometry
 
     # This viewport gives the default 472px floating and 332px pinned widths.
     rect=request('/window/rect',method='GET')
@@ -115,6 +108,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         type_value('reviewDelayMs','1')
         until(lambda:js("return $('reviewDelayMsError').hidden && $('saved').textContent==='Saved'"))
         click_node('#settingsFolders > summary')
+        assert js("return !$('options').open")
         click_node('#options > summary')
         field=js("return $('pattern')")
         click('videos')
@@ -122,8 +116,18 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         assert js("return $('options').parentNode.id==='reviewDefaults' && $('options').open")
         assert js("return $('pattern')")==field
         click('settings')
-        assert js("return $('options').parentNode.id==='filenameSettings' && $('settingsFolders').open && !$('options').open")
+        assert js("return $('options').parentNode.id==='filenameSettings' && $('settingsFolders').open && $('options').open")
         assert js("return $('pattern')")==field
+        original_pattern=js("return $('pattern').value")
+        type_value('pattern','{fixturefield}')
+        until(lambda:js("return !$('patternError').hidden && $('settingsStatus').contains($('note')) && "
+                        "$('note').textContent.includes('fixturefield')"))
+        click_node('#options > summary')
+        click_node('#settingsFolders > summary')
+        click('fixSetting')
+        assert js("return $('settingsFolders').open && $('options').open") and active('pattern')
+        type_value('pattern',original_pattern)
+        until(lambda:js("return $('patternError').hidden && $('saved').textContent==='Saved'"))
         type_value('minimum', '8641')
         until(lambda:js("return $('minimum').getAttribute('aria-invalid')==='true' && "
                         "$('minimumError').textContent.includes('1 to 8640')"))

@@ -20,7 +20,9 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
     titles = list(pages.values())
     for title in titles[:20]:
         (archive/(title+'.mp4')).write_bytes(b'original')
-    queue = pocket.Queue(output)
+    state_dir=tmp/'bulk-recovery'
+    state_dir.mkdir()
+    queue = pocket.Queue(output,prefs=state_dir/'limits.json')
     # The last video has no disk match. The first has conflicting history.
     for i, height in [(0, 1080), (20, 720)]:
         digest = hashlib.sha256((list(pages)[i]+'\n').encode()).hexdigest()[:61]
@@ -159,6 +161,12 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
             click('queueBulkUpgrades')
             until(lambda:js("return !!window.finishCheckpoint"))
             assert [job['title'] for job in queue.waiting]==titles[:1]
+            recovered=queue.action(dict(op='queueRecovery'))['rows']
+            assert [r['title'] for r in recovered]==titles[:18]
+            assert [r['state'] for r in recovered]==['waiting']+['approved']*17
+            assert all(r['remove'] and len(r['copies'])==1 for r in recovered)
+            assert [Path(r['destination']['path']).name for r in recovered]==[
+                'Solo' if i==11 else 'Concerts' for i in range(18)]
             assert js("""return !root.querySelector('dialog[open]') && !$('upgradeProgress').hidden &&
                 !$('stopUpgrades').disabled && $('results').children.length===20""")
             request('/element/'+next(iter(target.values()))+'/click',{})

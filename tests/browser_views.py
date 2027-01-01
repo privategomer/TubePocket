@@ -137,8 +137,8 @@ def check_action_accessibility(js, click, click_node, layout, request):
                 assert review['sizes']==['13px']*2,(theme,width,review)
                 assert review['headings']==[[name,'16px','700'] for name in (
                     'Quality & duplicates','Selection','Dismiss','Editing')],(theme,width,review)
-                if theme=='oohlala':
-                    assert rgb(review['accent'])==(255,191,196),(theme,width,review)
+                expected={'professional':(160,243,219),'oohlala':(255,208,213),'lololol':(255,229,154)}
+                assert rgb(review['accent'])==expected[theme],(theme,width,review)
                 key('\ue010')  # End
                 assert js("""return root.activeElement===[...$('reviewActions').querySelectorAll('button:enabled')].at(-1)""")
                 key('\ue011')  # Home
@@ -390,6 +390,20 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                     if view in ('progress','saved') and width==431:
                         capture(f'demo-{view}-entries','#entries')
                     if view=='progress':
+                        colors=js("""const row=$('entries').firstElementChild;
+                            const style=selector=>getComputedStyle(row.querySelector(selector));
+                            const pct=style('.percent'),meter=style('.meter');
+                            return {meter:[meter.backgroundColor,style('.meter i').backgroundColor,meter.height,
+                                pct.color,pct.fontSize,pct.fontWeight,pct.fontVariantNumeric],
+                                title:style('.queueTitle').color,
+                                quality:style('.transferDetails summary span').color,
+                                stats:[...row.querySelectorAll('.figures span')].map(n=>getComputedStyle(n).color),
+                                active:style('.transferDetails summary span:last-child').color,
+                                accent:style('.hold').color};""")
+                        assert colors['meter']==['rgb(36, 50, 71)','rgb(255, 218, 83)','16px',
+                            'rgb(255, 218, 83)','16px','750','tabular-nums'],(width,colors)
+                        assert colors['title']=='rgb(255, 255, 255)' and colors['active']==colors['accent'],(width,colors)
+                        assert colors['quality']=='rgb(156, 220, 255)' and set(colors['stats'])=={colors['quality']},(width,colors)
                         assert js("""const row=$('entries').firstElementChild;
                             return !row.querySelector('.transferDetails').open &&
                               row.innerText.includes('#1 · 1080p · Downloading') &&
@@ -423,6 +437,16 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                         clickNode('#entries .queueTechnical > summary')
                         clickNode('#entries .transferDetails > summary')
                     if view=='saved':
+                        colors=js("""const {firstElementChild:first,lastElementChild:last}=$('entries');
+                            const [resolution,saved]=first.querySelector('small').children;
+                            const unverified=last.querySelector('small').lastElementChild;
+                            const [removed,kept]=first.querySelectorAll('.cleanupResult');
+                            const title=first.querySelector('.queueTitle'),erase=first.querySelector('.deleteSaved');
+                            return [title,resolution,saved,unverified,removed,kept,erase].map(node=>getComputedStyle(node).color)
+                                .concat(getComputedStyle(erase).borderTopColor,getComputedStyle(kept,'::before').color);""")
+                        assert colors==['rgb(255, 255, 255)','rgb(156, 220, 255)','rgb(161, 241, 210)',
+                                        'rgb(255, 229, 168)','rgb(161, 241, 210)','rgb(255, 218, 83)',
+                                        'rgb(255, 218, 83)','rgb(255, 149, 157)','rgb(255, 149, 157)'],colors
                         assert js("""const {firstElementChild: first,lastElementChild: last}=$('entries');
                             return first.querySelector('.completedUpgradeResults summary').textContent.includes('1 removed · 1 kept') &&
                                 !last.querySelector('.completedUpgradeResults') &&
@@ -454,7 +478,13 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                             return row.querySelector('.queueMore').open &&
                                 root.activeElement===row.querySelector('.openCompletedFile') &&
                                 $('jobs').scrollTop===window.savedScroll""")
+                        completed[0]['state']='Saved video · metadata failed'
+                        until(lambda:js("""const row=$('entries').firstElementChild;
+                            return row.innerText.includes('metadata failed') &&
+                                getComputedStyle(row.querySelector('small').lastElementChild).color==='rgb(255, 218, 83)'"""))
                         completed[0]['state']='Saved · tags embedded'
+                        until(lambda:js("""return getComputedStyle($('entries').firstElementChild
+                            .querySelector('small').lastElementChild).color==='rgb(161, 241, 210)'"""))
                         clickNode('#entries .openCompletedFile')
                         until(lambda:bool(opened))
                         assert opened.pop()==dict(op='openCompletedFile',ticket=completed[0]['ticket'])
