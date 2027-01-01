@@ -220,18 +220,27 @@ def check_download_recovery(js, layout, until, job):
                 job.update(recoveryStage=stage,recoveryStatus=label,state=state,
                            received=10*MIB,total=20*MIB,bps=2*MIB)
                 if stage=='reuse':
-                    job.update(segments=12,segmentsDone=4,total=None)
+                    job.update(segments=12,segmentsDone=4,total=None,projectedBytes=30*MIB)
                 else:
+                    job.pop('projectedBytes',None)
                     job.pop('segments',None)
                     job.pop('segmentsDone',None)
                 until(lambda:js(record+f"return row.querySelector('.transferDetails > summary').innerText.includes({json.dumps(label)})"))
                 metrics=js(record+"""return {bar:row.querySelector('.percent')?.innerText ?? null,
                     figures:[...row.querySelectorAll('.figures span')].map(span=>span.innerText),
+                    columns:[...row.querySelectorAll('.figures span')].slice(0,3).map(span=>{
+                        const r=span.getBoundingClientRect();
+                        return [r.x,r.width,r.top-row.querySelector('.figures').getBoundingClientRect().top];
+                    }),
                     folded:!row.querySelector('.transferDetails').open, fits:row.scrollWidth<=row.clientWidth+1};""")
                 assert metrics['folded'] and metrics['fits'],(stage,width,metrics)
                 if stage=='reuse':
-                    assert metrics['bar']=='33.3%' and 'HLS 4/12' in metrics['figures'],(stage,width,metrics)
+                    assert metrics['figures'][0] in ('10.0 / ≈30.0 MiB','10.0 MiB / ≈30.0 MiB'),metrics
+                    assert metrics['bar']=='33.3%' and metrics['figures'][1:4]==[
+                        '2.0 MiB/s','ETA 10s','HLS 4/12'],(stage,width,metrics)
+                    columns=metrics['columns']
                 elif transfer:
+                    assert metrics['columns']==columns,(width,metrics,columns)
                     assert metrics['bar']=='50.0%' and {'2.0 MiB/s','ETA 5s'}<=set(metrics['figures']),(stage,width,metrics)
                 else:
                     assert metrics['bar'] is None and not metrics['figures'],(stage,width,metrics)
@@ -285,7 +294,8 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
     jobs=[]
     completed=[]
     for number,(title,height,total,received,speed) in enumerate(titles,1):
-        common=dict(id=f'demo{title}',number=number,title=title,height=height,destination=FOLDER,idle=0)
+        common=dict(id=f'demo{title}',number=number,title=title,height=height,destination=FOLDER,
+                    sourcePage=f'https://example.org/watch/{title.lower()}',idle=0)
         jobs.append(dict(common,ticket=f'{number:016x}',state='Downloading',total=total*MIB,
                          received=received*MIB,bps=speed*MIB,pausable=True))
         completed.append(dict(common,ticket=f'{number+10:016x}',state='Saved · tags embedded',
@@ -293,6 +303,7 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                               received=total*MIB,bps=speed*MIB,elapsedMs=total*1000//speed,
                               hasMetadata=True))
 
+    jobs[1].update(segments=20,segmentsDone=8,projectedBytes=jobs[1].pop('total'))
     jobs[0].update(initialHeight=1080,listedHeights=[720,1080],fixedQuality=False,
                    recovery='Link refreshed · 1080p selected',sourceChecks=['Previous link expired · HTTP 410'],
                    destination='/Downloads/'+'collection-'*15+'last')
@@ -429,8 +440,8 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             js("$('version').style.visibility='hidden';for(const box of $('results').querySelectorAll('.preview')) box.open=true")
             for view,nav,height,expected in (
                 ('review','videos',1125,('Time','Money','Download')),
-                ('progress','work',560,('Time','Money','60.0%','40.0%')),
-                ('saved','done',565,('Time [1080p].mp4','Money [720p].mp4','Open download folder')),
+                ('progress','work',820,('Time','Money','60.0%','40.0%')),
+                ('saved','done',820,('Time [1080p].mp4','Money [720p].mp4','Open download folder')),
                 ('settings','settings',786,('Video quality & review','Tabs & appearance','Privacy & diagnostics')),
             ):
                 if view!='review':

@@ -1226,7 +1226,7 @@ nav button{flex:1 0 auto;padding-inline:4px}
 #pendingLine{margin:0 0 7px;border:var(--outline);border-radius:var(--card-radius);padding:8px}
 #pendingLine .toolbar{margin-block:6px}
 #pendingItems{width:100%;max-height:110px;overflow:auto;overscroll-behavior:contain}
-#pendingItems small{padding:3px 0;border-bottom:1px solid var(--control)}
+#pendingItems>div{padding:5px 0;border-bottom:1px solid var(--control);overflow-wrap:anywhere}
 #dismissActions{width:min(300px,94vw);max-height:60vh}
 #warning,#compareNote,.match,.exclusion,#exitPolicy{color:var(--fill)}
 #openFolderPath{margin-bottom:7px}
@@ -1265,9 +1265,12 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 #entries .item.transferRow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 6px}
 .transferRow .queueActions{flex-direction:row}
 .transferRow .full{grid-column:1/-1}
-#jobs .figures{display:flex;gap:3px 8px;justify-content:space-between;flex-wrap:wrap}
-.figures span{white-space:nowrap}
-.figures .extra{flex-basis:100%}
+#jobs .figures{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.1fr);gap:3px 6px;
+  font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.figures span:nth-child(2){text-align:center}
+.figures span:nth-child(3){text-align:right}
+.figures span:nth-child(n+4){grid-column:1/-1}
+#jobs .figures.elapsed{display:flex;justify-content:space-between;flex-wrap:wrap}
 #entries .transferRow .transfer{margin:4px 0}
 #save,#batchSize,#jobs .elapsed{--accent:var(--download-accent)}
 #jobs .elapsed{color:var(--download-accent)}
@@ -1623,18 +1626,18 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <select id="completedFilter" aria-label="Filter completed downloads"></select>
 <button id="reviewUnverified" hidden>Review unverified</button><button id="finishUpgrades" hidden>Finish upgrades</button><button id="openFolder" hidden disabled aria-describedby="openFolderPath openFolderHelp">Open download folder</button>
 </div>
-<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Review &amp; resume</button></div>
+<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Resolve issues</button></div>
 <small id="openFolderPath" hidden></small><small id="openFolderHelp" role="status" hidden></small>
 <div id="queueSummary"><small id="queueState"></small><small id="recentText" hidden></small></div>
 <small id="spaceError" role="alert" hidden></small>
 <details id="pendingLine" open hidden>
 <summary id="pendingSummary">Saved queue (0)</summary>
 <div class="line toolbar">
-<button id="reviewPending" aria-describedby="pendingHelp">Review saved queue</button><select id="pendingPage" aria-label="Saved queue batch" hidden></select>
+<button id="reviewPending" aria-describedby="pendingHelp">Open saved choices in Videos</button><select id="pendingPage" aria-label="Saved queue batch" hidden></select>
 <button id="clearPending">Forget saved choices…</button>
 </div>
 <small id="pendingHelp" role="status" hidden></small>
-<small>Unfinished downloads saved for review. Resume checks them before starting over. Forgetting them keeps current jobs and files.</small>
+<small>Unfinished downloads need confirmation before they start. Forgetting them keeps current jobs and files.</small>
 <div id="pendingItems"></div></details>
 <button id="resumeOthers" hidden>Resume others</button>
 <details id="waitingTags" hidden><summary>Edit waiting tags</summary>
@@ -3491,7 +3494,7 @@ function selection() {
   $("reviewPending").disabled=!!savedQueueIssue || $("reviewPending").hidden;
   const pendingCount=snapshot?.pending?.length;
   if(pendingCount){
-    const label=resume?"Resume review":"Review saved queue ("+pendingCount+")";
+    const label=resume?"Resume review":"Open saved choices in Videos ("+pendingCount+")";
     if($("reviewPending").textContent!==label) $("reviewPending").textContent=label;
   }
   controlHelp("pendingHelp",pendingCount && !snapshot?.queueRecovery?savedQueueIssue || (resume?
@@ -6524,11 +6527,13 @@ function units(n){
   return (i?n.toFixed(1):n)+" "+["B","KiB","MiB","GiB"][i];
 }
 function eta(item) {
-  if(item.idle>=5) return el("span","ETA unavailable","unavailable");
-  if(!(item.bps>0)) return el("span","Estimating…","pending");
-  const seconds=Math.ceil((item.total-item.received)/item.bps);
+  const total=item.segments?(item.projectedBytes ?? item.projectedVideoBytes):item.total;
+  if(!(total>item.received) || item.idle>=5 || item.retry || item.state==="Paused")
+    return el("span","ETA unavailable","unavailable");
+  if(!(item.bps>0)) return el("span","ETA pending","pending");
+  const seconds=Math.ceil((total-item.received)/item.bps);
   const h=Math.floor(seconds/3600),m=Math.floor(seconds/60)%60;
-  return el("span","ETA "+(h?h+"h "+m+"m":(m?m+"m ":"")+seconds%60+"s"),"measure");
+  return el("span",(item.projectedVideoBytes?"Video ETA ":"ETA ")+(h?h+"h "+m+"m":(m?m+"m ":"")+seconds%60+"s"),"measure");
 }
 function elapsed(ms){
   if(ms<1000) return "<1s";
@@ -6539,20 +6544,18 @@ function progress(item,compact){
   if(item.filename) return [item.received!=null && units(item.received),
     item.bps!=null && units(item.bps)+"/s avg",
     item.elapsedMs!=null && "Saved in "+elapsed(item.elapsedMs)+(item.resumed?" after resume":"")].filter(Boolean).map(text=>el("span",text));
-  if(!item.segments && item.state==="Connecting") return [el("span","Waiting for file size…","pending")];
-  if(!item.segments && !item.total) return [];
-  const parts=item.segments?["HLS "+item.segmentsDone+"/"+item.segments,units(item.received)]:
-    [units(item.received)+" / "+units(item.total)];
-  if(!item.segments && compact){
-    const [received,unit]=units(item.received).split(" ");
-    const total=units(item.total);
-    if(total.endsWith(" "+unit)) parts[0]=received+" / "+total;
-  }
-  if(!item.retry && item.bps!=null)
-    parts.push(units(item.bps)+"/s"+(item.transferDiagnostics?.completed?" avg":""));
-  const figures=parts.map(text=>el("span",text,"measure"));
-  if(!item.retry && !["Queued","Paused"].includes(item.state) && item.total>item.received)
-    figures.push(eta(item));
+  const size=item.segments?item.projectedBytes:item.total;
+  const received=units(item.received),total=units(size);
+  const [amount,unit]=received.split(" ");
+  const bytes=!size || size<item.received?received:
+    (compact && total.endsWith(" "+unit)?amount:received)+(item.segments?" / ≈":" / ")+total;
+  const complete=item.transferDiagnostics?.completed;
+  const idle=item.retry || item.state==="Paused";
+  const speed=idle || item.bps==null || item.state==="Queued"?
+    el("span",idle || complete?"No rate":"Speed pending","unavailable"):
+    el("span",units(item.bps)+"/s"+(complete?" avg":""),"measure");
+  const figures=[el("span",bytes,"measure"),speed,complete?el("span","Transferred","success"):eta(item)];
+  if(item.segments) figures.push(el("span","HLS "+item.segmentsDone+"/"+item.segments,"measure"));
   return figures;
 }
 function transferDiagnostics(item){
@@ -6641,13 +6644,23 @@ menu.onkeydown=e=>{
 function showRowMenu(e,anchor,actions){
   if(!e.isTrusted || e.defaultPrevented) return;
   const link=e.target.closest("a.viewVideo[href],.viewTabs a[href]");
-  const readSource=link && (sourceMenus.get(link) || (()=>videoAddress(
-    snapshot.jobs.find(job=>job.ticket===anchor.dataset.ticket && job.retry)?.sourcePage)));
+  const readSource=link && sourceMenus.get(link);
   const source=readSource?.();
   if(!link && !actions) return;
   e.preventDefault();
   if(!source && !actions) return;
   menu.hidePopover();
+  // Controls outside an open modal are inert, even when a popover is visible.
+  const modal=anchor.closest("dialog[open]");
+  if(modal && menu.parentNode!==modal){
+    modal.append(menu);
+    modal.addEventListener("close",()=>{
+      if(menu.parentNode===modal){
+        menu.hidePopover();
+        shadow.append(menu);
+      }
+    },{once:true});
+  }
   menu.replaceChildren();
   rowMenuSource=source?()=>readSource()===source:null;
   rowMenuInvoker=link || anchor;
@@ -7080,7 +7093,7 @@ async function startRecovery(entry,valid){
 }
 async function resumeSavedQueue(){
   if(resumeDialog || privateWindow() || !snapshot?.queueRecovery || !$("rights").checked) return;
-  const title="Review & resume";
+  const title="Queue items needing attention";
   const {dialog,body,footer}=reviewDialog(title,"resumeDialog");
   const progress=el("small","Checking queue receipts…"),actions=el("div"),cancel=el("button","Cancel"),
     start=el("button","Start selected"),warning=removalWarning();
@@ -7117,6 +7130,11 @@ async function resumeSavedQueue(){
     resumeDialog=null;
     status();
   };
+  function removeEntry(entry){
+    entry.block.remove();
+    const index=entries.indexOf(entry);
+    if(index>=0) entries.splice(index,1);
+  }
   function remaining(entry,reason){
     const {block,include,saved}=entry;
     if(reason){
@@ -7131,9 +7149,7 @@ async function resumeSavedQueue(){
     retry.className="resumeRetry";
     dismiss.title="Leave this item for later";
     click(dismiss,()=>{
-      include.checked=false;
-      include.disabled=true;
-      block.remove();
+      removeEntry(entry);
       summary();
     });
     click(retry,async()=>{
@@ -7141,12 +7157,18 @@ async function resumeSavedQueue(){
       ready=false;
       body.inert=start.disabled=true;
       try{
-        const {rows}=await send({op:"queueRecovery",includeScheduled:true});
+        const {rows}=await send({op:"queueRecovery",attentionOnly:true});
         const next=rows.find(r=>r.id===saved.id);
-        if(!valid() || !next || next.ticket!==saved.ticket || next.recoveryKey!==saved.recoveryKey){
+        if(!valid()) return;
+        if(!next){
+          removeEntry(entry);
+          if(!entries.length) dialog.close();
+          return;
+        }
+        if(next.ticket!==saved.ticket || next.recoveryKey!==saved.recoveryKey){
           include.checked=false;
           include.disabled=true;
-          block.append(el("small","Queue changed. Reopen Review & resume to check the latest choice.","error"));
+          block.append(el("small","Queue changed. Reopen Resolve issues to check the latest choice.","error"));
           return;
         }
         const context={valid,signal:controller.signal,loaded:await loadedVideos(undefined,true),heldSites:new Map()};
@@ -7160,14 +7182,6 @@ async function resumeSavedQueue(){
       finally{ready=true;body.inert=false;summary();}
     });
     controls.append(retry,dismiss);
-    const page=safeRecoveryPage(saved.sourcePage);
-    if(page){
-      const link=el("a","Open source page");
-      link.href=page;
-      link.target="_blank";
-      link.rel="noopener noreferrer";
-      controls.append(link);
-    }
     if(!saved.ticket && snapshot.unifiedRecovery && snapshot.canForgetPending){
       const forget=el("button","Forget saved choice");
       forget.className="resumeForget";
@@ -7178,9 +7192,7 @@ async function resumeSavedQueue(){
         try{
           const reply=await command({op:"forgetPending",pending:snapshot.pending,approved:true,choice:{id,height},recoveryKey});
           if(reply.sessionError || reply.pending.some(r=>r.id===id)) throw new Error(reply.note || "Check Queue again.");
-          include.checked=false;
-          include.disabled=true;
-          block.remove();
+          removeEntry(entry);
           summary();
         }catch(error){block.append(el("small",error.message,"error"));forget.disabled=false;}
       });
@@ -7195,10 +7207,7 @@ async function resumeSavedQueue(){
     const entry={saved,include,block};
     if(previous) previous.replaceWith(block);
     else body.append(block);
-    if(["running","scheduled"].includes(saved.state)){
-      block.append(el("small",saved.state==="running"?"Already running":"Already scheduled","measure"));
-      return entry;
-    }
+    block.append(queueSource(saved));
     const origin=saved.ticket?"Current queue":saved.previousState?"Interrupted session":
       saved.batchId?"Approved batch · awaiting admission":"Saved choice";
     block.append(el("small",[origin,saved.previousState||saved.state,saved.failure].filter(Boolean).join(" · ")));
@@ -7240,9 +7249,7 @@ async function resumeSavedQueue(){
       progress.textContent="Starting "+(i+1)+" of "+chosen.length+"…";
       try{
         await startRecovery(entry,valid);
-        entry.include.disabled=true;
-        entry.controls?.remove();
-        entry.block.append(el("small","Started","success"));
+        removeEntry(entry);
         started++;
       }catch(error){
         remaining(entry,error.message);
@@ -7250,10 +7257,12 @@ async function resumeSavedQueue(){
       }
     }
     if(!dialog.open) return;
-    if(started===chosen.length && !entries.some(e=>e.include.disabled && e.controls?.isConnected)) dialog.close();
+    if(!entries.length) dialog.close();
     else{
       starting=false;
-      progress.textContent="Started "+started+" of "+chosen.length+". Retry remaining checks or reopen "+title+".";
+      summary();
+      progress.textContent="Started "+started+" of "+chosen.length+". "+entries.length+" remaining. "+progress.textContent;
+      status();
       body.inert=false;
       start.disabled=!selected().length || !valid();
       cancel.textContent="Close";
@@ -7266,15 +7275,15 @@ async function resumeSavedQueue(){
     await status();
     if(!valid()) throw new Error("Queue unavailable. Check permission and try again.");
     scope=recoveryScope();
-    const {rows:choices}=await send({op:"queueRecovery",includeScheduled:true});
-    if(!choices.length){progress.textContent="No unfinished items to resume.";return;}
+    const {rows:choices}=await send({op:"queueRecovery",attentionOnly:true});
+    if(!choices.length){progress.textContent="No queue items need attention.";return;}
     const context={valid,signal:controller.signal,loaded:await loadedVideos(undefined,true),heldSites:new Map()};
     for(const [i,saved] of choices.entries()){
       if(!valid()) break;
       progress.textContent="Checking "+(i+1)+" of "+choices.length+" · "+tidy(saved.title,60);
       entries.push(await check(saved,context,i));
     }
-    if(!valid()) throw new Error("Queue or settings changed. Reopen "+title+".");
+    if(!valid()) throw new Error("Queue or settings changed. Reopen Resolve issues.");
     ready=true;
     summary();
   }catch(error){progress.textContent=error.message;}
@@ -8086,6 +8095,16 @@ function completedAction(controls,item,button,id){
 const processingLabels={waiting:"Waiting to process",assembly:"Assembly",verify:"Media verification",
   tags:"Writing tags",tagged:"Tagged-file verification",copy:"Copying to destination",
   publish:"Saving",cleanup:"Upgrade cleanup"};
+function queueSource(item,completed=false){
+  const {id,ticket}=item;
+  const addresses=row=>row && !row.multiple && !row.sourceWithheld?[row.sourcePage,row.originalPage]:[];
+  const currentAddresses=()=>addresses(ticket?
+    (completed?snapshot.completed:snapshot.jobs).find(job=>job.ticket===ticket && job.id===id):
+    snapshot.pendingSources?.[id]);
+  const controls=sourceControls(addresses(item),{currentAddresses});
+  controls.querySelector(".sourceOpen").dataset.queueFocus="source";
+  return controls;
+}
 function renderQueue(){
   if(!snapshot) return;
   const {jobs:work,completed,events}=snapshot;
@@ -8116,8 +8135,9 @@ function renderQueue(){
     $(id).setAttribute("aria-label",label+suffix);
   }
   const options=queueOptions(snapshot);
-  const recovering=page==="jobs" && (options.savedQueue || options.review) && !privateWindow();
+  const recovering=page==="jobs" && options.attention>0 && !privateWindow();
   $("resumeSaved").hidden=!recovering;
+  if(recovering) actionCount($("resumeSaved"),options.attention);
   $("resumeSaved").disabled=!online || !snapshot.settings.rights ||
     snapshot.sessionError || !!resumeDialog || submitting || waitingTagBusy;
   $("cancelQueue").hidden=$("cancelHelp").hidden=page!=="jobs" || !options.cancel;
@@ -8141,16 +8161,17 @@ function renderQueue(){
     }
     const start=Number(pages.value)||0;
     const labels=pending.slice(start,start+reviewLimit()).map(({id,height})=>
-      [snapshot.pendingTitles?.[id]||"Saved item",height]);
+      [snapshot.pendingTitles?.[id]||"Saved item",height,id,snapshot.pendingSources?.[id]]);
     const list=$("pendingItems");
     const stamp=JSON.stringify([start,labels]);
     if(list.stamp!==stamp){
       list.stamp=stamp;
-      list.replaceChildren(...labels.map(([title,height],i)=>{
-        const label=el("small",(start+i+1)+". ");
+      list.replaceChildren(...labels.map(([title,height,id,source],i)=>{
+        const row=el("div"),label=el("small",(start+i+1)+". ");
         label.append(el("span",title,"title"));
         if(height) label.append(" · ",el("span",height+"p","measure"));
-        return label;
+        row.append(label,queueSource({...source,id}));
+        return row;
       }));
       list.scrollTop=0;
     }
@@ -8229,12 +8250,12 @@ function renderQueue(){
     const queued=page==="jobs" && waiting.has(item.ticket);
     const nextUp=queued && first===item;
     const cached=old.get(item.ticket);
-    const stamp=queued?[nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
+    const stamp=queued?[item.id,item.sourcePage,item.originalPage,nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
       selectingTags,waitingTagTickets.has(item.ticket),selectingTags?JSON.stringify(item.tags):""].join("/"):null;
-    const {received,total,segmentsDone,bps,idle,transferDiagnostics:measurements,...transferFields}=item;
+    const {received,total,projectedBytes,projectedVideoBytes,segmentsDone,bps,idle,transferDiagnostics:measurements,...transferFields}=item;
     const completedStamp=page==="completed"?JSON.stringify([item,online,snapshot.settings.rights,snapshot.manualVerification,snapshot.finishUpgrades]):null;
     // Resizing changes the figures, which can update without moving a focused action.
-    const transferStamp=!queued && !item.retry && page==="jobs"?
+    const transferStamp=!queued && page==="jobs"?
       JSON.stringify([transferFields,!!measurements,online,snapshot.browserHold,snapshot.solo]):null;
     if((queued && cached?.waitingStamp===stamp) || (completedStamp && cached?.completedStamp===completedStamp)){
       list.push(cached);
@@ -8400,12 +8421,13 @@ function renderQueue(){
       details.append(technical);
     }
     const gone=(item.hlsFailure || item.directFailure)?.status===410;
-    const source=item.retry && safeRecoveryPage(item.sourcePage);
-    if(source){
-      const link=videoLink(source,"Open source page");
-      link.className="viewVideo";
-      link.dataset.queueFocus="source";
-      title.append(link);
+    // Keep the same validated source and any tab choices through progress polls.
+    line.sourceStamp=JSON.stringify([done,item.id,item.sourcePage,item.originalPage,item.multiple,item.sourceWithheld]);
+    const source=cached?.sourceStamp===line.sourceStamp?cached.sourceControl:queueSource(item,done);
+    line.sourceControl=source;
+    if(!(transferStamp && cached?.transferStamp===transferStamp)) title.append(source);
+    const available=!source.querySelector(".sourceOpen").disabled;
+    if(item.retry && available){
       if(item.segments && !item.resumable && (gone || item.hlsFailure?.status===404 || item.segmentsDone===item.segments))
         title.append(el("small","Restart checks the source page for fresh links."));
     }else if(gone) title.append(el("small","Reload the video page for fresh links. Retrying uses the same address."));
@@ -8417,7 +8439,7 @@ function renderQueue(){
       choose.dataset.queueFocus="review";
       click(choose,()=>reviewFailed(item,recheck));
       title.append(choose);
-    }else if(!source && item.hlsFailure?.status===404){
+    }else if(!available && item.hlsFailure?.status===404){
       title.append(el("small","Reopen the video page to check for new streams."));
     }
     line.append(title);
@@ -8579,14 +8601,13 @@ click($("forget"),async()=>{
   await command({op:"clearHistory",period:select.value});
 });
 function inactive(item){return item.retry || item.state==="Queued";}
-function queueOptions({jobs,pending=[],cancelQueueRevision,canClearInactive,queueRecovery,canRecover}){
+function queueOptions({jobs,pending=[],cancelQueueRevision,canClearInactive,queueRecovery,attentionCount}){
   const removable=jobs.filter(inactive),active=jobs.length-removable.length;
   const saved=pending.length,live=jobs.some(job=>!job.retry);
   const cancel=!!cancelQueueRevision && !!jobs.length && (live || !!saved);
   // Offer both actions only when clearing the list would leave something behind.
   const clear=!!canClearInactive && !!removable.length && (!cancel || !!active || !!saved);
-  const recover=!!queueRecovery && !!canRecover;
-  return {removable,active,cancel,clear,savedQueue:recover && !!saved,review:recover && !saved && !!jobs.length};
+  return {removable,active,cancel,clear,attention:queueRecovery?attentionCount:0};
 }
 function clearQueueLabel(list){
   if(list.every(j=>j.userCancelled)) return "Clear cancelled attempts";

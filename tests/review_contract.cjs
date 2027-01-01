@@ -905,7 +905,7 @@ async function copySources(){
   const menu={style:{},items:[],setAttribute(){},hidePopover(){this.open=false;},showPopover(){this.open=true;},
     replaceChildren(...items){this.items=items;},append(item){this.items.push(item);},contains(b){return this.items.includes(b);},
     matches(){return this.open;},querySelector(){return this.items[0];}};
-  const anchor={href:address,focus(){},getBoundingClientRect:()=>({left:1,top:1})};
+  const anchor={href:address,closest:()=>null,focus(){},getBoundingClientRect:()=>({left:1,top:1})};
   const event={isTrusted:true,target:{closest:()=>anchor},preventDefault(){}};
   const copied=[];
   const clipboard={writeText:async text=>copied.push(text)};
@@ -1220,6 +1220,13 @@ async function transferControls(){
     received:1024,total:2048,bps:128,pausable:true,destination:"/Downloads/"+"long".repeat(100),
     recovery:"Link refreshed · 720p selected",sourceChecks:["Previous link expired · HTTP 410"],initialHeight:720};
   const view={shadow:{},resumeDialog:null,submitting:false,el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
+    sourceControls(addresses,options){
+      const group=el("div"),button=el("button");
+      button.className="sourceOpen";
+      button.disabled=!addresses[0];
+      group.append(button);
+      return group;
+    },
     snapshot:{jobs:[job],completed:[],events:[],seen:{},settings:{rights:true}},
     waitingTagTickets:new Set(),waitingTagBusy:false,inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},validateSourceMenu(){},
     send:async data=>{sent.push(data);return {note:"ok"};},note(){}};
@@ -1228,25 +1235,32 @@ async function transferControls(){
     section("function presentAction(","function reviewAction(")+section("function units(","function reveal(ticket)")+
     section("function audioMeasurements(",'for(const [id,name] of Object.entries({videos:'),view);
   const waiting={state:"Queued"},past={retry:true},cancelled={retry:true,userCancelled:true};
-  function controls(jobs,saved=0,modern=true){
-    const {cancel,clear,review,savedQueue}=view.queueOptions({
+  function controls(jobs,saved=0,attentionCount=0,modern=true){
+    const {cancel,clear,attention}=view.queueOptions({
       jobs,pending:Array(saved),cancelQueueRevision:modern?"revision":null,canClearInactive:true,
-      canRecover:!!saved || jobs.some(item=>!item.userCancelled),queueRecovery:true
+      attentionCount,queueRecovery:true
     });
-    return [cancel,clear,review,savedQueue];
+    return [cancel,clear,attention];
   }
-  // Waiting and retryable rows are live tickets, not a second saved queue.
-  assert.deepEqual(controls([job,job,job,...Array(70).fill(waiting),past]),[true,true,true,false]);
+  // The helper owns eligibility, even when another choice shadows a ticket.
+  assert.deepEqual(controls([job,job,job,...Array(70).fill(waiting),past],0,1),[true,true,1]);
   assert.equal(view.clearQueueLabel([waiting,past]),"Clear waiting and failed jobs");
   assert.equal(view.clearQueueLabel([past,cancelled]),"Clear failed and cancelled attempts");
   assert.equal(view.clearQueueLabel([waiting,cancelled]),"Clear waiting jobs and past attempts");
-  assert.deepEqual(controls([waiting,past]),[true,false,true,false]);
-  assert.deepEqual(controls([waiting],1),[true,true,false,true]);
-  assert.deepEqual(controls([],1),[false,false,false,true]);
-  assert.deepEqual(controls([cancelled]),[false,true,false,false]);
-  assert.deepEqual(controls([past]),[false,true,true,false]);
-  assert.deepEqual(controls([waiting],0,false),[false,true,true,false]);
-  assert.deepEqual(controls([]),[false,false,false,false]);
+  assert.deepEqual(controls([waiting,past],0,1),[true,false,1]);
+  assert.deepEqual(controls([waiting],1,1),[true,true,1]);
+  assert.deepEqual(controls([],1,1),[false,false,1]);
+  assert.deepEqual(controls([cancelled]),[false,true,0]);
+  assert.deepEqual(controls([past],0,1),[false,true,1]);
+  assert.deepEqual(controls([waiting],0,0,false),[false,true,0]);
+  assert.deepEqual(controls([]),[false,false,0]);
+  const stream={...job,total:null,segments:12,segmentsDone:4,projectedBytes:3072};
+  assert.deepEqual(Array.from(view.progress(stream,false),n=>n.textContent),["1.0 KiB / ≈3.0 KiB","128 B/s","ETA 16s","HLS 4/12"]);
+  assert.equal(view.progress({...stream,projectedBytes:null,projectedVideoBytes:3072},false)[2].textContent,"Video ETA 16s");
+  const later={...stream,segments:38,segmentsDone:27,received:27*8192,projectedBytes:38*8192,bps:1024};
+  assert.equal(view.progress(later,true)[2].textContent,"ETA 1m 28s");
+  for(const change of [{projectedBytes:null},{state:"Paused"},{idle:6},{projectedBytes:900}])
+    assert.equal(view.progress({...stream,...change},false)[2].textContent,"ETA unavailable");
   const find=selector=>get("entries").querySelector(selector);
   view.renderQueue();
   const details=find(".transferDetails"),technical=find(".queueTechnical");

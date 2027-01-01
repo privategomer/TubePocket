@@ -727,6 +727,8 @@ def remember_rejected_prefix(job,tracks,error):
 def download_track(client, job, stage, pacer, reserve, track, path, track_index):
     # Only allocating a file range needs playlist order. Each worker writes
     # its own range, even when later requests finish first.
+    projection = 'projectedBytes' if track_index==len(job['hls'].variant.urls)-1 else 'projectedVideoBytes'
+    job.pop('projectedVideoBytes',None)
     changed = threading.Condition()
     meter = job['meter']
     kind = 'audio' if track_index else 'video'
@@ -764,6 +766,13 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
         with changed:
             offset = end
             turn += 1
+            # Headers arrive in playlist order here, even with overlapping reads.
+            # Include known ranges exactly once. Never extrapolate init data
+            # or use video lengths to guess the size of a separate audio track.
+            if index>=0:
+                init_bytes = pieces[0][0] if track.init else 0
+                unseen = len(track.segments)-turn
+                job[projection] = planned+round((end-init_bytes)*unseen/turn)
             changed.notify_all()
         digest = hashlib.sha256()
         while size:
@@ -1319,6 +1328,8 @@ class CompleteVideo:
 def transfer(client, job, stage, pacer, *, reserve, recovery_started=None):
     if not job.get('checkpoints'):
         job.update(received=0,segmentsDone=0)
+    job.pop('projectedBytes',None)
+    job.pop('projectedVideoBytes',None)
     choice = job['hls']
     meter = job['meter']
     meter.begin_attempt('hls')
