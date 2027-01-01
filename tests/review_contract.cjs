@@ -1435,37 +1435,37 @@ function unavailableReviewDismissal(){
     "Object.assign(globalThis,{manualReviewLinks,dismissedReviewKeys,unavailableReviewPages,reviewDismissed});",view);
   view.manualReviewLinks.set(alias,{page:addresses.get("missing")});
   view.manualReviewLinks.set(unrelated,{page:unrelated});
-  const copied=()=>Array.from(view.attentionLinksValue().urls);
-  assert(copied().includes(alias));
+  const copied=expected=>view.attentionLinksValue().urls.some(url=>url===expected);
+  assert(copied(alias));
   assert.equal(view.dismissReviewRows("dismissUnavailable",create("stale",{sourceUnavailable:true})),0);
   assert.equal(view.dismissReviewRows("dismissUnavailable",missing),1);
   assert(view.reviewDismissed(missing));
-  assert(!copied().includes(alias));
-  assert(copied().includes(unrelated));
+  assert(!copied(alias));
+  assert(copied(unrelated));
   assert.equal(view.dismissReviewRows("dismissUnavailable",missing),0);
   assert.equal(view.undoReviewDismissal(),1);
   assert.deepEqual([...view.rows],original);
-  assert(copied().includes(alias));
+  assert(copied(alias));
   assert.equal(view.dismissReviewRows("dismissUnavailable"),2,"bulk includes unavailable cards outside the Selected filter");
   assert.deepEqual([...view.rows],[available,deferred,pending,invalid,queued,alternative]);
-  assert(copied().includes(unrelated));
-  assert(!copied().includes(alias));
-  assert(!copied().includes(addresses.get("stream")));
+  assert(copied(unrelated));
+  assert(!copied(alias));
+  assert(!copied(addresses.get("stream")));
   assert.equal(view.undoReviewDismissal(),2);
   assert.deepEqual([...view.rows],original);
-  assert(copied().includes(addresses.get("stream")));
-  assert(!copied().includes(stale));
+  assert(copied(addresses.get("stream")));
+  assert(!copied(stale));
 
   const liveStream=create("liveStream");
   Object.assign(view,{rows:[],hlsRow:liveStream,hlsBlock:()=>null,hlsOptions:[],
     hlsSources:[liveStream],hlsReady:null,$:()=>({hidden:false})});
   const streamPage=addresses.get("liveStream");
   view.manualReviewLinks.set(streamPage,{page:streamPage,reason:"Open TubePocket on this tab to review the stream."});
-  assert(copied().includes(streamPage),"an unchecked HLS tab must keep its collected source URL");
+  assert(copied(streamPage),"an unchecked HLS tab must keep its collected source URL");
   assert(view.attentionLinksValue().entries.some(([url])=>url===streamPage));
 
   liveStream.sourceUnavailable=true;
-  assert(copied().includes(streamPage));
+  assert(copied(streamPage));
   assert(!view.attentionLinksValue().entries.some(([url])=>url===streamPage),
     "the failed HLS card represents its own copyable source");
 
