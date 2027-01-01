@@ -10,11 +10,11 @@ image=$1
 case "$image" in
     docker.io/library/ubuntu:26.04|docker.io/library/ubuntu:26.10)
         format=deb
-        provision='apt-get -o Acquire::Retries=2 update && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install python3 python3-gi gir1.2-gtk-3.0 ffmpeg gpg gpgv ca-certificates systemd dbus-user-session git passwd'
+        provision='apt-get -o Acquire::Retries=2 update && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install python3 python3-gi gir1.2-gtk-3.0 ffmpeg gpg gpg-agent gpgv ca-certificates systemd dbus-user-session git passwd'
         ;;
     registry.fedoraproject.org/fedora:44|registry.fedoraproject.org/fedora:45)
         format=rpm
-        provision='dnf -y --setopt=install_weak_deps=False install python3 python3-gobject gtk3 gobject-introspection ffmpeg-free gnupg2 /usr/bin/gpgv ca-certificates systemd dbus-broker git rpm-build shadow-utils'
+        provision='dnf -y --setopt=install_weak_deps=False install python3 python3-gobject gtk3 gobject-introspection ffmpeg-free gnupg2 /usr/bin/gpgv ca-certificates systemd dbus-broker git rpm-build rpm-sign shadow-utils'
         ;;
     *)
         echo "Unknown platform image $image. Select an Ubuntu or Fedora image from tests/checks.py." >&2
@@ -73,6 +73,9 @@ if [[ "$format" == deb ]]; then
     install_package() { dpkg -i "$assets/packages/TubePocket.deb"; }
     remove_package() { dpkg -r tubepocket; }
 else
+    # Only this disposable container trusts the temporary test signing key.
+    rpmkeys --import "$assets/fixture-public.asc"
+    rpmkeys --define '_pkgverify_level all' --checksig "$assets/packages/TubePocket.rpm"
     install_package() { rpm -Uvh --replacepkgs "$assets/packages/TubePocket.rpm"; }
     remove_package() { rpm -e tubepocket; }
     # Fedora's systemd user manager inside a container needs this session variable.

@@ -89,6 +89,16 @@ def build_assets(destination, package_format, lifecycle=False):
                 '--fingerprint', fingerprint, '--format', package_format, '--revision', revision,
                 '--output', packages)
             sums = packages/'SHA256SUMS'
+            if lifecycle and package_format == 'rpm':
+                # Fedora verifies an embedded signature on installation. Signing
+                # changes the package bytes, so refresh its digest before sealing the list.
+                run('sha256sum', '-c', sums.name, cwd=packages)
+                (destination/'fixture-public.asc').write_bytes(run(*gpg, '--armor', '--export', capture=True))
+                run('env', f'GNUPGHOME={key_home}', 'rpmsign', '--define',
+                    f'_openpgp_sign_id {fingerprint}', '--addsign', packages/'TubePocket.rpm')
+                digest = run('sha256sum', 'TubePocket.rpm', cwd=packages, capture=True).decode()
+                sums.write_text(''.join(digest if line.endswith('  TubePocket.rpm\n') else line
+                                        for line in sums.read_text().splitlines(keepends=True)))
             sign(sums, packages/'SHA256SUMS.sig')
             run('sha256sum', '-c', sums.name, cwd=packages)
             sign(packages/stable.MANIFEST, packages/stable.SIGNATURE)
