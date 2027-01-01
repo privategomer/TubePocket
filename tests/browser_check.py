@@ -853,7 +853,14 @@ def check_mixed_recovery(js,click,clickNode,web,request,url,tmp):
         assert queue.paused and len(queue.active)==2 and len(queue.waiting)==64
         assert set(queue.active).union(job['id'] for job in queue.waiting)=={info['id'] for info in infos}
         assert js("return keptCard===$('results').firstElementChild && !$('mergeSavedReview').checkVisibility()")
-        print('PASS · 66 mixed items, two existing admissions, one refusal and exactly one resubmission')
+        until(lambda:js("return $('resumeSaved').hidden && $('pendingLine').hidden"))
+        # The same tickets stay scheduled when the global pause is lifted.
+        for paused in (False,True,False):
+            click('pause')
+            until(lambda:js("return $('pause').getAttribute('aria-pressed')") == str(paused).lower())
+            assert js("return $('resumeSaved').hidden") == (not paused)
+        assert len(attempts)==65 and len(queue.active)==2 and len(queue.waiting)==64
+        print('PASS · 66 mixed items, one resubmission and Review & resume only when actionable')
     finally:
         web.queue=previous
 

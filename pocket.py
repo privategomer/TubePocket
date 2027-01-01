@@ -5814,6 +5814,10 @@ class Queue:
         row['recoveryKey'] = hashlib.sha256(json.dumps(context,sort_keys=True).encode()).hexdigest()
         return row
 
+    def needs_recovery(self,state):
+        # Waiting for a free slot in a running queue requires no user action.
+        return state is not None and (state!='waiting' or self.paused)
+
     def recovery_rows(self,include_scheduled=False):
         seen = set()
         for job in itertools.chain(self.active.values(),self.waiting,reversed(self.failed.values())):
@@ -5823,7 +5827,7 @@ class Queue:
                 # start it again. A queue pause can leave selected jobs runnable.
                 if not row and (job.get('retry') or job.get('userCancelled') or job.get('discard')):
                     continue
-                if not row or row['state']=='waiting' and not self.paused:
+                if not self.needs_recovery(row and row['state']):
                     state = 'scheduled' if job['state']=='Queued' else 'running'
                     row = dict(session_row(job),state=state,ticket=job['ticket'])
                 elif row['state']=='failed':
@@ -6737,8 +6741,8 @@ class Queue:
             return dict(settings=self.config, temporaryStorage=storage, discovery=True, scanBounds=SCAN_BOUNDS, embeddedComparison=True,
                         manualVerification=True,finishUpgrades=True,queueRecovery=bool(self.session_path),
                         unifiedRecovery=bool(self.session_path),
-                        canRecover=bool(self.pending or any(self.recovery_state(j) for j in
-                                        itertools.chain(pending,self.failed.values()))),
+                        canRecover=bool(self.pending or any(self.needs_recovery(self.recovery_state(j))
+                                       for j in itertools.chain(pending,self.failed.values()))),
                         reviewRecovery=True,reviewDraftAvailable=self.draft is not None or self.draft_error,
                         indexProgress=self.index_progress(),folderVersion=self.folder_version, helperVersion=VERSION, helperBuild=BUILD,
                         destination=location,

@@ -805,6 +805,28 @@ class QueueResume(unittest.TestCase):
         for _ in range(2):
             self.assertFalse(self.q.action(dict(forget,recoveryKey=updated['recoveryKey']))['pending'])
 
+    def test_review_visibility_follows_actionable_rows(self):
+        self.occupy_transfer_slot()
+        info = self.info(1)
+        self.q.action(self.submission(info,self.approved_row(info,self.destination()),1))
+
+        def check(expected):
+            status = self.q.action(dict(op='status'))
+            rows = self.q.action(dict(op='queueRecovery',includeScheduled=True))['rows']
+            self.assertEqual([r['state'] for r in rows],expected)
+            self.assertEqual(status['canRecover'],any('recoveryKey' in r for r in rows))
+
+        check(['running','waiting'])
+        for _ in range(2):
+            self.q.action(dict(op='pause',paused=False))
+            check(['running','scheduled'])
+            self.q.action(dict(op='pause',paused=True))
+            check(['paused','waiting'])
+        self.q.action(dict(op='pause',paused=False))
+        self.q.finish(self.q.waiting.popleft(),'Network timeout')
+        check(['running','failed'])
+        self.fetch.assert_not_called()
+
     def test_running_and_scheduled_rows_never_issue_another_start_key(self):
         active = self.occupy_transfer_slot()
         info = self.info(1)
@@ -817,6 +839,7 @@ class QueueResume(unittest.TestCase):
                              [(active['id'],'running'),(info['id'],'scheduled')])
             self.assertTrue(all('recoveryKey' not in r for r in rows))
             self.assertEqual(self.recover(),[])
+            self.assertFalse(self.q.action(dict(op='status'))['canRecover'])
             with self.assertRaises(pocket.Problem):
                 self.q.action(dict(self.ticket_request('resumeTicket',current),approved=True))
             self.assertEqual(len(self.q.waiting),1)
