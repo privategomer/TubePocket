@@ -1160,7 +1160,7 @@ async function transferControls(){
   const job={ticket:"1".repeat(16),number:13,title:"Example",state:"Downloading",height:720,
     received:1024,total:2048,bps:128,pausable:true,destination:"/Downloads/"+"long".repeat(100),
     recovery:"Link refreshed · 720p selected",sourceChecks:["Previous link expired · HTTP 410"],initialHeight:720};
-  const view={shadow:{},el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
+  const view={shadow:{},resumeDialog:null,submitting:false,el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
     snapshot:{jobs:[job],completed:[],events:[],seen:{},settings:{rights:true}},
     waitingTagTickets:new Set(),inQueue:new Map(),highlighted:null,queueTools(){},waitingTagControls(){},
     send:async data=>{sent.push(data);return {note:"ok"};},note(){}};
@@ -1755,11 +1755,57 @@ function downloadIntents(){
   console.log("PASS: request coalescing, frozen membership and invalidation on changed source, destination, selection or access");
 }
 
+async function queueRecovery(){
+  const destination={path:"/Downloads",folderId:"3:5"};
+  const records=[],parts=[];
+  let now=0;
+  const entries=Array.from({length:100},(_,i)=>({
+    item:{info:{id:String(i),title:"Fixture "+i},best:{height:1080,url:"https://media.example.org/"+i+"?value="+"x".repeat(44000)},
+      fixedQuality:true,editedTags:["saved "+i],playlistMeta:{title:"Group",tags:[]}},
+    upgrade:{remove:i%2===0,tokens:["original"+i]}
+  }));
+  const view={Blob,snapshot:{destination,folderVersion:"scope",retainGroupReviews:true,reviewSeconds:600},
+    newPageToken:()=>"a".repeat(32),current:"page",location:{href:"page"},rows:[],panel:{hidden:false},
+    resumeDialog:{recoveryEntries:entries.map((_,i)=>({row:{best:{choice:String(i),rendition:"bound"}}}))},
+    performance:{now:()=>now},$:()=>({checked:true}),reviewLimit:()=>64,
+    send:async data=>{
+      assert.equal(data.op,"saveRecovery");
+      assert.equal(data.approved,true);
+      assert.equal(data.offset,records.length);
+      assert.equal(data.total,100);
+      assert(new Blob([JSON.stringify(data)]).size<4000000);
+      parts.push(data.rows.length);
+      records.push(...data.rows);
+      return records.length<100?{staged:records.length}:{rows:records.map(r=>({id:r.id,recoveryKey:"key"+r.id}))};
+    }};
+  vm.runInNewContext(section("async function saveApprovedBatch(","function submissionRow(")+
+    section("function batchEnd(","function acceptedRows(")+
+    section("let nextReviewPoll=","async function status()"),view);
+  const saved=await view.saveApprovedBatch(entries);
+  assert.deepEqual(parts,[64,36]);
+  assert.equal(saved[99].recoveryKey,"key99");
+  assert.equal(records[37].upgrade.remove,false);
+  assert.equal(records[38].upgrade.remove,true);
+  assert.equal(records[37].destination.folderId,"3:5");
+  assert.equal(records[37].editedTags[0],"saved 37");
+  assert.equal(records[37].playlistMeta.title,"Group");
+  for(const time of [0,301000,602000]){
+    now=time;
+    const renewed=[...view.groupReviewChoices(),...view.groupReviewChoices()];
+    assert.deepEqual(renewed,entries.map(e=>e.item.info.id));
+    assert.equal(view.groupReviewChoices(),undefined);
+  }
+  view.resumeDialog=null;
+  now+=602000;
+  assert.equal(view.groupReviewChoices(),undefined);
+  console.log("PASS: complete 100-upgrade checkpoint over the request limit, choice renewal over 600 seconds and dialog closure");
+}
+
 let complete=false;
 process.on("beforeExit",()=>{
   if(!complete && !process.exitCode) assert.fail("Review contract sequence stopped before completing");
 });
-run().then(downloadIntents).then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
+run().then(queueRecovery).then(downloadIntents).then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
   .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(typedOpaquePlayerSources).then(transferControls)
   .then(require("./scheduler_contract.cjs")).then(()=>{require("./tab_contract.cjs");complete=true;})
   .catch(error=>{console.error(error);process.exitCode=1});

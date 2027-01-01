@@ -745,6 +745,114 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     web.queue=original
     print('PASS · saved queue canonical pages, activated tabs, changed identity, off-site block and rate limit')
 
+def check_queue_resume(js,click,clickNode,web,request,url,tmp):
+    from test_candidate_tagging import page_info
+    from browser_views import layout_panel,check_dialog_layout
+    previous=web.queue
+    library=tmp/'resume-output'
+    library.mkdir()
+    prefs=tmp/'resume-state'/'limits.json'
+    prefs.parent.mkdir()
+    queue=pocket.Queue(library,prefs=prefs)
+    queue.action(dict(op='settings',rights=True))
+    queue.action(dict(op='pause',paused=True))
+    pages=[f'https://example.org/watch/queue{i}' for i in range(3)]
+    infos=[dict(page_info(page),title=f'Resume fixture {i}') for i,page in enumerate(pages)]
+    destination=queue.action(dict(op='status'))['destination']
+    approved=[dict(info,height=1080,editedTags=['saved'],fixedQuality=True,destination=destination) for info in infos]
+    archive=tmp/'resume-archive'
+    archive.mkdir()
+    source=archive/(infos[1]['title']+'.mp4')
+    source.write_bytes(b'original')
+    queue.action(dict(op='comparisonFolder',path=str(archive),approved=True,add=True))
+    hit,=queue.action(dict(op='compareNames',names=[[infos[1]['title']]],includeCandidates=True))['candidates'][0]
+    measurement=(dict(quality=720,exact=True,blocked=''),[],{})
+    with patch.object(pocket,'inspect_media',return_value=measurement):
+        queue.action(dict(op='inspectCandidate',version=3,info=infos[1],token=hit['token'],folderVersion=queue.folder_version))
+    approved[1]['upgrade']=dict(tokens=[hit['token']],remove=True)
+    queue.action(dict(op='saveRecovery',version=1,batchId='f'*32,approved=True,
+                      folderVersion=queue.folder_version,rows=approved))
+    # A helper restart discards live approvals. The newly detected page stays in Videos.
+    web.queue=queue=pocket.Queue(library,prefs=prefs,browser=lambda:True)
+    requests=[]
+    original=queue.action
+    def synthetic(data):
+        op=data['op']
+        if op=='discover':
+            i=pages.index(data['url'])
+            return dict(page=pages[i],title=infos[i]['title'],streams=[],files=[
+                dict(height=720 if i==2 else 1080,ext='mp4',url=f'https://cdn.example.org/{i}.mp4')])
+        if op=='reviewDirect':
+            return dict(available=True)
+        if op=='inspectCandidate':
+            with patch.object(pocket,'inspect_media',return_value=measurement):
+                return original(data)
+        if op in ('submit','upgrade','resumeTicket'):
+            requests.append(data)
+        return original(data)
+    queue.action=synthetic
+    def dialog():
+        return js("return root.querySelector('.resumeDialog')?.textContent")
+    def ready():
+        until(lambda:js("return root.querySelector('.resumeDialog .dialogFooter')?.textContent.includes('permanent removal')"))
+        assert js("return !root.querySelector('#startSelected').disabled"),dialog()
+    try:
+        request('/url',{'url':url+'/a/video/title'})
+        click('toggle')
+        until(lambda:js("return root && $('rights').checked && $('results').children.length===1"))
+        js("window.originalCard=$('results').firstElementChild;originalCard.querySelector('details.preview').open=true")
+        click('work')
+        js("$('pendingLine').open=false")
+        layout_panel(js,431,460)
+        click('resumeSaved')
+        ready()
+        assert '1 download · 1 upgrade' in dialog() and '1080p unavailable' in dialog(),dialog()
+        assert '1 permanent removal' in dialog() and js("return root.querySelector('.resumeRemove input').checked")
+        assert 'Single title' not in dialog() and not requests and not queue.waiting
+        check_dialog_layout(js,'.resumeDialog',431,overflow=True)
+        clickNode('.resumeDialog .actionRow button:first-child')
+        until(lambda:js("return !$('resumeSaved').disabled"))
+        assert not requests and not queue.active
+        click('resumeSaved')
+        ready()
+        clickNode('.resumeChoice input')
+        clickNode('.resumeRemove input')
+        assert '0 downloads · 1 upgrade' in dialog() and '0 permanent removals' in dialog(),dialog()
+        with patch.object(queue,'start_job',wraps=queue.start_job) as start,patch.object(queue,'run'):
+            click('startSelected')
+            until(lambda:not dialog() or 'reopen Resume' in dialog())
+            assert not dialog(),dialog()
+            assert start.call_count==1
+        assert len(requests)==1 and requests[0]['rows'][0]['info']['id']==infos[1]['id']
+        assert list(queue.active)==[infos[1]['id']] and queue.active[infos[1]['id']]['ready'].is_set()
+        assert list(queue.pending)==[infos[0]['id'],infos[2]['id']]
+        assert requests[0]['op']=='upgrade' and requests[0]['upgrade']['tokens']!=[hit['token']]
+        assert queue.active[infos[1]['id']]['removeCopies'] is False and source.read_bytes()==b'original'
+        restored=pocket.Queue(library,prefs=prefs).action(dict(op='queueRecovery'))['rows']
+        assert restored[0]['id']==infos[1]['id'] and restored[0]['remove'] is False
+        assert js("return originalCard===$('results').firstElementChild && originalCard.querySelector('details.preview').open")
+        print('PASS: folded Queue, independent restart checks, cancellation, quality change, exclusions and Start selected')
+
+        # Two clicks, with the other video's missing quality left unresolved.
+        until(lambda:js("return !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
+        click('resumeSaved')
+        ready()
+        assert '1 download · 0 upgrades' in dialog() and '1080p unavailable' in dialog(),dialog()
+        assert len(requests)==1 and list(queue.active)==[infos[1]['id']]
+        with patch.object(queue,'run'):
+            click('startSelected')
+            until(lambda:not dialog() or 'reopen Resume' in dialog())
+            assert not dialog(),dialog()
+        assert len(requests)==2 and requests[1]['op']=='submit'
+        assert requests[1]['rows'][0]['info']['id']==infos[0]['id']
+        assert queue.paused and queue.active[infos[0]['id']]['ready'].is_set()
+        assert list(queue.pending)==[infos[2]['id']]
+        assert js("return originalCard===$('results').firstElementChild && originalCard.querySelector('details.preview').open")
+        print('PASS: unchanged download starts in two clicks while the excluded queue stays paused')
+    finally:
+        web.queue=previous
+
+
 def check_saved_review_merge(js,click,clickNode,web,request,url,tmp):
     original=web.queue
     web.queue=queue=pocket.Queue(tmp/'saved-review-merge')
@@ -1138,6 +1246,138 @@ def check_presentation(js,click,clickNode,web,request,url,tmp):
     js("localStorage.removeItem('panelPixels')")
     web.queue=original
     print('PASS · live Queue and Completed artwork after long lists, proportional 332px pinned and floating fit, authenticated folder opening and stale capability')
+
+def check_panel_footers(js,click,clickNode,web,request,url,tmp,capture):
+    """Check that expanding a footer cannot push its controls or list out of reach."""
+    from browser_views import REVIEW_WIDTHS, layout_panel
+
+    original=web.queue
+    rect=request('/window/rect',method='GET')
+    destination=tmp/'footer-layout'
+    destination.mkdir()
+    web.queue=q=pocket.Queue(destination)
+    q.action(dict(op='settings',rights=True,diagnostics=True,dock='float',wide=False))
+    q.action(dict(op='pause',paused=True))
+    q.action(dict(op='submit',approved=True,rows=[row(f'footer{i}') for i in range(12)]))
+    with q.guard:
+        q.events.extend(f'Fixture helper event {i:02d} · Waiting for the queue' for i in range(24))
+        q.history.extend(dict(id=f'completed{i}',ticket=f'completed{i}',number=i+1,
+            filename=f'Completed fixture {i}.mp4',state='Saved',height=720,received=1024)
+            for i in range(12))
+    previous={}
+    try:
+        request('/window/rect',dict(width=1140,height=700))
+        request('/url',{'url':url+'/live/video/title'})
+        previous=js("""return Object.fromEntries(['panelPixels','artwork','autoHls','stickyPanel']
+            .map(key=>[key,localStorage.getItem(key)]))""")
+        js("GM_setValue('autoHls',false);GM_setValue('stickyPanel',false)")
+        until(lambda:js("return typeof window.openPocket==='function'"))
+        if js("return !root || !$('toggle').hidden"):
+            click('toggle')
+        until(lambda:js("return $('work').textContent==='Queue (12)' && "
+                        "$('done').textContent==='Completed (12)' && !$('save').disabled"))
+        js("$('videoContent').style.minHeight='620px'")
+
+        click('settings')
+        assert js("""return Array.from($('settingsGroups').querySelectorAll('details details'))
+            .every(fold=>!fold.open) && $('options').parentElement.id==='filenameSettings'""")
+        click('expandSettings')
+        assert js("return $('options').open && $('settingsFolders').open")
+        click('work')
+        assert js("return !$('log').hidden")
+        clickNode('#log > summary')
+        clickNode('#queueMaintenance > summary')
+        click('done')
+        clickNode('#historyControls > summary')
+
+        layouts=(
+            ('videos','videoList','videoArt','reviewFooter','save'),
+            ('work','jobs','queueArt','queueFooter','clear'),
+            ('done','jobs','queueArt','queueFooter','clear'),
+            ('settings','preferences','poster','settingsStatus','saved'),
+        )
+        shared_style=None
+        checked=0
+        for dock in ('float','right'):
+            if dock=='right':
+                chrome=js("return outerHeight-innerHeight")
+                request('/window/rect',dict(width=1140,height=460+chrome))
+                until(lambda:js("return innerHeight===460"))
+            clickNode(f'button[data-dock="{dock}"]')
+            until(lambda:q.config['dock']==dock)
+            for name in ('professional','oohlala','lololol'):
+                click('settings')
+                clickNode(f'[data-art="{name}"]')
+                until(lambda:js(f"return $('posterImage').dataset.name==='{name}' && !$('posterImage').hidden"))
+                for width in REVIEW_WIDTHS:
+                    layout_panel(js,width,460,dock)
+                    for tab,list_id,art_id,footer_id,last_control in layouts:
+                        click(tab)
+                        geometry=js(f"const [tab,listId,artId,footerId,lastId]={json.dumps([tab,list_id,art_id,footer_id,last_control])};"+"""
+                            const panel=root.querySelector('section'), list=$(listId), footer=$(footerId), art=$(artId);
+                            const poster=$('posterImage'), last=$(lastId), style=getComputedStyle(footer);
+                            const p=panel.getBoundingClientRect(), before=footer.getBoundingClientRect();
+                            const contained=(inner,outer)=>inner.top>=outer.top-1 && inner.bottom<=outer.bottom+1 &&
+                                inner.left>=outer.left-1 && inner.right<=outer.right+1 && inner.width>0 && inner.height>0;
+                            list.scrollTop=0;
+                            footer.scrollTop=0;
+                            const outerScroll=panel.scrollTop;
+                            const folderTools=['completedFilter','openFolder','reviewUnverified','finishUpgrades'];
+                            const tools=tab!=='done' || folderTools.every(id=>{
+                                const control=$(id);
+                                return $('completedTools').contains(control) && (control.hidden ||
+                                  (contained(control.getBoundingClientRect(),p) &&
+                                   control.getBoundingClientRect().bottom<=list.getBoundingClientRect().top+1));
+                            });
+                            const folds=tab==='work'?footer.contains($('log')) && $('log').open && $('queueMaintenance').open:
+                                tab==='done'?footer.contains($('historyControls')) && $('historyControls').open && $('queueMaintenance').open:
+                                tab==='settings'?footer.contains($('online')) && $('options').open:
+                                footer.contains($('count')) && footer.contains($('saveHelp')) && footer.contains($('exceptionSummary'));
+                            list.scrollTop=list.scrollHeight;
+                            const v=list.getBoundingClientRect(), a=poster.getBoundingClientRect();
+                            const relativeLast=last.offsetHeight;
+                            last.scrollIntoView({block:'nearest',inline:'nearest'});
+                            const after=footer.getBoundingClientRect();
+                            const state={panel:[p.width,p.height], list:[list.clientHeight,list.scrollTop,list.scrollWidth-list.clientWidth],
+                                footer:[footer.clientHeight,footer.scrollHeight,footer.scrollTop,footer.scrollWidth-footer.clientWidth],
+                                style:[style.borderTopWidth,style.borderTopColor,style.paddingTop,style.paddingRight],
+                                aligned:Math.abs(v.left-after.left)<=1 && Math.abs(v.right-after.right)<=1,
+                                separated:v.bottom<=after.top+1 && contained(after,p) && !footer.contains(list),
+                                vertical:[p.top,v.top,v.bottom,after.top,after.bottom,p.bottom],
+                                posterLast:list.lastElementChild===art && art.lastElementChild===poster,
+                                posterFits:contained(a,v) && Math.abs(a.width/a.height-560/512)<.015,
+                                footerStable:before.top===after.top && before.bottom===after.bottom && outerScroll===panel.scrollTop,
+                                reachable:relativeLast>0 && contained(last.getBoundingClientRect(),after),
+                                tools,folds};
+                            footer.scrollTop=0;
+                            return state;
+                        """)
+                        context=(dock,name,width,tab,geometry)
+                        assert geometry['panel']==[width,460],context
+                        assert geometry['list'][0]>=64 and geometry['list'][1]>0 and geometry['list'][2]<=1,context
+                        assert 0<geometry['footer'][0]<=139 and geometry['footer'][3]<=1,context
+                        if tab=='work':
+                            assert geometry['footer'][1]>geometry['footer'][0] and geometry['footer'][2]>0,context
+                        if shared_style is None:
+                            shared_style=geometry['style']
+                        assert geometry['style']==shared_style and shared_style[0]=='1px',context
+                        for check in ('aligned','separated','posterLast','posterFits','footerStable','reachable','tools','folds'):
+                            assert geometry[check],(check,context)
+                        if width==431:
+                            capture(f'footer-{dock}-{name}-{tab}')
+                        checked+=1
+        assert checked==96
+        print(f'PASS · {checked} 460px-high footer layouts across four tabs, three artworks, two panel positions and four widths')
+    finally:
+        if previous:
+            js(f"""for(const [key,value] of Object.entries({json.dumps(previous)})){{
+                if(value===null) localStorage.removeItem(key);
+                else localStorage.setItem(key,value);
+                dispatchEvent(new StorageEvent('storage',{{key,newValue:value}}));
+            }}""")
+        request('/window/rect',rect)
+        web.queue=original
+
 
 def check_index_progress(js,click,web,request,url,tmp):
     archive=tmp/'Progress fixture'
@@ -6239,9 +6479,16 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 until(lambda:js("return root && !$('rights').disabled"))
                 check_settings(js,click,clickNode,request,web.queue,until,capture,preview=True)
                 return check_review_limit(js,click,clickNode,request,url,web.queue,until)
+            if sys.argv[1:]==['--footers-only']:
+                prepare_paired(web,tmp)
+                check_panel_footers(js,click,clickNode,web,request,url,tmp,capture)
+                return check_presentation(js,click,clickNode,web,request,url,tmp)
             if sys.argv[1:]==['--unified-only']:
                 prepare_paired(web,tmp)
                 return check_unified(js,click,clickNode,web,net,request,url,tmp,capture,queue_mouse)
+            if sys.argv[1:]==['--resume-only']:
+                prepare_paired(web,tmp)
+                return check_queue_resume(js,click,clickNode,web,request,url,tmp)
             if sys.argv[1:]==['--review-only']:
                 prepare_paired(web,tmp)
                 check_saved_review_merge(js,click,clickNode,web,request,url,tmp)
@@ -6276,10 +6523,12 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return window.helperCalls") == 0
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
             check_presentation(js,click,clickNode,web,request,url,tmp)
+            check_panel_footers(js,click,clickNode,web,request,url,tmp,capture)
             check_group_review(js,click,web,request,url,tmp)
             check_review_retention(js,click,clickNode,web,request,url,tmp)
             check_saved_redirects(js,click,web,request,url,tmp)
             check_saved_review_merge(js,click,clickNode,web,request,url,tmp)
+            check_queue_resume(js,click,clickNode,web,request,url,tmp)
             check_index_progress(js,click,web,request,url,tmp)
             check_scan_limits(js,click,web,request,url,tmp)
             check_duplicate_candidates(js,click,clickNode,web,request,url,tmp)

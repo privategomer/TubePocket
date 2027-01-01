@@ -973,6 +973,8 @@ label.item{cursor:pointer;font-size:var(--body);margin:9px 0}.item>div,.item>spa
 .dialogWarning{color:var(--fill)}
 .upgradeDialog::backdrop{background:#0009}
 .upgradeDialog .item{align-items:flex-start}
+.resumeDialog code{display:block;overflow-wrap:anywhere}
+.resumeDialog .dialogFooter{max-height:38dvh;overflow:auto}
 .upgradeDialog fieldset{min-width:0;margin:8px 0;border:var(--outline);border-radius:var(--radius)}
 .upgradeDialog .routeGroup select{max-width:100%;width:100%;font:inherit;color:var(--text);background:var(--input);padding:var(--compact)}
 .matchPick code,.bulkDialog code{display:block;overflow-wrap:anywhere}
@@ -1028,7 +1030,7 @@ details{margin-top:10px}#pattern,#copyFallback{width:100%;background:var(--input
 .actionFeedback[data-action-state="running"] .actionStatus,
 .actionFeedback[data-action-state="completed"] .actionStatus{color:var(--selection)}
 #reviewActions .actionFeedback{color:var(--secondary-text)}
-#reviewSelection{margin:3px 0;gap:2px 8px}
+#reviewSelection{gap:2px 8px}
 #reviewSelection #showSelected{margin-left:auto;color:var(--accent);background:transparent;padding:3px 6px}
 #reviewSelection #exceptionSummary{font-weight:650;color:#ffdf74}
 #reviewSelection #count{font-weight:650}
@@ -1060,7 +1062,7 @@ details{margin-top:10px}#pattern,#copyFallback{width:100%;background:var(--input
 #attentionEntries article{margin-top:5px;padding:7px;background:var(--card);border-radius:var(--radius);overflow-wrap:anywhere}
 .reviewIssue{color:var(--fill)}
 #hls.reviewFiltered{display:none}
-#events{white-space:pre-wrap;max-height:140px;overflow:auto;font:var(--secondary)/1.5 monospace}
+#events{white-space:pre-wrap;overflow-wrap:anywhere;font:var(--secondary)/1.5 monospace}
 #saved,button[aria-pressed=true]{color:var(--accent)}
 #jobs small{font-variant-numeric:tabular-nums}
 button[aria-pressed=false]:enabled{background:transparent}
@@ -1078,8 +1080,9 @@ header{flex-wrap:wrap;gap:var(--gap)}
 #resizeY::after{width:50px;height:3px}
 #preferences{flex:1 1 auto;min-height:80px;overflow:auto;scrollbar-gutter:stable;padding-right:4px;scroll-padding-block-start:3rem}
 .fixedControls{flex:none;max-height:45%;overflow:auto;scrollbar-gutter:stable;padding-right:4px;margin-bottom:var(--gap)}
-#settingsStatus{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;
-  padding:4px 8px;border:var(--outline);border-radius:var(--radius);background:var(--card)}
+#settingsStatus>.line{justify-content:flex-start}
+#settingsStatus :is(#warning,#note){margin:0}
+#settingsStatus #note{padding:5px 7px}
 #online,#saved{display:inline;margin:0}
 #fixSetting,#checkDestination{flex:none;font-size:var(--secondary);padding:3px 6px}
 #settingsGroups>details,.candidateEntry{border:var(--outline);border-radius:var(--card-radius);background:var(--well)}
@@ -1107,7 +1110,6 @@ header{flex-wrap:wrap;gap:var(--gap)}
 .transferDetails{margin-top:4px;min-width:0;overflow-wrap:anywhere}
 .transferDetails>summary{font-size:var(--secondary)}
 .transferDetails>:not(summary){margin:5px 0 0 12px}
-#queueMaintenance{margin:0 0 7px}
 #queueMaintenance button{margin-top:5px}
 #historyControls>summary small{display:inline;margin-left:6px}
 
@@ -1161,26 +1163,21 @@ button.viewVideo{background:transparent;padding:3px 0}
 .videoCard .preview summary code{font-weight:400}
 .videoCard .routePath{margin-top:5px}
 .videoCard .videoDiagnostics dl{margin-top:5px}
-#historyControls{border-top:1px solid #374150;margin-top:12px;padding-top:10px}
 section{display:flex;flex-direction:column}
 section>*{flex:none}
-#reviewPanel,#reviewContent,#queue{display:flex;flex-direction:column;flex:1 1 0;min-height:0;overflow:auto}
-#reviewPanel{overflow:hidden}
-#queue{min-height:160px}
-/* Only the list scrolls in Completed, even with both maintenance sections expanded. */
-#queue:has(#completedTools:not([hidden])){min-height:0;overflow:clip}
+#reviewPanel,#reviewContent,#queue,#queueContent{display:flex;flex-direction:column;flex:1 1 0;min-height:0}
+#reviewPanel,#queue{overflow:hidden}
+#reviewContent,#queueContent{overflow:auto}
 #completedTools{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--gap);margin-bottom:7px}
 #completedTools>*{font-size:var(--secondary);padding:5px 3px;min-height:30px;overflow-wrap:anywhere}
 #completedFilter{color:var(--selection);font-weight:650}
 #completedTools>select:not(:has(~ button:not([hidden]))){grid-column:1/-1}
 #jobContent{display:flow-root;flex:none;min-width:0}
-#jobs #historyControls{margin:4px 0}
-#queue:has(#completedTools:not([hidden])) #jobs{min-height:0}
 #panelMessages{display:contents}
 section:has(#done[aria-pressed=true]) #panelMessages{display:block;max-height:20%;overflow:auto}
-#openFolderHelp:not([hidden]){max-height:15%;overflow:auto}
-#reviewContent>*,#reviewFooter,#queue>*{flex:none}
-#reviewContent #videoList,#queue #jobs{flex:1 1 0;min-height:75px}
+#openFolderHelp:not([hidden]),#openFolderPath:not([hidden]){max-height:15%;overflow:auto}
+#reviewContent>*,#queueContent>*{flex:none}
+#reviewContent #videoList,#queueContent #jobs{flex:1 1 0;min-height:75px}
 #videoContent>.line:first-of-type{margin-top:6px}
 #folder{width:100%;background:var(--input);color:white;border:var(--outline);border-radius:var(--radius);padding:8px;margin:6px 0}
 #limitLabel{font-size:var(--body);margin:5px 0;display:flex;align-items:center;justify-content:space-between;gap:var(--gap);flex-wrap:wrap}
@@ -1192,7 +1189,7 @@ section:has(#done[aria-pressed=true]) #panelMessages{display:block;max-height:20
 #save,#viewQueued{min-height:40px}
 #viewQueued{display:flex;flex:1;gap:4px 10px;align-items:center;justify-content:space-between;flex-wrap:wrap;text-align:left;font-size:var(--body)}
 #viewQueued>span:last-child{color:var(--accent)}
-#events{margin-bottom:0}
+#events{margin-block:var(--gap) 0}
 .buttons,.line{flex-wrap:wrap}
 #online,#saved{font-size:var(--secondary)}
 section{padding:12px}
@@ -1216,9 +1213,13 @@ nav button{flex:1 0 auto;padding-inline:4px}
 #batchInfo{display:flex;flex-wrap:wrap;gap:3px 9px;align-items:center;justify-content:space-between}
 #saveHelp{flex-basis:100%}
 #batchSize{flex:none;max-width:100%}
-#batchInfo+.buttons{margin-top:7px}
-#reviewFooter{border-top:var(--outline);padding-top:3px}
-#reviewFooter:not(:has(#save:not([hidden]),#viewQueued:not([hidden]),#reviewSelection:not([hidden]))){display:none}
+#batchInfo:not(:has(>:not([hidden]))){display:none}
+/* Scroll expanded controls inside the lower bar so the list retains its own viewport. */
+.panelFooter{display:grid;align-content:start;gap:var(--gap);flex:none;
+  border-top:var(--outline);padding:var(--gap) 5px 0 0;max-height:min(220px,calc(var(--panel-height)*.28));
+  overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+.panelFooter>:is(details,.line,.buttons){margin:0}
+#reviewFooter:not(:has(#save:not([hidden]),#requestDownload:not([hidden]),#viewQueued:not([hidden]),#reviewSelection:not([hidden]))){display:none}
 section.short{padding:8px}
 section.short #tagline{display:none}
 section.short nav{margin-block:5px}
@@ -1226,9 +1227,8 @@ section.short #note{margin-block:5px;padding:5px 7px}
 section.short #reviewToolbar{padding:4px 6px}
 section.short #reviewToolbar>.actionRow:has(>:not([hidden])){margin-block-start:5px}
 section.short #videoContent>#detection{margin-top:4px}
-section.short #batchInfo+.buttons{margin-top:4px}
 section.short #reviewContent>.toolbar button{min-height:26px;padding-block:3px}
-section.short #videoList,section.short #jobs{min-height:64px}
+section.short :is(#reviewContent #videoList,#queueContent #jobs){min-height:64px}
 section.short #settingsGroups>details:not(:first-child){margin-top:5px}
 section.short #settingsGroups>details>summary{padding-block:5px}
 #destination{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
@@ -1454,7 +1454,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <div id="results" aria-label="Video choices"></div>
 </div><div id="videoArt" class="panelArt" aria-hidden="true"></div></div>
 </div>
-<div id="reviewFooter">
+<div id="reviewFooter" class="panelFooter">
 <div id="reviewSelection" class="actionRow" hidden>
 <small id="count" aria-live="polite"></small><small id="exceptionSummary" role="status" hidden></small>
 <button id="showSelected">Show selected</button></div>
@@ -1466,11 +1466,6 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <button id="viewQueued" hidden><span><span id="queuedLabel"></span><small id="queuedSize" hidden></small></span><span>View in Queue</span></button>
 </div>
 </div>
-</div>
-<div id="settingsStatus" class="fixedControls" hidden>
-<span class="settingsStatusLine"><small id="online" role="status">Connecting…</small> · <small id="saved" role="status">Auto-save</small></span>
-<button type="button" id="checkDestination" hidden>Check download folder again</button>
-<button type="button" id="fixSetting" hidden>Fix setting</button>
 </div>
 <div id="preferences" hidden>
 <div id="settingsGroups">
@@ -1587,13 +1582,21 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 </div>
 <div id="poster" class="panelArt" aria-hidden="true"><canvas width="560" height="512" id="posterImage" hidden></canvas></div>
 </div>
+<div id="settingsStatus" class="panelFooter" hidden>
+<div class="line">
+<span class="settingsStatusLine"><small id="online" role="status">Connecting…</small> · <small id="saved" role="status">Auto-save</small></span>
+<button type="button" id="checkDestination" hidden>Check download folder again</button>
+<button type="button" id="fixSetting" hidden>Fix setting</button>
+</div>
+</div>
 <div id="queue" hidden>
+<div id="queueContent">
 <div id="completedTools" hidden>
 <select id="completedFilter" aria-label="Filter completed downloads"></select>
 <button id="reviewUnverified" hidden>Review unverified</button><button id="finishUpgrades" hidden>Finish upgrades</button><button id="openFolder" hidden disabled aria-describedby="openFolderPath openFolderHelp">Open download folder</button>
 </div>
-<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button></div>
-<small id="openFolderHelp" role="status" hidden></small>
+<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Resume saved queue</button></div>
+<small id="openFolderPath" hidden></small><small id="openFolderHelp" role="status" hidden></small>
 <div id="queueSummary"><small id="queueState"></small><small id="recentText" hidden></small></div>
 <div id="clearActions" popover role="group" aria-label="Clear queue">
 <button id="keepActive">Keep active downloads</button>
@@ -1613,8 +1616,10 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <details id="waitingTags" hidden><summary>Edit waiting tags</summary>
 <small>Select waiting jobs below. Reset restores their tags at queue entry. Approved folders stay fixed.</small><div id="waitingTagForm"></div>
 </details>
-<div id="jobs"><div id="jobContent"><small id="openFolderPath" hidden></small><div id="entries"></div></div><div id="queueArt" class="panelArt" aria-hidden="true"></div></div>
+<div id="jobs"><div id="jobContent"><div id="entries"></div></div><div id="queueArt" class="panelArt" aria-hidden="true"></div></div>
+</div>
 <div id="rowMenu" popover="manual" role="group" aria-label="Queue actions"></div>
+<div id="queueFooter" class="panelFooter">
 <details id="log" hidden><summary>Recent helper events</summary><pre id="events"></pre></details>
 <details id="historyControls" hidden>
 <summary>Download history<small id="historyCount"></small></summary>
@@ -1629,6 +1634,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <small>Clears duplicate detection for this period. Saved files stay on disk.</small>
 </details>
 <details id="queueMaintenance"><summary>List maintenance</summary><button id="clear" disabled>Clear queue</button></details>
+</div>
 </div>
 </section>
 <div id="resizeX" class="grip" role="separator" aria-label="Resize width" aria-orientation="vertical" tabindex="0" title="Drag to resize width · Double-click to reset" hidden></div>
@@ -1645,6 +1651,7 @@ const pageOrigin=location.origin;
 let sharedPage="";
 const notices={videos:{text:$("note").textContent}};
 let savedReview;
+let resumeDialog;
 function renderNotice(){
   const active=savedReview && (page==="jobs" || page==="videos");
   const notice=notices[page];
@@ -2169,18 +2176,20 @@ function panelState() {
   $("closePolicy").disabled=!online || !snapshot?.canStartNow;
   if(!online){$("clear").disabled=$("clearPartials").disabled=$("forget").disabled=true;}
   $("reviewPanel").hidden=page!=="videos";
-  $("settingsStatus").hidden=$("preferences").hidden=page!=="settings";
-  settingsFilenameEditor(page==="settings");
+  const settings=page==="settings";
+  $("settingsStatus").hidden=$("preferences").hidden=!settings;
+  // Keep Settings validation beside its corrective actions and reuse the live messages.
+  const messages=$(settings?"settingsStatus":"panelMessages");
+  if($("notice").parentElement!==messages){
+    if(settings) messages.append($("warning"),$("notice"));
+    else messages.prepend($("warning"),$("notice"));
+  }
+  settingsFilenameEditor(settings);
   $("queue").hidden=page!=="jobs" && page!=="completed";
   $("pause").hidden=page!=="jobs";
   const completed=page==="completed";
   $("historyControls").hidden=$("completedTools").hidden=!completed;
   $("queueTools").hidden=completed;
-  const parent=completed?$("jobContent"):$("queue");
-  if($("queueMaintenance").parentNode!==parent){
-    parent.append($("historyControls"),$("queueMaintenance"));
-    $("queue").scrollTop=$("jobs").scrollTop=0;
-  }
   openFolderControls();
   for(const [id,name] of Object.entries({videos:"videos",work:"jobs",done:"completed",settings:"settings"}))
     $(id).setAttribute("aria-pressed",page===name);
@@ -2194,6 +2203,8 @@ function switchPanel(name,ticket){
   $("clearActions").hidePopover();
   $("reviewFilters").hidePopover();
   $("reviewActions").hidePopover();
+  if((page==="completed")!==(name==="completed"))
+    $("queueContent").scrollTop=$("jobs").scrollTop=0;
   page=name;
   renderNotice();
   panelState();
@@ -2219,7 +2230,8 @@ click($("fixSetting"),()=>{
   const name=settingErrors.keys().next().value;
   if(name) revealSetting(name);
 });
-let videoFilenameOpen=false,settingsFilenameOpen=true;
+// Filename pattern opens only after an explicit edit, expansion or validation link.
+let videoFilenameOpen=false,settingsFilenameOpen=false;
 function settingsFilenameEditor(inSettings){
   const options=$("options"),target=inSettings?$("filenameSettings"):$("reviewDefaults");
   $("sizing").hidden=inSettings;
@@ -3147,7 +3159,8 @@ async function reviewBest(input,valid,{deadline=performance.now()+REVIEW_BUDGET_
       const result={source,info,menu,master};
       if(manual && master && !selected && !preferred && !autoEnabled()) return {stream:result};
       const ordered=ranked([...options]);
-      const prior=preferred && ordered.find(o=>o.rendition===preferred);
+      const prior=preferred && ordered.find(o=>Array.isArray(preferred)?
+        JSON.stringify([o.audio,o.language])===JSON.stringify(preferred):o.rendition===preferred);
       if(prior) ordered.unshift(...ordered.splice(ordered.indexOf(prior),1));
       for(const option of ordered) if(option.height) heights.add(option.height);
       for(const option of ordered){
@@ -4638,6 +4651,12 @@ function bulkApprovalScope(){
 async function queueBulkSelection(chosen,remove,version,validScope,batch){
   let added=0,stopped="";
   const reason=()=>batch?.stopped?"Already queued downloads will continue.":"Connection, permission or review changed.";
+  let saved;
+  if(snapshot?.queueRecovery && !privateWindow() && validScope()){
+    saved=await saveApprovedBatch(chosen.map(({row,copies,history})=>({
+      item:upgradeSelection(row,true),upgrade:history?undefined:{tokens:copies.map(e=>reviewToken(e.hit)),remove}
+    })));
+  }
   for(const [index,{row,entries,copies,context,height,history}] of chosen.entries()){
     if(!validScope()){
       stopped=reason();
@@ -4655,12 +4674,16 @@ async function queueBulkSelection(chosen,remove,version,validScope,batch){
       // revision. Only measured copies can carry a removal grant.
       const upgrade=history?undefined:{id:row.info.id,sourceId:row.info.sourceId,height,approved:true,remove,
         tokens:copies.map(e=>reviewToken(e.hit))};
-      await submit(row===hlsRow,{row,upgrade,bulk:true,batch,validScope,revalidate:()=>{
+      await submit(row===hlsRow,{row,upgrade,bulk:true,batch,validScope,recovery:saved?.[index],revalidate:()=>{
         if(!validScope()) throw new Error(reason());
         checkBulkApproval(row,entries,copies,version,history);
       }});
       added++;
     }catch(error){
+      if(saved && error.message==="Skipped availability check"){
+        const {id,recoveryKey}=saved[index];
+        await send({op:"skipRecovery",id,recoveryKey});
+      }
       const uncertain=error.offline || error.message===queueReceiptMissing;
       const message=uncertain?queueReceiptMissing:error.message;
       if(batch && (!batch.stopped || uncertain))
@@ -4966,6 +4989,19 @@ function showCoverage(records,checkedAt,showVideo){
     if(hint.textContent!==message) hint.textContent=message;
   }
 }
+function comparisonDetails({info}){
+  const fields={};
+  for(const [key,limit] of [["site",255],["id",128],["title",500],["author",500]]){
+    const value=info[key];
+    if(typeof value==="string" && Array.from(value).length<=limit) fields[key]=value;
+  }
+  return fields;
+}
+function comparisonNames(row,result){
+  const original=row.info.title?.replace(/[<>:"/\\|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]/g,"_").trim();
+  const confirmed=result?.provisional?null:result?.filename;
+  return row.error?[]:[confirmed?.replace(/\.[^.]+$/,""),original].filter(s=>s && s.length<=1024);
+}
 function compareReview(refresh=false,poll=false){
   const roots=snapshot?.settings.compareFolders||[];
   const version=snapshot?.folderVersion;
@@ -5015,14 +5051,7 @@ function compareReview(refresh=false,poll=false){
   // Filename-only checks also need the original author and title when
   // the current pattern omits them or adds a date and quality.
   const details=snapshot?.settings.compareOptions?
-    candidates.map(({info})=>{
-      const fields={};
-      for(const [key,limit] of [["site",255],["id",128],["title",500],["author",500]]){
-        const value=info[key];
-        if(typeof value==="string" && Array.from(value).length<=limit) fields[key]=value;
-      }
-      return fields;
-    }):undefined;
+    candidates.map(comparisonDetails):undefined;
   const key=roots.length && online && names.length?JSON.stringify([version,incremental,names,details,embedded]):"";
   if(!refresh && !poll && key===comparisonKey && (!key || candidates.every((r,i)=>r===comparedRows[i]))) return;
   comparedRows=candidates;
@@ -5240,6 +5269,7 @@ function savedTags(row){
 const baseTags=row=>savedTags(row) ?? row.info.tags ?? [];
 function editedTags(row){
   if(!row) return;
+  if(row.queueChoice) return row.queueChoice.editedTags;
   const key=tagKey(row);
   const batch=reviewTags.batch.get(key);
   return visibleTags(reviewTags.items.get(key)?.tags ?? batch?.tags ?? savedTags(row),batch?.omitted);
@@ -5838,9 +5868,7 @@ function updatePreviews(items=displayedRows()){
     if(!row.output) continue;
     let result=preview(row,pattern.value);
     if(!valid && result) result="Check the filename pattern";
-    const original=row.info.title?.replace(/[<>:"/\\|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]/g,"_").trim();
-    const confirmed=result?.provisional?null:result?.filename;
-    row.names=row.error?[]:[confirmed?.replace(/\.[^.]+$/,""),original].filter(s=>s && s.length<=1024);
+    row.names=comparisonNames(row,result);
     row.output.hidden=!result && !row.routeBox.childNodes.length;
     row.output.replaceChildren();
     if(row.output.hidden) continue;
@@ -6675,6 +6703,306 @@ async function forgetSavedChoice(row){
     if(rows.includes(row)) selection();
   }
 }
+function recoveryScope(){
+  return JSON.stringify([current,snapshot.folderVersion,snapshot.routeVersion,snapshot.destination,config()]);
+}
+function ticketRequest(item,op){
+  const {id,ticket,recoveryKey}=item;
+  return {op,id,ticket,recoveryKey,folderVersion:snapshot.folderVersion};
+}
+async function recoverySource(saved,context){
+  const {valid,signal,loaded}=context;
+  if(saved.ticket){
+    await send(ticketRequest(saved,"checkTicket"));
+    return {info:{...saved,tags:saved.editedTags??saved.tags},best:{height:saved.height,ext:"mp4"}};
+  }
+  const cached=loaded.get(saved.id);
+  const legacy=legacyHost && !webId(saved.id) && !saved.sourceWithheld && !saved.sourceId;
+  const url=await knownRecoveryPage({...saved,url:legacy?location.origin+"/"+saved.id+"/video/":null},cached);
+  const requested=saved.fixedQuality===false?undefined:saved.height;
+  let row;
+  if(url && !saved.multiple && (url.startsWith("https://") || legacy)){
+    const item={...saved,url,queueChoice:true};
+    row=await observeReviewLookup(item,{valid,signal,automatic:true,requested,heldSites:context.heldSites},context.heldSites);
+    if(!row.best && row.input && requested){
+      // Show a measured alternative but require a new decision about quality.
+      const input={...row.input,requested:undefined};
+      row=batchChoice(input,await reviewBest(input,valid));
+    }
+  }else if(cached?.best && !cached.conflict && !cached.info.multiple && !saved.multiple){
+    const input={row:cached,files:[cached.best,...cached.alternates||[]],streams:[],requested};
+    row=batchChoice(input,await reviewBest(input,valid));
+  }else throw new Error("Source unavailable. Reopen the original tab and try again.");
+  if(row.error || !row.best) throw new Error(row.error || "Quality unavailable. Check the original video.");
+  if(row.info.id!==saved.id || row.info.multiple || saved.sourceId && row.info.sourceId!==saved.sourceId)
+    throw new Error("Source changed. Review the original page before downloading.");
+  applyPlaylist(row,saved.playlistMeta);
+  return row;
+}
+async function recoveryMatches(row,valid){
+  const roots=snapshot.settings.compareFolders;
+  if(!roots.length) return [];
+  const names=[comparisonNames(row,preview(row,$("pattern").value))];
+  const details=[comparisonDetails(row)];
+  const folderVersion=snapshot.folderVersion;
+  const embedded=Object.values(snapshot.settings.compareOptions||{}).some(v=>v.embedded);
+  const deadline=performance.now()+REVIEW_BUDGET_MS;
+  for(let poll=false;valid();poll=true){
+    const query={op:"compareNames",names,details,includeCandidates:true,indexMode:poll?"poll":"review"};
+    const first=await send(query),reports=[first];
+    if(embedded && valid()) reports.push(await send({...query,folderVersion,candidateScan:first.candidateScan,
+      embedded:[{sourceId:row.info.sourceId||"",multiple:!!row.info.multiple}]}));
+    if(reports.some(r=>r.folderVersion!==folderVersion || r.candidateOverflow?.[0]))
+      throw new Error("Folder scope changed or too many matches. Review the files again.");
+    if(reports.some(r=>r.states.includes("indexing")) && performance.now()<deadline){
+      await new Promise(resolve=>setTimeout(resolve,500));
+      continue;
+    }
+    if(reports.some(r=>r.states.some(s=>s!=="checked") ||
+      r.progress?.some(p=>p?.failed || Object.keys(p?.verificationFailures||{}).length)))
+      throw new Error("Duplicate check incomplete. Check the comparison folders.");
+    const files=new Map();
+    for(const report of reports) for(const hit of report.candidates?.[0]||[]) files.set(hit.path,hit);
+    if(!files.size && (roots[first.matches[0]] || reports[1]?.embedded?.[0]))
+      throw new Error("Unresolved duplicate. Check the comparison folders.");
+    return [...files.values()];
+  }
+  throw new DOMException("Stopped","AbortError");
+}
+function recoverySignature(hits){
+  return JSON.stringify(hits.map(h=>[h.path,h.fileStamp]).sort());
+}
+async function prepareRecovery(entry,context){
+  const {saved,block,include}=entry;
+  const {valid}=context;
+  const row=entry.row=await recoverySource(saved,context);
+  if(!valid()) return;
+  row.queueChoice=saved;
+  const {info,best}=row;
+  const problems=[];
+  block.append(el("small",[saved.previousState||saved.state,saved.partialBytes && units(saved.partialBytes)+" retained",
+    best.height?best.height+"p":"Unknown quality",saved.playlistMeta?.title].filter(Boolean).join(" · ")));
+  if(saved.editedTags) block.append(el("small","Edited tags · "+(saved.editedTags.join(", ")||"None")));
+  if(!saved.ticket){
+    if(goneFile(best)) throw new Error("Source no longer available.");
+    if(saved.height!==best.height) problems.push((saved.height?saved.height+"p":"Previous quality")+" unavailable or changed");
+    if(saved.audio && JSON.stringify(saved.audio)!==JSON.stringify([best.audio,best.language]))
+      problems.push("Previously selected audio changed");
+    if(!meetsMinimum(best) && (!saved.override || saved.minimum!==$("minimum").valueAsNumber))
+      problems.push("Below the current minimum");
+    const prior=priorFor(info);
+    if(prior){
+      const upgrade=qualityUpgrade(info,best,prior);
+      if(saved.mode!==(upgrade?"upgrade":"repeat")) problems.push("Download history changed");
+      entry.decision=qualityDecision(info,best,!upgrade,prior);
+      entry.repeat=savedAt(prior.id);
+    }else if(saved.mode) problems.push("Previous save unavailable");
+  }
+  let options=[saved.ticket?saved.destination:snapshot.destination];
+  if(!saved.ticket && routing()){
+    const {routes}=await send({op:"previewRoutes",routeVersion:snapshot.routeVersion,
+      rows:[{info,editedTags:saved.editedTags}]});
+    if(routes[0].error) throw new Error(routes[0].error);
+    options=routes[0].options;
+  }
+  const previous=saved.destination;
+  const same=options.find(o=>o.path===previous?.path && o.folderId===previous.folderId);
+  const target=same||options[0];
+  if(!target?.path) throw new Error("No writable destination. Check Settings.");
+  if(!same && previous) problems.push("Destination changed from "+displayCandidatePath(previous.path));
+  if(!previous) block.append(el("small","Previous destination unknown. Originals will be kept."));
+  row.route={selected:target};
+  if(options.length>1){
+    const select=el("select");
+    select.setAttribute("aria-label","Save "+saved.title+" to");
+    for(const [i,option] of options.entries()) select.add(new Option(displayCandidatePath(option.path),i,false,option===target));
+    block.className="routeGroup";
+    block.append(select);
+    select.onchange=()=>{
+      row.route.selected=options[select.selectedIndex];
+      entry.changed=true;
+    };
+    if(!same) problems.push("Choose the destination");
+  }else block.append(el("code",displayCandidatePath(target.path)));
+  const hits=await recoveryMatches(row,valid);
+  entry.files=recoverySignature(hits);
+  const copies=saved.copies||[];
+  entry.copies=[];
+  for(const copy of copies){
+    if(!valid()) return;
+    const hit=hits.find(h=>h.path===copy.path);
+    block.append(el("code",displayCandidatePath(copy.path),"measure"));
+    if(!hit || hit.fileStamp!==copy.stamp){
+      if(saved.ticket) throw new Error("Original missing or changed. Review the live job before retrying.");
+      problems.push("Original missing or changed. Keep it and download only");
+      continue;
+    }
+    const checked=await send({op:"inspectCandidate",version:3,info,token:reviewToken(hit),folderVersion:snapshot.folderVersion});
+    if(checked.blocked || checked.quality!==copy.quality || checked.fileStamp!==copy.stamp || checked.quality>=best.height)
+      throw new Error(checked.blocked || "Original quality or identity changed. Review this file again.");
+    entry.copies.push(hit);
+  }
+  const extra=hits.filter(hit=>!copies.some(c=>c.path===hit.path));
+  for(const hit of extra) block.append(el("code","Keep · "+displayCandidatePath(hit.path)));
+  if(extra.length) problems.push("Other possible matches. Confirm a separate download");
+  if(copies.length && entry.copies.length!==copies.length) entry.copies=[];
+  if(entry.copies.length){
+    entry.remove=bulkCheckbox(block,"Permanently remove "+entry.copies.length+
+      (entry.copies.length===1?" original":" originals")+" after verification",
+      saved.remove===true && !problems.length,"resumeRemove");
+  }else if(!saved.batchId) block.append(el("small","No prior removal choice recorded. Keep originals."));
+  if(problems.length){
+    entry.changed=true;
+    block.append(el("small",problems.join(" · ")+". Select this item to confirm.","error"));
+  }
+  include.disabled=false;
+  include.checked=!problems.length;
+}
+function recoverySelection(entry){
+  const {saved,row,copies,remove}=entry;
+  const {info,best}=row;
+  const upgrade=copies.length?{approved:true,id:saved.id,sourceId:saved.sourceId,height:best.height,
+    tokens:copies.map(reviewToken),remove:remove.checked}:undefined;
+  const item={info,best:approvedFile(best),editedTags:saved.editedTags,playlistMeta:saved.playlistMeta,
+    route:row.route.selected.choice,fixedQuality:!!best.height && (saved.fixedQuality!==false || !!upgrade),
+    fixedAudio:!!saved.audio && best.kind==="hls",override:!meetsMinimum(best),
+    repeat:entry.repeat,decision:entry.decision,folderRepeat:!!(saved.folderRepeat || upgrade || entry.changed),
+    recoveryKey:saved.recoveryKey,recoveryChanged:!!entry.changed || !!remove && remove.checked!==saved.remove};
+  return {item,upgrade,destination:row.route.selected};
+}
+async function startRecovery(entry,valid){
+  const {saved,row}=entry;
+  const hits=await recoveryMatches(row,valid);
+  if(!valid() || entry.files!==recoverySignature(hits)) throw new Error("File matches changed. Check this item again.");
+  const {item,upgrade}=entry.selection;
+  if(saved.ticket){
+    await send({...ticketRequest(saved,"resumeTicket"),approved:true,upgrade});
+    return;
+  }
+  const submissionId=newPageToken();
+  const {path:destination,folderId}=snapshot.destination;
+  try{
+    const reply=await send({...config(),op:upgrade?"upgrade":"submit",approved:true,version:3,upgrade,
+      resumeSelected:true,submissionId,rows:[item],destination,folderId,
+      folderVersion:snapshot.folderVersion,routeVersion:snapshot.routeVersion});
+    if(acceptedRows(reply,[item])?.length===1) return;
+  }catch(error){
+    if(!error.offline) throw error;
+  }
+  const {receipts}=await send({op:"reviewReceipt",submissionIds:[submissionId]});
+  if(receipts?.[submissionId]?.accepted?.[0]?.index!==0) throw new Error(queueReceiptMissing);
+}
+async function resumeSavedQueue(){
+  if(resumeDialog || privateWindow() || !snapshot?.queueRecovery || !$("rights").checked) return;
+  const {dialog,body,footer}=reviewDialog("Resume saved queue","resumeDialog");
+  const progress=el("small","Checking queue receipts…"),actions=el("div"),cancel=el("button","Cancel"),
+    start=el("button","Start selected"),warning=removalWarning();
+  const controller=new AbortController(),entries=[];
+  const href=current;
+  let ready=false,starting=false,scope;
+  resumeDialog=dialog;
+  dialog.recoveryEntries=entries;
+  nextReviewPoll=0;
+  const valid=()=>dialog.open && !controller.signal.aborted && !panel.hidden && !suspended && online &&
+    href===current && href===location.href && $("rights").checked && snapshot.settings.rights && (!scope || scope===recoveryScope());
+  start.id="startSelected";
+  start.className="primaryAction";
+  start.disabled=warning.hidden=true;
+  actions.className="actionRow";
+  actions.append(cancel,start);
+  progress.setAttribute("role","status");
+  footer.append(progress,warning,actions);
+  function selected(){return entries.filter(e=>e.include.checked && !e.include.disabled);}
+  function summary(){
+    if(!ready || starting) return;
+    const chosen=selected(),count=chosen.reduce((n,e)=>n+(e.remove?.checked?e.copies.length:0),0);
+    const upgrades=chosen.filter(e=>e.copies.length || e.decision?.mode==="upgrade" || e.saved.ticket && e.saved.mode==="upgrade").length;
+    const retries=chosen.filter(e=>(e.saved.previousState||e.saved.state)==="failed").length;
+    const downloads=chosen.length-upgrades;
+    progress.textContent=[downloads+(downloads===1?" download":" downloads"),upgrades+(upgrades===1?" upgrade":" upgrades"),
+      retries+(retries===1?" retry":" retries"),count+(count===1?" permanent removal":" permanent removals")].join(" · ");
+    warning.hidden=!count;
+    start.disabled=!chosen.length || !valid();
+  }
+  dialog.onclose=()=>{
+    controller.abort();
+    dialog.remove();
+    resumeDialog=null;
+    status();
+  };
+  dialog.addEventListener("change",summary);
+  click(cancel,()=>dialog.close());
+  click(start,async()=>{
+    if(!ready || starting || !valid()) return;
+    const chosen=selected();
+    starting=start.disabled=true;
+    body.inert=true;
+    cancel.textContent="Stop";
+    let started=0;
+    // Freeze all decisions at the click, including any change from Remove
+    // to Keep on an item near the end of an interrupted submission.
+    for(const entry of chosen) entry.selection=recoverySelection(entry);
+    const revised=chosen.filter(e=>!e.saved.ticket && e.selection.item.recoveryChanged);
+    try{
+      if(revised.length){
+        const latest=await saveApprovedBatch(revised.map(e=>e.selection),true);
+        revised.forEach((e,i)=>e.selection.item.recoveryKey=latest[i].recoveryKey);
+      }
+    }catch(error){
+      progress.textContent=error.message;
+      cancel.textContent="Close";
+      return;
+    }
+    for(const [i,entry] of chosen.entries()){
+      if(!valid()) break;
+      progress.textContent="Starting "+(i+1)+" of "+chosen.length+"…";
+      try{
+        await startRecovery(entry,valid);
+        entry.include.disabled=true;
+        entry.block.append(el("small","Started","success"));
+        started++;
+      }catch(error){
+        entry.block.append(el("small",error.message,"error"));
+        if(error.offline) break;
+      }
+    }
+    if(!dialog.open) return;
+    if(started===chosen.length) dialog.close();
+    else{
+      progress.textContent="Started "+started+" of "+chosen.length+". Check remaining items and reopen Resume saved queue.";
+      body.inert=false;
+      cancel.textContent="Close";
+    }
+  });
+  shadow.append(dialog);
+  dialog.showModal();
+  try{
+    await flush();
+    await status();
+    if(!valid()) throw new Error("Queue unavailable. Check permission and try again.");
+    scope=recoveryScope();
+    const {rows:choices}=await send({op:"queueRecovery"});
+    if(!choices.length){progress.textContent="No unfinished items to resume.";return;}
+    const context={valid,signal:controller.signal,loaded:await loadedVideos(undefined,true),heldSites:new Map()};
+    for(const [i,saved] of choices.entries()){
+      if(!valid()) break;
+      progress.textContent="Checking "+(i+1)+" of "+choices.length+" · "+tidy(saved.title,60);
+      const block=el("fieldset");
+      const include=bulkCheckbox(block,saved.title||"Saved item "+(i+1),false,"resumeChoice");
+      include.disabled=true;
+      const entry={saved,include,block};
+      entries.push(entry);
+      body.append(block);
+      try{await prepareRecovery(entry,context);}
+      catch(error){block.append(el("small",error.message,"error"));}
+    }
+    if(!valid()) throw new Error("Queue or settings changed. Reopen Resume saved queue.");
+    ready=true;
+    summary();
+  }catch(error){progress.textContent=error.message;}
+}
+click($("resumeSaved"),resumeSavedQueue);
+
 function savedReviewBatch(){
   const start=Number($("pendingPage").value)||0;
   return snapshot.pending.slice(start,start+reviewLimit()).map(({id,height},i)=>({
@@ -7506,6 +7834,8 @@ function renderQueue(){
     if($(id).textContent!==label+suffix) $(id).replaceChildren(label,el("span",suffix));
     $(id).setAttribute("aria-label",label+suffix);
   }
+  $("resumeSaved").hidden=page!=="jobs" || !snapshot.queueRecovery || !snapshot.canRecover || privateWindow();
+  $("resumeSaved").disabled=!online || !snapshot.settings.rights || snapshot.sessionError || !!resumeDialog || submitting;
   $("pendingLine").hidden=page!=="jobs" || !pending.length;
   if(!$("pendingLine").hidden){
     const count=" ("+pending.length+")";
@@ -8010,22 +8340,35 @@ function recoverableGroup(info){
   return autoStarted && mode!=="saved" && snapshot?.discovery && !info.multiple &&
     !!info.sourcePage?.startsWith("https://");
 }
-let nextReviewPoll=0;
+let nextReviewPoll=0,reviewOffset=0;
 function reviewPollDue(){
-  return autoStarted && mode!=="saved" && snapshot?.retainGroupReviews && snapshot.reviewSeconds>0 &&
-    !panel.hidden && current===location.href && $("rights").checked && performance.now()>=nextReviewPoll &&
-    rows.some(row=>!row.queued && !row.error && recoverableGroup(row.info) && chosenFile(row)?.choice);
+  return snapshot?.retainGroupReviews && snapshot.reviewSeconds>0 && !panel.hidden &&
+    current===location.href && $("rights").checked && performance.now()>=nextReviewPoll &&
+    (resumeDialog?.recoveryEntries.some(entry=>entry.row?.best?.choice) ||
+     rows.some(row=>!row.queued && !row.error && recoverableGroup(row.info) && chosenFile(row)?.choice));
 }
 function groupReviewChoices(){
   if(!reviewPollDue()) return;
   nextReviewPoll=performance.now()+snapshot.reviewSeconds*1000/2;
   const choices=new Set();
+  for(const {row} of resumeDialog?.recoveryEntries||[]){
+    if(row?.best?.choice && row.best.rendition) choices.add(row.best.choice);
+  }
   for(const row of rows){
     if(row.queued || row.error || !recoverableGroup(row.info)) continue;
     const file=chosenFile(row);
     if(file?.choice && file.rendition) choices.add(file.choice);
   }
-  if(choices.size && choices.size<=reviewLimit()) return [...choices];
+  if(!choices.size) return;
+  const limit=reviewLimit(),list=[...choices];
+  // Recovery can span several original batches. Rotate through all of them
+  // before the oldest confirmed choice expires.
+  if(reviewOffset>=list.length) reviewOffset=0;
+  const group=list.slice(reviewOffset,reviewOffset+limit);
+  reviewOffset+=group.length;
+  if(reviewOffset<list.length) nextReviewPoll=0;
+  else reviewOffset=0;
+  return group;
 }
 async function status() {
   if(suspended) return;
@@ -9774,8 +10117,8 @@ function observeReviewLookup(item,options,heldSites=reviewTags.heldSites){
   });
   return lookup;
 }
-async function checkVideo(item,{signal,valid,automatic=autoEnabled(),reuse,requested,label,onQuality,fresh=false,expected}){
-  const refused=reviewTags.heldSites?.get(reviewSite(item));
+async function checkVideo(item,{signal,valid,automatic=autoEnabled(),reuse,requested,label,onQuality,fresh=false,expected,heldSites=reviewTags.heldSites}){
+  const refused=heldSites?.get(reviewSite(item));
   if(refused) throw Object.assign(new Error("Site on hold"),{status:refused});
   const deadline=performance.now()+REVIEW_BUDGET_MS;
   const timeout=AbortSignal.any([signal,AbortSignal.timeout(REVIEW_BUDGET_MS)]);
@@ -9798,7 +10141,7 @@ async function checkVideo(item,{signal,valid,automatic=autoEnabled(),reuse,reque
   onQuality?.(info);
   if(item.savedTags!==undefined && item.id!==info.id) throw new Error("Item changed");
   try{
-    return batchChoice(input,await reviewBest(input,()=>valid() && autoEnabled(),{deadline}));
+    return batchChoice(input,await reviewBest(input,()=>valid() && (item.queueChoice || autoEnabled()),{deadline,preferred:item.audio}));
   }catch(error){
     if(requested && error.message===requested+"p unavailable")
       return {input,info,quality:requested,checked:false};
@@ -10695,7 +11038,7 @@ async function refreshDraftSources(targets=rows.filter(row=>row.draftSelection &
 }
 click($("refreshDraftSources"),()=>refreshDraftSources());
 function snapshotReviewEdit(event){
-  if(!event.isTrusted || !snapshot?.reviewRecovery) return;
+  if(!event.isTrusted || !snapshot?.reviewRecovery || event.target.closest(".resumeDialog,#resumeSaved")) return;
   if(!reviewDraft.active && event.target.closest("#results,#reviewTags,.upgradeDialog") && !busy)
     beginReviewDraft();
   checkpointReviewDraft();
@@ -10802,6 +11145,34 @@ async function refreshReviews(selected,stream,upgradeRow,bulk=false,allowed=()=>
   if(changed) draw();
   return !changed;
 }
+// Capture the complete click before any partition or per-video upgrade can
+// reach admission. The helper projects tokens to non-authorizing file stamps.
+async function saveApprovedBatch(entries,revise=false){
+  const rows=entries.map(({item,upgrade,destination})=>{
+    const {id,title,sourcePage,sourceId,originalPage,multiple,sourceWithheld}=item.info;
+    const target=destination || (item.route?displayedRows().find(row=>row.info.id===id &&
+      row.route?.selected?.choice===item.route)?.route.selected:snapshot.destination);
+    if(!target?.path) throw new Error("Destination changed. Review the selected folder.");
+    return {id,title,sourcePage,sourceId,originalPage,multiple,sourceWithheld,recoveryKey:item.recoveryKey,
+      height:item.best.height,fixedQuality:!!item.fixedQuality,editedTags:item.editedTags,playlistMeta:item.playlistMeta,
+      best:item.best,fixedAudio:item.fixedQuality && item.fixedAudio!==false && item.best.kind==="hls",
+      mode:item.decision?.mode,override:!!item.override,folderRepeat:!!item.folderRepeat,
+      destination:{path:target.path,folderId:target.folderId??null},
+      upgrade:upgrade && {tokens:upgrade.tokens,remove:upgrade.remove}};
+  });
+  const request={op:"saveRecovery",version:1,approved:true,batchId:newPageToken(),
+    folderVersion:snapshot.folderVersion,revise,total:rows.length};
+  let reply;
+  for(let offset=0;offset<rows.length;){
+    const end=batchEnd(rows,offset);
+    reply=await send({...request,offset,rows:rows.slice(offset,end)});
+    if(end<rows.length && reply.staged!==end) throw new Error("Incomplete batch. Check Queue and try again.");
+    offset=end;
+  }
+  if(reply.rows?.length!==rows.length || !rows.every(({id},i)=>reply.rows[i].id===id && reply.rows[i].recoveryKey))
+    throw new Error("Could not confirm the saved batch. Check Queue before trying again.");
+  return reply.rows;
+}
 function submissionRow(row){
   return {
     info:row.info,editedTags:editedTags(row),route:row.route?.selected?.choice,best:approvedFile(chosenFile(row)),
@@ -10810,6 +11181,12 @@ function submissionRow(row){
     decision:qualityDecision(row.info,chosenFile(row),row.explicitRepeat,priorFor(row.info)),
     override:!!row.override && !meetsMinimum(chosenFile(row)),repeat:row.saved,tab:autoClose()?row.sourceTab:undefined
   };
+}
+function batchEnd(items,start){
+  let end=Math.min(items.length,start+64);
+  while(end>start+1 && new Blob([JSON.stringify(items.slice(start,end))]).size>3500000)
+    end=start+Math.floor((end-start)/2);
+  return end;
 }
 function acceptedRows(reply,batch){
   const {accepted,added}=reply??{};
@@ -10922,7 +11299,7 @@ async function submit(stream,confirmation,request){
   const started=navigation,startedAt=performance.now();
   const submissionTiming=()=>snapshot?.reviewRecovery?{submissionMs:Math.round(performance.now()-startedAt)}:{};
   const added=[],watch={};
-  let reply,processed=0;
+  let reply,processed=0,recovery=confirmation?.recovery && [confirmation.recovery];
   submittingUpgrade=!!confirmation;
   submitting=busy=true; $("scan").disabled=!progressive; selection();
   try {
@@ -10943,15 +11320,18 @@ async function submit(stream,confirmation,request){
       if(!settingsCurrent() || !unchanged(0,selected.length) || JSON.stringify(selected)!==JSON.stringify(selectedFiles()))
         return declined("Selection or settings changed. Review again.");
       try{
+        if(!recovery && snapshot?.queueRecovery && !privateWindow()){
+          confirmation?.revalidate?.();
+          recovery=await saveApprovedBatch(selected.map(item=>({item,upgrade:confirmation?.upgrade})));
+        }
         while(processed<selected.length){
           if(!settingsCurrent()) throw new Error("Selection or settings changed. Review again.");
-          let end=Math.min(selected.length,processed+64);
-          while(end>processed+1 && new Blob([JSON.stringify(selected.slice(processed,end))]).size>3500000)
-            end=processed+Math.floor((end-processed)/2);
+          const end=batchEnd(selected,processed);
           if(!unchanged(processed,end)) throw new Error("Selection or settings changed. Review again.");
           const batch=selected.slice(processed,end);
           confirmation?.revalidate?.();
-          const submissionId=snapshot?.reviewRecovery?await checkpointSubmission(batch):undefined;
+          const draftId=snapshot?.reviewRecovery?await checkpointSubmission(batch):undefined;
+          const submissionId=draftId || (recovery?newPageToken():undefined);
           try{
             if(submissionId || confirmation?.batch){
               if(!settingsCurrent() || !unchanged(processed,end)) throw new Error("Selection or settings changed. Review again.");
@@ -10959,7 +11339,7 @@ async function submit(stream,confirmation,request){
             }
             reply=await send({op:confirmation?.upgrade?"upgrade":"submit",upgrade:confirmation?.upgrade,
               version:3,approved:true,destination,folderId,folderVersion,routeVersion,submissionId,
-              ...reviewed,rows:batch});
+              ...reviewed,rows:recovery?batch.map((item,i)=>({...item,recoveryKey:recovery[processed+i].recoveryKey})):batch});
           }catch(error){
             if(submissionId && !error.offline) finishDraftSubmission(submissionId);
             if(!keepReview || !error.offline) throw error;

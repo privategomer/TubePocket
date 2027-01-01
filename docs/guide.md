@@ -125,7 +125,7 @@ Open **Tags & metadata** to check the video’s author, uploader, site and dates
 
 An explicit playlist review adds the playlist’s own tags to each video's detected tags, up to 100 distinct tags per video. The video’s tags come first. Check **Tags & metadata** to remove a label on one video. **Paste links** and **Collect tabs** review individual videos without importing a playlist's tags.
 
-In **Videos → Actions**, choose **Filename pattern** or **Edit review tags**. **Settings → Folders & filenames** opens the same filename editor. Switching editors keeps your unfinished input. The tag editor is available when at least one video is ready.
+In **Videos → Actions**, choose **Filename pattern** or **Edit review tags**. In **Settings → Folders & filenames**, expand **Filename pattern** to open the same editor. Nested sections start folded. Choose **Expand all settings** to open them together or **Fix setting** to jump to an invalid field. Switching editors keeps your unfinished input. The tag editor is available when at least one video is ready.
 
 Under **Videos → Actions → Filename pattern**, start with `{title}` or click a field in **Tags & metadata** to insert it. Try `{author||uploader||site}-{title}{? ({date})} [{quality}]`. A fallback chain uses the first available nonblank value. With Pink Floyd as the author and Time as the title, a 1080p file could be named `Pink Floyd-Time (1973-03-01) [1080p].mp4`. When the date is missing, the complete optional group, including its space and parentheses, is omitted. If a required field is missing, its existing `Unknown` behavior remains. **Filename preview** follows the same rules as saved names, before destination length limits and collision numbering.
 
@@ -152,6 +152,17 @@ To route **Comfortably Numb** to a different folder, merge `The Wall` on that vi
 The removal survives later review edits, including changes to the value of a removed key. Merge the tag back on that video to add it again, or choose **Reset item tags** to discard all of that video's edits. Once you queue a video, its destination stays fixed.
 
 ## Queue and recovery
+
+1. In a normal Firefox window, choose **Queue → Resume saved queue**. This works even with **Saved queue** folded. TubePocket checks recent receipts, sources, qualities, destinations and file matches. You can cancel the checks without starting anything. Your open Videos review stays in place
+2. Check the selected downloads, upgrades, retries and permanent removals. Clear any items you want to leave alone. Where offered, choose a folder, confirm a changed quality or clear the removal option to keep the originals. Choose **Start selected** to run the confirmed work, including selected paused items
+
+The queue can stay paused for other jobs. Excluded items and unresolved choices remain available. If a source has changed or an original cannot be identified safely, check the message next to that item. Reopen its original tab if needed. **Stop** during submission leaves already accepted work in Queue.
+
+For example, if you approve 100 upgrades and submission stops after 37 reach Queue, the helper keeps the other 63 choices too. Completed, cancelled and deliberately skipped items drop out. A checked draft entry or a newly detected video on the current page does not join the batch. Older queues may lack destination or removal choices. Check the proposed folder. Originals stay in place unless you confirm removal after a fresh check. Removal after a verified upgrade is permanent.
+
+A running helper can reuse eligible partial data. When the helper exits, it discards partial data and retry tickets. After restart the helper needs fresh approval and transfers start from the beginning. Before returning to an older build, finish any recoveries you need. An older helper can drop newer upgrade and destination details when it saves the queue.
+
+Each tab keeps its lower controls in view below the artwork. Scroll the lower bar to reach expanded options on a short panel. Completed filters, upgrade actions and the folder button stay at the top.
 
 After the last byte or stream segment arrives, the next waiting transfer can start during assembly, verification, tagging or saving. TubePocket allows up to two extra jobs for processing, or one with a single download slot. A replacement transfer gets priority when a slot opens. **Transfer details** shows transfer, processing and recovery times.
 
@@ -180,13 +191,13 @@ If assembly or timing verification fails, the helper can use the remaining refre
 
 If a draft is waiting after a reload, choose **Queue → Saved queue → Resume review**. TubePocket opens Videos, checks outstanding queue receipts and restores your remaining choices. Choose **Review remaining upgrades** to recheck sources and confirm the selection. The saved queue count includes choices still awaiting submission. Opening a review leaves that count unchanged. Each accepted choice leaves the saved list.
 
-After a helper restart, expand **Queue → Saved queue** and choose **Review saved queue**. The heading shows the number of saved choices when folded. Use the batch picker when the list exceeds your review limit. TubePocket checks retained public addresses and restores saved quality, playlist context and tag edits when available. The top of the panel shows progress and **Cancel** while the page stays usable. If you already have videos in review, choose how to proceed in the same panel.
+To work with saved choices in Videos instead, expand **Queue → Saved queue** and choose **Review saved queue**. The heading shows the number of saved choices when folded. Use the batch picker when the list exceeds your review limit. TubePocket checks retained public addresses and restores saved quality, playlist context and tag edits when available. The top of the panel shows progress and **Cancel** while the page stays usable. If you already have videos in review, choose how to proceed in the same panel.
 
 - **Merge into review** keeps your edits, selections and order. New videos appear at the end. If a saved choice differs on a matching video, use the card to apply it individually or keep the current choice
 - **Replace review** discards current review edits and opens the saved batch. Active downloads, waiting jobs and saved choices stay intact
 - **Cancel** keeps the current review. If merging would exceed **Settings → Video quality & review → Maximum videos per review**, cancel and raise the limit or choose replacement
 
-Check recovered videos, tags and destinations, click **Download**, then **Resume queue** if paused. Recovered transfers require fresh approval and start over. **Forget item** removes just one saved choice.
+For this manual review, check videos, tags and destinations, click **Download**, then **Resume queue** if paused. **Forget item** removes just one saved choice.
 
 ### Playable unverified files
 
