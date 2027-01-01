@@ -6372,7 +6372,15 @@ def check_tag_routing(js,click,clickNode,web,request,url,tmp):
             click('work')
             assert paths('entries')==destinations
             click('pause')
-            until(lambda:len(queue.history)==6)
+            try:
+                until(lambda:len(queue.history)==6 or queue.failed)
+                assert not queue.failed
+            except AssertionError:
+                with queue.guard:
+                    raise AssertionError(dict(paused=queue.paused, saved=len(queue.history),
+                        waiting=[job['id'] for job in queue.waiting],
+                        active={key:job['state'] for key,job in queue.active.items()},
+                        failed={key:job['state'] for key,job in queue.failed.items()})) from None
             for i,(folder,name) in enumerate(zip(expected,names)):
                 assert stages[f'tag00{i}']==Path(os.environ.get('TMPDIR') or '/var/tmp').resolve()
                 assert (folder/(name+'.mp4')).read_bytes()==(tmp/'test.mp4').read_bytes()

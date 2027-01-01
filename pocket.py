@@ -1415,6 +1415,11 @@ def clean_abandoned(root):
                 info = os.fstat(fd)
                 if info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
                     continue
+                # A creator locks the directory before writing its marker. A
+                # concurrent scan must not win that lock just after mkdir.
+                # remove_stage rechecks the marker and contents under the lock.
+                if not stat.S_ISREG(os.stat(STAGE_MARKER,dir_fd=fd,follow_symlinks=False).st_mode):
+                    continue
                 fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 remove_stage(path,fd)
             finally:
