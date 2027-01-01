@@ -828,7 +828,9 @@ def check_mixed_recovery(js,click,clickNode,web,request,url,tmp,queue_mouse):
     try:
         request('/url',{'url':url+'/a/video/title'})
         click('toggle')
-        until(lambda:js("return $('work').textContent==='Queue (66)' && $('results').children.length===1"))
+        # The initial media check can replace the provisional card before Queue opens.
+        until(lambda:js("return $('work').textContent==='Queue (66)' && $('results').children.length===1 && "
+                        "!$('save').disabled"))
         js("window.keptCard=$('results').firstElementChild")
         click('work')
         until(lambda:js("return $('resumeSaved').textContent==='Resolve issues (38)'"))
