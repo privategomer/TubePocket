@@ -2,57 +2,43 @@ name: Offline checks
 on:
   push:
     branches: ['feature/**', 'sub/**', 'sync/**', 'worktree-*', main]
-    paths-ignore: ['**.md', 'docs/**']
+    tags: ['*']
   pull_request:
     branches: ['worktree-*', main]
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  release:
+    types: [published]
+  workflow_dispatch:
+
 permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
+
 jobs:
-  test:
-    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'TubePocket main PR offline checks' || github.ref == 'refs/heads/main' && 'Refresh media cache' || 'test' }}
+  checks:
+    name: Selected offline checks
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 75
+    outputs:
+      platform: ${{ steps.changes.outputs.platform }}
+      platform_matrix: ${{ steps.changes.outputs.platform_matrix }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        if: github.ref != 'refs/heads/main'
         with:
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-      - name: Classify the full pull request diff
-        if: github.event_name == 'pull_request'
+          fetch-depth: 0
+      - name: Classify the complete change
         id: changes
         shell: bash
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          merge_base=$(git merge-base "$BASE" "$HEAD")
-          if git diff --quiet --no-renames "$merge_base" "$HEAD" -- . ':(exclude)*.md' ':(exclude)docs/**'; then
-            echo 'Only documentation changed. Skipping application tests.'
-            echo 'docs_only=true' >> "$GITHUB_OUTPUT"
-          else
-            status=$?
-            if [[ $status != 1 ]]; then exit "$status"; fi
-          fi
-      - name: Check JavaScript syntax and contracts
-        if: github.ref != 'refs/heads/main' && steps.changes.outputs.docs_only != 'true'
-        shell: bash
-        run: |
-          node --check pocket.template.js
-          node tests/filename_contract.cjs
-          node tests/review_contract.cjs
-      - name: Check focused Python contracts
-        if: github.event_name == 'push' && github.ref != 'refs/heads/main'
-        shell: bash
-        run: |
-          /usr/bin/python3 -B -m unittest discover -s tests -p 'test_*_contract.py'
+          /usr/bin/python3 -B tests/checks.py --event "$GITHUB_EVENT_NAME" "$GITHUB_EVENT_PATH" |
+            tee -a "$GITHUB_OUTPUT"
       # PR caches are private to that PR. A main push seeds the next PRs.
       - name: Resolve media packages
-        if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request' && steps.changes.outputs.docs_only != 'true'
+        if: steps.changes.outputs.app == 'true' || steps.changes.outputs.state == 'true'
         id: media
         shell: bash
         run: |
@@ -102,17 +88,90 @@ jobs:
           while read -r _ deb; do
             cp "/var/cache/apt/archives/$deb" ffmpeg-debs/
           done < media.sha256
-      - name: Check helper and userscript with synthetic fixtures
-        if: github.event_name == 'pull_request' && steps.changes.outputs.docs_only != 'true'
+      - name: Install media tools
+        if: steps.changes.outputs.app == 'true' || steps.changes.outputs.state == 'true'
+        shell: bash
+        run: sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install native build tools
+        if: steps.changes.outputs.installer == 'true'
+        shell: bash
+        env:
+          MEDIA: ${{ steps.media.outcome }}
+        run: |
+          if [[ "$MEDIA" == skipped ]]; then sudo apt-get update; fi
+          sudo apt-get install -y --no-install-recommends rpm
+          command -v dpkg-deb rpmbuild gpg gpgv
+      - name: Run application, state and installer checks
+        if: steps.changes.outputs.app == 'true' || steps.changes.outputs.state == 'true' || steps.changes.outputs.installer == 'true'
+        shell: bash
+        env:
+          APP: ${{ steps.changes.outputs.app }}
+          STATE: ${{ steps.changes.outputs.state }}
+          INSTALLER: ${{ steps.changes.outputs.installer }}
+          PLATFORM: ${{ steps.changes.outputs.platform }}
+        run: |
+          suites=()
+          if [[ "$APP" == true ]]; then suites+=(app); fi
+          if [[ "$STATE" == true ]]; then suites+=(state); fi
+          if [[ "$INSTALLER" == true ]]; then suites+=(installer); fi
+          options=()
+          if [[ "$PLATFORM" == true ]]; then options+=(--browser-smoke); fi
+          /usr/bin/python3 -B tests/checks.py --run --suite "${suites[@]}" "${options[@]}"
+      - name: Check both pinned Firefox release versions
+        if: ${{ !cancelled() && steps.changes.outputs.app == 'true' && steps.changes.outputs.platform == 'true' && steps.media.outcome == 'success' }}
+        shell: bash
+        run: /usr/bin/python3 -B tests/checks.py --pinned-firefox
+      - name: Check documentation
+        if: ${{ !cancelled() && steps.changes.outputs.docs == 'true' }}
+        shell: bash
+        run: /usr/bin/python3 -B tests/checks.py --run --suite docs
+
+  platforms:
+    name: Platform acceptance (${{ matrix.image }})
+    needs: checks
+    if: ${{ !cancelled() && needs.checks.outputs.platform == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        image: ${{ fromJSON(needs.checks.outputs.platform_matrix || '[]') }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install the container runner and media fixture encoders
         shell: bash
         run: |
-          sudo apt-get install -y --no-install-recommends ffmpeg
-          # Keep the shared Firefox session sequence intact. The remaining cases
-          # already start fresh profiles and can follow Python in a second process.
-          /usr/bin/python3 -B -u tests/browser_check.py --core-only &
-          core=$!
-          status=0
-          /usr/bin/python3 -B -m unittest discover -s tests -q || status=$?
-          /usr/bin/python3 -B -u tests/browser_check.py --fresh-only || status=$?
-          wait "$core" || status=$?
-          exit "$status"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman ffmpeg
+      - name: Run native lifecycle and codec acceptance
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: bash tests/platform_check.sh "$IMAGE"
+
+  test:
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 'TubePocket main PR offline checks' || 'Offline acceptance' }}
+    needs: [checks, platforms]
+    if: ${{ always() && (github.event_name != 'push' || !github.event.deleted) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require success for every selected category
+        shell: bash
+        env:
+          CHECKS: ${{ needs.checks.result }}
+          PLATFORMS: ${{ needs.platforms.result }}
+          PLATFORM_SELECTED: ${{ needs.checks.outputs.platform }}
+        run: |
+          printf 'Selected checks %s · platforms selected %s · platforms %s\n' \
+            "$CHECKS" "$PLATFORM_SELECTED" "$PLATFORMS"
+          [[ "$CHECKS" == success ]]
+          case "$PLATFORM_SELECTED" in
+            true) [[ "$PLATFORMS" == success ]] ;;
+            false) [[ "$PLATFORMS" == skipped ]] ;;
+            *) exit 1 ;;
+          esac
