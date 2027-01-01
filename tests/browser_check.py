@@ -3635,7 +3635,7 @@ def check_streams(js,click,clickNode,queue,net):
     until(lambda:js("return !$('reviewHls').disabled && $('hlsSource').options.length===4"))
     labels=js("return Array.from($('hlsSource').options,o=>o.text.split(' · ')[0])")
     assert labels==['1080p','720p','480p','Unknown quality'],labels
-    assert js("return getComputedStyle($('hlsSource')).color===getComputedStyle(root.querySelector('section')).color")
+    assert js("return getComputedStyle($('hlsSource')).color==='rgb(156, 220, 255)'")
     assert js("return $('reviewHls').textContent==='Check 1080p' && $('save').disabled && $('save').textContent==='Download selected'")
     assert js("return !$('directHeading') && $('results').firstElementChild===$('hls') && $('results').children.length===2 && $('results').textContent.includes('Available resolutions')")
     assert js("return !$('detection').open && !$('options').open && $('player').hidden")
