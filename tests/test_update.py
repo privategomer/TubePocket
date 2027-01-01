@@ -34,6 +34,8 @@ class SimulatedEngine:
     def restore(self, state):
         self.calls.append('restore')
         self.state = state
+        if state.running:
+            return dict(version=pocket.VERSION, sessionError=False)
 
 
 class Updates(unittest.TestCase):
@@ -53,8 +55,8 @@ class Updates(unittest.TestCase):
         (self.private/'key').write_text('a'*64)
         (self.private/'nested'/'empty').mkdir(parents=True)
         (self.private/'nested/state').write_bytes(b'\x00\xff')
-        (self.private/'limits.json').write_text('{"folder":"/synthetic"}')
-        (self.private/'history.json').write_text('{"a":[100]}')
+        (self.private/'limits.json').write_text('{"folder":"/synthetic","minimum":720,"parallel":2,"kib":0,"metadata":true}')
+        (self.private/'history.json').write_text('{"a":{"saved":[100]}}')
         subprocess.run(['/usr/bin/python3','-B','pocket.py','prepare'], cwd=self.root,
                        check=True, capture_output=True)
         self.original = update.inventory(self.root)
@@ -83,7 +85,7 @@ class Updates(unittest.TestCase):
             self.assertEqual(update.verify_backup(self.update.original), self.original)
             self.assertFalse(self.update.work.exists())
             self.assertEqual((self.private/'key').read_bytes(), b'a'*64)
-            self.assertEqual((self.private/'limits.json').read_text(), '{"folder":"/synthetic"}')
+            self.assertEqual((self.private/'limits.json').read_text(), '{"folder":"/synthetic","minimum":720,"parallel":2,"kib":0,"metadata":true}')
             script = (self.root/update.SCRIPT).read_text()
             identifier = (self.root/update.BUILD).read_text().strip()
             builds.add(identifier)
@@ -93,7 +95,7 @@ class Updates(unittest.TestCase):
             self.assertRegex(script, r'// @version +'+re.escape(pocket.VERSION)+r'\n')
             self.assertIn('// test build ' + tag, script)
             self.assertIn('a'*64, script)
-            (self.private/'history.json').write_text('{"a":[100,200]}')
+            (self.private/'history.json').write_text('{"a":{"saved":[100,200]}}')
             (self.private/'extra').write_text(tag)
             (self.private/'nested/state').unlink(missing_ok=True)
             self.engine.state = (engine.Startup(True, True, True) if tag == 'A' else
@@ -105,7 +107,7 @@ class Updates(unittest.TestCase):
         self.assertEqual(self.engine.state, engine.Startup(running=True))
         recovered, = self.update.state.glob('recovered-*')
         self.assertEqual((recovered/'extra').read_text(), 'C')
-        self.assertEqual((recovered/'history.json').read_text(), '{"a":[100,200]}')
+        self.assertEqual((recovered/'history.json').read_text(), '{"a":{"saved":[100,200]}}')
         self.assertFalse((recovered/'pocket.py').exists())
         with self.assertRaisesRegex(update.UpdateError, 'No protected original'):
             self.update.run()
@@ -239,3 +241,117 @@ class Updates(unittest.TestCase):
         self.assertEqual(self.engine.state, previous)
         self.assertFalse(self.update.resume.exists())
         self.assertTrue((self.root/update.BUILD).exists())
+
+    def test_dev_return_preserves_new_private_files_and_refuses_stale_identity(self):
+        self.update.run(self.package())
+        dev = (self.root/update.BUILD).read_text().strip()
+        self.assertEqual((self.update.state/'stable-floor').read_text().strip(), pocket.VERSION)
+        (self.private/'recent').write_text('keep this')
+        local = self.private/'themes'/'example'
+        shutil.copytree(self.root/'art'/'professional',local)
+        before = pocket.themes(self.root, local=True)
+        self.assertIn('example',before)
+        stable = self.package('release')
+        digest = update.checksum(stable)
+        with patch.object(engine,'Engine',return_value=self.engine):
+            with self.assertRaisesRegex(update.UpdateError,'changed'):
+                update.apply_stable(self.root,stable,digest,expected_identity=(pocket.VERSION,''))
+            with self.assertRaisesRegex(update.UpdateError,'Return to stable'):
+                update.apply_stable(self.root,stable,digest)
+            update.apply_stable(self.root,stable,digest,expected_identity=(pocket.VERSION,dev))
+        self.assertFalse((self.root/update.BUILD).exists())
+        self.assertNotIn(' · Dev ',gzip.decompress(base64.b64decode(re.search(
+            r'const packed="([^"]+)";',(self.root/update.SCRIPT).read_text())[1])).decode())
+        self.assertEqual((self.private/'recent').read_text(),'keep this')
+        self.assertEqual(pocket.themes(self.root, local=True), before)
+        self.assertNotIn('private/themes', (self.root/update.SCRIPT).read_text())
+        self.assertEqual(update.verify_backup(self.update.original),self.original)
+
+    def test_stable_activation_failure_restores_previous_runtime(self):
+        previous = self.engine.state
+        restore = self.engine.restore
+        attempts = []
+        def activate(state):
+            attempts.append(state)
+            if len(attempts)==1:
+                raise engine.ControlError('failed to start')
+            restore(state)
+        with patch.object(self.engine,'restore',side_effect=activate):
+            with self.assertRaisesRegex(update.UpdateError,'Restored the previous runtime'):
+                self.update.install(update.read_package(self.package()),stable=True)
+        self.assertEqual(attempts,[previous,previous])
+        self.assertEqual(update.inventory(self.root),self.original)
+        self.assertEqual(self.engine.state,previous)
+        self.assertFalse(self.update.resume.exists() or self.update.transaction.exists())
+
+    def test_retired_theme_files_only_and_exact_restore(self):
+        extra = self.root/'art/lololol/keep.txt'
+        extra.parent.mkdir(exist_ok=True)
+        extra.write_text('unrelated')
+        if (self.source/'art/lololol').is_dir():
+            shutil.rmtree(self.source/'art/lololol')
+        self.update.install(update.read_package(self.package()),stable=True)
+        self.assertEqual(list(extra.parent.iterdir()),[extra])
+        self.assertEqual(extra.read_text(),'unrelated')
+        self.update.run()
+        self.assertEqual(update.inventory(self.root),self.original)
+        self.assertEqual(extra.read_text(),'unrelated')
+
+    def test_failed_activation_restores_current_data_and_retains_failed_writes(self):
+        self.update.install(update.read_package(self.package('first')), stable=True)
+        history = self.private/'history.json'
+        history.write_text('{"a":{"saved":[100,200]}}')
+        before = update.inventory(self.root)
+        restore = self.engine.restore
+        attempts = []
+        def failed_migration(state):
+            attempts.append(state)
+            if len(attempts)>1:
+                return restore(state)
+            history.write_text('incomplete migration')
+            (self.private/'new-file').write_text('retain')
+            raise engine.ControlError('Startup failed')
+        with patch.object(self.engine, 'restore', side_effect=failed_migration):
+            with self.assertRaisesRegex(update.UpdateError, 'Restored the previous runtime'):
+                self.update.install(update.read_package(self.package('second')), stable=True)
+        self.assertEqual(update.inventory(self.root), before)
+        self.assertEqual(update.verify_backup(self.update.original), self.original)
+        failed, = self.update.state.glob('recovered-*')
+        self.assertEqual((failed/'history.json').read_text(),'incomplete migration')
+        self.assertEqual((failed/'new-file').read_text(),'retain')
+        self.assertFalse(self.update.resume.exists() or self.update.transaction.exists())
+
+    def test_idle_activation_proves_new_queue_replies_before_retiring_undo(self):
+        # Rendering succeeds but this helper dies before serving any requests.
+        previous = self.engine.state = engine.Startup(True, True, True)
+        helper = self.source/'pocket.py'
+        source = helper.read_text()
+        self.assertIn('server.key = pairing_key()', source)
+        helper.write_text(source.replace('server.key = pairing_key()', 'raise SystemExit(7)'))
+        with self.assertRaisesRegex(update.UpdateError, 'activation|Activation'):
+            self.update.install(update.read_package(self.package()), stable=True)
+        self.assertEqual(update.inventory(self.root), self.original)
+        self.assertEqual(self.engine.state, previous)
+        self.assertFalse(self.update.resume.exists() or self.update.transaction.exists())
+
+    def test_idle_socket_must_start_installed_version_and_recover_after_interrupt(self):
+        previous = self.engine.state = engine.Startup(True, True, True)
+        with patch.object(self.engine, 'restore', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.update.install(update.read_package(self.package()), stable=True)
+        self.assertTrue((self.update.work/'undo').exists())
+        restore = self.engine.restore
+        attempts = []
+        def mismatched(state):
+            attempts.append(state)
+            if len(attempts) == 1:
+                self.assertTrue((self.update.work/'undo').exists())
+                return dict(version='1.9.0', sessionError=False)
+            return restore(state)
+        with patch.object(self.engine, 'restore', side_effect=mismatched):
+            with self.assertRaisesRegex(update.UpdateError,'Restored the previous runtime'):
+                self.update.recover()
+        self.assertEqual(attempts, [engine.Startup(True,True,True,True),previous])
+        self.assertEqual(update.inventory(self.root), self.original)
+        self.assertEqual(self.engine.state, previous)
+        self.assertFalse(self.update.resume.exists() or self.update.transaction.exists())

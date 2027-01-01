@@ -1,0 +1,12 @@
+TubePocket
+Copyright (c) 2026 privategomer and the respective contributors.
+
+The Freely Given License 1.0 covers TubePocket software, tests, documentation
+and its bundled original artwork, including Professional, Ooh la la and lololol.
+The guide uses synthetic examples. Referenced works and third-party marks retain
+their respective rights. The guide includes no recordings or footage.
+
+Firefox, Tampermonkey, FFmpeg, Python, GTK, GnuPG, systemd and optional yt-dlp
+are independently distributed under their own terms.
+Matching editable source and build instructions accompany each release at
+https://github.com/privategomer/TubePocket/releases

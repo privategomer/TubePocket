@@ -10,9 +10,10 @@ function section(first,last){
   return source.slice(start,end);
 }
 
-async function measure(count,ms,{delay=1000,mixed=false,direct=false,slow=false,retry=false,resume=0}={}){
-  let now=0,peak=0,active=0,readyAt,complete=false,metrics;
-  const timers=new Set(),starts=[],renders=[],nodes={};
+async function measure(count,ms,{delay=1000,mixed=false,direct=false,slow=false,retry=false,resume=0,
+    playlistSaved=0,reviewAll=false,reload=false,historyInterruption=null}={}){
+  let now=0,peak=0,active=0,readyAt,complete=false,metrics,finishLateHistory,stoppedAfterHistory=false;
+  const timers=new Set(),starts=[],renders=[],nodes={},historyBatches=[];
   const $=id=>nodes[id]??={querySelectorAll:()=>[]};
   $("rights").checked=$("hls").hidden=true;
   $("pattern").checkValidity=()=>true;
@@ -27,7 +28,7 @@ async function measure(count,ms,{delay=1000,mixed=false,direct=false,slow=false,
     Math:Object.assign(Object.create(Math),{random:()=>.5}),$,inspection:0,online:true,current:"page",
     location:{href:"page"},panel:{},document:{},reviewTags:{},mode:"group",mergedReview:false,
     reviewFilter:"all",hlsRequest:null,bulkCheck:null,inspectingCopies:0,reviewTagBusy:false,
-    submitting:false,suspended:false,tabSupport:true,hlsRow:null,reviewDraft:{},
+    busy:false,submitting:false,suspended:false,tabSupport:true,hlsRow:null,reviewDraft:{},scanning:null,
     snapshot:{settings:{rights:true,reviewDelayMs:delay,compareFolders:[]},destination:{path:"/demo"},
       reviewDiagnostics:true,reviewRecovery:true,discovery:true},
     streamPicked:()=>false,pageJob:noop,privateWindow:()=>false,autoEnabled:()=>false,reviewDraftBlocks:()=>false,
@@ -37,6 +38,16 @@ async function measure(count,ms,{delay=1000,mixed=false,direct=false,slow=false,
     priorFor:()=>null,confirmedQuality:row=>row.matchQuality,upgradeTarget:row=>row.best,
     candidateReview:()=>({}),appendReview:row=>{view.rows.push(Object.assign(row,{routeBox:{},output:{}}));renders.push(row.info.id);},
     send:async data=>{
+      if(data.op==="playlistHistory"){
+        const ids=data.pages.map(page=>Number(new URL(page).pathname.split("/").at(-1)));
+        historyBatches.push(ids);
+        if(historyBatches.length===historyInterruption?.failAt) throw new Error("Fixture history read failed");
+        if(historyBatches.length===historyInterruption?.stopAt){
+          view.scanning.abort("stop-review");
+          return new Promise(resolve=>finishLateHistory=()=>resolve({previouslyDownloaded:ids.map((_,i)=>i)}));
+        }
+        return {previouslyDownloaded:ids.flatMap((id,i)=>id<playlistSaved?[i]:[])};
+      }
       assert.equal(data.op,"previewRoutes");
       return {routes:data.rows.map(()=>({options:[{choice:"folder"}]}))};
     },
@@ -62,14 +73,63 @@ async function measure(count,ms,{delay=1000,mixed=false,direct=false,slow=false,
     section("function needsPageLookup(","async function checkVideo(")+
     section("async function review(list,group=",'click($("save"),')+
     section("const providerRefusalStatuses=","function safeDraftSource("),view);
-  const list=Array.from({length:count},(_,i)=>({
+  let list=Array.from({length:count},(_,i)=>({
     url:"https://"+(mixed && i%2?"other":"one")+".example/watch/"+i,ext:direct?"mp4":undefined
   }));
+  const previouslyDownloaded=reviewAll?0:playlistSaved;
+  const messages=[];
+  if(playlistSaved){
+    view.snapshot.settings.skipSavedPlaylistVideos=true;
+    view.snapshot.seen=Object.fromEntries(list.slice(0,playlistSaved).map((_,i)=>[String(i),0]));
+    view.snapshot.qualityHistory={0:{unknown:true}};
+    view.videoPageURL=url=>new URL(url);
+    view.location.protocol="https:";
+    view.loadedVideos=async()=>{
+      if(historyInterruption?.stopAfterHistory && !stoppedAfterHistory){
+        stoppedAfterHistory=true;
+        view.scanning.abort("stop-review");
+      }
+      return new Map([[String(resume),{info:{id:String(resume)},best:{height:480},sources:[]}]]);
+    };
+    view.note=message=>messages.push(message);
+    list.reviewAll=reviewAll;
+  }
   const group={pendingLinks:new Map(list.map(item=>[item,item.url])),duplicates:0,ignored:0,ignoredSummary:""};
-  const state=resume?{list,done:new Set(list.slice(0,resume)),pending:group.pendingLinks,heldSites:new Map(),
+  let state=resume?{list,done:new Set(list.slice(0,resume)),pending:group.pendingLinks,heldSites:new Map(),
     href:"page",issues:{noFile:0,streamOnly:0,multiple:0,missingPages:0},skipped:0,held:0,reused:0}:null;
   view.rows=[];
-  const running=view.review(list,group,state).finally(()=>{complete=true;});
+  function restore(done,skipped){
+    vm.runInNewContext(section("function restoreDraftProgress(","function draftReceiptKeys(")+
+      section("function canContinueReview(","click($(\"resumeReview\")"),view);
+    return view.restoreDraftProgress({mode:"page",reviewAll,previouslyDownloaded:skipped,
+      items:list.map((item,i)=>({sourcePage:item.url,done:done(item,i)}))});
+  }
+  if(reload){
+    state=restore((_,i)=>i<previouslyDownloaded+resume,previouslyDownloaded);
+    list=state.list;
+    view.stoppedReview=state;
+    view.stoppedReviewControls();
+    assert.equal($("reviewRemaining").textContent,
+      resume+" of "+(count-previouslyDownloaded)+" reviewed · "+(count-previouslyDownloaded-resume)+" remaining");
+  }
+  if(historyInterruption){
+    const interrupted=view.review(list);
+    if(historyInterruption.failAt) await assert.rejects(interrupted,/Fixture history read failed/);
+    else await interrupted;
+    state=view.stoppedReview;
+    assert(state,"the interrupted playlist can be resumed");
+    const skipped=historyInterruption.skipped;
+    assert.equal(state.done.size,skipped);
+    assert.equal(state.previouslyDownloaded??0,skipped);
+    assert.equal(starts.length,0);
+    if(historyInterruption.restore){
+      const seen=state.done;
+      state=restore(item=>seen.has(item),state.previouslyDownloaded);
+      list=state.list;
+    }
+  }
+  const running=view.review(list,playlistSaved?null:group,state).finally(()=>{complete=true;});
+  finishLateHistory?.();
   running.catch(noop);
   while(!complete){
     await new Promise(setImmediate);
@@ -83,8 +143,20 @@ async function measure(count,ms,{delay=1000,mixed=false,direct=false,slow=false,
   }
   await running;
   assert(peak<=2);
-  assert.deepEqual(Array.from(view.rows,row=>row.info.id),list.slice(resume).map(item=>item.id));
-  assert.equal(metrics.reviewRequests,count-resume+Number(retry));
+  assert.equal(metrics.reviewRequests,count-resume-previouslyDownloaded+Number(retry));
+  assert.deepEqual(Array.from(view.rows,row=>row.info.id),list.slice(resume+previouslyDownloaded).map(item=>item.id));
+  if(historyInterruption){
+    assert.deepEqual(historyBatches,historyInterruption.ranges.map(([start,end])=>
+      Array.from({length:end-start},(_,i)=>start+i)));
+  }else{
+    assert.equal(historyBatches.length,Number(!!playlistSaved && !reviewAll && !reload));
+  }
+  if(playlistSaved){
+    assert.equal(metrics.skipped,previouslyDownloaded);
+    assert.equal(metrics.destinationChecks,count-previouslyDownloaded-resume);
+    if(!reviewAll) assert.match(messages.at(-1),new RegExp(count-previouslyDownloaded+" to review · "+previouslyDownloaded+" previously downloaded"));
+    assert(view.rows.every(row=>row.best.height===720));
+  }
   if(slow){
     assert.equal(renders[0],"1");
     assert.equal(readyAt,1400);
@@ -121,20 +193,64 @@ async function measure(count,ms,{delay=1000,mixed=false,direct=false,slow=false,
     assert(view.rows[0].retryItem);
     assert(starts[1][1]<starts.at(-1)[1]);
   }
-  console.log("Simulation",JSON.stringify({count,ms,delay,mixed,direct,slow,resume,retry,peak,...metrics}));
+  console.log("Simulation",JSON.stringify({count,ms,delay,mixed,direct,slow,resume,retry,playlistSaved,reviewAll,
+    historyBatches:historyBatches.map(batch=>batch.length),peak,...metrics}));
   return now;
+}
+
+async function waitForJitteredPageSlot(){
+  let now=0,calls=0;
+  const view={performance:{now:()=>now},$:()=>({checked:true}),snapshot:{settings:{rights:true}},scanning:null,
+    setTimeout(resolve,delay){now+=delay;resolve();},
+    send:async()=>{
+      if(++calls===1) throw Object.assign(new Error("Waiting"),{issue:{reason:"page_delay",retryAfterMs:30250}});
+      return {ok:true};
+    }};
+  vm.runInNewContext(section("async function sendReview(","async function reviewBest("),view);
+  assert.equal((await view.sendReview({op:"reviewPageSlot"},40000,()=>true)).ok,true);
+  assert.equal(calls,2);
+  assert.equal(now,30250);
+}
+
+async function reviewAllIsOneTime(){
+  const href="http://127.0.0.1/playlist/fixture",handlers=new Map(),overrides=[];
+  const view={location:new URL(href),current:href,playlistIntent:"",playlistLookup:null,online:true,busy:false,
+    page:"videos",mode:"page",stoppedReview:null,mergedReview:false,autoStarted:false,panel:{},
+    snapshot:{settings:{rights:true,skipSavedPlaylistVideos:true}},document:{},singleId:null,hlsSources:[],
+    submitted:"",scanning:null,$:id=>({id,checked:true}),
+    click:(node,handler)=>handlers.set(node.id,handler),members:()=>[{url:href+"/member"}],
+    review:async list=>{overrides.push(list.reviewAll);view.autoStarted=true;}};
+  vm.runInNewContext(section("function startPlaylist(","function canContinueReview("),view);
+  handlers.get("reviewAllVideos")();
+  handlers.get("scan")();
+  assert.deepEqual(overrides,[true,false]);
+  assert.equal(view.snapshot.settings.skipSavedPlaylistVideos,true);
 }
 
 module.exports=async()=>{
   assert.equal(await measure(10,400,{slow:true}),20000);
   assert.equal(await measure(100,400),99400);
   assert.equal(await measure(250,400),249400);
+  assert.equal(await measure(250,400,{playlistSaved:238}),11400);
+  assert.equal(await measure(250,400,{playlistSaved:238,reviewAll:true}),249400);
+  assert.equal(await measure(250,400,{playlistSaved:238,resume:1,reload:true}),10400);
+  assert.equal(await measure(4,400,{playlistSaved:3,reviewAll:true,resume:1,reload:true}),2400);
+  assert.equal(await measure(250,400,{playlistSaved:238,
+    historyInterruption:{stopAt:1,skipped:0,ranges:[[0,250],[0,250]]}}),11400);
+  assert.equal(await measure(300,400,{playlistSaved:288,
+    historyInterruption:{stopAt:2,skipped:256,restore:true,ranges:[[0,256],[256,300],[256,300]]}}),11400);
+  assert.equal(await measure(250,400,{playlistSaved:238,
+    historyInterruption:{failAt:1,skipped:0,ranges:[[0,250],[0,250]]}}),11400);
+  assert.equal(await measure(250,400,{playlistSaved:238,
+    historyInterruption:{stopAfterHistory:true,skipped:238,ranges:[[0,250]]}}),11400);
   assert.equal(await measure(100,4000,{mixed:true}),200000);
   assert.equal(await measure(100,0,{direct:true}),0);
   assert.equal(await measure(359,400,{delay:250}),89900);
   assert.equal(await measure(359,400,{resume:300}),58400);
   assert.equal(await measure(3,400,{delay:30000}),60400);
   await measure(4,400,{retry:true,mixed:true});
+  await waitForJitteredPageSlot();
+  await reviewAllIsOneTime();
   console.log("PASS: virtual pacing, two slots, deferred timeout retry, order and early readiness");
 };
 if(require.main===module) module.exports().catch(error=>{console.error(error);process.exitCode=1});

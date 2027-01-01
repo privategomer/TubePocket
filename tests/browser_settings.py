@@ -9,7 +9,7 @@ REVIEW_LIMIT_PATH = "Settings → Video quality & review → Advanced → Maximu
 
 
 SECTIONS = ('connection', 'settingsDownloads', 'settingsFolders', 'settingsDuplicates', 'settingsTags',
-            'settingsAppearance', 'settingsPerformance', 'settingsPrivacy')
+            'settingsAppearance', 'settingsPerformance', 'settingsUpdates', 'settingsPrivacy')
 
 
 def check_settings(js, click, click_node, request, queue, until, capture, *, preview=False):
@@ -122,13 +122,27 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         def temporary_status():
             return js("return $('temporaryStatus').innerText")
         assert js("return $('temporaryFolder').value==='' && $('temporaryFolder').labels[0].textContent.includes('Temporary processing folder')")
+        assert js("""const download=$('folder'),temporary=$('temporaryFolder');
+            const style=n=>getComputedStyle(n);
+            return ['backgroundColor','borderRadius','borderTopWidth','paddingInlineStart'].every(
+                key=>style(download)[key]===style(temporary)[key]) && temporary.placeholder==='Use helper default'""")
         assert automatic in temporary_status() and any(word in temporary_status().lower() for word in ('available','free')),temporary_status()
+        type_value('temporaryFolder','relative/path')
+        until(lambda:js("""return $('temporaryFolder').getAttribute('aria-invalid')==='true' &&
+            $('temporaryFolder').getAttribute('aria-describedby').includes('temporaryFolderError') &&
+            $('temporaryFolderError').textContent.includes('absolute path')"""))
+        assert queue.config['temporaryFolder']==''
         with tempfile.TemporaryDirectory(prefix='processing space ') as override:
             type_value('temporaryFolder',override)
-            until(lambda:queue.config['temporaryFolder']==override and override in temporary_status())
+            until(lambda:queue.config['temporaryFolder']==override and override in temporary_status() and
+                  js("return $('temporaryFolderError').hidden && $('temporaryFolder').getAttribute('aria-invalid')==='false'"))
             type_value('temporaryFolder','')
             until(lambda:queue.config['temporaryFolder']=='' and override not in temporary_status() and automatic in temporary_status())
         print('PASS · Temporary processing location, free space, override and automatic selection')
+        assert js("""const label=$('metadata').labels[0], help=$('metadataHelp');
+            return label.textContent.includes('Save metadata in a separate JSON file') &&
+                $('metadata').getAttribute('aria-describedby')===help.id &&
+                ['Example.mp4','Example.json','independently of embedded metadata'].every(text=>help.textContent.includes(text))""")
         assert js("return !$('options').open")
         click_node('#options > summary')
         field=js("return $('pattern')")
@@ -240,6 +254,16 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         assert js("""return $('expandSettings').textContent==='Expand all settings' &&
             [...$('settingsGroups').children].every(fold=>!fold.open) && !$('nestedFold').open && $('hiddenFold').open""")
         js("$('dynamicFold').remove()")
+        old=js("const v=$('version'), orig=v.textContent; v.textContent='v0.0.1'; return orig")
+        click_node('#settingsUpdates > summary')
+        until(lambda:js("return !$('browserUpdate').hidden && $('warning').textContent.includes('Browser update required')"))
+        assert js("return $('browserUpdate').textContent.includes('Tampermonkey') && $('updateVersions').textContent.includes('Installed')")
+        js("$('version').textContent="+json.dumps(old))
+        click_node('#settingsUpdates > summary')
+        click_node('#settingsUpdates > summary')
+        until(lambda:js("return $('browserUpdate').hidden && !$('warning').textContent.includes('Browser update required')"))
+        click_node('#settingsUpdates > summary')
+        print('PASS · mismatched browser script prompts replacement and matching script clears it')
         click_node('#settingsPrivacy > summary')
         for field,on,off in [('diagnostics','Private events on','Private events off'),
                              ('retryHls','Site-name retry on','Site-name retry off')]:

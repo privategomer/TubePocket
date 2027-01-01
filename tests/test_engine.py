@@ -139,6 +139,23 @@ class EngineChecks(unittest.TestCase):
         self.prepare.assert_not_called()
         self.client.assert_not_called()
 
+    def test_fedora_shutdown_policy_never_authorizes_a_service_override(self):
+        vendor = '/usr/lib/systemd/user/service.d/10-timeout-abort.conf'
+        policy = '# systemd policy\n[Service]\nTimeoutStopFailureMode=abort\n'
+        info = Mock(st_mode=0o100644, st_uid=0)
+        with patch.object(Path, 'lstat', return_value=info), patch.object(Path, 'read_text', return_value=policy) as read:
+            self.assertTrue(engine.supported_overrides(self.service, vendor))
+            self.assertFalse(engine.supported_overrides(self.listener, vendor))
+            self.assertFalse(engine.supported_overrides(self.service, vendor+' /another.conf'))
+            self.assertFalse(engine.supported_overrides(self.service, None))
+            read.return_value += 'ExecStart=/another\n'
+            self.assertFalse(engine.supported_overrides(self.service, vendor))
+            read.return_value = policy
+            info.st_uid = 1000
+            self.assertFalse(engine.supported_overrides(self.service, vendor))
+            info.st_uid, info.st_mode = 0, 0o100666
+            self.assertFalse(engine.supported_overrides(self.service, vendor))
+
     def test_real_controller_preserves_idle_and_suspended_mode(self):
         self.active = False
         for enabled in (True, False):
@@ -165,6 +182,30 @@ class EngineChecks(unittest.TestCase):
             start.assert_called_once()
             self.assertIn('serve', start.call_args.args[0])
         self.assertFalse(self.changes)
+
+    def test_uncommitted_activation_does_not_accept_browser_work(self):
+        state = engine.state_directory(self.root)
+        (state/'resume.json').write_text(json.dumps(dict(phase='applied',privateUndo=True)))
+        server = Mock()
+        server.queue = pocket.Queue(self.root/'library', prefs=self.private/'limits.json')
+        server.queue.draft_error = True
+        self.assertTrue(server.queue.control(b'status')['sessionError'])
+        self.assertIn('error',server.queue.control(b'update'))
+        with patch.object(engine.socket, 'socket') as socket_factory, patch.object(engine, 'peer'):
+            listener = socket_factory.return_value.__enter__.return_value
+            channel = listener.accept.return_value = (Mock(), None)
+            channel[0].__enter__ = Mock(return_value=channel[0])
+            channel[0].__exit__ = Mock(return_value=False)
+            channel[0].recv.return_value = b'update'
+            def select(readers, *args):
+                self.assertEqual(readers,[listener])
+                self.assertFalse((state/'transaction.json').exists())
+                (state/'transaction.json').write_text('{}')
+                return [listener], [], []
+            with patch.object(engine.select,'select',side_effect=select):
+                engine.serve(server,self.root)
+        server.handle_request.assert_not_called()
+        self.assertTrue(server.queue.stopping)
 
     def test_shutdown_guard_and_late_submission(self):
         queue = pocket.Queue(self.root/'library', prefs=self.private/'limits.json')

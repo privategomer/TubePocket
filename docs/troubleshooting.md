@@ -1,13 +1,32 @@
 # TubePocket troubleshooting
 
-[Install and common tasks](../README.md) · [Settings and controls](guide.md)
+[Install and common tasks](../README.md) · [Settings reference](settings.md)
+
+## Installation and codecs
+
+- Install the package for your distribution through its software installer. Check [supported Ubuntu, Fedora and Firefox versions](RELEASE.md#supported-versions)
+- Open **TubePocket** from Applications and choose **Set up TubePocket**. If the setup check identifies a missing decoder, check the FFmpeg codecs available for your distribution and repeat setup after installing the needed support
+- If downloading works but saving fails, check **Queue → Transfer details** for the failed stage. Check free space on the temporary processing and download filesystems. The download folder must also support hard links
 
 ## Helper connection
 
-- If **Settings → Connection & permissions** shows **Offline**, confirm the paired script came from this installation. Run `python3 pocket.py status` in the project folder. This leaves an idle listener asleep. **Suspended** means you need `python3 pocket.py start`
-- Check on-demand startup with `systemctl --user status tubepocket.socket tubepocket.service`. A listening socket and an idle service are normal
-- If two folders exist, use `systemctl --user cat tubepocket.service tubepocket.socket` to identify the registered script and port. Run commands from that folder. If they disagree, leave both folders intact. Never kill an unknown listener to free the port
-- During owner maintenance, finish jobs and retries, close panels and stop the registered engine. Verify that the listener and service are inactive and the socket disabled. To change folders, keep copies of the generated units outside the user unit directory, remove only those verified units from the search path and run `systemctl --user daemon-reload`. Run `python3 pocket.py enable` from the preferred original folder for on-demand use, or `python3 pocket.py start` for manual use. Check the registered path, pairing, destination, history and pending work before retiring the other copy. Preserve its files
+- For **Offline**, open **TubePocket** from Applications and check the installation status. Choose **Repair installation** if reported. Make sure the only enabled TubePocket entry in Tampermonkey contains the local script from **Copy paired script**, then reload the affected tabs
+- For **Download folder unavailable**, mount the drive or network share and choose **Settings → Connection & permissions → Check download folder again**. For more about a rejected route or comparison folder, see [Folders and files](#folders-and-files)
+- The native installation starts the helper on demand. A listening user socket and an idle helper service are normal. For a manually managed installation, use `python3 pocket.py status` in its installation folder. **Suspended** means you need `python3 pocket.py start`
+- If there are two installations, check which path is registered before generating another paired script or changing the service. For a diagnosis, `systemctl --user cat tubepocket.service tubepocket.socket` identifies the registered executable and listener. Keep both folders until you have identified the installation with your history and pending choices
+
+## Updates and repair
+
+| What you see | What to do |
+| --- | --- |
+| **Ready when idle** | Let active transfers, reviews and processing finish. Check for paused transfers with partial data or outstanding retries before resuming the update |
+| **Native package required** | Install the current [Ubuntu or Fedora package](../README.md) through your software installer, then open the assistant |
+| **Browser update required** | Open **TubePocket** from Applications, choose **Copy paired script**, replace the entire existing Tampermonkey entry and reload Firefox tabs |
+| **Update failed** | Read the details in **Settings → Updates** and check the last entry in **Update history**. Fix the reported issue, confirm the current installation is connected and choose **Check now** |
+| Interrupted setup or repair | Open the desktop assistant and choose **Repair installation**. When it finishes, check the helper connection and installed version before resuming work |
+| **Development build** | Use **Return to stable** when ready, or [restore a protected snapshot](development.md#restore-the-original-snapshot) if you need the exact earlier runtime and private data |
+
+For complete update, browser replacement and removal instructions, see [Maintain TubePocket](guide.md#maintain-tubepocket).
 
 ## Development builds
 
@@ -15,7 +34,7 @@
 - Run `python3 -I /path/to/new-kit/deploy.py` from the existing paired installation. The command checks the selected folder against any registered systemd units. A conflict leaves both copies alone. An older on-demand helper has up to 90 seconds to go idle. An older manual helper must be stopped using its own command after jobs finish. The script never kills an unidentified listener
 - Leave the installed files in place before deploying. The verified backup includes the exact program files present before replacement. If the original had no updater, rollback removes the added tools. Keep the kit until you have checked the restored installation
 - If the installation already has the updater, the standalone archive commands `python3 update.py package TubePocket-dev.tar.gz` in the development source and `python3 update.py apply TubePocket-dev.tar.gz` in the paired folder remain available
-- [Apply or roll back](../README.md#test-a-development-build-in-place) with a healthy queue and space for the original runtime, private data and temporary staging. Private data must be local ordinary files and folders on the same filesystem. Keep linked files and media collections outside these directories
+- [Apply or roll back](development.md#deploy-to-your-paired-installation) with a healthy queue and space for the original runtime, private data and temporary staging. Private data must be local ordinary files and folders on the same filesystem. Keep linked files and media collections outside these directories
 - If interrupted, leave the folder and `.tubepocket/` intact. Fix space or permission errors and repeat the kit command with `--recover` from the same folder. This works even if the installed updater is missing. With a complete installed updater you can also use `python3 update.py recover`. Incomplete replacements are undone. A verified replacement resumes startup restoration. Check the resulting version and paired script before reopening panels. Keep the protected backup until restoration has been verified
 - The protected original is in `.tubepocket/original/`. A successful rollback retires it after verification and keeps the newer private data under `.tubepocket/recovered-…/`. Keep these folders out of reports, shared storage and sync services. Never merge private directories or unpack a development archive over an installation
 
@@ -31,7 +50,7 @@ Deployment replaces runtime files in place and leaves the branch, Git index and 
 
 Run `git check-ignore -v -- .tubepocket/original/sha256 DEV_BUILD` to see which rules apply. If the installed checkout predates those rules, the two entries are `.tubepocket/` and `DEV_BUILD`, each on its own line in `.gitignore`. Preserve existing rules. The kit never updates that file.
 
-Keep development commits in the source checkout. Avoid blanket staging, forced cleanup or restoring individual runtime files in the paired folder. Those operations can expose private state, lose edits or leave the helper and script on different builds. Use [the updater's rollback](../README.md#test-a-development-build-in-place) to end a test series. It restores the files present before the first deployment, including any original local changes. Preserve any edits made since then separately before rolling back.
+Keep development commits in the source checkout. Avoid blanket staging, forced cleanup or restoring individual runtime files in the paired folder. Those operations can expose private state, lose edits or leave the helper and script on different builds. Use [the updater's rollback](development.md#restore-the-original-snapshot) to end a test series. It restores the files present before the first deployment, including any original local changes. Preserve any edits made since then separately before rolling back.
 
 ## Stopping with a paused queue
 
@@ -39,14 +58,8 @@ Keep development commits in the source checkout. Avoid blanket staging, forced c
 
 1. Choose **Pause queue**. Let active reviews, submissions, verification and saving finish. Run `python3 pocket.py status` from the installation folder. Look for **Queue paused** and **0 active**. Resolve any save warning before closing the panels
 2. Run `python3 pocket.py stop`. Older helpers count waiting and held jobs as unfinished even when paused. If yours refuses for that reason, leave the queue paused, quit Firefox completely and allow at least 60 idle seconds. Confirm **Idle** or **Stopped** with `python3 pocket.py status`. If still running, leave the installation intact. For a manual file update, run `python3 pocket.py stop` again once idle to disable on-demand startup
-3. For a development kit, repeat `deploy.py --check` and proceed only when it passes. After [updating](../README.md#update), run `python3 pocket.py start` if the helper stayed stopped
+3. For a development kit, repeat `deploy.py --check` and proceed only when it passes. After [updating](guide.md#maintain-tubepocket), run `python3 pocket.py start` if the helper stayed stopped
 4. Choose **Queue → Resolve issues (N)**. [Check recovered choices](guide.md#queue-and-recovery), verify destinations and permanent removals, then choose **Start selected**. An unfinished Videos draft stays separate
-
-## Updating and restoring a backup
-
-- For a rollback option, back up the stopped installation, including `private/`, in secure storage before replacing the program files
-- If you need to roll back, stop while idle and back up the newer installation separately. Before restoring the earlier program files, change **Videos → Actions → Filename pattern** to a pattern supported by that version, save it, and regenerate the paired script. Then restore the earlier program files and their matching `private/` backup together. Replace the Tampermonkey entry with that backup’s paired script and reload the tabs. New review preferences such as thumbnail display and fixed resolution may not be used by an older helper. Keep the newer backup if you need its settings later
-- Check the pairing, destination, history and pending choices before resuming. Account for files saved since the backup. Keep the newer backup to restore its settings and edits later
 
 ## Review and missing choices
 
@@ -54,6 +67,7 @@ Keep development commits in the source checkout. Avoid blanket staging, forced c
 - If selected videos seem to be missing, read the count beside **Download** and choose **Show selected**. **Select visible** applies only to the current filter. While collection runs, **Download N ready** includes only the checked videos ready when you click
 - If a group download stops partway, choose **Queue → Resolve issues (N)**. The helper checks accepted submissions even if the reply never reached Firefox. Check **Completed** before manually repeating a download
 - If **Make optional** reports invalid syntax, select a complete field fragment and its punctuation, then apply the action again. Optional groups use `{? ... }`, cannot nest, and are included only when all their fields have values. A bad edit does not replace the saved valid pattern
+- If a local panel theme is missing, check that its three files are under the paired runtime's `private/themes/<id>/` folder and that its ID differs from the bundled themes. Open **Settings → Tabs & appearance** again or refresh the tab. [Check the file format and naming rules](settings.md#local-themes)
 - If video artwork does not appear, check **Settings → Tabs & appearance → Show video thumbnails**. It defaults off, and no artwork requests are made while off. When enabled, missing artwork does not prevent download review
 - If **View video** offers several tabs, choose the one you want. A suspended or closed tab may require **Open in new tab**. Confirm Tampermonkey granted `window.focus` after updating
 - Use **Redetect** if the page changed. If a batch misses a source that requires playback, open TubePocket on the original page. Open **Needs attention** and use **Copy URLs** to keep the outstanding links before leaving the review
@@ -100,7 +114,7 @@ Keep development commits in the source checkout. Avoid blanket staging, forced c
 - If a draft cannot be saved, check free space and whether another tab changed it. Preserve an unreadable or newer `private/review-draft.json` before trying a compatible helper and script
 - A similar filename still needs a quality check and confirmation. If several videos match the same path, compare the public source with the file and confirm on the correct card. Use **Needs attention** for unreadable copies and unresolved destinations
 - If **Queue upgrade** or **Queue selected upgrades** reports a missing receipt, check **Queue** and **Completed** before retrying. The helper may have received the request even if Firefox missed the response
-- If **Check quality**, **Add source tags** or **Upgrade** is missing, [update the helper and the Tampermonkey script](../README.md#update), reload the tab and confirm permission in **Settings → Connection & permissions**. Check that FFprobe and FFmpeg are installed. A filename match needs measurement before an upgrade can be offered
+- If **Check quality**, **Add source tags** or **Upgrade** is missing, [update the helper and the Tampermonkey script](guide.md#maintain-tubepocket), reload the tab and confirm permission in **Settings → Connection & permissions**. Check that FFprobe and FFmpeg are installed. A filename match needs measurement before an upgrade can be offered
 - If an upgrade keeps an older file, expand **Upgrade results** on the matching **Completed** card. Compare the tracks and metadata before removing anything yourself. A successful new download can coexist with a retained original
 
 - Reconnect an unavailable download folder and choose **Settings → Connection & permissions → Check download folder again**. Confirm the correct network share is mounted before reselecting **Settings → Folders & filenames → Download folder**
@@ -113,6 +127,14 @@ Keep development commits in the source checkout. Avoid blanket staging, forced c
 - If **Settings → Duplicates & upgrades** reports **Cache unavailable**, checks can still inspect files. Stop the idle helper before moving `private/comparison-index.sqlite3` to secure backup storage. Restart and let the helper rebuild it
 - Free space for transfers, assembly and optional embedding. **Settings → Queue & speed → Clear partial downloads…** frees retained partial data. Retry affected items afterward
 - **Session not saved** can indicate a full disk or unwritable private folder. Check permissions and free space, then back up `private/` before stopping the helper
+
+## Saved file verification and history
+
+- If a warned save disappears from **Completed**, open **Download history → Review unverified**. Use **Download history → Finish upgrades** for older copies that still need a decision. Clearing recent results keeps the history records
+- If **Open file** reports that the file moved or changed, locate the intended file in your file manager. TubePocket requires the original recorded file identity to apply verification or remove older copies
+- Open and watch each saved file before marking it verified. In **Review unverified**, clear outstanding copies you want to keep and check the permanent removal count. Use **Finish upgrades** to compare originals, where available, and approve any additional removals
+- If TubePocket reports changed evidence, check the current file and older copies before selecting them again. Use **Refresh** if you need to update the review. An older authorization cannot approve a replacement file
+- A file saved with **Save separately** appears in Queue with its path. Use the file manager to find it. **Review unverified** applies to saves listed in Completed or Download history
 
 ## Record a problem locally
 

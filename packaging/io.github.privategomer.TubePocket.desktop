@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=TubePocket
+Comment=Set up TubePocket for Firefox
+Exec=/usr/bin/tubepocket
+Icon=io.github.privategomer.TubePocket
+Terminal=false
+Categories=Network;

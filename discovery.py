@@ -54,6 +54,20 @@ def identity(value):
     return None
 
 
+def playlist_alias(url):
+    return provider(url.hostname)==HOSTS['sb'] and '/playlist/' in url.path.lower()
+
+
+def playlist_video_identity(url):
+    # A list-local alias or a query-qualified page cannot establish a video ID.
+    if playlist_alias(url) or (url.query and provider(url.hostname)!=HOSTS['ph']):
+        return None
+    try:
+        return identity(url.geturl())
+    except Problem:
+        return None
+
+
 def single(value):
     try:
         url=hls.public_url(value,playlist=True)
@@ -487,13 +501,13 @@ def extract(page,source,read_page):
     parser.feed(source)
     # SB playlist entry IDs belong to the list. Bind the first review
     # to its canonical single-video page, then refresh only that locator.
-    if expected and expected[0]==HOSTS['sb'] and '/playlist/' in url.path:
+    if expected and playlist_alias(url):
         choices={urljoin(page,v) for v in parser.canonical}
         if len(choices)!=1:
             raise Problem('Playlist member has no unique video identity')
         page=choices.pop()
         expected=identity(page)
-        if not expected or expected[0]!=HOSTS['sb'] or '/playlist/' in urlsplit(page).path:
+        if not expected or expected[0]!=HOSTS['sb'] or playlist_alias(urlsplit(page)):
             raise Problem('Playlist member identity changed',reason='identity')
     for canonical in parser.canonical:
         actual=identity(urljoin(page,canonical))

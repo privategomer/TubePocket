@@ -112,6 +112,26 @@ class SourceAudio(unittest.TestCase):
         self.assertEqual(job['received'],len(self.net.files[video])+len(payload))
         self.assertNotIn('recoveryStatus',self.queue.summary(job))
 
+    def test_sub_packet_audible_tail_saves_and_updates_quality_history_before_recovery(self):
+        prefs = self.root/'settings.json'
+        self.queue.session_path = prefs.with_name('session.json')
+        self.queue.records_path = prefs.with_name('history.json')
+        self.queue.clock = lambda:1700000001
+        original = self.stream('bounded-tail',audio_seconds=4.13,sound='sine=frequency=440:sample_rate=48000')
+        self.stream('unused-alternative')
+        job = self.queue_job(original)
+        self.assertTrue(job['state'].startswith('Saved · tags embedded'),job['state'])
+        self.assertNotIn('unverifiedReason',job)
+        self.assertGreater(self.queue.summary(job)['audioEvidence']['acceptedTailUs'],0)
+        self.assertEqual(self.queue.quality_history()[job['id']]['highest'],120)
+        self.queue.discover.assert_not_called()
+        self.assertNotIn('recoveryStatus',self.queue.summary(job))
+        restarted = pocket.Queue(self.library,prefs=prefs,browser=lambda:False)
+        self.assertEqual(restarted.history[0]['audioEvidence'],job['audioEvidence'])
+        corrupted = dict(restarted.history[0],audioEvidence=dict(job['audioEvidence'],
+                         acceptedTailUs=999999,acceptedDriftUs='invalid',private='discard'))
+        self.assertNotIn('audioEvidence',pocket.session_row(corrupted,completed=True))
+
     def change_staged_video(self):
         job, = self.queue.active.values()
         path = Path(job['partial'].name)/'track0'

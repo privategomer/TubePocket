@@ -809,6 +809,59 @@ class QueueResume(unittest.TestCase):
         for _ in range(2):
             self.assertFalse(self.q.action(dict(forget,recoveryKey=updated['recoveryKey']))['pending'])
 
+    def test_bulk_forget_requires_the_current_complete_saved_choice_revision(self):
+        one, two, queued = [self.info(i) for i in range(3)]
+        destination = self.destination()
+        first, second, waiting = [self.approved_row(info,destination) for info in (one,two,queued)]
+        self.q.action(self.approval([first,second]))
+        self.q.action(self.submission(queued,waiting,3))
+        status = self.q.action(dict(op='status'))
+        displayed = status['pending']
+        unchanged_ticket, = [job['ticket'] for job in self.q.waiting]
+
+        legacy = self.q.action(dict(op='clearPending',pending=displayed))
+        self.assertEqual(legacy['pending'],displayed)
+        self.assertIn('changed',legacy['note'])
+        for index, edits in enumerate((dict(editedTags=['revised']),dict(fixedQuality=False)),2):
+            stale = dict(op='clearPending',pending=displayed,revision=status['pendingRevision'])
+            before = next(item for item in self.recover() if item['id']==one['id'])
+            first = dict(first,**edits,recoveryKey=before['recoveryKey'])
+            self.q.action(dict(self.approval([first],batch=str(index)*32),revise=True))
+            status = self.q.action(stale)
+            self.assertEqual(status['pending'],displayed)
+            self.assertNotEqual(status['pendingRevision'],stale['revision'])
+            self.assertIn('changed',status['note'])
+            updated = next(item for item in self.recover() if item['id']==one['id'])
+            for key,value in edits.items():
+                self.assertEqual(updated[key],value)
+
+        latest = dict(op='clearPending',pending=displayed,revision=status['pendingRevision'])
+        self.assertEqual(self.q.action(latest)['pending'],[])
+        self.assertIn('already absent',self.q.action(latest)['note'])
+        self.assertEqual([job['ticket'] for job in self.q.waiting],[unchanged_ticket])
+        self.restart()
+        self.assertEqual(set(self.q.pending),{queued['id']})
+        self.fetch.assert_not_called()
+
+    def test_bulk_forget_revision_covers_legacy_tags_and_preferences_without_a_batch(self):
+        self.q.replace_pending({'legacy':720})
+        self.q.pending_tags['legacy'] = ['original']
+        self.q.pending_preferences['legacy'] = dict(fixedQuality=True)
+        self.q.checkpoint()
+        self.restart()
+        self.assertEqual(self.q.recovery_records,{})
+        for attribute,field,value in (('pending_tags','pendingTags',['revised']),
+                                      ('pending_preferences','pendingPreferences',dict(fixedQuality=False))):
+            before = self.q.action(dict(op='status'))
+            # Change only the saved field, without also introducing a recovery batch ID.
+            with self.q.guard:
+                getattr(self.q,attribute)['legacy'] = value
+                self.q.checkpoint()
+            after = self.q.action(dict(op='clearPending',pending=before['pending'],revision=before['pendingRevision']))
+            self.assertEqual(after['pending'],before['pending'])
+            self.assertNotEqual(after['pendingRevision'],before['pendingRevision'])
+            self.assertEqual(after[field]['legacy'],value)
+
     def test_attention_ignores_healthy_holds_and_includes_saved_and_interrupted_once(self):
         active = self.occupy_transfer_slot()
         info, choice = self.info(11), self.info(12)

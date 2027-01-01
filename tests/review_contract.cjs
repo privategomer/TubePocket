@@ -39,6 +39,9 @@ assert.equal(context.audioMeasurements({audioEvidence:timing}),
 assert.equal(context.audioMeasurements({hlsFailure:{audioFrames:170,sourceGapMs:21,segment:3}}),
   "170 audio frames · Largest packet gap or overlap 21 ms · Segment 3");
 assert.equal(context.audioMeasurements({hlsFailure:{}}),"");
+assert.equal(context.audioMeasurements({audioEvidence:{...timing,acceptedTailUs:8889,acceptedDriftUs:-1565}}),
+  "171 audio frames · 48000 Hz · Duration difference -349 ms · Largest packet gap or overlap 0 ms · "+
+  "Accepted audio overhang 8.889 ms (within one AAC packet) · Accepted AAC clock drift -1.565 ms (within 2 ms)");
 
 async function stagedSavedReview(){
   const pendingControl={scan:{},rights:{checked:true},hls:{hidden:true},results:{append:()=>{}}};
@@ -474,6 +477,7 @@ async function reviewRetention(){
     section("function appendReview(", "function draw(")+
     section("function comparisonInput(", "function showExceptions(")+
     section("function approvedFile(", "async function refreshReviews(")+
+    section("async function applyMutation(", 'click($("clearPending")')+
     section("function submissionRow(", "// Old installs stored only dimensions")+
     "\nObject.assign(globalThis,{submittedTabs,restoredTab:appendReview});",view);
   assert.doesNotThrow(()=>view.comparisonInput({error:"Unavailable",names:[]}));
@@ -573,6 +577,22 @@ async function reviewRetention(){
   assert.equal(view.undoReviewDismissal(),1);
   assert.deepEqual([...view.rows],[current,untouched]);
 
+  start(1);
+  const status=view.status;
+  let refreshed=0;
+  view.status=async()=>{refreshed++;view.snapshot={...state,newer:true};};
+  view.send=async data=>{
+    sent.push(data);
+    view.sequence++;
+    view.snapshot={...state,newer:true};
+    return accepted(data,()=>true);
+  };
+  await view.submit(false);
+  assert.equal(view.snapshot.newer,true);
+  assert.equal(view.rows.length,0);
+  assert.equal(sent.length,1);
+  assert.equal(refreshed,1);
+  view.status=status;
   const split=start(79);
   const watchToken="f".repeat(32);
   view.send=async data=>{
@@ -1281,12 +1301,14 @@ async function transferControls(){
   assert.deepEqual(controls([waiting],0,0,false),[false,true,0]);
   assert.deepEqual(controls([]),[false,false,0]);
   const stream={...job,total:null,segments:12,segmentsDone:4,projectedBytes:3072};
-  assert.deepEqual(Array.from(view.progress(stream,false),n=>n.textContent),["1.0 KiB / ≈3.0 KiB","128 B/s","ETA 16s","HLS 4/12"]);
-  assert.equal(view.progress({...stream,projectedBytes:null,projectedVideoBytes:3072},false)[2].textContent,"Video ETA 16s");
+  assert.deepEqual(Array.from(view.progress(stream),n=>n.textContent),["1.0 / ~3.0 KiB","128 B/s","ETA 16s"]);
+  const video=view.progress({...stream,projectedBytes:null,projectedVideoBytes:3072});
+  assert.equal(video[0].title,"1.0 KiB received of approximately 3.0 KiB for video");
+  assert.equal(video[2].title,"Video ETA 16s");
   const later={...stream,segments:38,segmentsDone:27,received:27*8192,projectedBytes:38*8192,bps:1024};
-  assert.equal(view.progress(later,true)[2].textContent,"ETA 1m 28s");
+  assert.equal(view.progress(later)[2].textContent,"ETA 1m 28s");
   for(const change of [{projectedBytes:null},{state:"Paused"},{idle:6},{projectedBytes:900}])
-    assert.equal(view.progress({...stream,...change},false)[2].textContent,"ETA unavailable");
+    assert.equal(view.progress({...stream,...change})[2].textContent,"ETA unavailable");
   const find=selector=>get("entries").querySelector(selector);
   view.renderQueue();
   const details=find(".transferDetails"),technical=find(".queueTechnical");
@@ -1297,7 +1319,8 @@ async function transferControls(){
   assert.deepEqual(find(".figures").children.map(n=>n.dataset.tone),["measure","measure","measure"]);
   job.idle=7;
   view.renderQueue();
-  assert.deepEqual(find(".figures").children.slice(-2).map(n=>n.dataset.tone),["unavailable","pending"]);
+  assert.equal(find(".figures").children.at(-1).dataset.tone,"unavailable");
+  assert.equal(find(".transferIdle").dataset.tone,"pending");
   delete job.idle;
   assert.equal(details.querySelector(".routePath").textContent,"Save to "+job.destination);
   assert.equal(technical.parent,details);
@@ -1322,19 +1345,25 @@ async function transferControls(){
     completed:false,networkReadMs:250,coordinationMs:0,url:"https://example.org/synthetic"};
   view.renderQueue();
   const diagnostics=()=>find(".transferDiagnostics").children.map(n=>n.textContent);
-  assert.deepEqual(diagnostics().slice(0,5),["Transfer type · HLS","Transfer track · Audio",
-    "Queue bandwidth limit · Unlimited","Active readers · 2","Recent transfer rate · 128 B/s"]);
+  assert.deepEqual(diagnostics().slice(0,4),["Transfer type · HLS","Transfer track · Audio",
+    "Queue bandwidth limit · Unlimited","Recent transfer rate · 128 B/s"]);
   assert(diagnostics().includes("Network reads · 250 ms"));
   assert(diagnostics().includes("Reader coordination · 0 ms"));
   assert(diagnostics().includes("Request setup · Unavailable"));
   assert(diagnostics().includes("Disk writes · Unavailable"));
   assert(!diagnostics().some(text=>text.includes("https://")));
   const diagnosticFold=find(".queueTechnical");
+  const diagnosticMeasurements=find(".transferDiagnostics");
+  const disclosureMeasurements=find(".transferMeasurements");
   diagnosticFold.open=true;
   job.transferDiagnostics.networkReadMs=500;
+  job.transferDiagnostics.activeReaders=3;
   job.bps=0;
   view.renderQueue();
   assert.equal(find(".queueTechnical"),diagnosticFold);
+  assert.equal(find(".transferDiagnostics"),diagnosticMeasurements);
+  assert.equal(find(".transferMeasurements"),disclosureMeasurements);
+  assert(disclosureMeasurements.textContent.includes("Active readers · 3"));
   assert(diagnosticFold.open && diagnostics().includes("Network reads · 500 ms"));
   assert(diagnostics().includes("Recent transfer rate · 0 B/s"));
   Object.assign(job.transferDiagnostics,{kind:"direct",track:"file",completed:true,
@@ -1496,7 +1525,7 @@ async function reviewContinuity(){
     mergedReview:false,reviewTagBusy:false,bulkCheck:null,inspectingCopies:0,hlsRequest:null,
     $:get,click:(node,fn)=>node.click=fn,performance:{now:()=>now},reviewLimit:()=>400,
     el:(tag,text)=>({text,append(...parts){this.parts=parts;},setAttribute(){},showModal(){},close(){}}),
-    shadow:{append(node){dialog=node;}},startPlaylist:()=>starts.push("playlist"),
+    shadow:{append(node){dialog=node;}},startPlaylist:reviewAll=>starts.push(reviewAll?"full playlist":"playlist"),
     collectTabs:refresh=>starts.push(refresh),pasteReview:pasted=>starts.push(pasted),
     overLimit:()=>false,resetReviewTags(){view.stoppedReview=null;},manualLinks(items=[]){links.push(items);},
     setTimeout(fn,ms){return setImmediate(()=>{now+=ms;fn();});},clearTimeout:clearImmediate,setInterval(){},clearInterval(){},draw(){},reconcileTabs(){},
@@ -1677,6 +1706,11 @@ async function reviewContinuity(){
   get("rights").checked=true;
   restart(true);
   assert.equal(starts.at(-1),"playlist");
+  const fullReview=entries(2);
+  fullReview.reviewAll=true;
+  await view.review(fullReview);
+  restart(true);
+  assert.equal(starts.at(-1),"full playlist");
   for(const cancel of [()=>{get("rights").checked=false;},()=>{view.location.href="changed";},()=>{}]){
     view.checkVideo=async item=>{cancel();view.scanning.abort();return result(item);};
     await view.review(entries(2));
@@ -1807,6 +1841,12 @@ async function checkpointScale(){
   const active={id:"b".repeat(32),href:view.current,sourcePage:view.current,state,
     submissions:new Map([[pendingId,original.slice(0,5).map(key)]]),accepted:new Set()};
   view.rows=original.slice(0,343);
+  state.previouslyDownloaded=238;
+  assert.equal(view.reviewDraftValue(active).previouslyDownloaded,238);
+  state.previouslyDownloaded=0;
+  entries.reviewAll=true;
+  assert.equal(view.reviewDraftValue(active).reviewAll,true);
+  delete entries.reviewAll;
   const draft=JSON.parse(JSON.stringify(view.reviewDraftValue(active)));
   assert.equal(draft.items.length,359);
   assert.equal(draft.reported,380);
@@ -1891,10 +1931,19 @@ async function checkpointScale(){
   await assert.rejects(view.reviewDraft.loading,/timeout/);
   await new Promise(setImmediate);
   assert.equal(view.reviewDraftBlocks(),true);
-  view.send=async()=>({draft,revision:"next"});
+  view.snapshot.reviewDraftRevision="previous";
+  let readsOfDraft=0;
+  view.send=async()=>{
+    if(++readsOfDraft===1){
+      view.snapshot.reviewDraftRevision="next";
+      return {draft:null,revision:"previous"};
+    }
+    return {draft,revision:"next"};
+  };
   view.loadReviewDraft();
   await view.reviewDraft.loading;
   await new Promise(setImmediate);
+  assert.equal(readsOfDraft,2);
   assert.equal(view.reviewDraft.pending.id,draft.id);
   view.reviewDraft={write:Promise.resolve()};
   view.send=async()=>{throw new Error("Review draft is unreadable or newer.");};
@@ -1968,6 +2017,28 @@ async function checkpointScale(){
   const restarted=await view.checkDuplicates();
   assert.deepEqual([restarted.done,restarted.probed,restarted.reused,requests],[292,1,291,292]);
   console.log("PASS: 359 of 380 draft, 164 upgrades, 182 copies, restart receipts, 292 cold checks, one probe on selective and warm runs");
+}
+
+async function bulkForgetConfirmation(){
+  const shown=[{id:"one",height:720},{id:"two",height:1080}];
+  const requests=[];
+  const button={};
+  const view={snapshot:{pending:shown,pendingRevision:"shown"},$:()=>button,
+    click:(node,fn)=>node.click=fn,command:async request=>requests.push(request),
+    confirm:()=>{
+      view.snapshot={pending:[...shown],pendingRevision:"revised"};
+      return true;
+    }};
+  vm.runInNewContext(section('click($("clearPending"),','function forgetOperation('),view);
+  await button.click();
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].op,"clearPending");
+  assert.equal(requests[0].pending,shown);
+  assert.equal(requests[0].revision,"shown");
+  view.confirm=()=>false;
+  await button.click();
+  assert.equal(requests.length,1);
+  console.log("PASS: bulk forget uses the revision captured before confirmation");
 }
 
 function downloadIntents(){
@@ -2060,6 +2131,6 @@ process.on("beforeExit",()=>{
   if(!complete && !process.exitCode) assert.fail("Review contract sequence stopped before completing");
 });
 run().then(queueRecovery).then(downloadIntents).then(compactReview).then(waitingEditor).then(copySources).then(reviewRetention).then(stagedSavedReview).then(savedReviewCancellation).then(reviewRemoval)
-  .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(incompleteQuality).then(reviewContinuity).then(typedOpaquePlayerSources).then(streamCardDiagnostics).then(transferControls)
+  .then(bulkReview).then(fileReviewLifetime).then(checkpointScale).then(bulkForgetConfirmation).then(incompleteQuality).then(reviewContinuity).then(typedOpaquePlayerSources).then(streamCardDiagnostics).then(transferControls)
   .then(require("./scheduler_contract.cjs")).then(()=>{require("./tab_contract.cjs");complete=true;})
   .catch(error=>{console.error(error);process.exitCode=1});

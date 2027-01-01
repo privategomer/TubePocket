@@ -347,6 +347,17 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         return js(f"""return [...root.querySelectorAll('.manualDialog button')].find(
             button=>button.textContent.startsWith({json.dumps(label)}));""")
 
+    def removal(count):
+        old_copies = 'older copy' if count==1 else 'older copies'
+        expected = json.dumps(f'{count} {old_copies}')
+        until(lambda:js(f"""const prompt=root.querySelector('.manualRemovalConfirmation[open]');
+            return !!prompt && prompt.innerText.includes({expected}) &&
+                prompt.getAttribute('aria-label')==='Confirm permanent removal' &&
+                root.activeElement===prompt.querySelector('button');"""))
+
+    def approve_removal():
+        click_node('.manualRemovalConfirmation[open] .permanent')
+
     def toggle(selector,index=0):
         press(js(f"return root.querySelectorAll('.manualDialog .{selector} input')[{index}]"))
 
@@ -361,7 +372,7 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         layout('float',431)
         click('done')
         pending(4)
-        js("""window.prompts=[];window.confirm=message=>{window.prompts.push(message);return !!window.allowRemoval}""")
+        js("""window.prompts=[];window.confirm=message=>{window.prompts.push(message);return false;}""")
         click_node(card(0)+' .queueMore summary')
         click_node(card(0)+' .completeUpgrade')
         until(lambda:js("return !!root.querySelector('.manualDialog .manualIdentity')"))
@@ -407,9 +418,14 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         toggle('manualCopy',1)
         capture('manual-review','.manualDialog')
         press(button('Complete selected upgrades'))
-        assert not accepted and js("return prompts.length===1 && prompts[0].includes('permanently remove 1 older copy')")
-        js("window.allowRemoval=true")
+        removal(1)
+        assert not accepted
+        click_node('.manualRemovalConfirmation[open] button:first-child')
+        until(lambda:js("return !root.querySelector('.manualRemovalConfirmation[open]')"))
+        assert not accepted
         press(button('Complete selected upgrades'))
+        removal(1)
+        approve_removal()
         pending(2)
         assert len(accepted)==2 and [reviews[data['token']] for data in accepted]==cards[:2]
         assert accepted[0]==dict(op='verifyCompleted',approved=True,token=token,remove=[
@@ -432,7 +448,7 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         until(lambda:js("return $('reviewUnverified').hidden && $('unverifiedNotice').hidden"))
         assert [reviews[data['token']] for data in accepted]==cards
         assert all(data['approved'] is True and data['remove']==[] for data in accepted[1:])
-        assert js("return prompts.length===2 && !root.querySelector('.unverifiedWarning')")
+        assert js("return !prompts.length && !root.querySelector('.unverifiedWarning')")
         modern = True
         for item in cards:
             item.pop('manualVerified')
@@ -467,7 +483,7 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         press(button('Verify selected'))
         until(lambda:len(batches)==1 and js("return $('finishUpgrades').hidden && $('reviewUnverified').hidden"))
         assert [e['automatic'] for e in batches[0]['entries']]==[[2]]*4
-        assert js("return prompts.length===2")
+        assert js("return !prompts.length && !root.querySelector('.manualRemovalConfirmation')")
         for item in cards:
             originals[item['number']][0]['automatic'] = False
             item['cleanup'][0]['result'] = 'Kept · Awaiting manual review'
@@ -477,9 +493,12 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         assert all(d in js("return root.querySelector('.manualDialog').innerText") for d in differences)
         toggle('manualCopy',1)
         press(button('Finish upgrades'))
+        removal(3)
+        assert len(batches)==1
+        approve_removal()
         until(lambda:len(batches)==2)
         assert [e['remove'] for e in batches[1]['entries']]==[[2],[],[2],[2]]
-        assert js("return prompts.length===3 && prompts[2].includes('3 older copies')")
+        assert js("return !prompts.length")
         print('PASS · Firefox automatic cleanup and single approval with excluded legacy copy')
 
         # Two unfinished upgrades, a warning without an upgrade and an explicit keep.
@@ -535,22 +554,30 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         until(lambda:len(opened)==3)
         assert js("return root.querySelector('.manualDialog footer').innerText.includes('1 to verify · 2 permanent removals')")
         toggle('manualCopy',1)
-        js("window.allowRemoval=false")
         press(button('Finish upgrades'))
-        assert len(batches)==2 and js("return prompts.at(-1).includes('1 older copy')")
-        js("window.allowRemoval=true")
+        removal(1)
+        assert len(batches)==2
+        click_node('.manualRemovalConfirmation[open] button:first-child')
+        until(lambda:js("return !root.querySelector('.manualRemovalConfirmation[open]')"))
         press(button('Finish upgrades'))
+        removal(1)
+        approve_removal()
         until(lambda:len(batches)==3 and counts()[2]=='Unfinished upgrades (1)')
         assert [(reviews[e['token']]['number'],e['automatic'],e['remove']) for e in batches[2]['entries']]==[
             (1,[],[2]),(2,[],[])]
         assert counts()==['All (4)','Unverified (1)','Unfinished upgrades (1)',
                           'Upgrade results (3)','Needs attention (2)']
+        # The final race must require a new decision, not automatic cleanup.
+        originals[2][0]['automatic']=False
         show('unfinished',[2])
         click('finishUpgrades')
         until(lambda:js("return !!root.querySelector('.manualVideo input:checked')"))
+        press(button('Finish upgrades'))
+        removal(1)
         cards[1]['upgradePending']=False
         until(lambda:counts()[2]=='Unfinished upgrades (0)')
-        press(button('Finish upgrades'))
+        approve_removal()
+        until(lambda:js("return root.querySelector('.manualDialog footer').innerText.includes('Completed changed')"))
         assert len(batches)==3 and js("return root.querySelector('.manualDialog footer').innerText.includes('Completed changed')")
         press(button('Cancel'))
         cards[1]['upgradePending']=True

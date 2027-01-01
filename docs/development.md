@@ -1,39 +1,68 @@
-# Testing TubePocket development builds
+# Test a TubePocket development build
 
-Use a separate source checkout for development and one existing paired installation for hands-on testing. Keep the same port, startup mode, pairing, settings, history, destination and Tampermonkey entry across builds.
+Build from a reviewed revision in a source checkout. Test in a separate, paired TubePocket installation under your regular user account. Use disposable media and browser profiles for testing any operation that changes or deletes files.
 
-## Local test handoff
+## Check and build
 
-The lead agent prepares a verified kit when a change is ready for hands-on testing. Tell the lead which local branch or worktree to use. The owner runs the installer and updates the existing Tampermonkey entry. Preparing the kit leaves the installation, queue and service alone.
-
-If your private workspace provides the optional `deploy.sh` wrapper, run it there with a local branch name or the full path to a clean registered worktree. Run it without arguments in a terminal to choose interactively. The wrapper packages the selected commit and prints the kit path and installation commands. A branch name always selects committed content, even if that branch has local edits. A worktree path rejects pending changes. Use only a trusted revision.
-
-## Prepare a build
-
-1. Review the source changes, including new files. Run the [offline checks](../README.md#help-and-development) with synthetic inputs. Record which checks ran and what still needs hands-on testing
-2. Use the wrapper if available. For a direct build, run the following from the source checkout with a fresh private path outside the checkout and installation
+1. Run the checks offline with a disposable Firefox profile. Install the test dependencies available for your distribution, including Node.js, Python, geckodriver, Firefox and FFmpeg. From the source checkout, run the release suite
 
    ```bash
-   python3 -B update.py kit /path/to/new-kit
+   node --check pocket.template.js
+   node tests/filename_contract.cjs
+   node tests/review_contract.cjs
+   node tests/scheduler_contract.cjs
+   node tests/state_contract.cjs
+   node tests/tab_contract.cjs
+   /usr/bin/python3 -B -m unittest discover -s tests
+   /usr/bin/python3 -B tests/browser_check.py
    ```
 
-3. Verify the output with `sha256sum -c SHA256SUMS` from the kit directory. Keep the archive, `deploy.py`, `engine.py`, `update.py` and checksums together. Keep pairing data, generated userscripts and backups in the installation
-4. Give the owner the full kit path, source commit, release number from `VERSION`, the printed Dev ID, archive SHA-256, test results and the features to check. Include copyable commands for preflight and deployment, the expected userscript path and the return procedure. Use absolute paths in the private handoff
+   If your checkout includes the workflow test runner, use `/usr/bin/python3 -B tests/checks.py --release --run` to run its release suite. For checks selected from your branch diff, use `/usr/bin/python3 -B tests/checks.py --diff BASE HEAD --run` and replace `BASE` with the base commit
 
-The Dev ID identifies the runtime contents. Direct builds include local edits to runtime files. Documentation and test changes alone leave it unchanged. Keep the source revision and any pending changes available for review.
+2. From the clean source checkout, build into a new private directory outside the checkout and the paired installation. Replace the example path with your kit location
 
-## Test in the paired folder
+   ```bash
+   /usr/bin/python3 -B update.py kit /path/to/new-kit
+   cd /path/to/new-kit
+   sha256sum -c SHA256SUMS
+   ```
 
-Follow [Test a development build in place](../README.md#test-a-development-build-in-place). Finish reviews and any transfers or retries whose progress you need. If jobs remain, [pause the queue and stop the installed helper](troubleshooting.md#stopping-with-a-paused-queue) first. The installer refuses waiting, held and failed jobs even when paused. Stopping discards partial downloads and retry tickets. Clearing the queue removes choices.
+3. Keep the verified archive, `deploy.py`, `engine.py`, `update.py` and checksums together. If someone else is testing, supply the absolute kit path, reviewed commit, version, printed Dev ID, archive SHA-256, test results and the cases to check
 
-Close panels and run the supplied `deploy.py --check` command from the paired folder. Resolve any [registration conflict](troubleshooting.md#helper-connection) or unsaved changes and repeat the check until it passes. Run the same command without `--check` to install. The updater restores the previous startup mode. An explicit stop suspends automatic startup until you run `/usr/bin/python3 pocket.py start`.
+The Dev ID identifies packaged runtime contents. Direct builds use files in the checkout, so start from a clean tree to match the reviewed commit. Edit `pocket.template.js` for userscript changes. `VERSION` supplies the release number. Build native packages separately through the [release process](RELEASE.md).
 
-Replace the contents of the existing Tampermonkey entry with the script at the printed path. Reload the tabs and match the panel's Dev ID to `python3 pocket.py status`. Check connectivity, destination, history and pending choices before testing the changed features. Use disposable files for operations that can replace or remove media.
+## Deploy to your paired installation
 
-Apply subsequent kits to the same folder. To switch runtimes while keeping current private files, deploy a verified kit built from the earlier commit. Finish reviews first because older versions may discard newer fields when saving. The updater keeps the first verified backup for the whole test series. A rollback restores that original runtime and private data together. It cannot undo media changes or browser preferences. After rollback, replace the same Tampermonkey entry with the restored script. For an interrupted deployment, keep the kit and [recover in place](troubleshooting.md#development-builds).
+1. Finish reviews, submissions, processing and transfers whose progress you need. If waiting selections remain, choose **Pause queue**. Resolve any unsaved state and close TubePocket panels
+2. From the root of your paired installation, run the read-only preview, then repeat without `--check` when it passes
 
-## Keep source and test data separate
+   ```bash
+   /usr/bin/python3 -I /path/to/new-kit/deploy.py --check
+   /usr/bin/python3 -I /path/to/new-kit/deploy.py
+   ```
 
-Review and publish from the source checkout. Include the real updater and engine sources, the deployment script, tests, documentation and ignore rules alongside the runtime changes. Keep generated kits outside Git. A kit directory named `deploy-<eight-digit hexadecimal Dev ID>` is also ignored if copied into a checkout.
+3. If the preview reports a paused queue with partial data or retry tickets, resume and finish that work first. If you decide to give up that progress, use the explicit discard flag with the preview and installation. Affected transfers may need to start again
 
-If the paired folder itself is a checkout, [expect local changes after deployment](troubleshooting.md#git-status-after-testing). A successful owner test confirms the tested behavior for that build. Record the result separately from automated checks, code review and release approval.
+   ```bash
+   /usr/bin/python3 -I /path/to/new-kit/deploy.py --check --discard-partials
+   /usr/bin/python3 -I /path/to/new-kit/deploy.py --discard-partials
+   ```
+
+4. Copy the script at the path printed by the installer into the **existing** Tampermonkey entry. Save, reload Firefox tabs, and compare the version and Dev ID in TubePocket with `/usr/bin/python3 pocket.py status`
+5. Check the connection, download destination, history and queue. To recover an interrupted deployment, repeat the same command with `--recover` in place of the other flags
+
+Installing a kit preserves pairing and restores the previous startup mode. If the helper had been explicitly stopped, start it when ready with `/usr/bin/python3 pocket.py start` from the paired installation.
+
+## Return to stable
+
+1. Finish or safely pause outstanding work and choose **Settings → Updates → Return to stable** when available
+2. Let TubePocket verify and install the stable runtime. Your current private data stays with the installation
+3. If **Browser update required** appears, open **TubePocket** from Applications, copy the paired script, replace the existing Tampermonkey entry and reload your tabs
+
+Automatic stable replacement stays suspended while you run a development build. A paired installation registered with the native launcher can use **Return to stable**. See [updates and repair](troubleshooting.md#updates-and-repair) for blocked or interrupted operations.
+
+### Restore the original snapshot
+
+If you need the exact runtime and private data saved before the first kit in a test series, finish or safely pause work and run `/usr/bin/python3 -B update.py rollback` from the paired installation. The updater puts newer private data into the recovery directory it prints. Replace the existing Tampermonkey entry with the restored paired script. Downloaded media and browser preferences are outside the snapshot.
+
+Keep `private/`, `.tubepocket/`, generated scripts and kits outside Git. If your paired installation is in a checkout, see [Git status after testing](troubleshooting.md#git-status-after-testing).

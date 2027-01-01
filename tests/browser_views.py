@@ -77,7 +77,11 @@ def contrast(rgb_a, rgb_b, simulation):
 
 def check_action_accessibility(js, click, click_node, layout, request):
     results = []
-    artwork = ('professional', 'oohlala', 'lololol')
+    artwork = {
+        'professional': ('Video downloads, simplified.', (160,243,219)),
+        'oohlala': ('is that a tube in your pocket, or …?', (255,208,213)),
+        'lololol': ('I came. I saw. I queued.', (255,229,154)),
+    }
     previous = js("return root.querySelector('[data-art][aria-pressed=true]').dataset.art")
 
     def key(value):
@@ -88,11 +92,21 @@ def check_action_accessibility(js, click, click_node, layout, request):
         return tuple(map(int,color.removeprefix('rgb(').removesuffix(')').split(',')))
 
     try:
-        for theme in artwork:
-            click('settings')
+        for theme,(tagline,accent) in artwork.items():
+            click('artShortcut')
             click_node(f'[data-art="{theme}"]')
             for width in (332,431,560):
                 layout(width,460 if width==431 else 330)
+                click('artShortcut')
+                assert js("""const group=$('artChoices'), choices=[...group.querySelectorAll('button')];
+                    return choices.length===4 && group.scrollWidth<=group.clientWidth &&
+                        choices.every(button=>button.clientWidth>=24 && button.clientHeight>=24 &&
+                            button.scrollWidth<=button.clientWidth);"""),(theme,width)
+                # At short heights the tagline is intentionally collapsed with the header.
+                text,fg,bg=js("""const label=$('tagline');
+                    return [label.textContent,getComputedStyle(label).color,
+                        getComputedStyle(label.closest('section')).backgroundColor]""")
+                assert text==tagline and rgb(fg)==accent and contrast(rgb(fg),rgb(bg),'standard')>=4.5,(theme,width,text,fg,bg)
                 click('videos')
                 click('reviewActionButton')
                 pointer=js("""const trigger=$('reviewActionButton'), popup=$('reviewActions');
@@ -157,8 +171,7 @@ def check_action_accessibility(js, click, click_node, layout, request):
                 assert review['sizes']==['13px']*2,(theme,width,review)
                 assert review['headings']==[[name,'16px','700'] for name in (
                     'Quality & duplicates','Selection','Dismiss','Editing')],(theme,width,review)
-                expected={'professional':(160,243,219),'oohlala':(255,208,213),'lololol':(255,229,154)}
-                assert rgb(review['accent'])==expected[theme],(theme,width,review)
+                assert rgb(review['accent'])==accent,(theme,width,review)
                 key('\ue010')  # End
                 assert js("""return root.activeElement===[...$('reviewActions').querySelectorAll('button:enabled')].at(-1)""")
                 key('\ue011')  # Home
@@ -188,13 +201,13 @@ def check_action_accessibility(js, click, click_node, layout, request):
                 click_node('#entries .queueMore > summary')
                 for simulation in ('standard','grayscale','deuteranopia'):
                     text=min(contrast(rgb(fg),rgb(bg),simulation)
-                             for fg,bg in review['text']+completed['text']+[pointer[5:7]])
+                             for fg,bg in review['text']+completed['text']+[pointer[5:7],[fg,bg]])
                     edge=min(contrast(rgb(fg),rgb(bg),simulation)
                              for fg,bg in review['edges']+completed['edges']+[pointer[7:9]])
                     assert text>=4.5 and edge>=3,(theme,width,simulation,text,edge)
                     results.append((text,edge))
     finally:
-        click('settings')
+        click('artShortcut')
         click_node(f'[data-art="{previous}"]')
         click('videos')
     print(f'PASS · Actions heading hierarchy, descriptions and keyboard focus at 3 themes × 3 widths × 3 vision modes, '
@@ -228,19 +241,24 @@ def check_download_recovery(js, layout, until, job):
                 until(lambda:js(record+f"return row.querySelector('.transferDetails > summary').innerText.includes({json.dumps(label)})"))
                 metrics=js(record+"""return {bar:row.querySelector('.percent')?.innerText ?? null,
                     figures:[...row.querySelectorAll('.figures span')].map(span=>span.innerText),
-                    columns:[...row.querySelectorAll('.figures span')].slice(0,3).map(span=>{
+                    columns:[...row.querySelectorAll('.figures span')].map(span=>{
                         const r=span.getBoundingClientRect();
-                        return [r.x,r.width,r.top-row.querySelector('.figures').getBoundingClientRect().top];
+                        return [r.top-row.querySelector('.figures').getBoundingClientRect().top,span.scrollWidth<=span.clientWidth];
                     }),
+                    barLabel:row.querySelector('.meter')?.getAttribute('aria-valuetext'),
+                    description:row.querySelector('.figures')?.getAttribute('aria-label'),
                     folded:!row.querySelector('.transferDetails').open, fits:row.scrollWidth<=row.clientWidth+1};""")
                 assert metrics['folded'] and metrics['fits'],(stage,width,metrics)
                 if stage=='reuse':
-                    assert metrics['figures'][0] in ('10.0 / ≈30.0 MiB','10.0 MiB / ≈30.0 MiB'),metrics
-                    assert metrics['bar']=='33.3%' and metrics['figures'][1:4]==[
-                        '2.0 MiB/s','ETA 10s','HLS 4/12'],(stage,width,metrics)
-                    columns=metrics['columns']
+                    assert metrics['bar']=='33.3%' and metrics['figures']==[
+                        '10.0 / ~30.0 MiB','2.0 MiB/s','ETA 10s'],(stage,width,metrics)
+                    assert metrics['columns']==[[0,True]]*3 and metrics['barLabel']=='33.3% of segments',metrics
+                    assert '10.0 MiB received of approximately 30.0 MiB' in metrics['description'],metrics
+                    assert js(record+"""const fold=row.querySelector('.transferDetails');
+                        return fold.textContent.includes('HLS segments · 4 of 12') &&
+                            !row.innerText.includes('HLS segments');"""),metrics
                 elif transfer:
-                    assert metrics['columns']==columns,(width,metrics,columns)
+                    assert metrics['columns']==[[0,True]]*3,(width,metrics)
                     assert metrics['bar']=='50.0%' and {'2.0 MiB/s','ETA 5s'}<=set(metrics['figures']),(stage,width,metrics)
                 else:
                     assert metrics['bar'] is None and not metrics['figures'],(stage,width,metrics)
@@ -502,6 +520,9 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                         clickNode('#entries .queueTechnical > summary')
                         clickNode('#entries .transferDetails > summary')
                     if view=='saved':
+                        assert js("""return [...$('entries').querySelectorAll('.figures')].every(figures=>
+                            [...figures.children].every(child=>child.scrollWidth<=child.clientWidth &&
+                                Math.abs(child.getBoundingClientRect().top-figures.getBoundingClientRect().top)<1));"""),width
                         colors=js("""const {firstElementChild:first,lastElementChild:last}=$('entries');
                             const [resolution,saved]=first.querySelector('small').children;
                             const unverified=last.querySelector('small').lastElementChild;

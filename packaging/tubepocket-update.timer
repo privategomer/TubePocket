@@ -1,0 +1,12 @@
+[Unit]
+Description=Check TubePocket stable updates daily
+
+[Timer]
+OnCalendar=daily
+OnStartupSec=5min
+OnUnitInactiveSec=15min
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

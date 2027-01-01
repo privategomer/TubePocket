@@ -1549,7 +1549,7 @@ def check_panel_footers(js,click,clickNode,web,request,url,tmp,capture):
                             list.scrollTop=0;
                             footer.scrollTop=0;
                             const outerScroll=panel.scrollTop;
-                            const folderTools=['completedFilter','openFolder','reviewUnverified','finishUpgrades'];
+                            const folderTools=['completedFilter','refreshCompleted','openFolder','reviewUnverified','finishUpgrades'];
                             const tools=tab!=='done' || folderTools.every(id=>{
                                 const control=$(id);
                                 return $('completedTools').contains(control) && (control.hidden ||
@@ -4925,6 +4925,7 @@ def prepare_paired(web,tmp):
     web.exact_script=script.read_bytes()
     assert web.exact_script==exact and script.stat().st_mtime_ns==before
     assert (private/'key').read_text()==web.key
+    return private
 
 
 def check_filename_fallback(js,click,clickNode,web,request,url,tmp):
@@ -5391,7 +5392,9 @@ def check_providers(js,click,clickNode,web,net,request,url,tmp,capture):
     old=web.queue
     before=len(net.requests),len(net.probes)
     files=net.files.copy()
-    web.queue=q=pocket.Queue(tmp/'provider-output')
+    # The overlap barrier depends on the first member entering before the
+    # second. Exercise jitter independently with the virtual clock.
+    web.queue=q=pocket.Queue(tmp/'provider-output',random_fraction=lambda:0)
     q.action(dict(op='settings',rights=True))
     q.action(dict(op='pause',paused=True))
     ph=f'https://www.{HOSTS["ph"]}/view_video.php?viewkey=abc123'
@@ -5795,7 +5798,8 @@ def check_providers(js,click,clickNode,web,net,request,url,tmp,capture):
 def check_paired(js,click,web,net,request,url,tmp):
     folder=tmp/'paired-library'
     folder.mkdir()
-    prepare_paired(web,tmp)
+    private=prepare_paired(web,tmp)
+    paired=web.exact_script
     video=tmp/'native.webm'
     subprocess.run(['/usr/bin/ffmpeg','-v','error','-f','lavfi','-i','color=s=160x90:r=15',
                     '-t','2','-an','-c:v','libvpx','-threads','1',str(video)],check=True)
@@ -5830,7 +5834,49 @@ def check_paired(js,click,web,net,request,url,tmp):
         assert job['location']['path']==str(folder) and js("return submits===1")
         print(f'PASS · exact {len(web.exact_script):,} bytes, native playback restored, 720p ready in '
               f'{elapsed:.2f} seconds after two playlist reads, one explicit Download to configured folder')
+        checkout=private.parent
+        art=checkout/'art'
+        previous_artwork=js("return localStorage.getItem('artwork')")
+        click('artShortcut')
+        # Mount once, then add a private folder without rebuilding the script.
+        with patch.object(pocket,'ROOT',checkout):
+            local=private/'themes'/'example'
+            shutil.copytree(art/'lololol',local)
+            click('videos')
+            click('artShortcut')
+            until(lambda:js("return !!root.querySelector('[data-art=example]')"))
+            select=js("return root.querySelector('[data-art=example]')")
+            request('/element/'+next(iter(select.values()))+'/click',{})
+            until(lambda:js("return $('posterImage').dataset.name==='example' && !$('posterImage').hidden"))
+            assert js("return $('tagline').textContent==='I came. I saw. I queued.'")
+            assert web.exact_script==paired
+            local.rename(checkout/'disabled-example')
+            click('videos')
+            click('artShortcut')
+            until(lambda:js("return !$('posterImage').hidden && $('posterImage').dataset.name==='professional'"))
+            assert js("return !root.querySelector('[data-art=example]') && GM_getValue('artwork')==='example'")
+        (art/'professional').rename(checkout/'disabled-professional')
+        result=prepare_cli(checkout)
+        assert result.returncode==0,result.stderr
+        web.exact_script=(private/'TubePocket.user.js').read_bytes()
+        request('/refresh',{})
+        until(lambda:js("return typeof window.openPocket==='function'"))
+        if js("return !root || root.querySelector('section').hidden"):
+            click('toggle')
+        click('artShortcut')
+        until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+        assert js("return GM_getValue('artwork')==='example' && $('tagline').textContent==='Video downloads, simplified.'")
+        assert js("""return $('artChoices').querySelectorAll('button').length===2 &&
+            !$('artChoices').querySelector('[aria-pressed=true]') &&
+            $('viewPoster').hidden && $('brandIcon').hidden && $('posterImage').hidden &&
+            $('artShortcut').checkVisibility() && root.activeElement===$('artTitle')""")
+        assert q.waiting[0] is job and q.paused
+        js(f"""const previous={json.dumps(previous_artwork)};
+            if(previous===null) localStorage.removeItem('artwork');
+            else localStorage.setItem('artwork',previous);""")
+        print('PASS · Live private artwork discovery, selection, removal and fallback without rebuilding the paired script')
     finally:
+        web.exact_script=paired
         web.queue=original
         del net.files[master],net.files[child]
         del net.requests[before:]
@@ -6680,6 +6726,9 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 check_draft_restart(js,click,clickNode,web,request,url,tmp,until,lambda:restart_session(caps))
                 restart_session(caps)
                 check_views(js,click,clickNode,web,net,request,url,tmp,capture,until)
+                from browser_completed import check_completed_restart
+                restart_session(caps)
+                check_completed_restart(js,click,clickNode,web,request,url,tmp,until)
                 for case in panel_cases:
                     panel_case_run(case)
 
@@ -6728,6 +6777,10 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 from browser_views import check_views
                 prepare_paired(web,tmp)
                 return check_views(js,click,clickNode,web,net,request,url,tmp,capture,until)
+            if sys.argv[1:]==['--completed-restart-only']:
+                from browser_completed import check_completed_restart
+                prepare_paired(web,tmp)
+                return check_completed_restart(js,click,clickNode,web,request,url,tmp,until)
             from browser_cards import check_review_cards
             if sys.argv[1:]==['--cards-only']:
                 prepare_paired(web,tmp)
@@ -7336,7 +7389,8 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             click('toggle')
             until(lambda:js("return $('work').textContent==='Queue (2)'"))
             click('work')
-            assert js("return $('jobs').textContent.includes('50.0 MiB / 100.0 MiB')")
+            assert js('''return [...$('jobs').querySelectorAll('.figures > span:first-child')].some(m=>
+                m.textContent==='50.0 / 100.0 MiB' && m.title==='50.0 MiB received of 100.0 MiB')''')
             click('videos')
             assert js("return $('rights').checked && $('permission').hidden && $('wide').checked")
             assert js("return $('scan').hidden && $('results').textContent.includes('1080p')")

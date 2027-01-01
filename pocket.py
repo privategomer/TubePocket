@@ -35,6 +35,7 @@ import threading
 import time
 import unicodedata
 from urllib.parse import urlsplit
+import zlib
 import hls
 import discovery
 from discovery import HOSTS
@@ -73,17 +74,120 @@ TOKENS = ('title','id','author','uploader','published','date','uploaddate','qual
 PATTERN_PARTS = re.compile(r'(\{\?|\{[a-z]+(?:\|\|[a-z]+)*\}|[{}])')
 
 
-ARTWORK = ('professional', 'oohlala', 'lololol')
+THEME_ID = re.compile(r'[a-z][a-z0-9_-]{0,39}')
 
 
-def artwork(name, poster=False):
-    if name not in ARTWORK:
-        raise Problem(f'Artwork received {str(name)[:30]!r}. Choose professional, oohlala or lololol')
-    asset = ROOT/'art'/name/('poster-560.png' if poster else 'icons/icon-48.png')
+def theme_file(path, limit):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Expected a regular theme file')
+    with path.open('rb') as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('Theme file exceeds its size limit')
+    return data
+
+
+def theme_png(path, width, height):
+    png = theme_file(path, 4 * 1024 * 1024)
+    dimensions = width.to_bytes(4, 'big') + height.to_bytes(4, 'big')
+    # Shipped art uses ordinary 8-bit RGB or RGBA PNGs. Check the image stream
+    # before offering a selector whose icon or poster cannot be decoded.
+    if not png.startswith(b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR' + dimensions) or png[24:29] not in (
+            b'\x08\x02\0\0\0', b'\x08\x06\0\0\0'):
+        raise ValueError('Unexpected theme PNG format or dimensions')
+    offset = 8
+    compressed = bytearray()
+    image_ended = False
+    while offset + 12 <= len(png):
+        size = int.from_bytes(png[offset:offset+4], 'big')
+        end = offset + 12 + size
+        if end > len(png) or zlib.crc32(png[offset+4:end-4]) != int.from_bytes(png[end-4:end], 'big'):
+            break
+        kind = png[offset+4:offset+8]
+        if kind == b'IDAT':
+            if image_ended:
+                break
+            compressed.extend(png[offset+8:end-4])
+        elif kind == b'IEND' and not size and end == len(png):
+            row = 1 + width * (4 if png[25] == 6 else 3)
+            decoder = zlib.decompressobj()
+            pixels = decoder.decompress(compressed, row * height + 1)
+            if decoder.eof and not decoder.unused_data and len(pixels) == row * height and max(pixels[::row]) <= 4:
+                return png
+            break
+        elif (kind == b'IHDR' and offset == 8) or (kind == b'PLTE' and not compressed):
+            pass
+        elif kind[:1].islower():
+            image_ended = bool(compressed)
+        else:
+            break
+        offset = end
+    raise ValueError('Invalid theme PNG')
+
+
+def load_theme(folder):
+    if folder.is_symlink() or (folder/'icons').is_symlink():
+        raise ValueError('Theme directories must be local')
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read_string(theme_file(folder/'theme.ini', 4096).decode('utf-8'))
+    if parser.sections() != ['theme'] or parser.defaults():
+        raise ValueError('Expected one theme section')
+    values = parser['theme']
+    if set(values) - {'name', 'tagline', 'accent', 'downloadaccent', 'decorativetext'}:
+        raise ValueError('Unexpected theme field')
+    theme = {}
+    for key, limit in (('name', 32), ('tagline', 90), ('decorativeText', 120)):
+        value = values.get(key, '')
+        if len(value) > limit or (value and not value.isprintable()) or (not value and key != 'decorativeText'):
+            raise ValueError(f'Invalid theme {key}')
+        if value:
+            theme[key] = value
+    for key in ('accent', 'downloadAccent'):
+        value = values.get(key, '')
+        if not re.fullmatch(r'#[0-9a-fA-F]{6}', value):
+            raise ValueError(f'Invalid theme {key}')
+        theme[key] = value
+    theme['icon'] = base64.b64encode(theme_png(folder/'icons'/'icon-48.png', 48, 48)).decode('ascii')
+    return theme, theme_png(folder/'poster-560.png', 560, 512)
+
+
+THEME_ERRORS = (OSError, ValueError, configparser.Error, zlib.error)
+
+
+def themes(root, *, local=False):
+    art = root/'private/themes' if local else root/'art'
+    if art.is_symlink() or local and (root/'private').is_symlink():
+        return {}
     try:
-        return base64.b64encode(asset.read_bytes()).decode('ascii')
+        folders = sorted(art.iterdir(), key=lambda folder: (folder.name != 'professional', folder.name))
     except OSError:
-        raise Problem(f'Cannot load {name} artwork from the art folder') from None
+        return {}
+    available = {}
+    for folder in folders:
+        if not THEME_ID.fullmatch(folder.name):
+            continue
+        # A private drop-in cannot replace or shadow a packaged theme.
+        if local and os.path.lexists(root/'art'/folder.name):
+            continue
+        with suppress(*THEME_ERRORS):
+            theme, poster = load_theme(folder)
+            if local:
+                theme['posterRevision'] = hashlib.sha256(poster).hexdigest()
+            available[folder.name] = theme
+    return available
+
+
+def artwork(name):
+    if isinstance(name, str) and THEME_ID.fullmatch(name) and not (ROOT/'art').is_symlink():
+        folder = ROOT/'art'/name
+        if not os.path.lexists(folder):
+            if (ROOT/'private').is_symlink() or (ROOT/'private/themes').is_symlink():
+                raise Problem('Artwork requires a local theme directory')
+            folder = ROOT/'private/themes'/name
+        with suppress(*THEME_ERRORS):
+            _, poster = load_theme(folder)
+            return base64.b64encode(poster).decode('ascii')
+    raise Problem(f'Artwork received {str(name)[:40]!r}. Choose an available theme under Tabs & appearance')
 
 
 def parse_pattern(value):
@@ -889,8 +993,9 @@ def settings(data):
         limits[key] = value
     if type(data.get('metadata')) is not bool:
         raise Problem('metadata must be true or false')
-    for field in ('diagnostics','embedTags','rights','wide','preallocate','exportSource','showThumbnails','removeOlderCopies','keepUnverified'):
-        value = data.get(field, field=='removeOlderCopies')
+    for field in ('diagnostics','embedTags','rights','wide','preallocate','exportSource','showThumbnails',
+                  'removeOlderCopies','keepUnverified','skipSavedPlaylistVideos'):
+        value = data.get(field, field in ('removeOlderCopies','skipSavedPlaylistVideos'))
         if type(value) is not bool:
             raise Problem(f'{field} received {str(value)[:30]}. Use true or false')
         limits[field] = value
@@ -1092,6 +1197,160 @@ def destination(path, source, deadline=None):
         raise folder_problem('Download folder', exc, setting) from None
     except (ValueError,RuntimeError):
         raise Problem(f'Check the path under {setting} and its permissions') from None
+
+
+def route_problem(path, reason):
+    return Problem(f'Tag destination {str(path)!r}: {reason}. Check the path, mount and permissions under {TAG_ROUTE_SETTING}, then retry.')
+
+
+@dataclass(frozen=True,slots=True)
+class RouteFolder:
+    path: Path
+    ancestors: tuple
+    max_bytes: int
+    folder_id: str | None
+
+    @property
+    def missing(self):
+        return len(self.path.parts)-len(self.ancestors)
+
+    def location(self):
+        return dict(path=str(self.path),source='Tag route',maxBytes=self.max_bytes,folderId=self.folder_id)
+
+    def preview(self):
+        return dict(self.location(),missing=self.missing)
+
+    def accepts(self, current):
+        if not self.missing:
+            return self==current
+        # A concurrent approval may have made some or all of the missing
+        # suffix. It cannot change the reviewed prefix or cross to a new mount.
+        return (self.path==current.path and self.max_bytes==current.max_bytes
+                and self.ancestors==current.ancestors[:len(self.ancestors)]
+                and all(mount==self.ancestors[-1][1] for _,mount in current.ancestors[len(self.ancestors):]))
+
+
+def missing_route_mount(path, ancestors):
+    try:
+        lines = Path('/etc/fstab').read_text(encoding='utf-8',errors='surrogateescape').splitlines()
+    except FileNotFoundError:
+        return
+    for line in lines:
+        fields = line.partition('#')[0].split()
+        if len(fields)<3 or not fields[1].startswith('/'):
+            continue
+        mount = Path(re.sub(r'\\([0-7]{3})',lambda match: chr(int(match[1],8)),fields[1]))
+        index = len(mount.parts)-1
+        if index and path.is_relative_to(mount) and (
+                index>=len(ancestors) or ancestors[index][1]==ancestors[index-1][1]):
+            return mount
+
+
+def walk_route(path, deadline, *, expected=None, approve=None):
+    fd = None
+    ancestors = []
+    try:
+        for index,name in enumerate(path.parts):
+            if time.monotonic()>=deadline:
+                raise TimeoutError
+            try:
+                child = os.open(name,os.O_PATH|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+            except FileNotFoundError:
+                if expected is not None and index<len(expected.ancestors):
+                    raise route_problem(path,'a reviewed parent is missing')
+                parent = Path(*path.parts[:index])
+                if not os.access('.',os.W_OK|os.X_OK,dir_fd=fd):
+                    raise route_problem(parent,'write and search permission required')
+                mountpoint = missing_route_mount(path,ancestors)
+                if mountpoint:
+                    raise route_problem(mountpoint,'the configured filesystem is not mounted')
+                if approve is None:
+                    break
+                approve()
+                # Recheck the name after approval before using the pinned parent descriptor.
+                # A renamed parent must not redirect creation into a replacement.
+                live = open_directory_chain(parent,lambda:None)
+                try:
+                    if (not os.path.samestat(os.fstat(fd),os.fstat(live))
+                            or mount_number(fd)!=mount_number(live)):
+                        raise route_problem(parent,'the parent changed during creation')
+                finally:
+                    os.close(live)
+                # The filesystem check may have blocked while settings changed.
+                approve()
+                if time.monotonic()>=deadline:
+                    raise TimeoutError
+                try:
+                    os.mkdir(name,dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(name,os.O_PATH|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+            if fd is not None:
+                os.close(fd)
+            fd = child
+            info,mount = os.fstat(fd),mount_number(fd)
+            identity = (folder_identity(info),mount)
+            if expected is not None:
+                matches = (identity==expected.ancestors[index] if index<len(expected.ancestors)
+                           else mount==expected.ancestors[-1][1])
+                if not matches:
+                    raise route_problem(path,'a reviewed folder or mount changed')
+            ancestors.append(identity)
+        missing = path.parts[len(ancestors):]
+        if not missing and not os.access('.',os.W_OK|os.X_OK,dir_fd=fd):
+            raise route_problem(path,'write and search permission required')
+        limit = os.fpathconf(fd,'PC_NAME_MAX')
+        if limit<=0 or any(len(os.fsencode(name))>limit for name in missing):
+            raise route_problem(path,'a folder name exceeds the filesystem limit or the limit is unavailable')
+        folder_id = filesystem(fd,path)[2] if not missing else None
+        return RouteFolder(path,tuple(ancestors),limit,folder_id)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def inspect_route(target, deadline):
+    try:
+        path = target.resolve(strict=True)
+    except FileNotFoundError:
+        # The descriptor walk rejects links in a path that needs creation,
+        # including dangling links. Existing aliases still resolve normally.
+        path = target
+    except RuntimeError:
+        raise route_problem(target,'a symbolic link could not be resolved') from None
+    return walk_route(path,deadline)
+
+
+def check_relative_route(route, base):
+    root = Path(base['path'])
+    if route.path==root or not route.path.is_relative_to(root):
+        raise route_problem(route.path,f'use a subfolder of {root} or approve an absolute route')
+    index = len(root.parts)-1
+    identity = base['folderId']
+    if not identity or index>=len(route.ancestors):
+        raise route_problem(root,'the download folder must exist for a relative route')
+    root_id,mount = route.ancestors[index]
+    if identity.startswith('nfs:'):
+        fd = open_directory_chain(root,lambda:None,(root_id,))
+        try:
+            if filesystem(fd,root)[2]!=identity or mount_number(fd)!=mount:
+                raise route_problem(root,'the download folder changed')
+        finally:
+            os.close(fd)
+    elif root_id!=identity:
+        raise route_problem(root,'the download folder changed')
+    if any(number!=mount for _,number in route.ancestors[index+1:]):
+        raise route_problem(route.path,'a relative route crosses a mount; use the absolute path to that mount')
+
+
+def create_route(expected, approve, deadline):
+    current = walk_route(expected.path,deadline,expected=expected,approve=approve)
+    # Reopen the completed path to detect a parent that was replaced while a
+    # child descriptor was held, before assigning the identity to a job.
+    live = walk_route(expected.path,deadline)
+    if current!=live or not expected.accepts(live):
+        raise route_problem(expected.path,'a reviewed folder or mount changed during creation')
+    return live
 
 
 def temporary_storage(config,deadline=None):
@@ -1451,6 +1710,14 @@ def checked_edited_tags(tags):
     return tags.copy()
 
 
+def checked_route_path(folder,label):
+    if (not isinstance(folder,str) or not folder.strip() or len(folder)>4096
+            or re.search(r'[\x00-\x1f\x7f\ud800-\udfff]',folder) or folder.startswith('~')
+            or '..' in Path(folder).parts or Path(folder)==Path('.')):
+        raise Problem(f'{label} received {str(folder)[:60]!r}. Use a relative subfolder or absolute path')
+    return folder
+
+
 def checked_routes(rules):
     if not isinstance(rules,list) or len(rules)>MAX_TAGS:
         raise Problem(f'tagRoutes received {str(rules)[:60]!r}. Use up to {MAX_TAGS} tag and folder pairs')
@@ -1466,11 +1733,7 @@ def checked_routes(rules):
             tags = []
         if not tags:
             raise Problem(f'{label}.tag received {str(tag)[:60]!r}. Use a plain tag or key=value')
-        if (not isinstance(folder,str) or not folder.strip() or len(folder)>4096
-                or re.search(r'[\x00-\x1f\x7f\ud800-\udfff]',folder) or folder.startswith('~')
-                or '..' in Path(folder).parts or Path(folder)==Path('.')):
-            raise Problem(f'{label}.folder received {str(folder)[:60]!r}. Use a relative subfolder or absolute path')
-        pair = dict(tag=tags[0],folder=folder)
+        pair = dict(tag=tags[0],folder=checked_route_path(folder,f'{label}.folder'))
         if pair not in result:
             result.append(pair)
     return result
@@ -1778,7 +2041,7 @@ def verify(path, minimum, keywords=None, *, ext=None, expected_tags=None):
                                  'com.apple.quicktime.description','com.apple.quicktime.creationdate',
                                  'com.apple.quicktime.genre')
         fields = ('stream=codec_type,codec_name,width,height,avg_frame_rate,duration,start_time,sample_rate,'
-                  'nb_frames,channels:stream_disposition=attached_pic,timed_thumbnails,still_image:'
+                  'nb_frames,channels,time_base:stream_disposition=attached_pic,timed_thumbnails,still_image:'
                   'format=duration,format_name:format_tags='+','.join(keys))
         data = json.loads(subprocess.check_output([*args,'-show_entries',fields,'-of','json',path],
                                                   timeout=40,stderr=subprocess.DEVNULL))
@@ -2176,11 +2439,15 @@ def restore_manual(slot,record):
         slot['verifiedQuality'] = manual_quality(slot)
 
 
+def upgrade_pending(record):
+    return record.get('remove') is not False and any(
+        copy['result']!='Removed after verified upgrade' for copy in record.get('originals',()))
+
+
 def manual_display(row,slot):
     record = slot.get('manual') or {}
     if record.get('originals'):
-        row['upgradePending'] = record.get('remove') is not False and any(
-            c['result']!='Removed after verified upgrade' for c in record['originals'])
+        row['upgradePending'] = upgrade_pending(record)
         row['cleanup'] = [dict(path=c['path'],result=c['result']) for c in record['originals']]
     if record.get('accepted'):
         row['manualVerified'] = True
@@ -2311,9 +2578,10 @@ def saved_parent(slot):
     try:
         info,mount,key = filesystem(fd,path)
         if 'savedMount' not in slot and mount and folder_identity(info)!=slot['savedFolderId']:
-            raise Problem('Cannot link this older save to the current NFS export. Check the original download folder and approved share.')
+            raise Problem('Cannot link this older save to the current NFS export. Check the original download folder and approved share.',
+                          reason='saved_folder_changed')
         if (key if 'savedMount' in slot else folder_identity(info))!=slot.get('savedMount',slot['savedFolderId']):
-            raise Problem('Saved folder changed. Reconnect the original download folder or NFS export.')
+            raise Problem('Saved folder changed. Reconnect the original download folder or NFS export.',reason='saved_folder_changed')
         return fd
     except BaseException:
         os.close(fd)
@@ -2958,33 +3226,41 @@ def remove_publication(publication, commit, *, before_move=None, effects=None):
     parent = open_directory_chain(library,lambda:None) if before_move else os.open(library,flags)
     effects = {} if effects is None else effects
     temp = effects.get('stage') or '.tube-delete-'+secrets.token_hex(12)
-    def check(directory,name):
+    def check(directory,name,expected):
         info = os.stat(name,dir_fd=directory,follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or file_identity(info)!=files[name]:
+        stamp = file_stamp(info)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or stamp[:len(expected)]!=expected:
             raise Problem('A saved file changed. Check the video and metadata in the download folder.')
+        return stamp
     try:
         identity = folder_identity(os.fstat(parent)) if before_move else file_identity(os.fstat(parent))[:2]
         if identity!=folder:
             raise Problem('The original download folder changed. Files kept.')
-        for name in files:
-            check(parent,name)
+        for name,expected in files.items():
+            check(parent,name,expected)
         os.mkdir(temp,0o700,dir_fd=parent)
         staged = os.open(temp,flags,dir_fd=parent)
         moved = []
+        staged_stamps = {}
         try:
             if before_move:
                 before_move(parent)
-            for name in files:
+            for name,expected in files.items():
+                check(parent,name,expected)
                 os.rename(name,name,src_dir_fd=parent,dst_dir_fd=staged)
                 moved.append(name)
                 effects['moved'] = True
-                check(staged,name)
+                # Rename changes ctime. Verify identity across the move and
+                # record the new stamp for subsequent checks in staging.
+                staged_stamps[name] = check(staged,name,expected[:4])
             if not before_move:
+                for name in moved:
+                    check(staged,name,staged_stamps[name])
                 commit()
             else:
                 # A single upgrade copy can still be restored if unlink fails.
                 name = moved[0]
-                check(staged,name)
+                check(staged,name,files[name])
                 with os.fdopen(os.open(name,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW,dir_fd=staged),'rb') as file:
                     stamp = file_stamp(os.fstat(file.fileno()))
                     if stamp[:4]!=files[name] or os.listxattr(file.fileno()):
@@ -2992,7 +3268,7 @@ def remove_publication(publication, commit, *, before_move=None, effects=None):
                     commit()
                     check_removal_path(staged,name,stamp)
                     check_adjacent_json(parent,name)
-                    check(staged,name)
+                    check(staged,name,files[name])
                     try:
                         os.unlink(name,dir_fd=staged)
                     except OSError:
@@ -3016,6 +3292,9 @@ def remove_publication(publication, commit, *, before_move=None, effects=None):
         except (OSError,Problem):
             # Never overwrite a new file that arrived during rollback.
             for name in moved:
+                expected = files[name]
+                unchanged = (len(expected)==5 and
+                             file_stamp(os.stat(name,dir_fd=staged,follow_symlinks=False))==staged_stamps.get(name))
                 os.link(name,name,src_dir_fd=staged,dst_dir_fd=parent,follow_symlinks=False)
                 os.unlink(name,dir_fd=staged)
                 if before_move:
@@ -3023,9 +3302,14 @@ def remove_publication(publication, commit, *, before_move=None, effects=None):
                     if restored[:4]==files[name]:
                         check_removal_path(parent,name,restored)
                         effects['restored'] = list(restored)
+                elif unchanged:
+                    # Only this rollback can renew the in-memory deletion
+                    # stamp. An edit to the staged inode leaves approval stale.
+                    files[name] = check(parent,name,expected[:4])
             raise
         else:
             for name in moved:
+                check(staged,name,staged_stamps[name])
                 os.unlink(name,dir_fd=staged)
         finally:
             os.close(staged)
@@ -3256,6 +3540,19 @@ def session_row(item, completed=False):
             row['stageTimes'] = {k:ms for k,ms in times.items()
                                  if k in ('waiting','assembly','verify','tags','tagged','publish','copy','cleanup')
                                  and type(ms) is int and 0<=ms<2**53}
+        audio = item.get('audioEvidence')
+        if isinstance(audio,dict):
+            fields = ('aacRateHz','audioFrames','deltaMs','sourceGapMs','sourceDriftMs')
+            measured = {key:audio[key] for key in fields if type(audio.get(key)) is int
+                        and LOG_RANGES[key][0]<=audio[key]<=LOG_RANGES[key][1]}
+            if 'aacRateHz' in measured and 'audioFrames' in measured:
+                tail,drift = audio.get('acceptedTailUs'),audio.get('acceptedDriftUs')
+                if type(tail) is int and 0<tail<=round(hls.AAC_SAMPLES*1_000_000/measured['aacRateHz']):
+                    measured['acceptedTailUs'] = tail
+                if type(drift) is int and 0<abs(drift)<=round(hls.MAX_VERIFIED_AAC_DRIFT*1_000_000):
+                    measured['acceptedDriftUs'] = drift
+                if 'acceptedTailUs' in measured or 'acceptedDriftUs' in measured:
+                    row['audioEvidence'] = measured
         for flag in ('resumed','retried410','timingRetry'):
             if item.get(flag) is True:
                 row[flag] = True
@@ -3348,6 +3645,7 @@ def validate_draft(draft):
             require(math.isfinite(value))
 
     fields(draft,'version id sourcePage mode merged inProgress reported partial playlist items rows '
+                 'previouslyDownloaded reviewAll '
                  'dismissed submitted batchTags itemTags upgrades submissions refused attentionPages')
     require(type(draft.get('version')) is int and draft['version']==1 and review_id(draft.get('id')))
     require(draft.get('mode') in ('page','group','tabs','saved'))
@@ -3357,6 +3655,12 @@ def validate_draft(draft):
         strings(draft['playlist'].get('tags',[]))
     for item in draft['items']:
         fields(item,'sourcePage id title height fixedQuality done')
+    if 'previouslyDownloaded' in draft or 'reviewAll' in draft:
+        skipped = draft.get('previouslyDownloaded',0)
+        review_all = draft.get('reviewAll',False)
+        require(draft['mode']=='page' and type(skipped) is int and type(review_all) is bool)
+        require(0<=skipped<=sum(item.get('done') is True for item in draft['items']))
+        require(not (skipped and review_all))
     for row in draft['rows']:
         fields(row,'info height quality checked ignored destination error sourceUnavailable')
         if 'sourceUnavailable' in row:
@@ -3472,10 +3776,49 @@ class NoReplacement(Problem):
     """The public page was checked, but all candidates failed review."""
 
 
+STABLE_LAUNCHER = Path('/usr/lib/tubepocket/stable.py')
+
+
+def update_settings(data):
+    """Only run fixed commands from the native package, never browser text."""
+    action = data.get('action')
+    commands = {'status': ['status'], 'check': ['check'], 'apply': ['apply'],
+                'return-to-stable': ['return-to-stable'],
+                'enable': ['set-automatic','on'], 'disable': ['set-automatic','off']}
+    if not isinstance(action,str) or action not in commands:
+        raise Problem(f"Update action received {str(action)[:32]!r}. Choose {', '.join(commands)}")
+    if action!='status' and data.get('approved') is not True:
+        raise Problem('Confirm the update action under Settings → Updates')
+    if not STABLE_LAUNCHER.is_file():
+        if action!='status':
+            raise Problem('Install the native package to manage stable updates')
+        return dict(state='launcher-update-required',installedVersion=VERSION,devId=BUILD or None,
+                    message='Install the native TubePocket package to manage stable updates.',
+                    automatic=None,history=[])
+    args = ['/usr/bin/python3','-I','-B',str(STABLE_LAUNCHER),'--root',str(ROOT),*commands[action]]
+    if action=='status' and data.get('browserVersion')==DISPLAY_VERSION and not BUILD:
+        args.extend(['--browser-version',VERSION])
+    launch = action in ('check','apply','return-to-stable')
+    if launch:
+        # An updater in the helper service's cgroup would be killed when
+        # shutting down the very helper that requested the replacement.
+        args = ['/usr/bin/systemd-run','--user','--quiet','--collect','--on-active=2s',
+                '--property=StandardOutput=null','--property=UMask=0077',*args]
+    try:
+        result = subprocess.run(args,stdin=subprocess.DEVNULL,capture_output=True,
+                                timeout=5,check=True)
+        if launch:
+            return dict(scheduled=True)
+        return json.loads(result.stdout)
+    except (OSError,ValueError,subprocess.SubprocessError):
+        raise Problem('Open TubePocket from Applications to check the update service and repair setup') from None
+
+
 class Queue:
     def __init__(self, library=None, fetch=transfer, prefs=None, clock=time.time, browser=firefox_running,
-                 on_demand=False, debug_path=None, monotonic=time.monotonic):
+                 on_demand=False, debug_path=None, monotonic=time.monotonic, random_fraction=random.random):
         self.monotonic = monotonic
+        self.random_fraction = random_fraction
         self.scan_guard = threading.Lock()
         self.scan_revoked = threading.Event()
         self.scan_checks = FolderChecks()
@@ -3498,6 +3841,7 @@ class Queue:
         self.tagging = threading.Lock()
         self.folder_version = secrets.token_hex(8)
         self.route_version = secrets.token_hex(8)
+        self.route_previews = {}
         self.on_demand = on_demand
         self.debug_path = debug_path
         self.log_guard = threading.Lock()
@@ -3546,6 +3890,8 @@ class Queue:
         self.clock = clock
         self.choices = {}
         self.reviewing = 0
+        self.requests_in_flight = 0
+        self.review_until = 0
         self.page_starts = {}
         self.server_waits = {}
         # Slow artwork must never occupy either of the two media review slots.
@@ -3555,6 +3901,7 @@ class Queue:
         self.records = {}
         self.details = {}
         self.seen_version = secrets.token_hex(16)
+        self.history_counts_cache = None
         self.history_error = False
         if self.records_path:
             if self.records_path.exists():
@@ -3675,6 +4022,53 @@ class Queue:
         self.quality_version = self.seen_version
         return result
 
+    def playlist_history(self,data):
+        pages = data.get('pages')
+        with self.guard:
+            if (self.stopping or not self.config['rights'] or data.get('version')!=3
+                    or data.get('approved') is not True):
+                raise Problem('Confirm permission before reviewing media')
+            if (not isinstance(pages,list) or len(pages)>self.config['maxReview']
+                    or any(not isinstance(page,str) for page in pages)):
+                raise Problem(f'Expected playlist pages within the limit in {REVIEW_LIMIT_SETTING}')
+            if not self.config['skipSavedPlaylistVideos'] or self.history_error:
+                return dict(previouslyDownloaded=[])
+            history = self.quality_history()
+            by_source, by_provider = {}, {}
+            for key,prior in history.items():
+                for source in prior.get('sourceIds',(prior.get('sourceId'),)):
+                    if source:
+                        by_source.setdefault(source,set()).add(key)
+                for page in prior.get('sourcePages',(prior.get('sourcePage'),)):
+                    if page and page.startswith('https://') and (identity:=discovery.playlist_video_identity(urlsplit(page))):
+                        by_provider.setdefault(identity,set()).add(key)
+            saved = []
+            for index,page in enumerate(pages):
+                url = source_address(page)
+                if not url or discovery.playlist_alias(url):
+                    continue
+                source = hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
+                identity = discovery.playlist_video_identity(url) if url.scheme=='https' else None
+                keys = by_source.get('src'+source,set()) | by_provider.get(identity,set())
+                # Older history can still prove an exact page hash. A short
+                # legacy ID by itself could have been saved from a list alias.
+                legacy = 'web'+source
+                if legacy in history:
+                    keys.add(legacy)
+                if len(keys)!=1:
+                    continue
+                key = keys.pop()
+                prior = history[key]
+                if (prior['ambiguous'] or (key==legacy and prior.get('sourceId') not in (None,'src'+source)
+                                           and key not in by_provider.get(identity,()))):
+                    continue
+                slots = self.details.get(key,())
+                if slots and all(slot and slot.get('unverifiedReason') and not slot.get('verifiedQuality')
+                                 for slot in slots):
+                    continue
+                saved.append(index)
+            return dict(previouslyDownloaded=saved)
+
     def check_decision(self,job,decision,repeat,*,actual=...):
         error = 'Saved quality or reviewed selection changed. Review the video again.'
         if not isinstance(decision,dict) or set(decision)-{'mode','revision','height','minimum','matchedId'}:
@@ -3767,7 +4161,7 @@ class Queue:
         self.pending_sources = sources
         self.pending_tags = tags
         self.pending_preferences = preferences
-        self.paused = data['paused'] and bool(self.pending)
+        self.paused = data['paused']
 
     def pending_details(self):
         for key,height in self.pending.items():
@@ -3835,28 +4229,53 @@ class Queue:
             raise Problem(f'Download folder changed. Check the mount and reselect the folder under {DOWNLOAD_FOLDER_SETTING}.')
         self.observed_folder = location
 
+    def check_route(self, path, task):
+        try:
+            return self.delivery_checks.result(task)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP,errno.ENOTDIR):
+                reason = 'a component is a file or symbolic link'
+            elif exc.errno==errno.ENOSPC:
+                reason = 'the filesystem is full'
+            else:
+                reason = {'timeout':'the filesystem check timed out','permission':'access denied or read-only',
+                          'network':'network unavailable','missing':'a folder is missing or unmounted',
+                          'stale':'stale mount','unavailable':'I/O error'}[folder_issue(exc)]
+            raise route_problem(path,reason) from None
+
     def route_folder(self,base,folder,checked):
-        root = Path(base['path'])
-        target = root/folder
+        source = Path(folder)
+        target = Path('/',*source.parts[1:]) if source.is_absolute() else Path(base['path'])/source
         if target not in checked:
             try:
-                checked[target] = self.check_destination(target,'Tag route',scope=object())
+                task = self.delivery_checks.start(('route',target),inspect_route,target)
+                checked[target] = self.check_route(target,task)
             except Problem as exc:
-                checked[target] = dict(error=str(exc))
-        location = checked[target]
-        if 'error' in location:
-            raise Problem(f"tagRoutes.folder received {folder!r}. Choose an existing writable folder. {location['error']}")
-        # An absolute rule can authorize a link outside the base. Check
-        # containment for each relative rule even on a shared probe.
-        path = Path(location['path'])
-        if not Path(folder).is_absolute() and (path==root or not path.is_relative_to(root)):
-            raise Problem(f'tagRoutes.folder received {folder!r}. Use a subfolder of {root} or an absolute path under {TAG_ROUTE_SETTING}')
-        return location
+                checked[target] = exc
+        result = checked[target]
+        if isinstance(result,Problem):
+            raise result
+        if not source.is_absolute():
+            try:
+                check_relative_route(result,base)
+            except OSError as exc:
+                raise route_problem(target,'the download folder or its mount changed') from exc
+        return result
+
+    def ensure_route(self, expected, approve, scope, checked):
+        if expected not in checked:
+            if expected.missing:
+                task = self.delivery_checks.start(('create route',expected),create_route,expected,approve,scope=scope)
+                current = self.check_route(expected.path,task)
+            else:
+                current = expected
+            checked[expected] = current.location()
+        return checked[expected]
 
     def route_reviews(self,rows,config,base,version):
         # Probe each matching folder once per request, outside the queue lock.
         checked = {}
-        reviews = []
+        reviews,plans = [],{}
         for row in rows:
             info = row.get('info') if isinstance(row,dict) else None
             if (not isinstance(info,dict) or not isinstance(info.get('id'),str)
@@ -3869,19 +4288,42 @@ class Queue:
             try:
                 for rule in config['tagRoutes']:
                     if rule['tag'] in tags:
-                        location = self.route_folder(base,rule['folder'],checked)
-                        options.setdefault(location['folderId'],location)
+                        route = self.route_folder(base,rule['folder'],checked)
+                        options.setdefault(route.folder_id or route.path,route)
             except Problem as exc:
                 reviews.append(dict(error=str(exc)))
                 continue
-            locations = list(options.values()) or [base]
+            routes = tuple(options.values()) or (None,)
+            locations = [route.preview() if route else base for route in routes]
             # A choice expires even if a changed tag or another option
             # would still lead to the same path.
-            context = [version,info['id'],tags,base,locations]
-            revision = hashlib.sha256(json.dumps(context,sort_keys=True).encode()).hexdigest()
+            context = [version,info['id'],tags,base]
+            ancestors = [route.ancestors if route else () for route in routes]
+            revision = hashlib.sha256(json.dumps([context,locations,ancestors],sort_keys=True).encode()).hexdigest()
+            plans[revision] = (context,routes)
             reviews.append(dict(options=[dict(loc,choice=f'{revision}:{i}')
                                          for i,loc in enumerate(locations)]))
-        return reviews
+        return reviews,plans
+
+    def approved_routes(self, rows, reviews, plans):
+        selected = []
+        for row,review in zip(rows,reviews):
+            if 'error' in review:
+                raise Problem(review['error'])
+            options = review['options']
+            revision = options[0]['choice'].split(':')[0]
+            context,current = plans[revision]
+            choice = re.fullmatch(r'([a-f0-9]{64}):(0|[1-9][0-9]?)',str(row.get('route')))
+            if choice:
+                prior,index = choice[1],int(choice[2])
+                approved = plans[revision] if prior==revision else self.route_previews.get(prior)
+                if (approved and approved[0]==context and index<len(current)
+                        and len(approved[1])==len(current) and all(a.accepts(b) if a and b else a is b
+                        for a,b in zip(approved[1],current))):
+                    selected.append((approved[1][index],current[index]))
+                    continue
+            raise Problem('Tag destination changed or missing. Review and choose a folder for this item.')
+        return selected
 
     def open_download_folder(self,data):
         changed = f'Download folder changed. Refresh Completed or reselect the folder under {DOWNLOAD_FOLDER_SETTING}.'
@@ -3906,55 +4348,35 @@ class Queue:
 
     def open_completed_folder(self,data):
         opening_file = data['op']=='openCompletedFile'
-        ticket = data.get('ticket')
-        changed = ('Saved file unavailable or changed. Check the original download folder.' if opening_file else
-                   'Saved folder unavailable or changed. Refresh Completed and check the original folder.')
-        if (set(data)!={'op','ticket'} or not isinstance(ticket,str)
-                or not re.fullmatch('[a-f0-9]{16}',ticket)):
-            raise Problem('Opening a saved item requires one completed ticket.')
+        target = self.completed_request(data)
         with self.guard:
-            item = next((row for row in self.history if row['ticket']==ticket),None)
-            if self.stopping or not item or not item.get('canOpenFolder'):
-                raise Problem(changed)
-            slot = next((s for s in self.details.get(item['id'],()) if s and
-                         s['occurrence']==item['occurrence'] and s['savedAt']==item['savedAt']),None)
-            if not slot or not slot.get('savedFolder'):
-                raise Problem(changed)
+            _,slot = self.completed_slot(target)
             path = slot['savedFolder']
-            if opening_file and (not item.get('canOpenFile') or not slot.get('savedFileId')
-                                 or slot.get('filename')!=item['filename']):
-                raise Problem(changed)
+            if opening_file and not slot.get('savedFileId'):
+                raise Problem('The original saved file could not be identified.',reason='saved_file_changed')
 
         def verify(deadline):
-            fd = saved_parent(slot)
-            try:
-                if not os.access('.',os.R_OK|os.X_OK,dir_fd=fd):
-                    raise PermissionError
-                if opening_file:
-                    info = os.stat(slot['filename'],dir_fd=fd,follow_symlinks=False)
-                    if (not stat.S_ISREG(info.st_mode) or file_stamp(info)!=saved_stamp(fd,slot['savedFileId'])
-                            or not os.access(slot['filename'],os.R_OK,dir_fd=fd,follow_symlinks=False)):
-                        raise PermissionError
-            finally:
-                os.close(fd)
+            if opening_file:
+                self.check_saved_stamp(slot)
+            else:
+                os.close(self.completed_parent(slot))
         try:
             task = self.scan_checks.start(('open',path),verify,share=False)
             self.scan_checks.result(task)
-        except (OSError,ValueError):
-            raise Problem(changed) from None
+        except OSError as exc:
+            raise self.completed_folder_problem(exc) from None
         with self.guard:
-            if (self.stopping or not any(row is item for row in self.history)
-                    or not any(record is slot for record in self.details.get(item['id'],()))):
-                raise Problem(changed)
-            if opening_file:
-                try:
-                    target = Path(path)/slot['filename']
+            if self.completed_slot(target)[1] is not slot:
+                raise self.stale_completed()
+            try:
+                if opening_file:
                     self.check_saved_stamp(slot)
-                except OSError:
-                    raise Problem(changed) from None
-                process = self.start_file_opener(str(target))
-            else:
-                process = self.start_folder_opener(path)
+                    process = self.start_file_opener(str(Path(path)/slot['filename']))
+                else:
+                    os.close(self.completed_parent(slot))
+                    process = self.start_folder_opener(path)
+            except OSError as exc:
+                raise self.completed_folder_problem(exc) from None
         return self.folder_opened(process,'saved video' if opening_file else 'saved folder')
 
     @staticmethod
@@ -4106,32 +4528,123 @@ class Queue:
                 raise Problem(exc.strerror) from exc
             raise Problem('An approved file changed or is unavailable. Refresh matches and review it again.') from exc
 
-    def manual_slot(self,ticket):
-        row = next((r for r in self.history if r['ticket']==ticket),None)
-        if row and row.get('unverifiedReason') and row.get('canOpenFile'):
-            slots = [s for s in self.details.get(row['id'],()) if s and
-                     s.get('occurrence')==row.get('occurrence') and s['savedAt']==row['savedAt']
-                     and s.get('filename')==row['filename'] and s.get('savedFileId') and s.get('unverifiedReason')]
-            if len(slots)==1:
-                return row,slots[0]
-        raise Problem('Refresh Completed and choose a saved unverified video.')
+    @staticmethod
+    def completed_request(data,*,refresh=False):
+        fields = set(data)-{'op'}
+        if refresh:
+            fields.discard('reviewToken')
+        if fields=={'ticket'}:
+            key,value = 'ticket',data['ticket']
+        elif fields=={'id','occurrence'} and isinstance(data['id'],str) and re.fullmatch('[a-zA-Z0-9]{1,64}',data['id']):
+            key,value = data['id'],data['occurrence']
+        else:
+            raise Problem('Choose one saved result.')
+        if not isinstance(value,str) or not re.fullmatch('[a-f0-9]{16}',value):
+            raise Problem('Choose one saved result.')
+        return fields=={'ticket'},key,value
 
-    def review_manual(self,ticket):
+    @staticmethod
+    def stale_completed():
+        return Problem('This saved result is no longer in the current list or history. Refresh Completed.',
+                       reason='completed_stale')
+
+    def completed_slot(self,target):
+        legacy,key,value = target
+        if self.stopping:
+            raise self.stale_completed()
+        if legacy:
+            row = next((r for r in self.history if r['ticket']==value),None)
+            if not row:
+                raise self.stale_completed()
+            key,value = row['id'],row.get('occurrence')
+        else:
+            row = next((r for r in self.history if (r['id'],r.get('occurrence'))==(key,value)),None)
+        slots = [s for s in self.details.get(key,()) if s and s['occurrence']==value]
+        if len(slots)!=1 or row and (slots[0]['savedAt']!=row['savedAt'] or slots[0].get('filename')!=row['filename']):
+            raise self.stale_completed()
+        if not slots[0].get('savedFolder'):
+            raise Problem('The original download folder could not be identified.',reason='saved_folder_inaccessible')
+        return row,slots[0]
+
+    @staticmethod
+    def history_review_row(slot):
+        row = {k:slot[k] for k in ('id','occurrence','savedAt','unverifiedReason','filename') if k in slot}
+        row['state'] = 'Saved with warning'
+        row['canOpenFile'] = bool(slot.get('savedFileId') and slot.get('savedFolder'))
+        row['filename'] = row.get('filename') or slot.get('title') or 'Saved video'
+        manual_display(row,slot)
+        return row
+
+    def history_review_items(self):
+        for slots in self.details.values():
+            for slot in slots:
+                if slot and slot.get('unverifiedReason'):
+                    record = slot.get('manual') or {}
+                    yield slot,not record.get('accepted'),upgrade_pending(record)
+
+    def history_review_counts(self):
+        cached = self.history_counts_cache
+        if cached and cached[0]==self.seen_version:
+            return cached[1]
+        unverified = upgrades = 0
+        for _,pending,upgrade in self.history_review_items():
+            unverified += pending
+            upgrades += upgrade
+        counts = dict(unverified=unverified,upgrades=upgrades)
+        self.history_counts_cache = self.seen_version,counts
+        return counts
+
+    def completed_history(self,data):
+        kind,offset = data.get('kind'),data.get('offset')
+        if (set(data)!={'op','kind','offset'} or kind not in ('unverified','upgrades')
+                or type(offset) is not int or offset<0):
+            raise Problem('Choose a page of unverified saves or unfinished upgrades.')
+        with self.guard:
+            matches = [slot for slot,pending,upgrade in self.history_review_items()
+                       if (pending if kind=='unverified' else upgrade)]
+            matches.sort(key=lambda s:(s['savedAt'],s['occurrence']),reverse=True)
+            return dict(items=[self.history_review_row(s) for s in matches[offset:offset+20]],total=len(matches))
+
+    def manual_slot(self,target):
+        row,slot = self.completed_slot(target)
+        if not slot.get('unverifiedReason') or not slot.get('savedFileId'):
+            raise Problem('Refresh Completed and choose a saved unverified video.',reason='completed_stale')
+        return row,slot
+
+    def review_manual(self,target,review_token=None):
         deadline = self.monotonic()+MANUAL_OPERATION_SECONDS
         with self.guard:
             version = self.folder_version
             self.check_review_scope(version)
-            row,slot = self.manual_slot(ticket)
+            row,slot = self.manual_slot(target)
+            known = self.manual_reviews.get(review_token)
+            if (known and (known['slot'] is not slot or known['record'] is not slot.get('manual')
+                           or known['version']!=version or self.monotonic()>=known['expires'])):
+                known = None
             cfg = self.config
             record = slot.get('manual')
             if 'manual' in slot and not record:
                 raise Problem('Check the private manual verification record')
             # Dev be0d0ce1 stored the exact selected paths as display-only outcomes.
-            originals = record['originals'] if record else [c for c in row.get('cleanup',[])
+            originals = record['originals'] if record else [c for c in (row or {}).get('cleanup',[])
                 if c['result'] in ('Kept · Upgrade did not complete','Kept · Awaiting manual review')]
             if record and record.get('remove') is False:
                 originals = []
-        replacement = replacement_file(slot,inspect=True)
+        if known and not known['blockedCopies']:
+            try:
+                self.check_saved_stamp(slot,known if known['choices'] else None)
+                for i,(copy,_) in known['choices'].items():
+                    root,hit = reviewed_original(copy.path,cfg,originals[i].get('stage'))
+                    if root!=copy.root or hit!=copy.hit:
+                        raise Problem('Original changed since inspection')
+            except MEDIA_ERRORS:
+                pass  # Show current evidence before the browser can verify or remove anything.
+            else:
+                with self.guard:
+                    if self.manual_reviews.get(review_token) is known:
+                        self.check_manual(known)
+                        return dict(token=review_token,evidence=known['evidence'])
+        replacement = self.inspect_saved_replacement(slot)
         blocked = ''
         side = None
         if originals:
@@ -4207,31 +4720,45 @@ class Queue:
                     item['blocked'] = str(exc) if isinstance(exc,Problem) else 'File changed or not measurable'
         with self.guard:
             self.check_review_scope(version)
-            if self.manual_slot(ticket)[1] is not slot or slot.get('manual') is not record:
-                raise Problem('Completed changed. Review again.')
+            if self.manual_slot(target)[1] is not slot or slot.get('manual') is not record:
+                raise Problem('Saved verification changed. Refresh and review again.',reason='completed_review_changed')
             now = self.monotonic()
             self.manual_reviews = {k:v for k,v in self.manual_reviews.items() if v['expires']>now}
             if len(self.manual_reviews)>=200:
                 del self.manual_reviews[next(iter(self.manual_reviews))]
             token = secrets.token_hex(16)
-            self.manual_reviews[token] = dict(ticket=ticket,slot=slot,record=record,version=version,
-                originals=originals,side=side,choices=choices,
+            # Compare refreshed evidence across helper lifetimes. Permissions and
+            # temporary tokens remain local to the helper that issued them.
+            evidence = hashlib.sha256(json.dumps([
+                [slot.get(k) for k in ('id','occurrence','savedFolder','savedFolderId','savedMount','savedFileId')],
+                record,replacement[0],side,display,[(i,copy_record(copy)) for i,(copy,_) in choices.items()]
+            ],sort_keys=True).encode()).hexdigest()
+            self.manual_reviews[token] = dict(target=target,ticket=row['ticket'] if row else None,
+                slot=slot,record=record,version=version,evidence=evidence,
+                originals=originals,side=side,choices=choices,blockedCopies=any(item.get('blocked') for item in display),
                 expires=now+min(MANUAL_REVIEW_SECONDS,cfg['fileReviewMinutes']*60))
-            return dict(token=token,replacementPath=str(Path(slot['savedFolder'])/slot['filename']),
+            return dict(token=token,evidence=evidence,verified=bool(record and record['accepted']),
+                        replacementPath=str(Path(slot['savedFolder'])/slot['filename']),
                         replacement={k:v for k,v in replacement[0].items() if k!='chapterInfo'},copies=display)
 
     def check_manual(self,review):
         self.check_review_scope(review['version'])
-        row,slot = self.manual_slot(review['ticket'])
-        if (self.monotonic()>=review['expires'] or slot is not review['slot']
-                or slot.get('manual') is not review['record']):
-            raise Problem('Review expired or changed. Check these files again.')
+        row,slot = self.manual_slot(review['target'])
+        if self.monotonic()>=review['expires']:
+            raise self.expired_manual_approval()
+        if slot is not review['slot'] or slot.get('manual') is not review['record']:
+            raise Problem('Saved verification changed. Refresh and review again.',reason='completed_review_changed')
         return row,slot
+
+    @staticmethod
+    def expired_manual_approval():
+        return Problem('Removal approval expired. Refresh the review and check the selected copies before verifying.',
+                       reason='removal_approval_expired')
 
     def save_manual(self,review,originals,*,removed=False):
         # A completed unlink must be recorded even if the grant just expired.
         # The caller holds the same guard through the move and this checkpoint.
-        row,slot = self.manual_slot(review['ticket']) if removed else self.check_manual(review)
+        row,slot = self.manual_slot(review['target']) if removed else self.check_manual(review)
         record = dict(review['record'] or {},version=1,accepted=True,originals=originals)
         prior = slot.copy()
         slot.update(manual=record,verifiedQuality=manual_quality(slot))
@@ -4247,19 +4774,49 @@ class Queue:
             self.history_error = True
         review['record'] = record
         self.seen_version = secrets.token_hex(16)
-        manual_display(row,slot)
+        if row is not None:
+            manual_display(row,slot)
+            if row.get('canDelete'):
+                # A confirmation from before verification or cleanup cannot
+                # authorize deleting a replacement after its originals go.
+                row['deleteTicket'] = secrets.token_hex(8)
         self.checkpoint()
         if self.history_error:
             raise Problem('Cleanup changed. Check private history before continuing.')
 
     @staticmethod
-    def check_saved_stamp(slot,review=None):
+    def completed_folder_problem(exc):
+        problem = folder_problem('Saved folder',exc,DOWNLOAD_FOLDER_SETTING)
+        return Problem(str(problem),reason='saved_folder_inaccessible')
+
+    @staticmethod
+    def completed_parent(slot):
         parent = saved_parent(slot)
         try:
-            current = os.stat(slot['filename'],dir_fd=parent,follow_symlinks=False)
-            if (file_stamp(current)!=saved_stamp(parent,slot['savedFileId']) or not stat.S_ISREG(current.st_mode)
-                    or not os.access(slot['filename'],os.R_OK,dir_fd=parent,follow_symlinks=False)):
-                raise Problem('Replacement changed. Review again.')
+            if not os.access('.',os.R_OK|os.X_OK,dir_fd=parent):
+                raise PermissionError(errno.EACCES,'Access denied')
+        except BaseException:
+            os.close(parent)
+            raise
+        return parent
+
+    @classmethod
+    def inspect_saved_replacement(cls,slot):
+        cls.check_saved_stamp(slot)
+        return replacement_file(slot,inspect=True)
+
+    @classmethod
+    def check_saved_stamp(cls,slot,review=None):
+        parent = cls.completed_parent(slot)
+        try:
+            try:
+                current = os.stat(slot['filename'],dir_fd=parent,follow_symlinks=False)
+            except FileNotFoundError:
+                raise Problem('Saved file is missing from its original folder.',reason='saved_file_missing') from None
+            if file_stamp(current)!=saved_stamp(parent,slot['savedFileId']) or not stat.S_ISREG(current.st_mode):
+                raise Problem('Saved file changed. Check the original saved file.',reason='saved_file_changed')
+            if not os.access(slot['filename'],os.R_OK,dir_fd=parent,follow_symlinks=False):
+                raise Problem('Saved file is inaccessible. Check its read permissions.',reason='saved_file_inaccessible')
             if review is not None:
                 name = Path(slot['filename']).with_suffix('.json').name
                 try:
@@ -4286,7 +4843,7 @@ class Queue:
                 raise Problem('Confirm the identity and all listed differences for each copy')
             selected[i] = original
         slot = review['slot']
-        replacement = replacement_file(slot,inspect=True)
+        replacement = self.inspect_saved_replacement(slot)
         originals = list((review['record'] or {}).get('originals',review['originals']))
         # Pin legacy paths before any move. A later retry cannot adopt a
         # different inode under the same name, even after a partial failure.
@@ -4300,6 +4857,9 @@ class Queue:
             if self.history_error:
                 raise Problem('Check private history before continuing')
             self.check_saved_stamp(slot)
+            if not selected and (review['record'] or {}).get('accepted'):
+                return dict(accepted=True,alreadyAccepted=True,
+                            cleanup=[dict(path=c['path'],result=c['result']) for c in originals])
             self.save_manual(review,originals)
         def outcome(index,result,**updates):
             nonlocal originals
@@ -4341,7 +4901,7 @@ class Queue:
                 token = entry['token']
                 review = self.manual_reviews.get(token) if isinstance(token,str) else None
                 if not review:
-                    raise Problem('Review expired. Refresh Completed and try again.')
+                    raise self.expired_manual_approval()
                 _,slot = self.check_manual(review)
                 target = str(Path(slot['savedFolder'])/slot['filename'])
                 stamp = tuple(slot['savedFileId'][1:])
@@ -4385,7 +4945,7 @@ class Queue:
             removed += sum(c['index']<len(result['cleanup']) and
                            result['cleanup'][c['index']]['result']=='Removed after verified upgrade'
                            for c in selections)
-            results.append(dict(result,ticket=review['ticket']))
+            results.append(dict(result,ticket=review['ticket'],occurrence=review['slot']['occurrence']))
         return dict(results=results,removed=removed)
 
     def manual_action(self,data):
@@ -4398,13 +4958,17 @@ class Queue:
             if op=='finishUpgrades':
                 with self.cleanup_lock:
                     return self.finish_upgrades(data)
-            if op=='reviewUnverified' and set(data)=={'op','ticket'}:
-                return self.review_manual(data['ticket'])
+            if op=='reviewUnverified':
+                target = self.completed_request(data,refresh=True)
+                token = data.get('reviewToken')
+                if token is not None and (not isinstance(token,str) or not re.fullmatch('[a-f0-9]{32}',token)):
+                    raise Problem('Choose one saved review.')
+                return self.review_manual(target,token)
             token = data.get('token')
             with self.guard:
                 review = self.manual_reviews.get(token) if isinstance(token,str) else None
                 if not review:
-                    raise Problem('Refresh the review before continuing.')
+                    raise self.expired_manual_approval()
                 self.check_manual(review)
                 if op=='verifyCompleted' and set(data)=={'op','token','approved','remove'} and data['approved'] is True:
                     del self.manual_reviews[token]
@@ -4425,7 +4989,7 @@ class Queue:
         except Problem:
             raise
         except OSError as exc:
-            raise folder_problem('Saved video',exc,DOWNLOAD_FOLDER_SETTING) from None
+            raise self.completed_folder_problem(exc) from None
         except MEDIA_ERRORS:
             raise Problem('File changed or inaccessible. Refresh Completed and review again.') from None
         finally:
@@ -4799,8 +5363,11 @@ class Queue:
             self.folder_version = secrets.token_hex(8)
         if self.config['folder']!=config['folder']:
             self.observed_folder = self.folder_error = None
-        if any(self.config[key]!=config[key] for key in ('tagRoutes','folder')):
+        route_changed = any(self.config[key]!=config[key] for key in ('tagRoutes','folder'))
+        if route_changed:
             self.route_version = secrets.token_hex(8)
+        if route_changed or self.config['rights']!=config['rights']:
+            self.route_previews.clear()
         if self.config['exportSource'] and not config['exportSource']:
             self.source_export_epoch += 1
         if config['fileReviewMinutes']!=self.config['fileReviewMinutes']:
@@ -4855,9 +5422,10 @@ class Queue:
         if (set(data)!={'op','ticket','approved'} or data.get('approved') is not True or
                 not isinstance(ticket,str) or not re.fullmatch('[a-f0-9]{16}',ticket)):
             raise Problem('Deleting a save requires confirmation and one completed ticket')
-        item = next((j for j in self.history if j['ticket']==ticket),None)
+        item = next((j for j in self.history if j.get('deleteTicket',j['ticket'])==ticket),None)
         if not item:
-            return 'Completed entry already removed. No files changed.'
+            return 'This Completed action is obsolete. Refresh the list. No files changed.',0
+        ticket = item['ticket']
         key, stamp = item['id'],item['savedAt']
         if ticket not in self.publications or stamp not in self.records.get(key,[]):
             raise Problem('Cannot identify this save. Check the original download folder.')
@@ -4868,7 +5436,7 @@ class Queue:
         index = next((i for i,slot in enumerate(slots) if slot and slot['occurrence']==item.get('occurrence')),None)
         if index is None or kept[key][index]!=stamp:
             raise Problem('Cannot identify this save. Files kept.')
-        slots.pop(index)
+        slot = slots.pop(index)
         kept[key].pop(index)
         if slots:
             details[key] = slots
@@ -4886,11 +5454,32 @@ class Queue:
             self.receipts = deque((r for r in self.receipts if r[1]!=ticket),maxlen=500)
             self.history_error = False
             self.event(item,'Deleted save and removed its history entry')
+        publication = self.publications[ticket]
+        files = publication[2]
+        before = files.copy()
         try:
-            remove_publication(self.publications[ticket],commit)
+            remove_publication(publication,commit)
         except OSError:
             raise Problem('Could not delete this save. Check the original files and history folder.') from None
-        return 'Deleted the saved files and forgot this save.'
+        finally:
+            if self.publications.get(ticket) is publication and files!=before:
+                # The move can change ctime even if history could not commit.
+                # Only use stamps renewed by rollback for unchanged inodes.
+                restored = slot.copy()
+                name = item['filename']
+                if files[name]!=before[name] and tuple(slot.get('savedFileId') or ())==before[name]:
+                    restored['savedFileId'] = list(files[name])
+                side = Path(name).with_suffix('.json').name
+                manual = slot.get('manual') or {}
+                expected_side = manual.get('sidecar')
+                if (side in files and files[side]!=before[side] and isinstance(expected_side,list)
+                        and tuple(expected_side)==before[side]):
+                    restored['manual'] = dict(manual,sidecar=list(files[side]))
+                if restored!=slot:
+                    self.details[key][index] = restored
+                    self.history_error = self.records_path is not None
+                    self.retry_history()
+        return 'Deleted the saved files and forgot this save.',1
 
     def event(self, job, message):
         if self.config['diagnostics']:
@@ -4961,11 +5550,15 @@ class Queue:
         return [job['ticket'] for job in itertools.chain(self.active.values(),self.waiting,self.failed.values())
                 if not job.get('discard')]
 
-    def cancel_queue_revision(self):
+    def pending_revision(self):
+        choices = [self.recovery_epoch,list(self.pending_details()),self.recovery_records]
+        return hashlib.sha256(json.dumps(choices,sort_keys=True).encode()).hexdigest()
+
+    def cancel_queue_revision(self, pending_revision):
         # Transfer progress must not invalidate the confirmation. A new ticket
         # or an edited saved choice from another panel must invalidate it.
         tickets = self.cancellable_tickets()
-        choices = [self.recovery_epoch,tickets,list(self.pending_details()),self.recovery_records,
+        choices = [tickets,pending_revision,
                    self.recovery_stage[0][0] if self.recovery_stage else None]
         return hashlib.sha256(json.dumps(choices,sort_keys=True).encode()).hexdigest()
 
@@ -5006,20 +5599,53 @@ class Queue:
             job['discard'] = True
             job['cancel'].set()
 
+    def update_readiness(self):
+        # Called under guard for both inspection and final admission. A page
+        # review can span several helper calls and several independent tabs.
+        if self.session_error or self.history_error or self.pending_error or self.draft_error:
+            return 'unsaved', 'Changes not saved. Check private/ and available space, then retry saving'
+        if self.admission.locked() or self.requests_in_flight:
+            return 'busy', 'Wait for the current submission or request to finish'
+        if self.reviewing or self.monotonic() < self.review_until:
+            return 'busy', 'Wait for the current review to finish'
+        if self.running_transfers():
+            return 'busy', 'Wait for active transfers and processing to finish'
+        jobs = [*self.active.values(), *self.waiting, *self.failed.values()]
+        if not jobs:
+            return 'idle', 'Ready to update'
+        if not self.paused or any(job.get('run_paused') for job in jobs):
+            return 'busy', 'Pause the queue and let transfers settle before updating'
+        if not self.session_path:
+            return 'unsaved', 'Session not saved. Check private/session.json before updating'
+        # Even a held worker with zero measured bytes can have an in-flight
+        # read or a partial segment. Only untouched waiting jobs are lossless.
+        if self.active or self.failed or any('partial' in job or job.get('retry') or
+                job.get('received') or job.get('segmentsDone') for job in self.waiting):
+            return 'partials', 'Resume or finish retries first. Manual --discard-partials loses partial data and retry tickets'
+        return 'paused', 'Waiting choices will be saved for review'
+
     def control(self, command, *, local=True):
         with self.guard:
             if command == b'status':
-                return dict(self.badge(), pending=len(self.pending), completed=len(self.history),
+                readiness, message = self.update_readiness()
+                return dict(self.badge(), updateReadiness=readiness, updateMessage=message, pending=len(self.pending), completed=len(self.history),
                             onDemand=self.on_demand, policy=self.config['closePolicy'],
-                            sessionError=self.session_error or self.pending_error or self.history_error,
+                            sessionError=self.session_error or self.pending_error or self.history_error or self.draft_error,
                             version=DISPLAY_VERSION,
                             reviewing=self.reviewing)
-            if command not in (b'stop', b'update'):
+            if command not in (b'stop', b'update', b'update-discard') or (not local and command!=b'stop'):
                 return dict(error='Unknown engine command')
             if self.reviewing or self.admission.locked():
-                return dict(error='Wait for the current review or submission to finish before stopping')
-            if command == b'update' and (self.active or self.waiting or self.failed):
-                return dict(error='Finish jobs and retries or pause the queue and run stop before updating')
+                return dict(error='Wait for the current review or submission to finish before stopping',
+                            updateReadiness='busy')
+            if command != b'stop':
+                self.retry_history()
+                if self.session_error and self.session_path:
+                    self.checkpoint(force=True)
+                readiness, message = self.update_readiness()
+                if readiness not in ('idle','paused') and not (
+                        command==b'update-discard' and readiness=='partials'):
+                    return dict(error=message, updateReadiness=readiness)
             if self.active or self.waiting:
                 if not local or not self.paused or self.running_transfers():
                     return dict(error='Pause the queue and wait for active work to settle before running stop locally')
@@ -5265,16 +5891,21 @@ class Queue:
         site = discovery.provider(host) or host
         self.check_server_wait(site)
         now = self.monotonic()
-        last = self.page_starts.get(site)
-        if last is not None:
-            remaining = last + self.config['reviewDelayMs']/1000 - now
-            if remaining>0:
+        interval_ms = self.config['reviewDelayMs']
+        previous = self.page_starts.get(site)
+        if previous is not None:
+            started,fraction = previous
+            jitter_ms = min(interval_ms*.1,250)*fraction
+            remaining_ms = interval_ms + jitter_ms - (now-started)*1000
+            if remaining_ms>0:
                 raise Problem('Waiting for the same-site lookup delay',reason='page_delay',
-                              retryAfterMs=math.ceil(remaining*1000))
+                              retryAfterMs=min(30250,math.ceil(remaining_ms)))
         # Retain starts through the largest possible change of preference.
         if len(self.page_starts)>=512:
-            self.page_starts = {key:t for key,t in self.page_starts.items() if now-t<30}
-        self.page_starts[site] = now
+            self.page_starts = {key:start for key,start in self.page_starts.items() if now-start[0]<30.25}
+        # Sample once when the page slot is claimed. Rejected polls share
+        # the admitted lookup's jitter across tabs and provider aliases.
+        self.page_starts[site] = (now,self.random_fraction())
 
     def review_media(self, data):
         video_id = data.get('id')
@@ -6145,7 +6776,7 @@ class Queue:
             self.review_receipts = receipts
             return dict(rows=[self.recovery_row(choice) for choice,_ in entries])
 
-    def bind_recovery(self,job,row,current,submission):
+    def bind_recovery(self,job,row,current,submission,reviewed_location=None):
         if not submission or not current or current['recoveryKey']!=row.get('recoveryKey') or 'ticket' in current:
             raise Problem('Saved choice changed or already handled. Check Queue again.')
         choice = session_row(job)
@@ -6155,7 +6786,8 @@ class Queue:
         copies = recovery_copies(job) if 'upgradeCopies' in job else []
         audio = list(job['fixedAudio']) if job.get('fixedAudio') else None
         if row.get('recoveryChanged') is not True and (
-                current['height']!=choice['height'] or current.get('destination',location)!=location
+                current['height']!=choice['height'] or
+                current.get('destination',location)!=recovery_destination(reviewed_location or location)
                 or current.get('copies',[])!=copies or current.get('remove')!=job.get('removeCopies')
                 or current.get('fixedQuality',job['fixedQuality'])!=job['fixedQuality']
                 or current.get('audio')!=audio
@@ -6204,7 +6836,25 @@ class Queue:
             return dict(revision=self.draft_revision)
 
     def action(self,data):
+        # Cover unkeyed submissions and work done outside the queue lock too.
+        # A status read never mutates the transfer queue and must not starve
+        # an idle update while a panel is polling.
+        if isinstance(data,dict) and data.get('op')=='status':
+            return self._dispatch(data)
+        with self.guard:
+            if self.stopping:
+                raise Problem('Helper is stopping. Start it again to continue.')
+            self.requests_in_flight += 1
+        try:
+            return self._dispatch(data)
+        finally:
+            with self.guard:
+                self.requests_in_flight -= 1
+
+    def _dispatch(self,data):
         if isinstance(data,dict):
+            if data.get('op')=='updates':
+                return update_settings(data)
             if data.get('op') in ('checkTicket','resumeTicket'):
                 return self.resume_ticket(data)
             if data.get('op') in ('saveRecovery','queueRecovery','skipRecovery'):
@@ -6305,6 +6955,8 @@ class Queue:
                 return result
         if op in ('reviewHls','reviewDirect','discover','playlist','reviewPageSlot'):
             return self.review_media(data)
+        if op=='playlistHistory':
+            return self.playlist_history(data)
         if op=='expiredReviews':
             with self.guard:
                 self.expire_choices()
@@ -6314,10 +6966,15 @@ class Queue:
                 return dict(expired=[key for key in tokens if key not in self.choices])
         if op=='thumbnail':
             return self.thumbnail(data)
+        if op == 'localThemes':
+            # Keep private artwork out of generated scripts and release archives.
+            return dict(themes=themes(ROOT, local=True))
         if op == 'poster':
-            return dict(png=artwork(data.get('name'),poster=True))
+            return dict(png=artwork(data.get('name')))
         if op == 'openFolder':
             return self.open_download_folder(data)
+        if op == 'completedHistory':
+            return self.completed_history(data)
         if op in ('reviewUnverified','verifyCompleted','openOriginal','finishUpgrades'):
             return self.manual_action(data)
         if op in ('openCompletedFolder','openCompletedFile'):
@@ -6326,20 +6983,30 @@ class Queue:
             return self.open_candidate_folder(data)
         # Validate the chosen destination outside the queue lock. If settings change during
         # the probe, the reviewed settings must not overwrite the newer choice.
-        prepared = previous = routes = None
-        if op in ('submit','previewRoutes') or (op=='settings' and ('folder' in data or 'tagRoutes' in data)):
+        prepared = previous = route_locations = None
+        if op in ('submit','previewRoutes','previewRouteFolder') or (op=='settings' and ('folder' in data or 'tagRoutes' in data)):
             with self.guard:
                 if upgrade:
                     self.check_review_scope(data.get('folderVersion'))
                 previous = self.config
                 permission = submission[2] if submission else self.permission_epoch
                 version = self.route_version
-            cfg = previous if op=='previewRoutes' else updated_settings(previous,data)
+            def check_scope():
+                if self.stopping:
+                    raise Problem('Helper is stopping. Start it again to continue.')
+                if previous!=self.config or version!=self.route_version or permission!=self.permission_epoch:
+                    raise Problem('Settings changed in another tab. Review the current selection again.')
+
+            def approve_creation():
+                with self.guard:
+                    check_scope()
+
+            cfg = previous if op in ('previewRoutes','previewRouteFolder') else updated_settings(previous,data)
             if op=='previewRoutes' and not previous['rights']:
                 raise Problem('Confirm permission before reviewing destinations')
-            needs_version = (op=='previewRoutes' or 'tagRoutes' in data or 'routeVersion' in data
+            needs_version = (op in ('previewRoutes','previewRouteFolder') or 'tagRoutes' in data or 'routeVersion' in data
                              or (op=='submit' and previous['tagRoutes']))
-            if needs_version and data.get('routeVersion')!=version:
+            if needs_version and data.get('routeVersion')!=version and not (op=='settings' and cfg==previous):
                 raise Problem('Tag routes changed. Review the current destinations again.')
             if op=='submit':
                 if data.get('approved') is not True:
@@ -6358,17 +7025,49 @@ class Queue:
                         self.approve_upgrade(job,data)
                     self.recheck_upgrade_paths(job)
             additions = [rule for rule in cfg['tagRoutes'] if rule not in previous['tagRoutes']]
-            if op in ('submit','previewRoutes') or previous['folder']!=cfg['folder'] or additions:
+            if op in ('submit','previewRoutes','previewRouteFolder') or previous['folder']!=cfg['folder'] or additions:
                 prepared = self.folder(cfg,refresh=True)
-            checked = {}
-            for rule in additions:
-                self.route_folder(prepared,rule['folder'],checked)
+            if op=='previewRouteFolder':
+                path = checked_route_path(data.get('folder'),'tagRoutes.folder')
+                route = self.route_folder(prepared,path,{})
+                with self.guard:
+                    check_scope()
+                    self.observe_folder(prepared)
+                    return dict(route=route.preview())
+            if additions:
+                checked = {}
+                targets = [self.route_folder(prepared,rule['folder'],checked) for rule in additions]
+                with self.guard:
+                    check_scope()
+                    if cfg['folder']==previous['folder']:
+                        self.observe_folder(prepared)
+                checked = {}
+                for target in targets:
+                    self.ensure_route(target,approve_creation,previous,checked)
             if op=='previewRoutes' or (op=='submit' and cfg['tagRoutes']):
                 rows = data.get('rows')
                 limit = cfg['maxReview']+1 if op=='previewRoutes' else cfg['maxReview']
                 if not isinstance(rows,list) or not 1<=len(rows)<=limit:
                     raise Problem(f'Expected 1 to {limit} items for destination review')
-                routes = self.route_reviews(rows,cfg,prepared,version)
+                reviews,plans = self.route_reviews(rows,cfg,prepared,version)
+                if op=='submit':
+                    with self.guard:
+                        check_scope()
+                        if 'folderVersion' in data and data['folderVersion']!=self.folder_version:
+                            raise Problem('Comparison settings changed. Review the current selection again.')
+                        if (prepared['path']!=data.get('destination')
+                                or data.get('folderId',prepared['folderId'])!=prepared['folderId']):
+                            raise Problem(f'Download folder changed. Review the new location under {DOWNLOAD_FOLDER_SETTING} before submitting.')
+                        self.observe_folder(prepared)
+                        routes = self.approved_routes(rows,reviews,plans)
+                        if any(current and current.missing for _,current in routes):
+                            for row in rows:
+                                validate(row,cfg,reviewed=True,resolve_choice=self.resolve_choice)
+                    checked = {}
+                    route_locations = [
+                        (approved.location() if approved else prepared,
+                         self.ensure_route(current,approve_creation,previous,checked) if current else prepared)
+                        for approved,current in routes]
             if op=='submit' and data.get('version')==2 and not self.library and not cfg['folder']:
                 prepared = self.check_destination(LIBRARY,'Previous script')
         with self.guard:
@@ -6381,7 +7080,13 @@ class Queue:
                 raise Problem('Settings changed in another tab. Review the current selection again.')
             if op=='previewRoutes':
                 self.observe_folder(prepared)
-                return dict(routes=routes)
+                # Keep only approvals that may need to survive a concurrent
+                # mkdir or a later partition of the same confirmed click.
+                self.route_previews.update((revision,plan) for revision,plan in plans.items()
+                                           if any(route and route.missing for route in plan[1]))
+                while len(self.route_previews)>max(512,2*cfg['maxReview']):
+                    del self.route_previews[next(iter(self.route_previews))]
+                return dict(routes=reviews)
             if op=='submit' and 'folderVersion' in data and data['folderVersion']!=self.folder_version:
                 raise Problem('Comparison settings changed. Review the current selection again.')
             for key in ('compareFolders','compareOptions'):
@@ -6391,6 +7096,10 @@ class Queue:
                     data = {k:v for k,v in data.items() if k!=key}
             if op=='status' and 'reviewing' in data:
                 self.legacy_panel = data.get('candidateProtocol')!=1
+                if data['reviewing'] is True:
+                    # Independent tabs renew once per second. An idle tab
+                    # cannot cancel another's lease and crashed tabs expire.
+                    self.review_until = self.monotonic()+10
             if op=='status' and 'reviewChoices' in data:
                 tokens=data['reviewChoices']
                 if (not isinstance(tokens,list) or len(tokens)>self.config['maxReview'] or
@@ -6446,15 +7155,9 @@ class Queue:
                                       resolve_choice=self.resolve_choice),location=location) for row in rows]
                 if upgrade:
                     self.approve_upgrade(jobs[0],data)
-                if routes is not None:
-                    for job,row,review in zip(jobs,rows,routes):
-                        if 'error' in review:
-                            raise Problem(review['error'])
-                        selected = next((option for option in review['options']
-                                         if option['choice']==row.get('route')),None)
-                        if not selected:
-                            raise Problem('Tag destination changed or missing. Review and choose a folder for this item.')
-                        job['location'] = {k:v for k,v in selected.items() if k!='choice'}
+                if route_locations is not None:
+                    for job,(_,actual) in zip(jobs,route_locations):
+                        job['location'] = actual
                 elif any('route' in row for row in rows):
                     raise Problem('Tag routes changed. Review the current destinations again.')
                 seen = set(self.active) | {j['id'] for j in self.waiting}
@@ -6491,7 +7194,8 @@ class Queue:
                     if row.get('folderRepeat') is True and data.get('folderVersion')==self.folder_version:
                         job['folderRepeat']=self.folder_version
                     if 'recoveryKey' in row:
-                        self.bind_recovery(job,row,recovery.get(key),submission)
+                        self.bind_recovery(job,row,recovery.get(key),submission,
+                                           route_locations[index][0] if route_locations else None)
                         if data.get('resumeSelected') is True:
                             job['run_paused'] = self.paused
                     fresh.append((index,job))
@@ -6743,7 +7447,9 @@ class Queue:
                             self.waiting.remove(job)
                             self.finish(job, 'Cancelled')
             elif op == 'clearPending':
-                if data.get('pending')==self.review_list():
+                if not self.pending:
+                    note = 'Saved choices already absent.'
+                elif data.get('revision')==self.pending_revision():
                     self.replace_pending({})
                     note = 'Saved review list cleared. Current jobs kept.'
                 else:
@@ -6760,6 +7466,8 @@ class Queue:
                     current = next(item for item in self.pending_details() if item['id']==choice['id'])
                     if self.recovery_row(current)['recoveryKey']!=data['recoveryKey']:
                         raise Problem('The saved choice changed. Reopen Resolve issues.')
+                elif choice['id'] in self.pending and data.get('revision')!=self.pending_revision():
+                    raise Problem('The saved choice changed. Review the saved queue again.')
                 if choice in self.review_list() and data.get('pending')==self.review_list():
                     self.replace_pending({k:h for k,h in self.pending.items() if k!=choice['id']})
                     note = 'Saved choice forgotten. Current jobs and files kept.'
@@ -6771,7 +7479,7 @@ class Queue:
                 self.clear_history(data.get('period'))
                 note = 'History cleared for the selected period. Files kept.'
             elif op == 'deleteSaved':
-                note = self.delete_saved(data)
+                note,completed_changed = self.delete_saved(data)
             elif op == 'clearPartials':
                 note = self.clear_partials(data)
             elif op in ('clearQueue','clearInactive','clearCompleted','cancelQueue'):
@@ -6781,16 +7489,23 @@ class Queue:
                         raise Problem('Confirm cancellation of the entire queue.')
                     tickets = set(self.cancellable_tickets())
                     if tickets or self.pending or self.recovery_stage:
-                        if data.get('revision')!=self.cancel_queue_revision():
+                        if data.get('revision')!=self.cancel_queue_revision(self.pending_revision()):
                             raise Problem('The queue changed. Check the list and confirm cancellation again.')
                         self.replace_pending({})
                         self.recovery_stage = None
                 else:
                     tickets = set(data.get('tickets',[]))
                 if op == 'clearCompleted':
+                    before = len(self.history)
                     self.history = deque((j for j in self.history if j['ticket'] not in tickets), maxlen=100)
                     self.prune_publications()
-                    note = 'Completed entries cleared. Files kept.'
+                    completed_changed = before-len(self.history)
+                    if not completed_changed:
+                        note = 'This Completed list is obsolete. No entries were cleared.'
+                    elif completed_changed==1:
+                        note = 'Cleared 1 Completed entry. Files kept.'
+                    else:
+                        note = f'Cleared {completed_changed} Completed entries. Files kept.'
                 else:
                     # A waiting attempt can start while the confirmation is open.
                     active = self.active.values() if op in ('clearQueue','cancelQueue') else ()
@@ -6859,24 +7574,28 @@ class Queue:
             if config['temporaryFolder']!=self.config['temporaryFolder']:
                 storage = dict(error='Temporary processing folder changed. Checking again…')
             attention_count = sum(1 for _ in self.attention_items())
+            pending_revision = self.pending_revision()
             return dict(settings=self.config, temporaryStorage=storage, discovery=True, scanBounds=SCAN_BOUNDS, embeddedComparison=True,
-                        manualVerification=True,finishUpgrades=True,queueRecovery=bool(self.session_path),
+                        manualVerification=True,finishUpgrades=True,historyReviewCounts=self.history_review_counts(),
+                        queueRecovery=bool(self.session_path),
                         unifiedRecovery=bool(self.session_path),
                         attentionCount=attention_count,canRecover=bool(attention_count),
-                        reviewRecovery=True,reviewDraftAvailable=self.draft is not None or self.draft_error,
+                        reviewRecovery=True,reviewDraftRevision=self.draft_revision,reviewDraftAvailable=self.draft is not None or self.draft_error,
                         indexProgress=self.index_progress(),folderVersion=self.folder_version, helperVersion=VERSION, helperBuild=BUILD,
                         destination=location,
                         onDemand=self.on_demand, note=note, events=list(self.events), watch=signals,
-                        pending=self.review_list(), pendingError=self.pending_error,
+                        pending=self.review_list(), pendingRevision=pending_revision, pendingError=self.pending_error,
                         pendingTitles=self.pending_titles, pendingSources=self.pending_sources, pendingTags=self.pending_tags,
                         pendingPreferences=self.pending_preferences,
+                        pendingKeys={item['id']:self.recovery_row(item)['recoveryKey'] for item in self.pending_details()},
                         tagEditing=True, waitingTagReset=True, candidateInspection=True, updateUserscript=self.legacy_panel,
                         candidateUpgrade=os.access('/usr/bin/ffmpeg',os.X_OK),
                         candidateTagging=os.access('/usr/bin/ffmpeg',os.X_OK), routeVersion=self.route_version,
+                        routeCreation=True, localArtwork=True,
                         canForgetPending=True, canOpenFolder=True, sessionError=self.session_error,
                         sessionRetry=self.session_error and self.session_path is not None,
                         added=added, browserHold=self.browser_hold, solo=self.solo, canStartNow=True,
-                        cancelQueueRevision=self.cancel_queue_revision(),
+                        cancelQueueRevision=self.cancel_queue_revision(pending_revision),
                         canClearInactive=True, canClearPartials=True, playbackMaster=True, reviewSeconds=hls.REVIEW_SECONDS, retainGroupReviews=True,
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
                         troubleshooting=self.debug_path is not None, hlsRetry=True, hlsRetry410=True,
@@ -6889,7 +7608,8 @@ class Queue:
                         seen=None if unchanged else {k:max(v) for k,v in self.records.items()},
                         qualityHistory=None if unchanged else self.quality_history(),
                         historyError=self.history_error, paused=self.paused,
-                        **({'accepted':accepted} if op=='submit' else {}))
+                        **({'accepted':accepted} if op=='submit' else {}),
+                        **({'completedChanged':completed_changed} if op in ('clearCompleted','deleteSaved') else {}))
 
     @staticmethod
     def pausable(job):
@@ -7031,8 +7751,14 @@ class Queue:
             if completed['height'] is None:
                 completed['height'] = job['measuredHeight']
             if 'publication' in job:
-                self.publications[job['ticket']] = job['publication']
-                completed.update(canOpenFolder=True,canDelete=True,hasMetadata=len(job['publication'][2])==2)
+                library,folder,files = job['publication']
+                completed.update(canOpenFolder=True,hasMetadata=len(files)==2)
+                if 'publishedStamp' in job and (not completed['hasMetadata'] or 'sidecarStamp' in job):
+                    deletion_stamps = {job['filename']:job['publishedStamp']}
+                    if completed['hasMetadata']:
+                        deletion_stamps[Path(job['filename']).with_suffix('.json').name] = tuple(job['sidecarStamp'])
+                    self.publications[job['ticket']] = library,folder,deletion_stamps
+                    completed['canDelete'] = True
                 for slot in self.details.get(job['id'],()):
                     if (slot and slot.get('occurrence')==job.get('occurrence') and slot.get('savedFileId')
                             and slot.get('filename')==job['filename']):
@@ -7538,7 +8264,7 @@ class Queue:
         if not page or not page.startswith('https://') or job['info'].get('multiple'):
             raise Problem('Expired link · no recoverable public source page')
         original=discovery.identity(page)
-        if original and original[0]==HOSTS['sb'] and '/playlist/' in urlsplit(page).path:
+        if discovery.playlist_alias(urlsplit(page)):
             raise Problem('Playlist entry lacks a verified single-video identity. Review again')
         fallback=checked is not None
         if checked is None:
@@ -7986,6 +8712,11 @@ class Queue:
                 job['timingNote'] = duration.timing_note
             if isinstance(duration,hls.SourceTiming) and duration.metrics:
                 job['audioEvidence'] = dict(duration.metrics)
+                with self.guard:
+                    if (tail_us:=duration.metrics.get('acceptedTailUs')) is not None:
+                        self.event(job,f'Accepted {tail_us/1000:.3f} ms audio overhang within one AAC packet')
+                    if (drift_us:=duration.metrics.get('acceptedDriftUs')) is not None:
+                        self.event(job,f'Accepted {drift_us/1000:+.3f} ms cumulative AAC clock drift within 2 ms')
                 video,audio,_ = duration.original
                 if video.end-audio.end>.25:
                     job['sourceEndMs'] = round(1000*(video.end-audio.end))
@@ -8105,6 +8836,7 @@ class Queue:
                 # The worker still owns its current staging folder and cleanup authority.
                 for key in ('height','hls','received','total','ext','segmentsDone','hlsCodec','audioEvidence',
                             'recovery','retried410','timingRetry','filename','publication','savedAt',
+                            'publishedStamp','sidecarStamp',
                             'elapsedMs','occurrence','measuredHeight','measuredWidth','resuming'):
                     if key in saved:
                         job[key] = saved[key]
@@ -8288,6 +9020,8 @@ class Queue:
                     if stage!=original:
                         stage, measured = original, original_measured
                         tag_note = ' · source export revoked, original kept'
+                if stage!=original and isinstance(duration,hls.SourceTiming) and duration.metrics:
+                    job['audioEvidence'] = dict(duration.metrics)
                 job['state'] = 'Saving'
                 self.event(job, 'Publishing verified file')
                 job['exportEpoch'] = export_epoch
@@ -8413,7 +9147,7 @@ class LocalHandler(BaseHTTPRequestHandler):
             self.send_json(400,dict(error='Invalid request'))
 
 
-SCRIPT_SLOTS = ('__LOCAL_KEY__','__PROVIDERS__','__PACKED_PANEL__','__ART_ICONS__')
+SCRIPT_SLOTS = ('__LOCAL_KEY__','__PROVIDERS__','__PACKED_PANEL__','__ART_THEMES__')
 SCRIPT_SLOT = re.compile('|'.join(SCRIPT_SLOTS))
 
 
@@ -8426,7 +9160,7 @@ def script_template(source):
     header, end, body = source.partition('// ==/UserScript==\n')
     if not end or not header.startswith('// ==UserScript==\n') or header.count('__VERSION__')!=1:
         raise Problem('Incomplete userscript header')
-    marker = '/*__ART_ICONS__*/{}'
+    marker = '/*__ART_THEMES__*/{}'
     start, stop = '/*__PANEL__*/`', '`/*__END_PANEL__*/'
     prefix, sep, rest = body.partition(start)
     markup, end, suffix = rest.partition(stop)
@@ -8435,7 +9169,7 @@ def script_template(source):
         raise Problem('Incomplete panel template')
     if body.count(marker)!=1:
         raise Problem('Incomplete artwork placeholder')
-    body = (prefix + '__PACKED_PANEL__' + suffix).replace(marker,'__ART_ICONS__')
+    body = (prefix + '__PACKED_PANEL__' + suffix).replace(marker,'__ART_THEMES__')
     check_script_slots(body)
     return header + '// ==/UserScript==\n', body, markup
 
@@ -8459,9 +9193,8 @@ def fill_script(header,body,markup,key):
     with gzip.GzipFile(fileobj=panel,mode='wb',mtime=0) as compressed:
         compressed.write(markup.encode())
     packed = base64.b64encode(panel.getvalue()).decode()
-    icons = {name:artwork(name) for name in ARTWORK}
     values = dict(__LOCAL_KEY__=key,__PROVIDERS__=json.dumps(discovery.PROVIDERS),
-                  __PACKED_PANEL__=json.dumps(packed),__ART_ICONS__=json.dumps(icons))
+                  __PACKED_PANEL__=json.dumps(packed),__ART_THEMES__=json.dumps(themes(ROOT)))
     return header.replace('__VERSION__',VERSION) + SCRIPT_SLOT.sub(lambda m:values[m[0]],body)
 
 
@@ -8568,6 +9301,8 @@ def engine_status(state, reply):
               f"· {reply['active']} active · {reply.get('held',0)} held · {reply['waiting']} waiting "
               f"· {reply.get('failed',0)} failed · {reply['pending']} awaiting review "
               f"· {reply['completed']} completed")
+        if reply.get('updateMessage'):
+            print('Update         ', reply['updateMessage'])
         if reply.get('reviewing'):
             print(f"Reviews in progress · {reply['reviewing']} · wait for these before stopping")
         if reply['paused'] and any(reply.get(k) for k in ('held','waiting','failed')):
@@ -8580,10 +9315,13 @@ def engine_status(state, reply):
 
 def main(cmd):
     os.umask(0o077)
-    if cmd in ('serve','activated'):
+    if cmd in ('serve','activated','probe'):
         automatic = cmd == 'activated'
+        # Staged releases use their own private queue and control address.
+        # Never compete with the paired browser listener during this check.
+        address = (ADDRESS[0], 0) if cmd == 'probe' else ADDRESS
         with engine.lifetime(PRIVATE.parent), (
-                activated_server() if automatic else ThreadingHTTPServer(ADDRESS,LocalHandler)) as server:
+                activated_server() if automatic else ThreadingHTTPServer(address,LocalHandler)) as server:
             server.key = pairing_key()
             server.queue = Queue(prefs=PRIVATE/'limits.json',on_demand=automatic,
                                  debug_path=ROOT/'TubePocket-debug.log')

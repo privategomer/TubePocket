@@ -195,6 +195,9 @@ class VerifiedUpgrade(unittest.TestCase):
         self.assertEqual(q.action(dict(op='tabState',id=job['id'],tab=job['tab'],ticket=job['ticket'])),
                          dict(state='ended'))
         self.assertTrue(q.history[0]['canDelete'])
+        stamps = q.publications[job['ticket']][2]
+        for published in (path, path.with_suffix('.json')):
+            self.assertEqual(stamps[published.name], pocket.file_stamp(published.stat()))
         for instance in (q,pocket.Queue(self.output,prefs=self.base/'limits.json')):
             status = instance.action(dict(op='status'))
             saved,lower = status['completed']

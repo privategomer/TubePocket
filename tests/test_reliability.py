@@ -98,7 +98,8 @@ class Reliability(unittest.TestCase):
             self.assertFalse(status['jobs'] or again.receipts or again.choices)
             again.checkpoint()
             again=pocket.Queue(self.root,prefs=prefs,browser=lambda:False)
-        again.action(dict(op='clearPending',pending=status['pending']))
+        current=again.action(dict(op='status'))
+        again.action(dict(op='clearPending',pending=current['pending'],revision=current['pendingRevision']))
         self.assertEqual(again.pending_preferences,{})
 
     def test_verification_failure_rediscovery_is_bounded_and_uses_different_file(self):
