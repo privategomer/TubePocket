@@ -1804,7 +1804,7 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     click('refreshFolders')
     until(lambda:js("return $('folderState').textContent.startsWith('Last check')"))
     click('videos')
-    assert js("return $('results').firstChild.querySelector('input').checked && getComputedStyle($('results').firstChild.querySelector('.match')).color==='rgb(255, 218, 83)'")
+    assert js("return $('results').firstChild.querySelector('input').checked && getComputedStyle($('results').firstChild.querySelector('.match')).color==='rgb(255, 229, 168)'")
     clickNode('#results article:last-child input')
     assert js("return $('save').textContent==='Download 1 ready' && $('results').lastChild.querySelector('.match').textContent.includes('Archive')")
     # Needs attention moves actionable cards ahead of the hidden selections.
@@ -4376,7 +4376,7 @@ def check_tab_refresh(js, click, clickNode):
     assert js("return root.activeElement===window.firstCheck && firstCheck.isConnected")
     clickNode('.quality option[value="480"]')
     assert cards()==[['b',True,''],['a',False,'480'],['d',False,'']],cards()
-    assert js("return root.activeElement===$('results').children[1].querySelector('.quality select') && getComputedStyle($('results').children[1].querySelector('.exclusion')).color==='rgb(255, 218, 83)'")
+    assert js("return root.activeElement===$('results').children[1].querySelector('.quality select') && getComputedStyle($('results').children[1].querySelector('.exclusion')).color==='rgb(255, 229, 168)'")
     clickNode('#results article:nth-child(2) input')
     assert cards()==[['a',True,'480'],['b',True,''],['d',False,'']],cards()
     clickNode('.quality option[value="720"]')

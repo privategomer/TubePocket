@@ -4,7 +4,7 @@ from urllib.parse import quote
 from unittest.mock import patch
 
 import pocket
-from browser_views import start_independent_review
+from browser_views import layout_panel, start_independent_review
 
 
 COVER = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNwWLCgYMICAAo3AyHoL7wOAAAAAElFTkSuQmCC'
@@ -294,12 +294,15 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         saved['cleanup'] = [dict(path=copy['path'],result='Kept · Upgrade did not complete')
                            for copy in originals.get(saved['number'],[])]
     opened,accepted,reviews = [],[],{}
-    batches = []
+    batches,cleared = [],[]
     modern = False
     action = queue.action
 
     def manual(data):
         op = data['op']
+        if op=='clearCompleted':
+            cleared.append(data['tickets'])
+            cards[:] = [item for item in cards if item['ticket'] not in data['tickets']]
         if op=='reviewUnverified':
             assert set(data)=={'op','ticket'}
             item = next(card for card in cards if card['ticket']==data['ticket'])
@@ -333,7 +336,7 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
             return dict(accepted=True,cleanup=cleanup)
         reply = action(data)
         if 'completed' in reply:
-            reply.update(manualVerification=True,finishUpgrades=modern,completed=cards)
+            reply.update(manualVerification=True,finishUpgrades=modern,completed=cards,seenCount=4)
         return reply
 
     def press(element):
@@ -437,6 +440,26 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
             originals[n] = [dict(copies[0],automatic=True,path=f'/Archive/Old{n}.mp4')]
             item['cleanup'] = [dict(path=originals[n][0]['path'],result='Kept · Awaiting manual review')]
         pending(4)
+        until(lambda:js("return !$('finishUpgrades').hidden"))
+        for width in (431,332,560):
+            layout_panel(js,width,460)
+            geometry = js("""const panel=root.querySelector('section'),queue=$('queue'),jobs=$('jobs');
+                $('historyControls').open=$('queueMaintenance').open=true;
+                const buttons=[$('reviewUnverified'),$('finishUpgrades'),$('openFolder')];
+                const before=buttons.map(b=>b.getBoundingClientRect().top);
+                for(const node of [jobs,queue,panel]) node.scrollTop=node.scrollHeight;
+                const frame=panel.getBoundingClientRect();
+                return {height:frame.height,scroll:jobs.scrollTop,top:queue.scrollTop,outer:panel.scrollTop,
+                    overflow:jobs.scrollWidth-jobs.clientWidth,visible:buttons.every((button,i)=>{
+                        const rect=button.getBoundingClientRect();
+                        return rect.width>0 && rect.top===before[i] && rect.top>=frame.top &&
+                            rect.bottom<=frame.bottom && root.elementFromPoint(rect.x+6,rect.y+6)===button;
+                    })}""")
+            assert geometry['height']==460 and geometry['scroll']>0 and geometry['visible'] and \
+                geometry['overflow']<=1 and not geometry['top'] and not geometry['outer'],(width,geometry)
+            js("$('jobs').scrollTop=0")
+        js("$('historyControls').open=$('queueMaintenance').open=false")
+        layout('float',431)
         click('reviewUnverified')
         until(lambda:js("return root.querySelectorAll('.manualVideo input').length===4"))
         press(button('Select all'))
@@ -458,4 +481,87 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         assert [e['remove'] for e in batches[1]['entries']]==[[2],[],[2],[2]]
         assert js("return prompts.length===3 && prompts[2].includes('3 older copies')")
         print('PASS · Firefox automatic cleanup and single approval with excluded legacy copy')
+
+        # Two unfinished upgrades, a warning without an upgrade and an explicit keep.
+        for i in (0,2):
+            cards[i].pop('manualVerified')
+            cards[i]['state']='Unverified'
+        cards[0]['cleanup'][0]['result']='Kept · Awaiting manual review'
+        originals[2][0]['automatic']=True
+        cards[2]['cleanup']=[]
+        originals[3]=[]
+        cards[3].update(upgradePending=False)
+        cards[3]['cleanup'][0]['result']='Kept · Removal disabled'
+
+        def counts():
+            return js("return [...$('completedFilter').options].map(o=>o.textContent)")
+
+        def show(value,numbers):
+            js(f"""$('completedFilter').value={json.dumps(value)};
+                $('completedFilter').dispatchEvent(new Event('change'))""")
+            assert js("return [...root.querySelectorAll('.completedRecord')].map(r=>r.dataset.ticket)")==[
+                f'{number:016x}' for number in numbers]
+
+        until(lambda:counts()==['All (4)','Unverified (2)','Unfinished upgrades (2)',
+                               'Upgrade results (3)','Needs attention (3)'])
+        show('attention',[1,2,3])
+        show('results',[1,2,4])
+        assert js("return $('reviewUnverified').innerText==='Review unverified (1)'")
+        click('reviewUnverified')
+        until(lambda:js("return !root.querySelector('.manualDialog button').disabled"))
+        assert js("return root.querySelectorAll('.manualVideo').length===1")
+        press(button('Cancel'))
+        show('unverified',[1,3])
+        assert js("return $('finishUpgrades').innerText==='Finish upgrades (1)'")
+        click('finishUpgrades')
+        until(lambda:js("return !!root.querySelector('.manualCopy')"))
+        assert js("""return root.querySelectorAll('.manualVideo').length===1 &&
+            !root.querySelector('.manualVideo input').checked && root.querySelector('.manualCopy input').disabled &&
+            root.querySelector('.manualDialog footer button:last-child').disabled""")
+        press(button('Cancel'))
+        click_node(card(0)+' .queueMore summary')
+        click_node(card(0)+' .completeUpgrade')
+        until(lambda:js("return !!root.querySelector('.manualVideo')"))
+        assert js("return !root.querySelector('.manualVideo input').checked")
+        press(button('Cancel'))
+
+        show('unfinished',[1,2])
+        click('finishUpgrades')
+        until(lambda:js("return root.querySelectorAll('.manualVideo').length===2"))
+        assert js("""return [...root.querySelectorAll('.manualVideo input')].map(input=>input.checked)""")==[False,True]
+        assert js("return root.querySelector('.manualDialog footer').innerText.includes('0 to verify · 1 permanent removal')")
+        toggle('manualVideo')
+        press(button('Open file'))
+        until(lambda:len(opened)==3)
+        assert js("return root.querySelector('.manualDialog footer').innerText.includes('1 to verify · 2 permanent removals')")
+        toggle('manualCopy',1)
+        js("window.allowRemoval=false")
+        press(button('Finish upgrades'))
+        assert len(batches)==2 and js("return prompts.at(-1).includes('1 older copy')")
+        js("window.allowRemoval=true")
+        press(button('Finish upgrades'))
+        until(lambda:len(batches)==3 and counts()[2]=='Unfinished upgrades (1)')
+        assert [(reviews[e['token']]['number'],e['automatic'],e['remove']) for e in batches[2]['entries']]==[
+            (1,[],[2]),(2,[],[])]
+        assert counts()==['All (4)','Unverified (1)','Unfinished upgrades (1)',
+                          'Upgrade results (3)','Needs attention (2)']
+        show('unfinished',[2])
+        click('finishUpgrades')
+        until(lambda:js("return !!root.querySelector('.manualVideo input:checked')"))
+        cards[1]['upgradePending']=False
+        until(lambda:counts()[2]=='Unfinished upgrades (0)')
+        press(button('Finish upgrades'))
+        assert len(batches)==3 and js("return root.querySelector('.manualDialog footer').innerText.includes('Completed changed')")
+        press(button('Cancel'))
+        cards[1]['upgradePending']=True
+        until(lambda:counts()[2]=='Unfinished upgrades (1)')
+        assert js("""$('queueMaintenance').open=true;
+            return $('forget').disabled && !$('historyScope').hidden && $('clear').textContent==='Clear visible (1)'""")
+        click('clear')
+        until(lambda:counts()[2]=='Unfinished upgrades (0)')
+        assert cleared==[[f'{2:016x}']]
+        assert js("return $('clear').disabled && $('entries').innerText.includes('No matching')")
+        show('all',[1,3,4])
+        assert js("return !$('forget').disabled && $('historyScope').hidden && $('clear').textContent==='Clear completed'")
+        print('PASS · Fixed Completed tools, mixed upgrades, live filters, scoped review and clearing')
         print('PASS · Firefox manual verification, protected and excluded copies, explicit overrides and permanent count')

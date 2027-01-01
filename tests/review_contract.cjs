@@ -661,9 +661,10 @@ async function run(){
   // No real waiting. Simulate local contention separately from HTTP refusals.
   let elapsed=0,active=true;
   const budgets=[],waits=[];
-  Object.assign(context,{busy:false,notices:{videos:"Ready"},note:text=>context.notices.videos=text,
+  Object.assign(context,{busy:false,notices:{videos:{text:"Ready",tone:"success"}},page:"videos",renderNotice(){},
     Math:Object.assign(Object.create(Math),{random:()=>0.5}),performance:{now:()=>elapsed},
     setTimeout:(resume,delay)=>{waits.push(delay);elapsed+=delay;resume();}});
+  vm.runInNewContext(section("function note(","function el("),context);
   const occupied=new Error("Two media reviews in progress. Try again shortly");
   context.send=async data=>{
     budgets.push(data.budgetMs);
@@ -674,7 +675,8 @@ async function run(){
   await lookup(1000);
   assert.deepEqual(budgets,[1000,875,625]);
   assert.deepEqual(waits,[125,250]);
-  assert.equal(context.notices.videos,"Ready");
+  assert.equal(context.notices.videos.text,"Ready");
+  assert.equal(context.notices.videos.tone,"success");
   let refused=0;
   context.send=async()=>{refused++;throw occupied};
   await assert.rejects(lookup(elapsed+100),{reviewBusy:true});
@@ -844,7 +846,7 @@ function compactReview(){
 
 async function waitingEditor(){
   const nodes={},get=id=>nodes[id]??=el();
-  function el(){return {options:[],append(){},setAttribute(){},add(o){this.options.push(o);},
+  function el(){return {options:[],dataset:{},append(){},setAttribute(){},add(o){this.options.push(o);},
     querySelector(){return this.options.find(o=>o.value==="remove");}};}
   let finish,sent;
   const view={el,$:get,click:(b,fn)=>b.click=fn,reviewTagControls(){},
@@ -869,6 +871,7 @@ async function waitingEditor(){
   assert.equal(clear.disabled,true);
   finish({note:"Removed"});
   await apply;
+  assert.equal(view.editor.status.dataset.tone,"success");
   const reset=clear.click();
   assert.equal(sent.edit.mode,"reset");
   assert.equal(sent.edit.tags.length,0);
@@ -1214,6 +1217,7 @@ async function transferControls(){
   view.renderQueue();
   assert(!find(".transfer") && !find(".figures"),"Legacy discovery has stale transfer measurements too");
   view.page="completed";
+  get("completedFilter").value="all";
   const saved={ticket:job.ticket,filename:"Example.mp4",state:"Saved",number:13,canDelete:true};
   view.snapshot.completed=[saved];
   view.renderQueue();
