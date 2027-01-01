@@ -98,8 +98,8 @@ def check_action_accessibility(js, click, click_node, layout, request):
             for width in (332,431,560):
                 layout(width,460 if width==431 else 330)
                 click('artShortcut')
-                assert js("""const group=$('artChoices'), choices=[...group.querySelectorAll('button')];
-                    return choices.length===4 && group.scrollWidth<=group.clientWidth &&
+                assert js(f"""const group=$('artChoices'), choices=[...group.querySelectorAll('button')];
+                    return choices.length==={len(artwork)} && group.scrollWidth<=group.clientWidth &&
                         choices.every(button=>button.clientWidth>=24 && button.clientHeight>=24 &&
                             button.scrollWidth<=button.clientWidth);"""),(theme,width)
                 # At short heights the tagline is intentionally collapsed with the header.
@@ -210,7 +210,7 @@ def check_action_accessibility(js, click, click_node, layout, request):
         click('artShortcut')
         click_node(f'[data-art="{previous}"]')
         click('videos')
-    print(f'PASS · Actions heading hierarchy, descriptions and keyboard focus at 3 themes × 3 widths × 3 vision modes, '
+    print(f'PASS · Actions heading hierarchy, descriptions and keyboard focus at {len(artwork)} themes × 3 widths × 3 vision modes, '
           f'minimum {min(t for t,_ in results):.2f}:1 text and {min(b for _,b in results):.2f}:1 boundaries and focus')
 
 

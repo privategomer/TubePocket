@@ -1213,15 +1213,29 @@ class Checks(unittest.TestCase):
             self.assertNotIn('professional',catalog())
             (folder.parent/'linked').symlink_to(folder)
             self.assertNotIn('linked',catalog())
+            for path in (folder/'icons',folder/'icons/icon-48.png',config,folder/'poster-560.png'):
+                outside=path.rename(root/path.name)
+                path.symlink_to(outside)
+                self.assertNotIn('example',catalog())
+                with self.assertRaises(app.Problem):
+                    poster()
+                path.unlink()
+                outside.rename(path)
+            self.assertIn('example',catalog())
             config.write_text('[theme]\nname = Incomplete\n')
             self.assertFalse(catalog())
             with self.assertRaises(app.Problem):
                 poster()
-            folder.parent.rename(root/'outside')
-            (private/'themes').symlink_to(root/'outside')
-            self.assertFalse(catalog())
-            with self.assertRaises(app.Problem):
-                poster()
+            shutil.copyfile(root/'art/professional/theme.ini',config)
+            for path in (folder.parent,private):
+                self.assertIn('example',catalog())
+                outside=path.rename(root/'outside')
+                path.symlink_to(outside)
+                self.assertFalse(catalog())
+                with self.assertRaises(app.Problem):
+                    poster()
+                path.unlink()
+                outside.rename(path)
 
     def test_script_template_guards(self):
         root=self.base/'checkout'

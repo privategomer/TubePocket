@@ -25,16 +25,22 @@ gpg --output "$RELEASE_PUBLIC_KEY" --export "$RELEASE_FINGERPRINT"
 
 The builder verifies the public key and fingerprint, produces both package types and generates `TubePocket-runtime.tar.gz`, `TubePocket-release.json`, `TubePocket-source.tar.gz` and `SHA256SUMS`. The manifest binds the version, the source commit, the minimum launcher ABI and the size and checksum of the runtime. To rebuild a native package from the editable source archive, run the same build from the extracted source, omit `--revision` and select `--format deb` or `--format rpm`.
 
-On the signing machine, after reviewing the assets, sign both the stable manifest and the checksums. Keep the secret key on that machine.
+On the signing machine, use RPM 6 with `rpmsign` and GnuPG. Keep the secret key on that machine. After reviewing the assets, sign the RPM itself. Fedora 45 checks its embedded signature at installation. Signing changes the package bytes, so recreate the checksum list before signing it. The runtime manifest covers the unchanged runtime archive.
 
 ```sh
+set -eu
 cd "$RELEASE_ASSETS"
+sha256sum -c SHA256SUMS
+rpmsign --define "_openpgp_sign_id $RELEASE_FINGERPRINT" --addsign TubePocket.rpm
+sha256sum TubePocket-release.json TubePocket-runtime.tar.gz TubePocket-source.tar.gz TubePocket.deb TubePocket.rpm > SHA256SUMS
 sha256sum -c SHA256SUMS
 gpg --local-user "$RELEASE_FINGERPRINT" --output TubePocket-release.json.sig --detach-sign TubePocket-release.json
 gpg --local-user "$RELEASE_FINGERPRINT" --output SHA256SUMS.sig --detach-sign SHA256SUMS
 gpgv --keyring "$RELEASE_PUBLIC_KEY" TubePocket-release.json.sig TubePocket-release.json
 gpgv --keyring "$RELEASE_PUBLIC_KEY" SHA256SUMS.sig SHA256SUMS
 ```
+
+Publish the public key in ASCII armor and its full fingerprint through the owner’s independent release channel. In each disposable Fedora desktop, confirm that fingerprint before trusting the key in the system package manager. With the key trusted, run `rpmkeys --define '_pkgverify_level all' --checksig TubePocket.rpm` and require successful digest and signature verification before installation.
 
 Native package installation starts the trust relationship for automatic updates. Use the official release assets and compare the public key's fingerprint with the value the owner published through an independent channel before relying on a signature. If a release requires a new launcher, package the updated verifier and runtime before publishing its higher minimum launcher ABI.
 
