@@ -405,7 +405,11 @@ class Fixture(pocket.LocalHandler):
                 const attach=Element.prototype.attachShadow;
                 Element.prototype.attachShadow=function(options){
                     const root=attach.call(this,options);
-                    if(options.mode==='closed') window.pairedRoot=root;
+                    // The paired script decompresses the panel asynchronously.
+                    // Never expose an empty shadow root to a WebDriver readiness poll.
+                    if(options.mode==='closed') Object.defineProperty(window,'pairedRoot',{
+                        configurable:true,get:()=>root.firstElementChild ? root : null
+                    });
                     return root;
                 };
                 if(location.pathname==='/web/paired-native'){
