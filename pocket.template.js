@@ -1345,6 +1345,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
   #entries .item.transferRow{grid-template-columns:minmax(0,1fr)}
 }
 </style>
+<style id="artColors"></style>
 <button id="toggle"><canvas id="launcherIcon" width="48" height="48"></canvas>TubePocket<span id="badge" hidden></span></button>
 <section hidden aria-label="TubePocket">
 <header><strong><button id="artShortcut" title="Artwork and poster" aria-label="Artwork and poster"><canvas id="brandIcon" width="48" height="48" hidden></canvas></button>TubePocket<small id="version" style="display:inline">v__VERSION__</small></strong>
@@ -1951,10 +1952,10 @@ function applyArt(value){
   loadingArt=null;
   artName=Object.hasOwn(availableArt,value)?value:Object.hasOwn(availableArt,defaultArt)?defaultArt:null;
   const theme=artName?availableArt[artName]:null;
-  for(const [key,color] of [["--accent",theme?.accent],["--download-accent",theme?.downloadAccent]]){
-    if(color) box.style.setProperty(key,color,"important");
-    else box.style.removeProperty(key);
-  }
+  // The page can inspect the host. Keep the palette inside the shadow tree,
+  // including dialogs opened after the user selected a theme.
+  $("artColors").textContent=theme && [theme.accent,theme.downloadAccent].every(c=>/^#[0-9a-f]{6}$/i.test(c))?
+    `section,#toggle,.grip,dialog,#rowMenu{--accent:${theme.accent};--download-accent:${theme.downloadAccent}}`:"";
   $("tagline").textContent=theme?.tagline ?? fallbackTagline;
   $("artDecoration").textContent=theme?.decorativeText ?? "";
   $("artDecoration").hidden=!theme?.decorativeText;
@@ -1997,10 +1998,12 @@ async function refreshLocalArt(){
     if(stamp===localArtStamp) return;
     localArtStamp=stamp;
     const focused=shadow.activeElement?.dataset.art;
-    const previous=availableArt[artName];
+    // While a replacement is loading the canvas can still cache a different theme.
+    const cached=$("posterImage").dataset.name;
+    const previous=availableArt[cached];
     availableArt={...local,...themes};
     renderArtChoices();
-    if(previous?.posterRevision!==availableArt[artName]?.posterRevision)
+    if(previous?.posterRevision!==availableArt[cached]?.posterRevision)
       delete $("posterImage").dataset.name;
     applyArt(GM_getValue("artwork",defaultArt));
     if(focused) (Array.from($("artChoices").children).find(b=>b.dataset.art===focused) ||

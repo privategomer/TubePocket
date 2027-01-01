@@ -6,7 +6,7 @@ Video downloads, simplified. Review a video, playlist, group of tabs or list of 
 
 ## Get started
 
-1. Open the package in your system software installer and approve installation
+1. Open the package in your system software installer. On Fedora, check the signing key’s fingerprint against the owner’s independent release information before approving installation
 2. Open **TubePocket** from Applications and choose **Set up TubePocket**
 3. Follow the assistant to install Tampermonkey and copy your locally paired script into one Tampermonkey entry
 4. Reload Firefox tabs, choose **Tampermonkey → Open TubePocket**, then check the connection, folder and permissions

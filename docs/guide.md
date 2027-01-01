@@ -11,7 +11,7 @@ The screenshots use a disposable installation and synthetic video fixtures. Use 
 
 ## Get started
 
-1. [Download the package for Ubuntu or Fedora](../README.md). Open it with your system software installer and approve installation
+1. [Download the package for Ubuntu or Fedora](../README.md). Open it with your system software installer. On Fedora, check the signing key’s full fingerprint against the owner’s independent release information before trusting it. Approve installation only when the package verifies
 2. Open **TubePocket** from Applications and choose **Set up TubePocket**. The assistant checks the local media tools, prepares pairing and enables on-demand startup
 3. Choose **Get Tampermonkey for Firefox** and install the extension. Choose **Copy paired script** in the assistant. In the Tampermonkey dashboard, create one script, replace the template with the clipboard contents and save
 4. Reload your Firefox tabs. On a video page, choose **Tampermonkey → Open TubePocket**. In **Settings → Connection & permissions**, check the download folder and acknowledge permission

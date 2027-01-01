@@ -44,6 +44,19 @@ class FragmentProof(unittest.TestCase):
                         '-map','0:a','-c','copy','-avoid_negative_ts','make_zero',self.stage],check=True)
         return hls.SourceTiming(self.stage,[track],{'videoFormat':'mov'},{0:checkpoints},lambda:None,False)
 
+    def audible_sub_packet_tail(self):
+        # 2.048 s at 48 kHz fills exactly 96 AAC frames before priming.
+        # A partial final packet makes the measured overhang depend on FFprobe.
+        proof = self.fixture(2.04,2.048,sound='sine=frequency=440:sample_rate=48000')
+        measured = pocket.verify(self.stage,1)
+        video,audio = measured['_headers']
+        overhang = (float(audio['start_time'])+float(audio['duration'])
+                    -float(video['start_time'])-float(video['duration']))
+        self.assertGreater(overhang,0)
+        self.assertLessEqual(overhang,1024/int(audio['sample_rate']))
+        self.assertFalse(hls.quiet_audio_tail(self.stage,video,audio,proof.tracks[0].duration,source_proof=True))
+        return proof,measured
+
     def test_missing_first_audio_span_requires_a_measured_next_decode_time(self):
         # FFprobe 6 omits the first fragmented AAC duration and reports nominal
         # frame lengths even when the decode clock advances by a larger amount.
@@ -113,13 +126,13 @@ class FragmentProof(unittest.TestCase):
             hls.verify(self.stage,48,proof)
 
     def test_sub_packet_audible_tail_verifies_before_and_after_tagging(self):
-        proof = self.fixture(2,2.01,sound='sine=frequency=440:sample_rate=48000')
+        proof,measured = self.audible_sub_packet_tail()
         self.assertIsNone(hls.verify(self.stage,48,proof))
         before = proof.metrics['acceptedTailUs']
         self.assertGreater(before,0)
         self.assertLessEqual(before,21333)
         tagged,_ = pocket.embed_tags(self.stage,dict(ext='mp4',minimum=1),
-                                     {'title':'Example'},pocket.verify(self.stage,1),timing=proof)
+                                     {'title':'Example'},measured,timing=proof)
         self.assertIsNone(hls.verify(tagged,48,proof))
         self.assertEqual(proof.metrics['acceptedTailUs'],before)
 
@@ -160,7 +173,7 @@ class FragmentProof(unittest.TestCase):
                         hls.verify(self.stage,48,proof)
 
     def test_audible_tail_requires_complete_original_and_assembled_proof(self):
-        proof = self.fixture(2,2.01,sound='sine=frequency=440:sample_rate=48000')
+        proof,_ = self.audible_sub_packet_tail()
         with (
             patch.object(hls,'audio_hash',side_effect=[b'original',b'different']),
             self.assertRaisesRegex(hls.Problem,'changed the delivered frames')

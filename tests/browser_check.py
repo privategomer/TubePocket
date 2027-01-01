@@ -361,10 +361,11 @@ class Fixture(pocket.LocalHandler):
                 fetch(location.origin+'/queue',{method:'POST',headers:opts.headers,body:opts.data})
                   .then(async r=>{
                     const reply={status:r.status,responseText:await r.text()};
-                    if(window.legacyEmbedding){
+                    if(window.legacyEmbedding || window.legacyPlaylist){
                         const result=JSON.parse(reply.responseText);
                         if(result.settings){
-                            delete result.settings.embeddingMode;
+                            if(window.legacyEmbedding) delete result.settings.embeddingMode;
+                            if(window.legacyPlaylist) delete result.settings.skipSavedPlaylistVideos;
                             reply.responseText=JSON.stringify(result);
                         }
                     }
@@ -853,10 +854,11 @@ def check_mixed_recovery(js,click,clickNode,web,request,url,tmp,queue_mouse):
         assert sum('Network timeout' in label for _,_,label in rows)==7
         assert not attempts
         click('startSelected')
-        until(lambda:js("return !!root.querySelector('.resumeDialog .resumeRetry:enabled')") and len(attempts)==38,seconds=45)
-        assert set(attempts)=={info['id'] for info in infos[2:9]+infos[35:]}
+        # The fixture counts requests before the helper commits them. A retry
+        # button can be visible while later rows are still being admitted.
+        until(lambda:js("return root.querySelector('.resumeDialog .dialogFooter').textContent.includes('Started 37 of 38')"),seconds=45)
+        assert len(attempts)==38 and set(attempts)=={info['id'] for info in infos[2:9]+infos[35:]}
         assert list(queue.pending)==[refused] and not queue.failed
-        until(lambda:js("return root.querySelector('.resumeDialog .dialogFooter').textContent.includes('Started 37 of 38')"))
         assert js("return root.querySelector('.resumeRetry:enabled').closest('fieldset').textContent.includes('Fixture admission refused')")
         assert js("return root.querySelectorAll('.resumeDialog fieldset').length===1")
         until(lambda:js("return $('resumeSaved').textContent==='Resolve issues (1)'"))
@@ -5845,11 +5847,39 @@ def check_paired(js,click,web,net,request,url,tmp):
             click('videos')
             click('artShortcut')
             until(lambda:js("return !!root.querySelector('[data-art=example]')"))
-            select=js("return root.querySelector('[data-art=example]')")
-            request('/element/'+next(iter(select.values()))+'/click',{})
+            def select_theme(name):
+                select=js(f"return root.querySelector('[data-art={name}]')")
+                request('/element/'+next(iter(select.values()))+'/click',{})
+            select_theme('example')
             until(lambda:js("return $('posterImage').dataset.name==='example' && !$('posterImage').hidden"))
             assert js("return $('tagline').textContent==='I came. I saw. I queued.'")
             assert web.exact_script==paired
+            # Delay a different poster while the cached local file changes in place.
+            js("""window.firstPoster=$('posterImage').toDataURL();
+                const send=window.GM_xmlhttpRequest;
+                window.pendingPosters=[];
+                window.releasePosters=()=>{window.GM_xmlhttpRequest=send;for(const resume of pendingPosters) resume()};
+                window.GM_xmlhttpRequest=opts=>{
+                    const msg=JSON.parse(opts.data);
+                    if(msg.op==='poster' && msg.name==='professional')
+                        return pendingPosters.push(()=>send(opts));
+                    return send(opts);
+                };""")
+            select_theme('professional')
+            until(lambda:js("return pendingPosters.length>0"))
+            shutil.copyfile(art/'oohlala'/'poster-560.png',local/'poster-560.png')
+            ini=local/'theme.ini'
+            ini.write_text(ini.read_text().replace('name = lololol','name = Refreshed'))
+            click('videos')
+            click('artShortcut')
+            until(lambda:js("return root.querySelector('[data-art=example]')?.textContent==='Refreshed'"))
+            select_theme('example')
+            until(lambda:js("""return !$('posterImage').hidden && $('posterImage').dataset.name==='example' &&
+                $('posterImage').toDataURL()!==firstPoster"""))
+            js("releasePosters()")
+            assert js("""return !root.host.style.getPropertyValue('--accent') &&
+                !root.host.style.getPropertyValue('--download-accent') &&
+                getComputedStyle($('tagline')).color==='rgb(255, 229, 154)'""")
             local.rename(checkout/'disabled-example')
             click('videos')
             click('artShortcut')
@@ -7513,13 +7543,25 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:len(web.queue.records['a'])==2)
             assert calls.count('a')==2
             assert (tmp/'library'/'a 720p.mp4').is_file()
-            request('/url',{'url':url+'/p/playlist/list'})
-            before=len(web.requests)
-            js("document.body.insertAdjacentHTML('afterbegin','<a href=/p-g/playlist/five>Fresh</a>')")
-            click('toggle')
-            until(lambda:js("return $('online').textContent.startsWith('Connected')"))
-            start_independent_review(js,click,until)
-            until(lambda:js("return $('note').textContent.startsWith('Reviewed 5')"))
+            def review_aliases(legacy):
+                request('/url',{'url':url+'/p/playlist/list'})
+                start=len(web.requests)
+                js(f"window.legacyPlaylist={json.dumps(legacy)}")
+                js("document.body.insertAdjacentHTML('afterbegin','<a href=/p-g/playlist/five>Fresh</a>')")
+                click('toggle')
+                until(lambda:js("return $('online').textContent.startsWith('Connected')"))
+                start_independent_review(js,click,until)
+                until(lambda:js("return $('note').textContent.startsWith('Reviewed 5')"))
+                return start
+
+            # List-local aliases alone cannot establish a verified history match.
+            before=review_aliases(False)
+            requests=[p for p in web.requests[before:] if p.startswith('/p-')]
+            assert requests==['/p-g/playlist/five','/p-a/playlist/one','/p-b/playlist/two',
+                              '/p-c/playlist/three','/p-d/playlist/four'],requests
+            assert not js("return !!root.querySelector('.saved .loadDetails')")
+            # A 1.9 helper still defers saved rows until the user asks for details.
+            before=review_aliases(True)
             assert js("return Array.from($('results').children, n=>n.classList.contains('saved'))") == [False,True,False,True,False]
             assert js("return Array.from($('results').querySelectorAll('input'), n=>n.checked)") == [True,False,False,False,False]
             click('all')
@@ -7527,7 +7569,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             click('all')
             assert js("return $('save').textContent==='Download 1'")
             capture('duplicates')
-            assert [p for p in web.requests[before:] if p.startswith('/p-')]==['/p-g/playlist/five','/p-b/playlist/two','/p-d/playlist/four']
+            assert [p for p in web.requests[before:] if p.startswith('/p-')]==['/p-g/playlist/five','/p-b/playlist/two','/p-d/playlist/four'],web.requests[before:]
             assert js("return $('results').textContent.includes('files.example.org') && $('results').textContent.includes('one.mp4')")
             assert js("return root.querySelectorAll('.saved .loadDetails').length===2")
             for left in (1,0):
