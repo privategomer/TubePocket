@@ -208,6 +208,32 @@ def check_download_recovery(js, layout, until, job):
                     assert metrics['bar']=='50.0%' and {'2.0 MiB/s','ETA 5s'}<=set(metrics['figures']),(stage,width,metrics)
                 else:
                     assert metrics['bar'] is None and not metrics['figures'],(stage,width,metrics)
+        job.pop('recoveryStage')
+        job.pop('recoveryStatus')
+        job.update(state='Saving',received=20*MIB,total=20*MIB,bps=None,stageMs=7100)
+        labels={'waiting':'Waiting to process','assembly':'Assembly','verify':'Media verification',
+                'tags':'Writing tags','tagged':'Tagged-file verification','copy':'Copying to destination',
+                'cleanup':'Upgrade cleanup'}
+        times={}
+        for i,(stage,label) in enumerate(labels.items()):
+            layout((332,431,560)[i%3],560)
+            job.update(stage=stage,stageTimes={**times,stage:7100})
+            if stage=='copy':
+                job.update(copyBytes=5*MIB,copyTotal=20*MIB)
+            else:
+                job.pop('copyBytes',None)
+                job.pop('copyTotal',None)
+            until(lambda:js(record+f"return row.innerText.includes({json.dumps(label)}) && row.innerText.includes('7s')"))
+            assert js(record+"return row.scrollWidth<=row.clientWidth+1"),(stage,js(record+"return row.innerText"))
+            if stage=='copy':
+                assert js(record+"return row.innerText.includes('25%') || row.innerText.includes('25.0%')"),js(record+"return row.innerText")
+                job['copyBytes']=10*MIB
+                until(lambda:js(record+"return row.innerText.includes('50%') || row.innerText.includes('50.0%')"))
+            times[stage]=1000*(i+1)
+        breakdown=js(record+"return row.querySelector('.queueTechnical').textContent")
+        assert all(label in breakdown for label in labels.values()),breakdown
+        assert all(f'{seconds}s' in breakdown for seconds in range(1,8)),breakdown
+        print('PASS · Queue processing stages, elapsed time, detailed timings and live destination copy progress')
     finally:
         job.clear()
         job.update(original)
@@ -283,6 +309,7 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
         if 'destination' in reply and 'settings' in reply:
             reply.update(jobs=jobs,completed=completed,events=[])
             reply['destination']['source']='Downloads'
+            reply['temporaryStorage']=dict(path='/var/tmp',source='Linux default',availableBytes=64*1024*MIB)
             reply.update(pending=recovered,pendingTitles={item['id']:f"Fixture {item['id']}" for item in recovered})
             reply['settings']['maxReview']=5
         return reply
@@ -639,9 +666,10 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
             until(lambda:js("return !$('savedReviewDraft').hidden && !$('resumeReviewDraft').disabled"))
             click('work')
             until(lambda:js("return !$('pendingLine').hidden && $('pendingSummary').textContent.includes('(2)')"))
-            assert js("return !$('reviewPending').disabled && $('reviewPending').textContent==='Resume review'")
-            assert js("return $('pendingHelp').textContent.includes('already queued')")
-            click('reviewPending')
+            assert js("return !$('reviewPending').checkVisibility() && !$('resumeSaved').disabled && !$('resumeSaved').hidden")
+            # A saved Videos draft belongs to Videos, even when its items are also pending.
+            click('videos')
+            click('resumeReviewDraft')
             until(lambda:js("return $('results').children.length===2 && !$('save').disabled"))
             assert not queue.waiting and list(queue.pending)==saved_ids
             assert js("return !$('reviewPanel').hidden && $('refreshDraftSources').hidden")
@@ -680,6 +708,19 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
             until(lambda:queue.draft and not queue.draft['dismissed'])
             assert js("return $('results').children.length===1 && $('results').textContent.includes('Fixture second')")
             assert not queue.waiting and queue.pending==saved and reads==[*pages,next(iter(pages))]
+
+            # An older saved-choice draft must not recreate an admitted card.
+            restart()
+            queue=web.queue=pocket.Queue(library,prefs=prefs)
+            queue.action(dict(op='pause',paused=True))
+            queue.action(dict(op='saveReviewDraft',revision=queue.draft_revision,
+                              draft=dict(queue.draft,mode='saved',merged=False)))
+            queue.action(dict(op='submit',version=3,approved=True,destination=str(library),rows=[row]))
+            open_draft_page()
+            until(lambda:js("return !$('savedReviewDraft').hidden && !$('resumeReviewDraft').disabled"))
+            click('resumeReviewDraft')
+            until(lambda:queue.draft is None)
+            assert js("return !$('results').children.length") and len(queue.waiting)==1
     finally:
         web.queue=previous
     print('PASS · durable queued dismissal and Undo through Firefox and helper restart')

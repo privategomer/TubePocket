@@ -1,5 +1,7 @@
 """Settings accessibility and draft persistence checks for the Firefox suite."""
 import json
+import os
+import tempfile
 from pathlib import Path
 
 
@@ -12,7 +14,7 @@ SECTIONS = ('connection', 'settingsDownloads', 'settingsFolders', 'settingsDupli
 
 def check_settings(js, click, click_node, request, queue, until, capture, *, preview=False):
     """Run on an open, connected panel backed by a disposable queue."""
-    original = {key: queue.config[key] for key in ('minimum', 'showThumbnails', 'wide', 'removeOlderCopies', 'fileReviewMinutes', 'unverifiedMode', 'reviewDelayMs', 'rights', 'dock', 'diagnostics')}
+    original = {key: queue.config[key] for key in ('minimum', 'temporaryFolder', 'showThumbnails', 'wide', 'removeOlderCopies', 'fileReviewMinutes', 'unverifiedMode', 'reviewDelayMs', 'rights', 'dock', 'diagnostics')}
 
     def type_value(name, value):
         js(f"""const field=$('{name}');field.focus();field.value={json.dumps(value)};
@@ -108,6 +110,17 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         type_value('reviewDelayMs','1')
         until(lambda:js("return $('reviewDelayMsError').hidden && $('saved').textContent==='Saved'"))
         click_node('#settingsFolders > summary')
+        automatic=os.environ.get('TMPDIR') or '/var/tmp'
+        def temporary_status():
+            return js("return $('temporaryStatus').innerText")
+        assert js("return $('temporaryFolder').value==='' && $('temporaryFolder').labels[0].textContent.includes('Temporary processing folder')")
+        assert automatic in temporary_status() and any(word in temporary_status().lower() for word in ('available','free')),temporary_status()
+        with tempfile.TemporaryDirectory(prefix='processing space ') as override:
+            type_value('temporaryFolder',override)
+            until(lambda:queue.config['temporaryFolder']==override and override in temporary_status())
+            type_value('temporaryFolder','')
+            until(lambda:queue.config['temporaryFolder']=='' and override not in temporary_status() and automatic in temporary_status())
+        print('PASS · Temporary processing location, free space, override and automatic selection')
         assert js("return !$('options').open")
         click_node('#options > summary')
         field=js("return $('pattern')")

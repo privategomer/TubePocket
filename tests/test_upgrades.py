@@ -1063,3 +1063,36 @@ class VerifiedUpgrade(unittest.TestCase):
         publish.assert_not_called()
         self.assertNotIn('filename',job)
         self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+
+    def inject_late_sync_error(self,operation):
+        unlink,sync = os.unlink,os.fsync
+        removed = injected = False
+        def observe(name,*args,**kwargs):
+            nonlocal removed
+            unlink(name,*args,**kwargs)
+            if name==self.path.name:
+                removed = True
+        def fail(fd):
+            nonlocal injected
+            if removed and not injected:
+                injected = True
+                raise OSError('Sync after unlink failed')
+            sync(fd)
+        with patch.object(os,'unlink',side_effect=observe),patch.object(os,'fsync',side_effect=fail):
+            result = operation()
+        self.assertTrue(injected)
+        self.assertFalse(self.path.exists())
+        return result
+
+    def test_automatic_sync_after_unlink_never_reports_kept(self):
+        self.q.action(self.request())
+        job = self.inject_late_sync_error(self.execute)
+        self.assertEqual(job['cleanup'][0]['result'],'Removed after verified upgrade')
+
+    def test_manual_sync_after_unlink_reports_committed_count(self):
+        _,review = self.manual_fixture()
+        entries = [dict(token=review['token'],automatic=[],remove=[0])]
+        result = self.inject_late_sync_error(lambda:self.q.action(dict(op='finishUpgrades',approved=True,entries=entries)))
+        self.assertEqual(result['removed'],1)
+        self.assertIn('error',result['results'][0])
+        self.assertEqual(result['results'][0]['cleanup'][0]['result'],'Removed after verified upgrade')

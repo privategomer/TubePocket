@@ -1607,7 +1607,8 @@ async function checkpointScale(){
     performance:{now:()=>0},inspectingCopies:0,hlsRequest:null,panel:{hidden:false},bulkCheck:null,bulkScope:()=>true,
     showBulkActions(){},renderFolderCandidates(){},matchLabel(){},selection(){},recordDebug(){},debugSession:null
   };
-  vm.runInNewContext(section("function needsUpgradeSource(","function finishDecision(")+
+  vm.runInNewContext(section("function admittedChoices(","function jobs(")+
+    section("function needsUpgradeSource(","function finishDecision(")+
     section("function safeRecoveryPage(","function pastedPage(")+
     section("const providerRefusalStatuses=","function approvedFile(")+
     section("function acceptedRows(","function acceptedFromQueue("),view);
@@ -1671,6 +1672,7 @@ async function checkpointScale(){
   assert.equal(writes.length,1,"unchanged checkpoint must not rewrite the draft");
   // Reattach saved edits only when the helper still identifies this source.
   Object.assign(view.snapshot,{
+    jobs:[{id:"demo9"}],completed:[{id:"demo10"},{id:"demo1"}],
     pending:[1,3,4].map(i=>({id:"demo"+i,height:720})),
     pendingSources:{demo1:{sourceId:sourceId(1),sourcePage:entries[1].url},
       demo3:{sourceId:sourceId(1)},demo4:{sourceId:sourceId(4),sourcePage:entries[3].url}},
@@ -1679,6 +1681,7 @@ async function checkpointScale(){
   view.applyPlaylist=()=>{};
   view.reviewDraft={write:Promise.resolve(),pending:{...draft,mode:"saved"},revision:"two"};
   await view.resumeReviewDraft();
+  assert(!view.rows.some(row=>["demo9","demo10"].includes(row.info.id)));
   assert.equal(view.rows[0].recovery.height,720);
   assert.equal(view.rows[0].deferred.height,720);
   const restored=view.rows[0];

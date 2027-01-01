@@ -131,7 +131,9 @@ class QueueResume(unittest.TestCase):
 
         # Publish the first verified result, then simulate a crash before the session checkpoint.
         saved = waiting[0]
-        stage = self.base/'verified.mp4'
+        saved['partial'] = pocket.staging_folder(self.base)
+        self.addCleanup(saved['partial'].cleanup)
+        stage = Path(saved['partial'].name)/'video'
         stage.write_bytes(b'already verified')
         self.assertEqual(self.q.publish(saved,stage,dict(height=1080,width=1920)),'Saved')
         before = self.q.session_path.read_bytes()
@@ -537,7 +539,9 @@ class QueueResume(unittest.TestCase):
         job = self.q.waiting.popleft()
         job.update(state='Saving',ready=Event(),run_paused=False)
         self.q.active[job['id']] = job
-        stage = self.base/'verified.mp4'
+        job['partial'] = pocket.staging_folder(self.base)
+        self.addCleanup(job['partial'].cleanup)
+        stage = Path(job['partial'].name)/'video'
         stage.write_bytes(b'already verified')
         self.assertEqual(self.q.publish(job,stage,dict(height=1080,width=1920)),'Saved')
         self.assertEqual(self.q.records[job['id']],[job['savedAt']])
@@ -692,7 +696,9 @@ class QueueResume(unittest.TestCase):
         for index,info in enumerate((completed,active,failed,waiting),1):
             self.q.action(self.submission(info,self.approved_row(info,destination),index))
         published,transfer,retry = [self.q.waiting.popleft() for _ in range(3)]
-        stage = self.base/'verified.mp4'
+        published['partial'] = pocket.staging_folder(self.base)
+        self.addCleanup(published['partial'].cleanup)
+        stage = Path(published['partial'].name)/'video'
         stage.write_bytes(b'published fixture')
         self.assertEqual(self.q.publish(published,stage,dict(height=1080,width=1920)),'Saved')
         self.q.finish(published,'Saved')
@@ -782,3 +788,35 @@ class QueueResume(unittest.TestCase):
         self.assertEqual(self.q.pending[legacy],1080)
         self.assertEqual([job['ticket'] for job in self.q.waiting],tickets)
         self.fetch.assert_not_called()
+
+    def test_forget_rejects_revised_tags_with_unchanged_height(self):
+        info = self.info(1)
+        row = self.approved_row(info,self.destination())
+        saved, = self.q.action(self.approval([row]))['rows']
+        pending = self.q.review_list()
+        change = dict(row,editedTags=['new'],recoveryKey=saved['recoveryKey'])
+        self.q.action(dict(self.approval([change],batch='2'*32),revise=True))
+        forget = dict(op='forgetPending',pending=pending,choice=pending[0],approved=True,
+                      recoveryKey=saved['recoveryKey'])
+        with self.assertRaises(pocket.Problem):
+            self.q.action(forget)
+        updated, = self.recover()
+        self.assertEqual(updated['editedTags'],['new'])
+        for _ in range(2):
+            self.assertFalse(self.q.action(dict(forget,recoveryKey=updated['recoveryKey']))['pending'])
+
+    def test_running_and_scheduled_rows_never_issue_another_start_key(self):
+        active = self.occupy_transfer_slot()
+        info = self.info(1)
+        self.q.action(self.submission(info,self.approved_row(info,self.destination()),1))
+        current, = self.recover()
+        self.q.action(dict(self.ticket_request('resumeTicket',current),approved=True))
+        for _ in range(2):
+            rows = self.q.action(dict(op='queueRecovery',includeScheduled=True))['rows']
+            self.assertEqual([(r['id'],r['state']) for r in rows],
+                             [(active['id'],'running'),(info['id'],'scheduled')])
+            self.assertTrue(all('recoveryKey' not in r for r in rows))
+            self.assertEqual(self.recover(),[])
+            with self.assertRaises(pocket.Problem):
+                self.q.action(dict(self.ticket_request('resumeTicket',current),approved=True))
+            self.assertEqual(len(self.q.waiting),1)

@@ -1509,6 +1509,9 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <div class="settingsBody">
 <label>Download folder<input type="text" id="folder" placeholder="Follow Firefox" maxlength="4096" autocomplete="off" spellcheck="false" aria-describedby="folderHelp"></label>
 <small id="folderHelp">Use a writable path or clear the field to follow Firefox. Queued items keep their folder.</small>
+<label>Temporary processing folder<input type="text" id="temporaryFolder" maxlength="4096" placeholder="Automatic" autocomplete="off" spellcheck="false" aria-describedby="temporaryHelp temporaryStatus"></label>
+<small id="temporaryHelp">Leave blank to use the helper’s TMPDIR or /var/tmp. Partial downloads keep their current folder.</small>
+<small id="temporaryStatus" role="status"></small>
 <div id="filenameSettings"></div>
 <details id="tagRoutes" hidden><summary>Route downloads by tag</summary>
 <small>Match an exact tag, including case. Use an existing subfolder of the download folder or an absolute path. Choose between matches on each video.</small>
@@ -1605,7 +1608,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <select id="completedFilter" aria-label="Filter completed downloads"></select>
 <button id="reviewUnverified" hidden>Review unverified</button><button id="finishUpgrades" hidden>Finish upgrades</button><button id="openFolder" hidden disabled aria-describedby="openFolderPath openFolderHelp">Open download folder</button>
 </div>
-<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Resume saved queue</button></div>
+<div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Review &amp; resume</button></div>
 <small id="openFolderPath" hidden></small><small id="openFolderHelp" role="status" hidden></small>
 <div id="queueSummary"><small id="queueState"></small><small id="recentText" hidden></small></div>
 <small id="spaceError" role="alert" hidden></small>
@@ -1642,7 +1645,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <small>Clears duplicate detection for this period. Saved files stay on disk.</small>
 </details>
 <details id="queueMaintenance"><summary>List maintenance</summary>
-<button id="reviewJobs" hidden>Review unfinished jobs…</button>
+
 <button id="clear" disabled>Clear completed</button>
 <small id="clearHelp" hidden></small>
 <button id="cancelQueue" aria-describedby="cancelHelp" hidden>Cancel entire queue…</button>
@@ -1926,7 +1929,7 @@ click($("viewPoster"),()=>{$("preferences").scrollTop=$("preferences").scrollHei
 click($("artShortcut"),()=>revealSetting("artTitle"));
 
 const scanBounds={scanDepth:"Depth",scanEntries:"Entry"};
-const inputs=["closePolicy","minimum","maxReview","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embeddingMode","exportSource","showThumbnails","removeOlderCopies","fileReviewMinutes","unverifiedMode","reviewDelayMs","rights","wide","folder","nameLimit","dock","preallocate",...Object.keys(scanBounds)];
+const inputs=["closePolicy","minimum","maxReview","parallel","hlsParallel","kib","metadata","pattern","diagnostics","embeddingMode","exportSource","showThumbnails","removeOlderCopies","fileReviewMinutes","unverifiedMode","reviewDelayMs","rights","wide","folder","temporaryFolder","nameLimit","dock","preallocate",...Object.keys(scanBounds)];
 let rows=[], current="", busy=false, timer, scanning, online=false, polling=false;
 let submittingUpgrade=false,inspectingCopies=0,bulkCheck;
 let dirty=new Set(), writing=null, saveTimer, page="videos", snapshot, sequence=0;
@@ -1939,6 +1942,7 @@ const settingPaths={
   autoHls:"Video quality & review → Check the best quality automatically",
   unverifiedMode:"Video quality & review → Playable unverified files",
   folder:"Folders & filenames → Download folder",
+  temporaryFolder:"Folders & filenames → Temporary processing folder",
   pattern:"Folders & filenames → Filename pattern",
   tagRoutes:"Folders & filenames → Route downloads by tag",
   compareFolders:"Duplicates & upgrades",
@@ -2164,13 +2168,13 @@ function displayState(){
   $("exitPolicy").textContent=state?"Quit Firefox · "+exit[state.settings.closePolicy]+
     " Idle helper exits after 60s. Unfinished jobs then need review.":"Firefox exit behavior unknown.";
   const problems=state?[state.sessionError && "Session not saved · Check private/session.json",
-    state.pendingError && "Queue choices not saved",state.historyError && "History not saved",
+    state.temporaryStorage?.error,state.pendingError && "Queue choices not saved",state.historyError && "History not saved",
     state.destination.error && (state.destination.error.startsWith("Download folder")?
       state.destination.error:"Download folder unavailable · Check "+settingPath("folder")),
     state.browserHold && "Waiting for Firefox",state.paused && page!=="jobs" && "Queue paused",
     $("saved").textContent==="Unsaved" && "Unsaved settings"]:[$("online").title||status];
   const message=problems.filter(Boolean).join(" · ");
-  const problem=!state || state.sessionError || state.pendingError || state.historyError || state.destination.error || settingErrors.size;
+  const problem=!state || state.sessionError || state.pendingError || state.historyError || state.temporaryStorage?.error || state.destination.error || settingErrors.size;
   $("warning").dataset.tone=problem?"error":"pending";
   $("online").dataset.tone=!state?"error":state.settings.rights?"success":"pending";
   const queueTone=!state?"unavailable":counts.has("failed")?"error":
@@ -2369,7 +2373,7 @@ function settingDraftError(name){
     return settingPath(name)+" needs 0.25 to 30 seconds, with up to three decimal places.";
   if(input.type==="number" && Object.hasOwn(settingPaths,name) && !input.checkValidity())
     return settingPath(name)+" needs a whole number from "+input.min+" to "+input.max+".";
-  if(name==="folder" && input.value &&
+  if((name==="folder" || name==="temporaryFolder") && input.value &&
       (!/^(?:\/|~\/)/.test(input.value) || /[\x00-\x1f]/.test(input.value) || input.value.split("/").includes("..")))
     return settingPath(name)+" accepts an absolute path, a path beginning with ~/ or a blank value.";
   return "";
@@ -2386,6 +2390,7 @@ function value(name) {
 }
 let detailedEmbedding=true;
 function compatibleSettings(values){
+  if($("temporaryFolder").disabled) delete values.temporaryFolder;
   if($("removeOlderCopies").disabled) delete values.removeOlderCopies;
   if($("fileReviewMinutes").disabled) delete values.fileReviewMinutes;
   if($("unverifiedMode").disabled) delete values.unverifiedMode;
@@ -2427,6 +2432,12 @@ function config(){
 }
 let connectionInitialized=false;
 function syncSettings(cfg) {
+  const storage=snapshot.temporaryStorage;
+  $("temporaryFolder").disabled=typeof cfg.temporaryFolder!=="string";
+  const locationText=storage?.error || (storage?storage.source+" · "+storage.path+" · "+
+    units(storage.availableBytes)+" available":"Update the helper to select temporary storage.");
+  $("temporaryStatus").dataset.tone=storage?.error?"error":"";
+  if($("temporaryStatus").textContent!==locationText) $("temporaryStatus").textContent=locationText;
   if(!connectionInitialized){
     $("connection").open=!cfg.rights;
     connectionInitialized=true;
@@ -3461,13 +3472,14 @@ function selection() {
   const savedQueueIssue=accessIssue || (busy || reviewTagBusy || hlsRequest || inspectingCopies>0 || bulkCheck?.running?
     "Wait for the current review to finish.":snapshot?.reviewRecovery && !resume && reviewDraftBlocks()?
     reviewDraft.error || "Checking for a saved review…":"");
-  $("reviewPending").disabled=!!savedQueueIssue;
+  $("reviewPending").hidden=!!snapshot?.queueRecovery;
+  $("reviewPending").disabled=!!savedQueueIssue || $("reviewPending").hidden;
   const pendingCount=snapshot?.pending?.length;
   if(pendingCount){
     const label=resume?"Resume review":"Review saved queue ("+pendingCount+")";
     if($("reviewPending").textContent!==label) $("reviewPending").textContent=label;
   }
-  controlHelp("pendingHelp",pendingCount?savedQueueIssue || (resume?
+  controlHelp("pendingHelp",pendingCount && !snapshot?.queueRecovery?savedQueueIssue || (resume?
     "Resume in Videos to restore your choices and check which downloads are already queued. Nothing new starts until you confirm.":""):"");
   $("clearPending").disabled=busy || !online;
   for(const btn of $("results").querySelectorAll(".loadDetails"))
@@ -6816,7 +6828,7 @@ async function prepareRecovery(entry,context){
   row.queueChoice=saved;
   const {info,best}=row;
   const problems=[];
-  block.append(el("small",[saved.previousState||saved.state,saved.partialBytes && units(saved.partialBytes)+" retained",
+  block.append(el("small",[saved.partialBytes && units(saved.partialBytes)+" retained",
     best.height?best.height+"p":"Unknown quality",saved.playlistMeta?.title].filter(Boolean).join(" · ")));
   if(saved.editedTags) block.append(el("small","Edited tags · "+(saved.editedTags.join(", ")||"None")));
   if(!saved.ticket){
@@ -6921,16 +6933,20 @@ async function startRecovery(entry,valid){
     const reply=await send({...config(),op:upgrade?"upgrade":"submit",approved:true,version:3,upgrade,
       resumeSelected:true,submissionId,rows:[item],destination,folderId,
       folderVersion:snapshot.folderVersion,routeVersion:snapshot.routeVersion});
-    if(acceptedRows(reply,[item])?.length===1) return;
+    const accepted=acceptedRows(reply,[item]);
+    if(accepted?.length===1) return;
+    if(accepted) throw new Error("Not admitted. Check for an existing download or a newer save before retrying.");
   }catch(error){
     if(!error.offline) throw error;
   }
   const {receipts}=await send({op:"reviewReceipt",submissionIds:[submissionId]});
-  if(receipts?.[submissionId]?.accepted?.[0]?.index!==0) throw new Error(queueReceiptMissing);
+  const receipt=receipts?.[submissionId]?.accepted;
+  if(acceptedRows({accepted:receipt,added:receipt?.map(r=>r.ticket)},[item])?.length!==1)
+    throw new Error(queueReceiptMissing);
 }
 async function resumeSavedQueue(){
   if(resumeDialog || privateWindow() || !snapshot?.queueRecovery || !$("rights").checked) return;
-  const title=snapshot.pending?.length?"Resume saved queue":"Review unfinished jobs";
+  const title="Review & resume";
   const {dialog,body,footer}=reviewDialog(title,"resumeDialog");
   const progress=el("small","Checking queue receipts…"),actions=el("div"),cancel=el("button","Cancel"),
     start=el("button","Start selected"),warning=removalWarning();
@@ -6967,6 +6983,98 @@ async function resumeSavedQueue(){
     resumeDialog=null;
     status();
   };
+  function remaining(entry,reason){
+    const {block,include,saved}=entry;
+    if(reason){
+      include.checked=false;
+      include.disabled=true;
+      block.append(el("small",reason,"error"));
+    }
+    entry.controls?.remove();
+    const controls=entry.controls=el("div");
+    controls.className="actionRow";
+    const retry=el("button","Retry"),dismiss=el("button","Dismiss");
+    retry.className="resumeRetry";
+    dismiss.title="Leave this item for later";
+    click(dismiss,()=>{
+      include.checked=false;
+      include.disabled=true;
+      block.remove();
+      summary();
+    });
+    click(retry,async()=>{
+      if(starting || !ready || !valid()) return;
+      ready=false;
+      body.inert=start.disabled=true;
+      try{
+        const {rows}=await send({op:"queueRecovery",includeScheduled:true});
+        const next=rows.find(r=>r.id===saved.id);
+        if(!valid() || !next || next.ticket!==saved.ticket || next.recoveryKey!==saved.recoveryKey){
+          include.checked=false;
+          include.disabled=true;
+          block.append(el("small","Queue changed. Reopen Review & resume to check the latest choice.","error"));
+          return;
+        }
+        const context={valid,signal:controller.signal,loaded:await loadedVideos(undefined,true),heldSites:new Map()};
+        if(!valid()) return;
+        const fresh=await check(next,context,entries.indexOf(entry),block);
+        // A failed recheck must never undo an explicit Keep decision.
+        fresh.keep=entry.keep || entry.remove?.checked===false;
+        if(fresh.keep && fresh.remove) fresh.remove.checked=false;
+        entries[entries.indexOf(entry)]=fresh;
+      }catch(error){block.append(el("small",error.message,"error"));}
+      finally{ready=true;body.inert=false;summary();}
+    });
+    controls.append(retry,dismiss);
+    const page=safeRecoveryPage(saved.sourcePage);
+    if(page){
+      const link=el("a","Open source page");
+      link.href=page;
+      link.target="_blank";
+      link.rel="noopener noreferrer";
+      controls.append(link);
+    }
+    if(!saved.ticket && snapshot.unifiedRecovery && snapshot.canForgetPending){
+      const forget=el("button","Forget saved choice");
+      forget.className="resumeForget";
+      click(forget,async()=>{
+        if(starting || !ready || !valid() || !confirm("Forget this saved choice? Files and live jobs stay in place.")) return;
+        const {id,height,recoveryKey}=saved;
+        forget.disabled=true;
+        try{
+          const reply=await command({op:"forgetPending",pending:snapshot.pending,approved:true,choice:{id,height},recoveryKey});
+          if(reply.sessionError || reply.pending.some(r=>r.id===id)) throw new Error(reply.note || "Check Queue again.");
+          include.checked=false;
+          include.disabled=true;
+          block.remove();
+          summary();
+        }catch(error){block.append(el("small",error.message,"error"));forget.disabled=false;}
+      });
+      controls.append(forget);
+    }
+    block.append(controls);
+  }
+  async function check(saved,context,index,previous){
+    const block=el("fieldset");
+    const include=bulkCheckbox(block,saved.title||"Saved item "+(index+1),false,"resumeChoice");
+    include.disabled=true;
+    const entry={saved,include,block};
+    if(previous) previous.replaceWith(block);
+    else body.append(block);
+    if(["running","scheduled"].includes(saved.state)){
+      block.append(el("small",saved.state==="running"?"Already running":"Already scheduled","measure"));
+      return entry;
+    }
+    const origin=saved.ticket?"Current queue":saved.previousState?"Interrupted session":
+      saved.batchId?"Approved batch · awaiting admission":"Saved choice";
+    block.append(el("small",[origin,saved.previousState||saved.state,saved.failure].filter(Boolean).join(" · ")));
+    try{
+      await prepareRecovery(entry,context);
+      if(entry.changed || saved.state==="failed") remaining(entry);
+    }
+    catch(error){remaining(entry,error.message);}
+    return entry;
+  }
   dialog.addEventListener("change",summary);
   click(cancel,()=>dialog.close());
   click(start,async()=>{
@@ -6983,7 +7091,10 @@ async function resumeSavedQueue(){
     try{
       if(revised.length){
         const latest=await saveApprovedBatch(revised.map(e=>e.selection),true);
-        revised.forEach((e,i)=>e.selection.item.recoveryKey=latest[i].recoveryKey);
+        revised.forEach((e,i)=>{
+          e.saved=latest[i];
+          e.selection.item.recoveryKey=e.saved.recoveryKey;
+        });
       }
     }catch(error){
       progress.textContent=error.message;
@@ -6996,18 +7107,21 @@ async function resumeSavedQueue(){
       try{
         await startRecovery(entry,valid);
         entry.include.disabled=true;
+        entry.controls?.remove();
         entry.block.append(el("small","Started","success"));
         started++;
       }catch(error){
-        entry.block.append(el("small",error.message,"error"));
+        remaining(entry,error.message);
         if(error.offline) break;
       }
     }
     if(!dialog.open) return;
-    if(started===chosen.length) dialog.close();
+    if(started===chosen.length && !entries.some(e=>e.include.disabled && e.controls?.isConnected)) dialog.close();
     else{
-      progress.textContent="Started "+started+" of "+chosen.length+". Check remaining items and reopen "+title+".";
+      starting=false;
+      progress.textContent="Started "+started+" of "+chosen.length+". Retry remaining checks or reopen "+title+".";
       body.inert=false;
+      start.disabled=!selected().length || !valid();
       cancel.textContent="Close";
     }
   });
@@ -7018,20 +7132,13 @@ async function resumeSavedQueue(){
     await status();
     if(!valid()) throw new Error("Queue unavailable. Check permission and try again.");
     scope=recoveryScope();
-    const {rows:choices}=await send({op:"queueRecovery"});
+    const {rows:choices}=await send({op:"queueRecovery",includeScheduled:true});
     if(!choices.length){progress.textContent="No unfinished items to resume.";return;}
     const context={valid,signal:controller.signal,loaded:await loadedVideos(undefined,true),heldSites:new Map()};
     for(const [i,saved] of choices.entries()){
       if(!valid()) break;
       progress.textContent="Checking "+(i+1)+" of "+choices.length+" · "+tidy(saved.title,60);
-      const block=el("fieldset");
-      const include=bulkCheckbox(block,saved.title||"Saved item "+(i+1),false,"resumeChoice");
-      include.disabled=true;
-      const entry={saved,include,block};
-      entries.push(entry);
-      body.append(block);
-      try{await prepareRecovery(entry,context);}
-      catch(error){block.append(el("small",error.message,"error"));}
+      entries.push(await check(saved,context,i));
     }
     if(!valid()) throw new Error("Queue or settings changed. Reopen "+title+".");
     ready=true;
@@ -7039,7 +7146,6 @@ async function resumeSavedQueue(){
   }catch(error){progress.textContent=error.message;}
 }
 click($("resumeSaved"),resumeSavedQueue);
-click($("reviewJobs"),resumeSavedQueue);
 
 function savedReviewBatch(){
   const start=Number($("pendingPage").value)||0;
@@ -7843,6 +7949,9 @@ function completedAction(controls,item,button,id){
   controls.append(entry);
   return feedback;
 }
+const processingLabels={waiting:"Waiting to process",assembly:"Assembly",verify:"Media verification",
+  tags:"Writing tags",tagged:"Tagged-file verification",copy:"Copying to destination",
+  publish:"Saving",cleanup:"Upgrade cleanup"};
 function renderQueue(){
   if(!snapshot) return;
   const {jobs:work,completed,events}=snapshot;
@@ -7874,9 +7983,8 @@ function renderQueue(){
   }
   const options=queueOptions(snapshot);
   const recovering=page==="jobs" && (options.savedQueue || options.review) && !privateWindow();
-  $("resumeSaved").hidden=!recovering || !options.savedQueue;
-  $("reviewJobs").hidden=!recovering || !options.review;
-  $("reviewJobs").disabled=$("resumeSaved").disabled=!online || !snapshot.settings.rights ||
+  $("resumeSaved").hidden=!recovering;
+  $("resumeSaved").disabled=!online || !snapshot.settings.rights ||
     snapshot.sessionError || !!resumeDialog || submitting || waitingTagBusy;
   $("cancelQueue").hidden=$("cancelHelp").hidden=page!=="jobs" || !options.cancel;
   $("cancelQueue").disabled=!online || submitting || waitingTagBusy || !!resumeDialog;
@@ -7951,7 +8059,7 @@ function renderQueue(){
   const {removable,active}=options;
   const clearLabel=removable.length?clearQueueLabel(removable)+" ("+removable.length+")":"";
   $("clear").hidden=!done && !options.clear;
-  $("queueMaintenance").hidden=!done && $("clear").hidden && $("cancelQueue").hidden && $("reviewJobs").hidden;
+  $("queueMaintenance").hidden=!done && $("clear").hidden && $("cancelQueue").hidden;
   const kept=[];
   if(active) kept.push(active+" active or paused "+(active===1?"download":"downloads"));
   if(pending.length) kept.push("saved choices");
@@ -8008,7 +8116,8 @@ function renderQueue(){
     title.append(heading);
     const unverified=needsVerification(item) || item.unverifiedPath;
     const recoveryStatus=page==="jobs" && !item.retry && item.state!=="Paused" && item.recoveryStatus;
-    const state=recoveryStatus || (unverified?"Unverified":nextUp?"Next up":item.state);
+    const processing=processingLabels[item.stage];
+    const state=processing || recoveryStatus || (unverified?"Unverified":nextUp?"Next up":item.state);
     const hideMetrics=["waiting","checking","retaining"].includes(item.recoveryStage) ||
       !item.recoveryStage && item.state==="Checking alternatives";
     let quality=item.height?item.height+"p":"Unknown height";
@@ -8031,6 +8140,10 @@ function renderQueue(){
       done?"success":awaiting?"pending":"";
     meta.replaceChildren("#"+item.number+" · ",el("span",quality,item.height || item.sample?"measure":"unavailable"),
       " · ",el("span",state,tone),snapshot.solo===item.ticket?" · Running alone":"");
+    if(processing && item.stageMs!=null) meta.append(" · "+elapsed(item.stageMs));
+    if(item.stage==="copy" && item.copyTotal>0)
+      title.append(el("small",Math.floor(100*item.copyBytes/item.copyTotal)+"% · "+
+        units(item.copyBytes)+" / "+units(item.copyTotal),"measure"));
     if(nextUp) meta.className="nextUp";
     details.append(meta);
     if(unverified){
@@ -8118,7 +8231,7 @@ function renderQueue(){
       title.append(figures);
     }
     const timing=audioMeasurements(item);
-    if(item.initialHeight!==undefined || item.sourceChecks?.length || item.listedHeights?.length ||
+    if(item.stageTimes || item.initialHeight!==undefined || item.sourceChecks?.length || item.listedHeights?.length ||
        item.retried410 || item.timingRetry || timing || item.measuredWidth && item.measuredHeight){
       const technical=el("details");
       technical.className="queueTechnical";
@@ -8130,6 +8243,9 @@ function renderQueue(){
       if(item.manualVerified) technical.append(el("small","Original warning · "+item.unverifiedReason));
       for(const [field,label] of [["transferMs","Transfer"],["processingMs","Processing"],["recoveryMs","Recovery"]]){
         if(item[field]!=null) measure(label+" · "+(item[field]<1000?item[field]+" ms":elapsed(item[field])));
+      }
+      for(const [key,ms] of Object.entries(item.stageTimes||{})){
+        if(processingLabels[key] && ms!=null) measure(processingLabels[key]+" · "+(ms<1000?ms+" ms":elapsed(ms)));
       }
       if(item.listedHeights?.length)
         measure("Listed qualities · "+item.listedHeights.map(h=>h+"p").join(", "));
@@ -8377,6 +8493,10 @@ click($("clear"),()=>{
   const tickets=visibleCompleted().map(item=>item.ticket);
   if(tickets.length) return command({op:"clearCompleted",tickets});
 });
+function admittedChoices(state){
+  const pending=new Set((state.pending||[]).map(item=>item.id));
+  return new Set([...state.jobs,...state.completed].map(item=>item.id).filter(id=>!pending.has(id)));
+}
 function jobs(reply) {
   if(!reply.seen || !reply.destination || !reply.watch || !reply.canStartNow) throw new Error("Restart the updated TubePocket helper after your queue drains.");
   online=true;
@@ -8389,6 +8509,22 @@ function jobs(reply) {
   snapshot=reply;
   if(reply.reviewRecovery) loadReviewDraft();
   inQueue=new Map(reply.jobs.filter(item=>!item.retry).map(item=>[item.id,item]));
+  // Only saved-choice cards follow queue membership. Keep independent edits
+  // and other Videos cards mounted across polling and concurrent submissions.
+  if(!submitting){
+    const admitted=admittedChoices(reply);
+    const stale=rows.filter(row=>row.recovery && admitted.has(row.recovery.id));
+    if(stale.length){
+      removeAcceptedRows(stale,stale.map((row,index)=>({index})));
+      if(reviewDraft.active) checkpointReviewDraft();
+    }
+    for(const row of rows) if(row.savedReviewChoices?.some(s=>admitted.has(s.recovery.id))){
+      row.savedReviewChoices=row.savedReviewChoices.filter(s=>!admitted.has(s.recovery.id));
+      showSavedReviewChoices(row);
+    }
+    for(const [key,choices] of liveSavedChoices)
+      liveSavedChoices.set(key,choices.filter(s=>!admitted.has(s.recovery.id)));
+  }
   if(highlighted && !reply.jobs.some(item=>item.ticket===highlighted && !item.retry)) highlighted=null;
   observeTransfers(reply);
   // A background tab can miss its watch signal. A queue match only identifies
@@ -11031,9 +11167,10 @@ async function resumeReviewDraft(){
     if(id) byId.set(id,index);
   });
   const pending=new Map((snapshot.pending||[]).map(item=>[item.id,item]));
+  const admitted=mode==="saved" && !draft.merged?admittedChoices(snapshot):null;
   const restored=draft.rows.filter(saved=>{
     const key=tagKey(saved);
-    return !submittedTabs.has(key);
+    return !submittedTabs.has(key) && !admitted?.has(saved.info.id);
   }).map(saved=>{
     const row=restoreDraftRow(saved);
     // Use the helper's saved choices only for the same source. Display tags
@@ -11134,7 +11271,7 @@ async function refreshDraftSources(targets=rows.filter(row=>row.draftSelection &
 }
 click($("refreshDraftSources"),()=>refreshDraftSources());
 function snapshotReviewEdit(event){
-  if(!event.isTrusted || !snapshot?.reviewRecovery || event.target.closest(".resumeDialog,#resumeSaved,#reviewJobs")) return;
+  if(!event.isTrusted || !snapshot?.reviewRecovery || event.target.closest(".resumeDialog,#resumeSaved")) return;
   if(!reviewDraft.active && event.target.closest("#results,#reviewTags,.upgradeDialog") && !busy)
     beginReviewDraft();
   checkpointReviewDraft();

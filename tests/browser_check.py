@@ -644,6 +644,13 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     click('filterAll')
     click('all')
     assert len(q.pending)==42 and not q.waiting and not q.active
+    # A different panel admits one saved choice. Preserve this review's other
+    # selections and the changed source while retiring only that saved card.
+    independent=dict(info=dict(id='tab1',title='Open 1'),best=dict(height=720,ext='mp4',
+                     url='https://cdn.example.org/alternate.mp4'))
+    q.action(dict(op='submit',version=3,approved=True,destination=str(q.library),rows=[independent]))
+    until(lambda:js("return $('results').children.length===41 && $('results').querySelectorAll('input:checked').length===40"))
+    assert js("return $('results').textContent.includes('Item changed')")
     click('save')
     until(lambda:len(q.waiting)==41)
     assert q.pending=={'moved':720} and not q.active
@@ -750,6 +757,107 @@ def check_saved_redirects(js,click,web,request,url,tmp):
     web.queue=original
     print('PASS · saved queue canonical pages, activated tabs, changed identity, off-site block and rate limit')
 
+def check_mixed_recovery(js,click,clickNode,web,request,url,tmp):
+    """A refused admission must leave exactly one retryable choice among 66 items."""
+    from test_candidate_tagging import page_info
+    previous=web.queue
+    library=tmp/'mixed-recovery'/'output'
+    library.mkdir(parents=True)
+    prefs=library.parent/'settings.json'
+    queue=pocket.Queue(library,prefs=prefs)
+    queue.action(dict(op='settings',rights=True,parallel=2))
+    queue.action(dict(op='pause',paused=True))
+    pages=[f'https://example.org/watch/mixed{i}' for i in range(66)]
+    infos=[dict(page_info(page),title=f'Mixed fixture {i:02d}') for i,page in enumerate(pages)]
+    def media(i):
+        return dict(height=1080,ext='mp4',url=f'https://cdn.example.org/mixed{i}.mp4')
+    destination=queue.action(dict(op='status'))['destination']
+    queue.action(dict(op='saveRecovery',version=1,batchId='b'*32,approved=True,
+                      folderVersion=queue.folder_version,rows=[
+                          dict(info,height=1080,fixedQuality=True,destination=destination) for info in infos[35:]]))
+    web.queue=queue=pocket.Queue(library,prefs=prefs,browser=lambda:True)
+    queue.action(dict(op='submit',version=3,approved=True,destination=str(library),
+                      rows=[dict(info=info,best=media(i)) for i,info in enumerate(infos[:35])]))
+    # Occupy both transfer slots without any network access. One job is paused,
+    # the other runs and one waiting job has already been scheduled.
+    with queue.guard:
+        for i in range(2):
+            job=queue.waiting.popleft()
+            job.update(state='Downloading',ready=threading.Event(),run_paused=i==0)
+            queue.active[job['id']]=job
+        queue.sync_holds()
+        for i in range(7):
+            queue.finish(queue.waiting.popleft(),'Network timeout')
+        queue.waiting[0]['run_paused']=True
+    assert (len(queue.active),len(queue.waiting),len(queue.failed),len(queue.pending))==(2,26,7,31)
+    original=queue.action
+    refused=infos[45]['id']
+    failures=[]
+    attempts=[]
+    def synthetic(data):
+        op=data['op']
+        if op=='discover':
+            i=pages.index(data['url'])
+            return dict(page=pages[i],title=infos[i]['title'],streams=[],files=[media(i)])
+        if op=='reviewDirect':
+            return dict(available=True)
+        if op=='queueRecovery' and failures:
+            raise pocket.Problem(failures.pop())
+        if op=='resumeTicket':
+            attempts.append(data['id'])
+        if op=='submit':
+            key=data['rows'][0]['info']['id']
+            attempts.append(key)
+            if key==refused and attempts.count(key)==1:
+                raise pocket.Problem('Fixture admission refused')
+        return original(data)
+    queue.action=synthetic
+    def review():
+        until(lambda:js("return !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
+        click('resumeSaved')
+        until(lambda:js("return $('startSelected') && !$('startSelected').disabled"),seconds=45)
+        return js("""return [...root.querySelectorAll('.resumeChoice input')].map(box=>
+            [box.checked,box.disabled,box.closest('fieldset').textContent])""")
+    try:
+        request('/url',{'url':url+'/a/video/title'})
+        click('toggle')
+        until(lambda:js("return $('work').textContent==='Queue (66)' && $('results').children.length===1"))
+        js("window.keptCard=$('results').firstElementChild")
+        click('work')
+        rows=review()
+        assert len(rows)==66 and sum(picked for picked,_,_ in rows)==64,rows
+        locked=[label.lower() for picked,disabled,label in rows if disabled and not picked]
+        assert len(locked)==2 and any('running' in label for label in locked) and any('scheduled' in label for label in locked),locked
+        assert sum('Network timeout' in label for _,_,label in rows)==7
+        assert not attempts
+        click('startSelected')
+        until(lambda:js("return !!root.querySelector('.resumeDialog .resumeRetry:enabled')") and len(attempts)==64,seconds=45)
+        assert len(set(attempts))==64 and infos[0]['id'] not in attempts and infos[9]['id'] not in attempts
+        assert list(queue.pending)==[refused] and not queue.failed
+        until(lambda:js("return root.querySelector('.resumeDialog .dialogFooter').textContent.includes('Started 63 of 64')"))
+        assert js("return root.querySelector('.resumeRetry:enabled').closest('fieldset').textContent.includes('Fixture admission refused')")
+        failures.append('Temporary receipt failure')
+        clickNode('.resumeDialog .resumeRetry')
+        until(lambda:js("return root.querySelector('.resumeDialog').textContent.includes('Temporary receipt failure')"))
+        clickNode('.resumeDialog .resumeRetry')
+        until(lambda:js("return !$('startSelected').disabled && root.querySelectorAll('.resumeChoice input:enabled:checked').length===1"))
+        assert len(attempts)==64 and list(queue.pending)==[refused]
+        clickNode('.resumeDialog .dialogFooter .actionRow button:first-child')
+        rows=review()
+        assert len(rows)==66 and sum(disabled for _,disabled,_ in rows)==65
+        assert [picked for picked,_,label in rows if 'Mixed fixture 45' in label]==[True]
+        assert len(attempts)==64
+        click('startSelected')
+        until(lambda:not queue.pending and js("return !root.querySelector('.resumeDialog')"))
+        assert attempts[-1]==refused and len(attempts)==65 and attempts.count(refused)==2
+        assert queue.paused and len(queue.active)==2 and len(queue.waiting)==64
+        assert set(queue.active).union(job['id'] for job in queue.waiting)=={info['id'] for info in infos}
+        assert js("return keptCard===$('results').firstElementChild && !$('mergeSavedReview').checkVisibility()")
+        print('PASS · 66 mixed items, two existing admissions, one refusal and exactly one resubmission')
+    finally:
+        web.queue=previous
+
+
 def check_queue_resume(js,click,clickNode,web,request,url,tmp):
     from test_candidate_tagging import page_info
     from browser_views import layout_panel,check_dialog_layout
@@ -812,7 +920,8 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
         js("window.finishDirect()")
         until(lambda:js("return !$('save').disabled"))
         assert js("return originalCard===$('results').firstElementChild && originalCard.querySelector('details.preview').open")
-        assert js("""return !$('resumeSaved').hidden && !$('clearPending').hidden &&
+        assert js("""return $('resumeSaved').textContent.includes('Review & resume') &&
+            !$('reviewPending').checkVisibility() && !$('resumeSaved').hidden && !$('clearPending').hidden &&
             $('clearPending').textContent.includes('Forget saved choices') && $('cancelQueue').hidden &&
             $('pendingLine').textContent.includes('Unfinished downloads')""")
         js("$('pendingLine').open=false")
@@ -822,8 +931,9 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
         assert '1 download · 1 upgrade' in dialog() and '1080p unavailable' in dialog(),dialog()
         assert '1 permanent removal' in dialog() and js("return root.querySelector('.resumeRemove input').checked")
         assert 'Single title' not in dialog() and not requests and not queue.waiting
+        assert js("return [...root.querySelectorAll('.resumeDialog fieldset')].some(f=>f.textContent.includes('1080p unavailable') && f.querySelector('.resumeForget') && f.querySelector('.resumeRetry'))")
         check_dialog_layout(js,'.resumeDialog',431,overflow=True)
-        clickNode('.resumeDialog .actionRow button:first-child')
+        clickNode('.resumeDialog .dialogFooter .actionRow button:first-child')
         until(lambda:js("return !$('resumeSaved').disabled"))
         assert not requests and not queue.active
         click('resumeSaved')
@@ -833,7 +943,7 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
         assert '0 downloads · 1 upgrade' in dialog() and '0 permanent removals' in dialog(),dialog()
         with patch.object(queue,'start_job',wraps=queue.start_job) as start,patch.object(queue,'run'):
             click('startSelected')
-            until(lambda:not dialog() or 'reopen Resume' in dialog())
+            until(lambda:not dialog() or js("return !!root.querySelector('.resumeDialog .resumeRetry:enabled') && !$('startSelected').disabled"))
             assert not dialog(),dialog()
             assert start.call_count==1
         assert len(requests)==1 and requests[0]['rows'][0]['info']['id']==infos[1]['id']
@@ -846,6 +956,37 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
         assert js("return originalCard===$('results').firstElementChild && originalCard.querySelector('details.preview').open")
         print('PASS: folded Queue, independent restart checks, cancellation, quality change, exclusions and Start selected')
 
+        # The live ticket still holds Remove when admission fails. A fresh
+        # check must carry Keep forward until the helper accepts the change.
+        job=queue.active[infos[1]['id']]
+        with queue.guard:
+            job['removeCopies']=True
+            queue.pause_queue(True,force=True)
+        choices=[]
+        def refuse_once(data):
+            if data['op']=='resumeTicket':
+                choices.append(data['upgrade']['remove'])
+                if len(choices)==1:
+                    raise pocket.Problem('Retry this live upgrade')
+                return original(data)
+            return synthetic(data)
+        with patch.object(queue,'action',side_effect=refuse_once):
+            until(lambda:js("return !$('resumeSaved').disabled"))
+            click('resumeSaved')
+            ready()
+            assert js("return root.querySelector('.resumeRemove input').checked")
+            clickNode('.resumeDialog fieldset:not(:has(.resumeRemove)) .resumeChoice input:checked')
+            clickNode('.resumeRemove input')
+            click('startSelected')
+            until(lambda:'Retry this live upgrade' in (dialog() or ''))
+            clickNode('.resumeDialog fieldset:has(.resumeRemove) .resumeRetry')
+            until(lambda:js("return !$('startSelected').disabled && !!root.querySelector('.resumeRemove input')"))
+            assert not js("return root.querySelector('.resumeRemove input').checked")
+            click('startSelected')
+            until(lambda:not dialog())
+            assert choices==[False,False] and not job['removeCopies'] and job['ready'].is_set()
+        print('PASS: Keep remains in force after live upgrade refusal and retry')
+
         # Two clicks, with the other video's missing quality left unresolved.
         until(lambda:js("return !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
         click('resumeSaved')
@@ -854,7 +995,7 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
         assert len(requests)==1 and list(queue.active)==[infos[1]['id']]
         with patch.object(queue,'run'):
             click('startSelected')
-            until(lambda:not dialog() or 'reopen Resume' in dialog())
+            until(lambda:not dialog() or js("return !!root.querySelector('.resumeDialog .resumeRetry:enabled') && !$('startSelected').disabled"))
             assert not dialog(),dialog()
         assert len(requests)==2 and requests[1]['op']=='submit'
         assert requests[1]['rows'][0]['info']['id']==infos[0]['id']
@@ -905,12 +1046,13 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
         js("window.confirm=()=>true")
         click('pendingSummary')
         click('clearPending')
-        until(lambda:js("return $('pendingLine').hidden && $('resumeSaved').hidden && !$('reviewJobs').hidden"))
+        until(lambda:js("return $('pendingLine').hidden && !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
         assert len(queue.waiting)==1 and not queue.pending and all(not j['cancel'].is_set() for j in queue.active.values())
+        assert js("return !$('reviewJobs') || !$('reviewJobs').checkVisibility()")
         request_count=len(requests)
-        click('reviewJobs')
-        until(lambda:dialog() and 'Review unfinished jobs' in dialog())
-        clickNode('.resumeDialog .actionRow button:first-child')
+        click('resumeSaved')
+        until(lambda:dialog() and 'Review & resume' in dialog())
+        clickNode('.resumeDialog .dialogFooter .actionRow button:first-child')
         until(lambda:js("return !$('cancelQueue').disabled"))
         assert len(requests)==request_count
         click('cancelQueue')
@@ -2281,13 +2423,28 @@ def check_quality_history(js,click,clickNode,web,request,url,tmp):
     request('/url',{'url':url+'/web/empty#idle'})
     click('toggle')
     click('work')
-    until(lambda:js("return !$('reviewPending').disabled && !$('pendingLine').hidden"))
+    until(lambda:js("return !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
     js("window.GM_getTabs=cb=>cb({})")
     before=len(web.requests)
-    replace_saved_review(js,click)
-    until(lambda:js("return $('results').querySelector('a')?.href") == other)
+    click('resumeSaved')
+    until(lambda:js("return !!root.querySelector('.resumeDialog .resumeRetry')"))
+    assert js("return $('startSelected').disabled && !!root.querySelector('.resumeDialog .resumeForget')")
     assert web.requests[before:]==[] and not q.waiting and not q.active and not q.receipts
-    assert js("return $('save').disabled")
+    assert q.pending_sources[pending['id']]['sourcePage']==other
+    clickNode('.resumeDialog .resumeRetry + button')
+    assert js("return !root.querySelector('.resumeDialog fieldset')") and list(q.pending)==[pending['id']]
+    clickNode('.resumeDialog .dialogFooter .actionRow button:first-child')
+    until(lambda:js("return !$('resumeSaved').disabled && !root.querySelector('.resumeDialog')"))
+    click('resumeSaved')
+    until(lambda:js("return !!root.querySelector('.resumeDialog .resumeForget')"))
+    js("window.confirm=()=>false")
+    clickNode('.resumeDialog .resumeForget')
+    assert list(q.pending)==[pending['id']]
+    js("window.confirm=()=>true")
+    clickNode('.resumeDialog .resumeForget')
+    until(lambda:not q.pending)
+    if js("return !!root.querySelector('.resumeDialog[open]')"):
+        clickNode('.resumeDialog .dialogFooter .actionRow button:first-child')
     web.queue=original
     print('PASS · restarted quality history, exact query paste and tab identities, verified upgrade refusal and individual repeat')
 
@@ -2415,7 +2572,8 @@ def check_history_address(js,click,clickNode,web,request,url,tmp,queue_mouse):
             until(lambda:len(q.waiting)==1)
             job,=q.waiting
             q.action(dict(op='now',id=job['id'],ticket=job['ticket']))
-            until(lambda:job.get('filename'))
+            # The file is published before its history entry is recorded.
+            until(lambda:job.get('filename') and q.details.get(job['id']))
             assert q.details[job['id']][-1]['sourcePage']==address
         until(lambda:js("return $('done').textContent==='Completed (2)'"))
         click('done')
@@ -2758,8 +2916,19 @@ def check_queued_hls(js,click,clickNode,queue,net,request,url,capture):
     click('work')
     assert js("return $('entries').textContent.includes('Restart')")
     assert js("return $('clear').textContent==='Clear failed attempts (1)' && !$('clear').hidden && $('cancelQueue').hidden")
+    # With a saved choice, clearing an attempt and cancelling the queue have different effects.
+    with queue.guard:
+        queue.replace_pending({'missing':1080})
+    until(lambda:js("return !$('pendingLine').hidden"))
+    assert js("""return !$('clear').hidden && !$('cancelQueue').hidden &&
+        !$('clearHelp').hidden && $('clearHelp').textContent.includes('saved choices')""")
     click('clear')
     until(lambda:not queue.failed)
+    assert queue.pending=={'missing':1080}
+    until(lambda:js("return $('clear').hidden && $('cancelQueue').hidden && !$('pendingLine').hidden"))
+    click('pendingSummary')
+    click('clearPending')
+    until(lambda:not queue.pending)
     queue.action(dict(op='settings',hlsParallel=parallel))
     until(lambda:js("return $('hlsParallel').value==="+json.dumps(str(parallel))))
     # A new recording may observe an unrelated result in the shared Queue.
@@ -5865,17 +6034,15 @@ def check_tag_editing(js,click,clickNode,web,net,request,url,tmp):
         visit(visit_path)
         js(f"window.batchTabs={{a:GM_getValue('mockTab-{a}'),b:GM_getValue('mockTab-{b}')}}")
         click('work')
-        until(lambda:js("return !$('pendingLine').hidden && !$('reviewPending').disabled"))
-        replace_saved_review(js,click)
-        until(lambda:js("return $('note').textContent.startsWith('Reviewed 2 of 2 saved choices')"))
-        assert effective()==['Effective tags · '+', '.join(expected[key]) for key in (a,b)],effective()
-        click('all')
-        click('save')
-        until(lambda:len(q.waiting)==3)
-        assert queue_tags(q)==expected and not q.pending_tags
-        click('work')
-        click('pause')
+        until(lambda:js("return !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
+        click('resumeSaved')
+        until(lambda:js("return $('startSelected') && !$('startSelected').disabled"))
+        dialog=js("return root.querySelector('.resumeDialog').textContent")
+        assert all('Edited tags · '+', '.join(expected[key]) in dialog for key in (a,b)),dialog
+        assert js("return root.querySelectorAll('.resumeChoice input:checked').length===3")
+        click('startSelected')
         until(lambda:len(q.history)==3)
+        assert not q.pending_tags and q.paused
         for job in q.history:
             tags=expected[job['id']]
             assert job['filename']==', '.join(tags)+'.mp4'
@@ -6109,7 +6276,7 @@ def check_tag_routing(js,click,clickNode,web,request,url,tmp):
             click('pause')
             until(lambda:len(queue.history)==6)
             for i,(folder,name) in enumerate(zip(expected,names)):
-                assert stages[f'tag00{i}']==folder.parent
+                assert stages[f'tag00{i}']==Path(os.environ.get('TMPDIR') or '/var/tmp').resolve()
                 assert (folder/(name+'.mp4')).read_bytes()==(tmp/'test.mp4').read_bytes()
                 metadata=json.loads((folder/(name+'.json')).read_text())
                 assert metadata['id']==f'tag00{i}'
@@ -6559,7 +6726,8 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 return check_unified(js,click,clickNode,web,net,request,url,tmp,capture,queue_mouse)
             if sys.argv[1:]==['--resume-only']:
                 prepare_paired(web,tmp)
-                return check_queue_resume(js,click,clickNode,web,request,url,tmp)
+                check_queue_resume(js,click,clickNode,web,request,url,tmp)
+                return check_mixed_recovery(js,click,clickNode,web,request,url,tmp)
             if sys.argv[1:]==['--review-only']:
                 prepare_paired(web,tmp)
                 check_saved_review_merge(js,click,clickNode,web,request,url,tmp)
@@ -6600,6 +6768,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             check_saved_redirects(js,click,web,request,url,tmp)
             check_saved_review_merge(js,click,clickNode,web,request,url,tmp)
             check_queue_resume(js,click,clickNode,web,request,url,tmp)
+            check_mixed_recovery(js,click,clickNode,web,request,url,tmp)
             check_index_progress(js,click,web,request,url,tmp)
             check_scan_limits(js,click,web,request,url,tmp)
             check_duplicate_candidates(js,click,clickNode,web,request,url,tmp)
@@ -6856,6 +7025,10 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return $('results').textContent.includes('first.mp4') && $('save').textContent==='Download 1'")
             assert js("return !$('results').textContent.includes('token=test')")
             assert not web.requests[before:] and not calls
+            # Reviewing the choices leaves them saved. Keep later Queue cases independent.
+            with web.queue.guard:
+                assert web.queue.pending=={job['id']:720,'missing':1080}
+                web.queue.replace_pending({})
             request('/url',{'url':url+'/web/cards'})
             check_cards(js,click,clickNode,web.queue)
             js("localStorage.removeItem('autoHls');localStorage.removeItem('retryHls')")

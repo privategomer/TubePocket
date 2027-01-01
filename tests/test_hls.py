@@ -109,7 +109,10 @@ class Playlists(unittest.TestCase):
                 self.assertEqual(hls.aac_rate([],Path('input')),44100 if streams==[audio] else None)
                 self.assertLessEqual(probe.call_args.kwargs['timeout'],10)
         with patch.object(subprocess,'check_output',side_effect=subprocess.TimeoutExpired('probe',10)):
-            self.assertIsNone(hls.aac_rate([],Path('input')))
+            with self.assertRaises(hls.Problem) as timed_out:
+                hls.aac_rate([],Path('input'))
+            self.assertEqual(timed_out.exception.issue['reason'],'processing_timeout')
+            self.assertFalse(pocket.Queue.media_failure(timed_out.exception))
 
     def test_aac_clock_needs_complete_probe_and_video(self):
         audio=[b'audio,1,90000,1920,20',b'audio,1,88860,1920,40',b'audio,1,93840,1920,120']
@@ -1507,7 +1510,9 @@ class Reviews(unittest.TestCase):
         self.assertIn('space',job['spaceError'])
         self.assertTrue(self.queue.paused)
         self.assertNotIn('partial',job)
-        self.assertEqual(job['received'],4)
+        # No retained bytes means the next attempt starts at zero.
+        self.assertEqual(job['received'],0)
+        self.assertEqual(job['segmentsDone'],0)
         for limit in (7,8,9):
             self.net.requests.clear()
             with patch.object(hls,'MAX_MEDIA',limit),patch.object(hls,'run_assembly',

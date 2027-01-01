@@ -153,12 +153,10 @@ The removal survives later review edits, including changes to the value of a rem
 
 ## Queue and recovery
 
-**Saved queue** holds unfinished download choices that need your approval again, for example after the helper restarts. Expand it and choose **Forget saved choices** to remove those choices without touching current jobs, files or the Videos review. A running queue can have waiting jobs and failed attempts without a saved queue.
+1. In a normal Firefox window, choose **Queue → Review & resume**. TubePocket checks receipts, sources, qualities, destinations and file matches for interrupted batches, saved choices and current jobs. Eligible items start checked. Running or scheduled items appear for reference. Your open Videos review stays in place
+2. Check the selection and permanent removal count. Clear any items you want to leave for later. Where offered, choose a folder, confirm a changed quality or clear the removal option to keep originals. Choose **Start selected** to run the checked items. Other jobs can stay paused
 
-1. In a normal Firefox window, choose **Queue → Resume saved queue**. This works even with **Saved queue** folded. TubePocket checks recent receipts, sources, qualities, destinations and file matches. You can cancel the checks without starting anything. Your open Videos review stays in place
-2. Check the selected downloads, upgrades, retries and permanent removals. Clear any items you want to leave alone. Where offered, choose a folder, confirm a changed quality or clear the removal option to keep the originals. Choose **Start selected** to run the confirmed work, including selected paused items
-
-If you have only current jobs, use **List maintenance → Review unfinished jobs** to review waiting, paused or failed jobs together. The queue can stay paused for other jobs. Excluded items and unresolved choices remain available. If a source has changed or an original cannot be identified safely, check the message next to that item. Reopen its original tab if needed. **Stop** during submission leaves already accepted work in Queue.
+Each remaining item shows where it came from and what needs attention. Use **Retry** to check that item again, or **Dismiss** to hide it until the next review. **Forget saved choice** drops one saved item. Expand **Saved queue** for **Forget saved choices** to clear all saved choices. Forgetting leaves current jobs and files intact. **Stop** during submission leaves accepted work in Queue.
 
 For example, if you approve 100 upgrades and submission stops after 37 reach Queue, the helper keeps the other 63 choices too. Completed, cancelled and deliberately skipped items drop out. A checked draft entry or a newly detected video on the current page does not join the batch. Older queues may lack destination or removal choices. Check the proposed folder. Originals stay in place unless you confirm removal after a fresh check. Removal after a verified upgrade is permanent.
 
@@ -174,7 +172,7 @@ The helper keeps review data in its private folder. Drafts can include public pa
 
 While a group review stays open, TubePocket keeps confirmed public video stream choices current with the local helper. This does not contact the video sites. **Download** can queue eligible public group videos without repeating the original availability checks. The helper checks the approved stream when its turn arrives. If the helper restarted or a choice expired while the panel was inactive, TubePocket may need to check availability again before submission.
 
-After a group submission, return to **Videos** to continue the same playlist, pasted links, collected tabs or saved queue review. TubePocket removes videos as the helper confirms it queued them. The remaining cards keep their order, quality, tag edits, destination, open sections and valid duplicate decisions. For example, queuing 12 videos from 79 leaves 67. Queuing two more leaves 65. If a later batch fails, the cards already confirmed stay out of the review, including during background tab collection. When the helper's reply is missing, check **Queue** and **Completed** before retrying.
+After a group submission, return to **Videos** to continue the same playlist, pasted links, or collected tabs. TubePocket removes videos as the helper confirms it queued them. The remaining cards keep their order, quality, tag edits, destination, open sections and valid duplicate decisions. For example, queuing 12 videos from 79 leaves 67. Queuing two more leaves 65. If a later batch fails, the cards already confirmed stay out of the review, including during background tab collection. When the helper's reply is missing, check **Queue** and **Completed** before retrying.
 
 - Expand the line with the queue number, quality and state to see recovery messages and the full destination. Open **Diagnostics** when available for quality and transfer checks. Progress and controls stay visible when collapsed
 - **Pause queue** holds transfers at the next read. Verification and saving can finish. Right-click a job for individual actions. **Resume** can reuse retained data
@@ -195,15 +193,13 @@ After submission, the helper can renew expired media links even with the origina
 
 If assembly or timing verification fails, the helper can use the remaining refresh attempts to check other sources for the same video. It prefers the same resolution and honors fixed choices. Automatic quality can change within your minimum and duplicate rules. The ticket, folder and tag edits stay with the job. Check **Queue** and **Completed** to see whether the helper corrected timestamps, verified a difference in the original tracks or used another source.
 
-If a draft is waiting after a reload, choose **Queue → Saved queue → Resume review**. TubePocket opens Videos, checks outstanding queue receipts and restores your remaining choices. Choose **Review remaining upgrades** to recheck sources and confirm the selection. The saved queue count includes choices still awaiting submission. Opening a review leaves that count unchanged. Each accepted choice leaves the saved list.
+### Temporary storage and delivery
 
-To work with saved choices in Videos instead, expand **Queue → Saved queue** and choose **Review saved queue**. The heading shows the number of saved choices when folded. Use the batch picker when the list exceeds your review limit. TubePocket checks retained public addresses and restores saved quality, playlist context and tag edits when available. The top of the panel shows progress and **Cancel** while the page stays usable. If you already have videos in review, choose how to proceed in the same panel.
+**Settings → Folders & filenames → Temporary processing folder** shows the effective path and available space. Existing installations use automatic selection. Set a writable absolute folder to override it, or clear the field to use the helper’s `$TMPDIR` when set and `/var/tmp` otherwise. Allow space for the download, assembly and a tagged copy. If the selected folder is unavailable, fix it or change the setting.
 
-- **Merge into review** keeps your edits, selections and order. New videos appear at the end. If a saved choice differs on a matching video, use the card to apply it individually or keep the current choice
-- **Replace review** discards current review edits and opens the saved batch. Active downloads, waiting jobs and saved choices stay intact
-- **Cancel** keeps the current review. If merging would exceed **Settings → Video quality & review → Maximum videos per review**, cancel and raise the limit or choose replacement
+TubePocket uses a private working directory per download. It keeps reusable partial files for retries, cleans up completed and cancelled work, and checks for abandoned work when it next uses the folder. On the same mount it links the verified file into place. On a different mount it writes and synchronizes a temporary copy in the destination before publishing the filename. Moving the file does not repeat decoding. Before removing an approved original, TubePocket checks the delivered bytes.
 
-For this manual review, check videos, tags and destinations, click **Download**, then **Resume queue** if paused. **Forget item** removes just one saved choice.
+Queue shows elapsed time for the current step and progress during copying. Expand **Transfer details** to see time spent waiting, assembling, checking media, writing and checking tags, delivering the file and finishing upgrades. A local processing timeout alone does not trigger a new download.
 
 ### Playable unverified files
 
