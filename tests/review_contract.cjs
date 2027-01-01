@@ -13,13 +13,14 @@ const settings={rights:true};
 const controls={rights:{checked:true},minimum:{valueAsNumber:720,validity:{valid:true},checkValidity:()=>true}};
 const context={scanning:null,
   performance:{now:()=>0}, document:{}, DOMException, snapshot:{settings,discovery:true,hls:true}, $:name=>controls[name],
-  retrySite:()=>false, lastCheck:null, rows:[], pageToken:"token", singleId:"id", current:"page", location:{href:"page"},
+  retrySite:()=>false, debugFailure:()=>({}), lastCheck:null, rows:[], pageToken:"token", singleId:"id", current:"page", location:{href:"page"},
   samePage:()=>true, reviewedHeight:()=>0, inspectPage:()=>({videos:[low]}), closePage:()=>assert.fail("eligible tab closed")
 };
 vm.runInNewContext([
   section("const codec=f=>","function qualityFiles("),
   section("function meetsMinimum(","function chosenFile("),
   section("function candidates(","function showChoice("),
+  section("const unavailableStreamReasons=","function retryableReview("),
   section("function inputInfo(","function emptyEvidence("),
   section("function knownHeight(","function showCleanup("),
   section("async function handleSignal(","function requestTabView(")
@@ -699,6 +700,29 @@ async function run(){
   context.send=async()=>({minimum:720,queued:false});
   await context.handleSignal({action:"cleanup",targets:{token:"low"},time:Date.now()});
 
+  context.send=async data=>{
+    if(data.op==="reviewHls") throw Object.assign(new Error("Incomplete HLS playlist"),{issue:{reason:"incomplete_playlist"}});
+    throw error(404);
+  };
+  const brokenStream={info,url:"https://fixture.example/broken.m3u8"};
+  await assert.rejects(review({...input(720),fallbackPage:null,streams:[brokenStream]}),{sourceUnavailable:true});
+  await assert.rejects(review({...input(720),fallbackPage:null,files:[],streams:[brokenStream]}),{sourceUnavailable:true});
+  context.send=async data=>{
+    if(data.op==="reviewHls") throw Object.assign(new Error("Set a valid height"),{issue:{reason:"no_height"}});
+    throw error(404);
+  };
+  await assert.rejects(review({...input(720),fallbackPage:null,streams:[brokenStream]}),{sourceUnavailable:false});
+  context.send=async data=>{
+    if(data.op==="reviewHls") throw error(404);
+    throw new Error("Confirm permission before reviewing media");
+  };
+  await assert.rejects(review({...input(720),fallbackPage:null,streams:[brokenStream]}),{sourceUnavailable:false});
+  context.send=async data=>{
+    if(data.op==="reviewHls") throw error(404);
+    throw Object.assign(new Error("Read timed out"),{issue:{reason:"request_timeout"}});
+  };
+  await assert.rejects(review({...input(720),fallbackPage:null,streams:[brokenStream]}),{sourceUnavailable:false});
+
   let reads=0;
   context.publicPlayer=async()=>{
     reads++;
@@ -1299,6 +1323,76 @@ async function transferControls(){
   console.log("PASS: transfer folds, progress updates, controls and ticket-only Completed folder action");
 }
 
+function unavailableReviewDismissal(){
+  const addresses=new Map();
+  const create=(id,properties={})=>{
+    const url="https://fixture.example/watch/"+id;
+    addresses.set(id,url);
+    return {info:{id,sourcePage:url},reviewPage:url,...properties};
+  };
+  const missing=create("missing",{sourceUnavailable:true,error:"HTTP 404"});
+  const stream=create("stream",{sourceUnavailable:true,error:"Invalid manifest"});
+  const available=create("available",{best:file(720),checked:true});
+  const deferred=create("deferred",{sourceUnavailable:true,error:"Deferred",deferred:{url:"https://fixture.example/deferred"}});
+  const pending=create("pending",{sourceUnavailable:true,error:"Checking",checking:true});
+  const invalid=create("invalid",{error:"Set a valid height"});
+  const queued=create("queued",{sourceUnavailable:true,error:"Queued"});
+  const alternative=create("alternative",{sourceUnavailable:true,error:"Original failed",alternates:[file(480)]});
+  const unrelated="https://fixture.example/watch/unrelated";
+  const stale="https://fixture.example/watch/stale";
+  const alias="https://alias.example/watch/missing";
+  const original=[missing,available,stream,deferred,pending,invalid,queued,alternative];
+  const view={URL,rows:[...original],reviewFilter:"selected",hlsRow:null,hlsRequest:null,
+    inQueue:new Map([["queued",{}]]),reviewLimit:()=>10,reviewEditIssue:()=>"",goneFile:()=>false,
+    displayedRows:()=>view.hlsRow?[view.hlsRow,...view.rows]:view.rows,
+    tagKey:row=>JSON.stringify([row.info.id,row.info.sourceId]),$:()=>({hidden:true})};
+  vm.runInNewContext(section("const dismissedReviewKeys=","function dismissalNotice(")+
+    section("let manualReviewLinks=","async function copyText(")+
+    "Object.assign(globalThis,{manualReviewLinks,dismissedReviewKeys,unavailableReviewPages,reviewDismissed});",view);
+  view.manualReviewLinks.set(alias,{page:addresses.get("missing")});
+  view.manualReviewLinks.set(unrelated,{page:unrelated});
+  const copied=()=>Array.from(view.attentionLinksValue().urls);
+  assert(copied().includes(alias));
+  assert.equal(view.dismissReviewRows("dismissUnavailable",create("stale",{sourceUnavailable:true})),0);
+  assert.equal(view.dismissReviewRows("dismissUnavailable",missing),1);
+  assert(view.reviewDismissed(missing));
+  assert(!copied().includes(alias));
+  assert(copied().includes(unrelated));
+  assert.equal(view.dismissReviewRows("dismissUnavailable",missing),0);
+  assert.equal(view.undoReviewDismissal(),1);
+  assert.deepEqual([...view.rows],original);
+  assert(copied().includes(alias));
+  assert.equal(view.dismissReviewRows("dismissUnavailable"),2,"bulk includes unavailable cards outside the Selected filter");
+  assert.deepEqual([...view.rows],[available,deferred,pending,invalid,queued,alternative]);
+  assert(copied().includes(unrelated));
+  assert(!copied().includes(alias));
+  assert(!copied().includes(addresses.get("stream")));
+  assert.equal(view.undoReviewDismissal(),2);
+  assert.deepEqual([...view.rows],original);
+  assert(copied().includes(addresses.get("stream")));
+  assert(!copied().includes(stale));
+
+  const liveStream=create("liveStream",{sourceUnavailable:true});
+  Object.assign(view,{rows:[],hlsRow:liveStream,hlsBlock:()=>null,hlsOptions:[],
+    hlsSources:[liveStream],hlsReady:null,$:()=>({hidden:false})});
+  assert.equal(view.canDismissUnavailable(liveStream),true);
+  view.hlsOptions=[{height:720}];
+  assert.equal(view.canDismissUnavailable(liveStream),false);
+  view.hlsOptions=[];
+  view.hlsSources.push({height:1080});
+  assert.equal(view.canDismissUnavailable(liveStream),false);
+  view.hlsSources.pop();
+  view.rows=[{info:liveStream.info,best:file(480)}];
+  assert.equal(view.canDismissUnavailable(liveStream),false);
+  view.rows=[];
+  assert.equal(view.dismissReviewRows("dismissUnavailable",liveStream),1);
+  assert.equal(view.undoReviewDismissal(),1);
+  assert(!view.reviewDismissed(liveStream));
+  console.log("PASS: unavailable dismissal across filters, copy URL isolation, queued and deferred exclusions, and Undo");
+}
+
+unavailableReviewDismissal();
+
 async function reviewContinuity(){
   const nodes={},get=id=>nodes[id]??={};
   const messages=[],reads=[],late=[],starts=[],links=[];
@@ -1601,6 +1695,7 @@ async function checkpointScale(){
     submittedTabs:new Set(),reviewDismissed:()=>false,privateWindow:()=>false,tagKey:key,
     tidy:(value,n)=>value.trim().slice(0,n),videoPageURL:value=>new URL(value),providerPage:()=>false,xvId:()=>false,
     displayedRows:()=>view.rows,shadow:noEffects,click(){},$:()=>({checked:true}),
+    attentionLinksValue:()=>({entries:[]}),manualLinks() {},
     setTimeout:()=>1,clearTimeout(){},draw(){},note(){},busy:false,online:true,suspended:false,
     snapshot:{settings:{rights:true},reviewRecovery:true,reviewSeconds:600,folderVersion:"scope"},
     resetReviewTags(){view.reviewTags={batch:new Map(),items:new Map()};},
