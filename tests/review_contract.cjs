@@ -769,6 +769,20 @@ async function run(){
   const unknown=input(null);
   assert.equal((await review(unknown)).best.height,1080);
   assert.deepEqual([...unknown.heights],[1080]);
+  // An empty supplementary list must not hide HD declared by the player.
+  const declared=()=>context.candidates({videos:[],facts:new Set(["Source list unavailable"]),
+    sources:[240,480,1080,720].map(height=>({info,scope:"page",height,url:`https://example.org/${height}.m3u8`}))});
+  for(const missing of [false,true]){
+    context.send=async ({op,height})=>{
+      assert.equal(op,"reviewHls");
+      if(missing && height===1080) throw error(404);
+      return {options:[{choice:String(height),height,segments:2}]};
+    };
+    const {best}=await review(declared());
+    assert.equal(best.height,missing?720:1080);
+    assert.equal(best.partial,true);
+    assert.equal(best.url,`https://example.org/${best.height}.m3u8`);
+  }
   // Only the child manifest can reveal the height of an unlabeled variant.
   const stream={info,url:"https://example.org/master.m3u8",measure:true};
   for(const height of [480,1080]){

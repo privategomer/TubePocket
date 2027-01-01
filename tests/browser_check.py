@@ -1479,6 +1479,119 @@ def check_presentation(js,click,clickNode,web,request,url,tmp):
     web.queue=original
     print('PASS · live Queue and Completed artwork after long lists, proportional 332px pinned and floating fit, authenticated folder opening and stale capability')
 
+def check_panel_taglines(js,click,clickNode,web,request,url,tmp):
+    """Measure the rendered tagline and the commands that otherwise clip it."""
+    from browser_views import layout_panel
+
+    original=web.queue
+    rect=request('/window/rect',method='GET')
+    web.queue=q=pocket.Queue(tmp/'tagline-layout',debug_path=tmp/'tagline-debug.log')
+    q.action(dict(op='settings',rights=True,dock='float',wide=False))
+    previous={}
+    try:
+        request('/window/rect',dict(width=1140,height=860))
+        request('/url',{'url':url+'/live/video/title'})
+        previous=js("""return Object.fromEntries(['panelPixels','artwork','stickyPanel']
+            .map(key=>[key,localStorage.getItem(key)]))""")
+        until(lambda:js("return typeof window.openPocket==='function'"))
+        if js("return !root || !$('toggle').hidden"):
+            click('toggle')
+        click('settings')
+        until(lambda:js("return !$('debug').disabled"))
+        click('debug')
+        until(lambda:js("return !$('debugActive').hidden && $('debugStatus').textContent.startsWith('Saved locally')"))
+
+        themes={
+            'professional':'Video downloads, simplified.',
+            'oohlala':'is that a tube in your pocket, or …?',
+            'lololol':'I came. I saw. I queued.',
+        }
+        errors=[]
+        margins=[]
+        checked=0
+        for name,tagline in themes.items():
+            click('settings')
+            clickNode(f'[data-art="{name}"]')
+            nav={}
+            default_widths={}
+            for wider in (False,True):
+                font='DejaVu Sans, sans-serif' if wider else ''
+                spacing='.25px' if wider else ''
+                js(f"""for(const node of [$('tagline'),$('sizing'),$('expandSettings')]){{
+                    node.style.fontFamily={json.dumps(font)};
+                    node.style.letterSpacing={json.dumps(spacing)};
+                }}""")
+                for tab,button,actions in (
+                    ('settings','expandSettings',('Expand all settings','Collapse all settings')),
+                    ('videos','sizing',('Show details','Hide details')),
+                ):
+                    click(tab)
+                    # Start from collapsed folds without depending on a command label.
+                    js("""for(const fold of root.querySelectorAll('details'))
+                        if(!fold.closest('[hidden],.reviewFiltered,[data-temporary-fold],dialog,[popover]')) fold.open=false;""")
+                    for label in actions:
+                        layouts=[(width,620) for width in (332,431,560)]
+                        if name=='oohlala':
+                            layouts.extend([(419,620),(420,620)])
+                        if tab=='settings':
+                            layouts.append((332,460))
+                        for width,height in layouts:
+                            layout_panel(js,width,height)
+                            geometry=js("""const panel=root.querySelector('section'), nav=root.querySelector('nav');
+                                panel.scrollTop=0;
+                                const tagline=$('tagline'), style=getComputedStyle(tagline);
+                                const button=$('expandSettings').hidden?$('sizing'):$('expandSettings');
+                                const range=document.createRange();
+                                range.selectNodeContents(tagline);
+                                const lines=[...range.getClientRects()];
+                                const area=tagline.getBoundingClientRect(), b=button.getBoundingClientRect(),
+                                    text=range.getBoundingClientRect();
+                                return {text:tagline.textContent, taglineShown:area.height>0,
+                                    textWidth:text.width,
+                                    clipping:lines.length!==1 || lines[0].left<area.left-.5 || lines[0].right>area.right+.5,
+                                    clearance:b.left-text.right,
+                                    buttonClear:area.right<=b.left && b.right<=panel.getBoundingClientRect().right,
+                                    width:panel.offsetWidth,height:panel.offsetHeight, logging:!$('debugActive').hidden,
+                                    navTop:nav.getBoundingClientRect().top-panel.getBoundingClientRect().top,
+                                    caption:button.innerText, title:button.title, control:button.id,
+                                    fontSizes:[style.fontSize,getComputedStyle(button).fontSize]};""")
+                            control=js(f"return $('{button}')")
+                            accessible=request('/element/'+next(iter(control.values()))+'/computedlabel',method='GET')
+                            context=(name,wider,tab,label,width,height,geometry,accessible)
+                            expected=label.split()[0] if width in (332,419) else label
+                            shown=height==620
+                            if ((geometry['width'],geometry['height'])!=(width,height) or
+                                    geometry['text']!=tagline or geometry['taglineShown']!=shown or
+                                    not geometry['logging'] or geometry['control']!=button or
+                                    (shown and (geometry['clipping'] or not geometry['buttonClear'])) or
+                                    geometry['caption']!=expected or geometry['title']!=label or accessible!=label or
+                                    geometry['fontSizes']!=['12px','12px'] or
+                                    nav.setdefault((wider,width,height),geometry['navTop'])!=geometry['navTop']):
+                                errors.append(context)
+                            if shown:
+                                if wider:
+                                    assert geometry['textWidth']>default_widths[width],context
+                                else:
+                                    default_widths[width]=geometry['textWidth']
+                                if width in (332,420):
+                                    margins.append(geometry['clearance'])
+                            checked+=1
+                        click(button)
+        assert not errors,'\n'.join(map(str,errors))
+        assert checked==100
+        print(f'PASS · {checked} tagline layouts across three themes, two fonts, three widths, the label breakpoint '
+              f'and both command states; {min(margins):.1f}px minimum text-to-button clearance at 332px and 420px')
+    finally:
+        if previous:
+            js(f"""for(const [key,value] of Object.entries({json.dumps(previous)})){{
+                if(value===null) localStorage.removeItem(key);
+                else localStorage.setItem(key,value);
+                dispatchEvent(new StorageEvent('storage',{{key,newValue:value}}));
+            }}""")
+        request('/window/rect',rect)
+        web.queue=original
+
+
 def check_panel_footers(js,click,clickNode,web,request,url,tmp,capture):
     """Check that expanding a footer cannot push its controls or list out of reach."""
     from browser_views import REVIEW_WIDTHS, layout_panel
@@ -6848,6 +6961,8 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 prepare_paired(web,tmp)
                 check_panel_footers(js,click,clickNode,web,request,url,tmp,capture)
                 return check_presentation(js,click,clickNode,web,request,url,tmp)
+            if sys.argv[1:]==['--taglines-only']:
+                return check_panel_taglines(js,click,clickNode,web,request,url,tmp)
             if sys.argv[1:]==['--unified-only']:
                 prepare_paired(web,tmp)
                 return check_unified(js,click,clickNode,web,net,request,url,tmp,capture,queue_mouse)
@@ -6889,6 +7004,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             assert js("return window.helperCalls") == 0
             assert js("return document.body.textContent.includes('private/TubePocket.user.js')")
             check_presentation(js,click,clickNode,web,request,url,tmp)
+            check_panel_taglines(js,click,clickNode,web,request,url,tmp)
             check_panel_footers(js,click,clickNode,web,request,url,tmp,capture)
             check_group_review(js,click,web,request,url,tmp)
             check_review_retention(js,click,clickNode,web,request,url,tmp)

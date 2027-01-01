@@ -15,6 +15,7 @@ import hls
 from hls import Problem, Denied
 
 MEDIA = re.compile(r'\.(mp4|webm|m4v|m3u8)$',re.I)
+SOURCE_LIST_PATH = re.compile(r'/(?:get_media|source-list|sources|mediaDefinitions)(?:\.json)?/?$',re.I)
 # Only the four dedicated page parsers participate in provider identity.
 HOSTS = dict(ph='pornhub.com', sb='spankbang.com', xh='xhamster.com',
              xv='xvideos.com', rt='redtube.com', sb_cdn='sb-cd.com')
@@ -123,8 +124,15 @@ def read(client,value,body=None,*,jar=None):
     url=hls.public_url(value,playlist=True)
     client.check()
     conn=client.connection(url.hostname,timeout=client.timeout(15))
-    # XV serves different player and collection markup for desktop clients.
-    agent=DESKTOP_AGENT if provider(url.hostname)==HOSTS['xv'] else 'TubePocket/'+client.version
+    site=provider(url.hostname)
+    if site==HOSTS['xv']:
+        # XV serves different player and collection markup for desktop clients.
+        agent=DESKTOP_AGENT
+    elif site==HOSTS['ph'] and (url.path=='/view_video.php' or SOURCE_LIST_PATH.search(url.path)):
+        # A version suffix can suppress the player's declared renditions.
+        agent='TubePocket'
+    else:
+        agent='TubePocket/'+client.version
     headers={'User-Agent':agent,'Accept-Encoding':'gzip, identity'}
     if jar is not None:
         request=Request(value)
@@ -554,7 +562,7 @@ def extract(page,source,read_page):
             if not isinstance(value,str):
                 continue
             target=public_reference(page,value)
-            if target and re.search(r'/(?:get_media|source-list|sources|mediaDefinitions)(?:\.json)?/?$',target.path,re.I):
+            if target and SOURCE_LIST_PATH.search(target.path):
                 if not remote and target.netloc==url.netloc and len(endpoints)<4:
                     endpoints[target.geturl()]=None
                 continue

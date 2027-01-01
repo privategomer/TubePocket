@@ -185,13 +185,15 @@ class Discovery(unittest.TestCase):
         response=conn.getresponse.return_value
         response.status=200
         response.getheader.return_value='identity'
-        for page,desktop in ((XV,True),(PAGE,False)):
+        for page,agent in ((XV,discovery.DESKTOP_AGENT),(PAGE,'TubePocket'),(urljoin(PAGE,'/sources'),'TubePocket'),
+                           (SB,'TubePocket/test'),
+                           (XH,'TubePocket/test'),(f'https://{HOSTS["ph"]}.example.org/sources','TubePocket/test')):
             response.read1.side_effect=[b'Page',b'']
             self.assertEqual(discovery.read(client,page),'Page')
             method,target=conn.request.call_args.args
             headers=conn.request.call_args.kwargs['headers']
             self.assertEqual((method,target),('GET',urlsplit(page).path+('?' + urlsplit(page).query if page==PAGE else '')))
-            self.assertEqual(headers['User-Agent'].startswith('Mozilla/5.0 (X11'),desktop)
+            self.assertEqual(headers['User-Agent'],agent)
             self.assertTrue({'Cookie','Referer','Origin','Authorization'}.isdisjoint(headers))
         self.assertEqual(discovery.identity(XV),(HOSTS['xv'],'abc123'))
         self.assertEqual(discovery.identity(f'https://fr.{HOSTS["xv"]}/video123456/numeric'),(HOSTS['xv'],'123456'))
@@ -237,6 +239,112 @@ class Discovery(unittest.TestCase):
         read.assert_called_once_with(f'https://www.{HOSTS["ph"]}/video/get_media?id=1')
         result=discovery.extract(SB,'<script>var stream_data={"720p":["/best.mp4"]}</script>',read)
         self.assertEqual(result['files'][0]['height'],720)
+
+    def test_ph_playlist_members_discover_hd_before_media_availability_is_known(self):
+        from email.message import Message
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import pocket
+        from test_hls import Response, TRACK
+
+        playlist = urljoin(PAGE,'/playlist/123')
+        pages = [PAGE.replace('abc123',f'fixture{i}') for i in range(4)]
+        heights = [240,480,720,1080]
+        media_status = [200,200,404,403]
+        routes = {}
+        versioned = 'TubePocket/'+pocket.VERSION
+        links = ''.join(f'<a href="{page}&amp;pkey=123"></a>' for page in pages)
+        routes[playlist] = {versioned:(200,'<ul id="videoPlaylist">'+links+'</ul>')}
+        for index,page in enumerate(pages):
+            definitions = []
+            for height in heights:
+                media = f'https://cdn.example.org/member{index}/{height}.m3u8'
+                definitions.append(dict(format='hls',quality=height,videoUrl=media))
+                routes[media] = {versioned:(media_status[index],TRACK if media_status[index]==200 else b'')}
+            if index % 2:
+                endpoint = urljoin(page,f'/video/get_media?id={index}')
+                routes[endpoint] = {'TubePocket':(200,json.dumps(definitions)),versioned:(200,'[]')}
+                definitions = [dict(videoUrl=endpoint,remote=True)]
+            else:
+                # An empty supplementary list must preserve the inline HD renditions.
+                endpoint = urljoin(page,f'/video/sources.json?id={index}')
+                routes[endpoint] = {'TubePocket':(200,'[]')}
+                definitions.append(dict(videoUrl=endpoint,remote=True))
+            canonical = f'<link rel="canonical" href="{page}">'
+            player = '<script>var flashvars_1='+json.dumps(dict(mediaDefinitions=definitions))+'</script>'
+            routes[page] = {'TubePocket':(200,canonical+player),versioned:(200,canonical)}
+
+        requests = []
+        def connection(host,**kwargs):
+            conn = Mock()
+            def response():
+                method,target = conn.request.call_args.args
+                headers = conn.request.call_args.kwargs['headers']
+                address = 'https://'+host+target
+                self.assertEqual(method,'GET')
+                self.assertEqual(set(headers),{'User-Agent','Accept-Encoding'})
+                requests.append(address)
+                self.assertIn(headers['User-Agent'],routes[address])
+                status,body = routes[address][headers['User-Agent']]
+                reply = Response(body.encode() if isinstance(body,str) else body,status)
+                reply.info = Message  # CookieJar reads the collection response headers.
+                return reply
+            conn.getresponse.side_effect = response
+            return conn
+
+        approved = dict(version=3,approved=True,id='fixture')
+        with TemporaryDirectory() as tmp, patch.object(pocket,'DirectConnection',connection), patch.object(
+                discovery.subprocess,'run',return_value=Mock(stdout=b'[]')):
+            queue = pocket.Queue(Path(tmp),monotonic=iter(range(0,1000,2)).__next__)
+            queue.action(dict(op='settings',rights=True))
+            members = queue.action(dict(op='playlist',url=playlist,**approved))['urls']
+            self.assertEqual(members,pages)
+            self.assertEqual(queue.action(dict(op='playlistHistory',pages=members,**approved)),
+                             dict(previouslyDownloaded=[]))
+            for index,page in enumerate(members):
+                with self.subTest(member=index):
+                    result = queue.action(dict(op='discover',url=page,**approved))
+                    self.assertEqual([source['height'] for source in result['streams']],heights)
+                    self.assertEqual([source['url'] for source in result['streams']],
+                                     [f'https://cdn.example.org/member{index}/{h}.m3u8' for h in heights])
+                    self.assertEqual(result['page'],page)
+                    self.assertEqual(result.get('sourceListFailed',False),index % 2 == 0)
+                    for source in reversed(result['streams'][-2:]):
+                        before = len(requests)
+                        review = dict(op='reviewHls',url=source['url'],height=source['height'],**approved)
+                        if media_status[index]==200:
+                            choice, = queue.action(review)['options']
+                            self.assertEqual(choice['height'],source['height'])
+                        else:
+                            error = Denied if media_status[index]==403 else Problem
+                            with self.assertRaises(error) as failed:
+                                queue.action(review)
+                            self.assertEqual(failed.exception.issue['stage'],'media')
+                            self.assertEqual(failed.exception.issue['status'],media_status[index])
+                        self.assertEqual(requests[before:],[source['url']])
+                        if media_status[index]==403:
+                            break
+
+    def test_ph_empty_or_refused_source_list_remains_a_source_list_failure(self):
+        import pocket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from test_hls import Response
+        player = b'<script>var flashvars_1={"mediaDefinitions":[{"videoUrl":"/sources"}]}</script>'
+        with TemporaryDirectory() as tmp, patch.object(pocket,'DirectConnection') as connect:
+            queue = pocket.Queue(Path(tmp),monotonic=iter(range(0,1000,2)).__next__)
+            queue.action(dict(op='settings',rights=True))
+            conn = connect.return_value
+            for status in (200,404,403):
+                with self.subTest(status=status):
+                    conn.reset_mock()
+                    conn.getresponse.side_effect = [Response(player),Response(b'[]',status)]
+                    with self.assertRaises(Denied if status==403 else Problem) as failed:
+                        queue.action(dict(op='discover',version=3,approved=True,id='fixture',url=PAGE))
+                    self.assertEqual(failed.exception.issue.get('status'),None if status==200 else status)
+                    self.assertEqual(failed.exception.issue['stage'],'source_list')
+                    self.assertEqual([call.kwargs['headers']['User-Agent'] for call in conn.request.call_args_list],
+                                     ['TubePocket','TubePocket'])
 
     def test_remote_source_failures_keep_stage_and_local_sources(self):
         source='''<script>var flashvars_1={"mediaDefinitions":[

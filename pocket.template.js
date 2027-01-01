@@ -1230,7 +1230,7 @@ section{padding:12px}
 /* Keep navigation fixed when the Settings command replaces Show details. */
 #subtitle{min-height:28px;margin-top:3px}
 #tagline{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#sizing,#expandSettings{flex:none;color:var(--selection);font-size:var(--secondary);padding:4px 7px}
+#sizing,#expandSettings{flex:none;color:var(--selection);font-size:var(--secondary);padding:4px 7px;white-space:nowrap}
 nav{margin:9px 0;flex-wrap:wrap}
 nav button{flex:1 0 auto;padding-inline:4px}
 .toolbar{gap:var(--gap);margin:4px 0 7px}
@@ -2091,7 +2091,7 @@ function reservePage(side,width){
     "html:root body [data-tubepocket-fixed]{left:"+left+"px!important;right:"+right+"px!important;width:auto!important;box-sizing:border-box!important}";
   if(pageSpace.textContent!==rules) pageSpace.textContent=rules;
 }
-let sizes={};
+let sizes={},narrowPanel=false;
 const layoutKey="panelPixels";
 const isDock=side=>["float","left","right"].includes(side);
 function savedSizes(){
@@ -2166,6 +2166,12 @@ function placePanel(){
     panel.classList.toggle("short",h<=500);
     panel.style.width=w+"px";
     panel.style.height=pinned?"100dvh":h+"px";
+    // Leave room for the tagline beside the longer Settings commands.
+    const narrow=w<420;
+    if(narrow!==narrowPanel){
+      narrowPanel=narrow;
+      updateFoldCommand();
+    }
     if(pinned) reservePage(dock,w);
     else{
       x=clamp(sizes.x??innerWidth-w-18,0,Math.max(0,innerWidth-w))+"px";
@@ -2369,7 +2375,12 @@ function updateFoldCommand(folds=currentFolds()){
   const expanded=folds.length>0 && folds.every(fold=>fold.open);
   const label=settings?(expanded?"Collapse all settings":"Expand all settings"):
     (expanded?"Hide details":"Show details");
-  if(button.textContent!==label) button.textContent=label;
+  const caption=narrowPanel?label.split(" ",1)[0]:label;
+  if(button.textContent!==caption) button.textContent=caption;
+  if(button.title!==label){
+    button.title=label;
+    button.setAttribute("aria-label",label);
+  }
   button.disabled=!folds.length;
 }
 function toggleCurrentFolds(){
