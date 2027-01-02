@@ -2057,7 +2057,10 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     js("window.pollNow()")
     until(lambda:js("return !$('location').textContent.includes('Share') && !$('save').disabled"))
     click('videos')
-    assert js("return $('save').textContent==='Download 2 selected' && $('results').lastChild.querySelector('.match').textContent.includes('Archive')")
+    # The destination updates before its asynchronous folder comparison.
+    until(lambda:js("""const match=$('results').lastChild.querySelector('.match');
+        return !match.hidden && match.textContent.includes('Archive') && !$('skipMatches').disabled"""))
+    assert js("return $('save').textContent==='Download 2 selected' && !$('save').disabled")
     clickNode('#results article:first-child input')
     assert js("return $('results').firstChild.querySelector('.match').textContent.includes('Archive') && $('save').textContent==='Download 1'")
     click('settings')
