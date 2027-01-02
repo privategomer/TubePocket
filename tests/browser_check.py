@@ -7433,7 +7433,8 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                     assert calls.count('e')==2
                     assert (tmp/'library'/'e 720p.mp4').exists()
                 else:
-                    until(lambda:js("return $('jobs').textContent.includes('Cancel')"))
+                    # Waiting tickets also offer Cancel. Exercise a running transfer.
+                    until(lambda:vid in calls and js("return $('jobs').textContent.includes('Cancel')"))
                     click('jobAction')
                     until(lambda:js("return $('jobs').textContent.includes('Retry')"))
                     assert js("return $('statusSummary').textContent.includes('1 cancelled') && !$('statusSummary').textContent.includes('failed')")
