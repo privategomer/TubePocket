@@ -3247,11 +3247,17 @@ video.m3u8
         print('PASS · exact paired selection, expiry, replacement approval, lost receipt and 720p fallback')
         return
     net.files[video]=TRACK
+    # Download accepts a selection while checks are running. Wait for the
+    # competing stream menu and the actual fallback before judging quality.
     visit(['later.m3u8','clip-1080p.mp4'])
+    until(lambda:js("return $('hlsVariant').options.length===2"))
     assert js("return !$('selectHls').checked && $('save').textContent==='Download 1 direct file'")
     assert net.probes[-1]==('HEAD',base+'clip-1080p.mp4')
     net.direct[base+'clip-1080p.mp4']=404
+    probes=len(net.probes)
     visit(['clip-1080p.mp4','clip-720p.mp4'])
+    until(lambda:js("return $('save').textContent==='Download 720p' && !$('save').disabled"))
+    assert net.probes[probes:]==[('HEAD',base+'clip-1080p.mp4'),('HEAD',base+'clip-720p.mp4')]
     assert js("return $('results').textContent.includes('clip-720p.mp4')")
     net.direct.clear()
     # The second language matches the page. Disable each preference in turn.

@@ -188,6 +188,9 @@ def check_panel_status(js, click, click_node, web, request, url, tmp, until, row
                 until(lambda:js("return $('statusMessage').textContent.startsWith('Site hold changed')"))
             assert resumes==[dict(op='resumeSite',site='ph',revision='old')]*2
             until(lambda:js("return $('statusErrors').textContent.includes('2 occurrences')"))
+            # Expanded error details can cover the Queue toolbar at narrow widths.
+            key('\ue00c')
+            assert not js("return $('statusDetails').matches(':popover-open')")
             fixture['confirmation']='Routine confirmation from fixture'
             click('pause')
             until(lambda:js("return $('note').textContent")==fixture['confirmation'])
