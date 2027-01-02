@@ -2,7 +2,7 @@
 
 **[Download for Ubuntu](https://github.com/privategomer/TubePocket/releases/latest/download/TubePocket.deb)** · **[Download for Fedora](https://github.com/privategomer/TubePocket/releases/latest/download/TubePocket.rpm)**
 
-Video downloads, simplified. Review a video, playlist, group of tabs or list of links in Firefox. Compare available qualities, check for duplicates and approve the files you want. The local helper manages transfers and verifies saved files.
+Video downloads, simplified. Review a video, playlist, group of tabs or list of links in Firefox. Compare available qualities, check for duplicates and approve the files you want. The local helper verifies saved files and resumes accepted downloads after a restart. You can leave the panel closed.
 
 ## Get started
 

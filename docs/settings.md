@@ -46,7 +46,7 @@ Check the helper connection, startup or queue state and effective download folde
 
 | Setting | What it controls |
 | --- | --- |
-| **Save metadata in a separate JSON file** | On by default. `Example.mp4` gets `Example.json`, independently of embedded metadata |
+| **Save metadata in a separate JSON file** | On by default. `Echoes.mp4` gets `Echoes.json`, independently of embedded metadata |
 | **Embedded metadata** | **Detailed metadata** by default. Choose **Keywords only** or **Off** as needed. TubePocket writes supported metadata without re-encoding |
 | **Include source page URLs in saved JSON and detailed embedded metadata** | Off by default. Enable when you want exported metadata to include the source address. Check what you are sharing before distributing saved media or JSON |
 
@@ -61,7 +61,7 @@ Check the helper connection, startup or queue state and effective download folde
 | **Advanced → Stream segments per video** | 2 by default, 1 to 10. Applies when a transfer starts. Readers share the configured bandwidth limit |
 | **Advanced → Reserve disk space before each download** | Off by default. Plans space for a direct file or one HLS segment at a time. Assembly and embedding may require additional space |
 
-[Automatic download recovery](troubleshooting.md#automatic-download-recovery) runs without additional settings. A site wait frees a download slot. **Simultaneous downloads** still limits total transfer concurrency.
+[Automatic download recovery](troubleshooting.md#automatic-download-recovery) runs without additional settings. Accepted downloads keep their quality, folder, filename and metadata choices across restarts. The helper honors deliberate pauses and permission changes. A site wait frees a download slot. **Simultaneous downloads** still limits total transfer concurrency.
 
 ## Tabs & appearance
 
@@ -76,7 +76,7 @@ The panel’s **Floating** or **Pinned** menu controls docking. Resize the panel
 
 ### Local themes
 
-1. In the paired runtime folder, create `private/themes/blue-hour/`. Each theme ID starts with a lowercase letter, can include lowercase letters, digits, underscores and hyphens, and is at most 40 characters. Pick an ID distinct from the bundled ones. TubePocket ignores a local theme with the same ID as a bundled theme
+1. In the paired runtime folder, create `private/themes/eclipse/`. Each theme ID starts with a lowercase letter, can include lowercase letters, digits, underscores and hyphens, and is at most 40 characters. Pick an ID distinct from the bundled ones. TubePocket ignores a local theme with the same ID as a bundled theme
 2. Add the same three files used in a bundled `art/<id>/` theme. Use regular files and directories
 
    | File | Format |
@@ -85,11 +85,11 @@ The panel’s **Floating** or **Pinned** menu controls docking. Resize the panel
    | `poster-560.png` | 560 × 512 pixels, 8-bit RGB or RGBA PNG |
    | `icons/icon-48.png` | 48 × 48 pixels, 8-bit RGB or RGBA PNG |
 
-   For example, `private/themes/blue-hour/theme.ini` could contain
+   For example, `private/themes/eclipse/theme.ini` could contain
 
    ```ini
    [theme]
-   name = Blue Hour
+   name = Eclipse
    tagline = Videos for later.
    accent = #aad8ff
    downloadAccent = #fee093
@@ -97,13 +97,17 @@ The panel’s **Floating** or **Pinned** menu controls docking. Resize the panel
 
    Use up to 32 characters for the name and 90 for the tagline. The optional `decorativeText` field accepts up to 120 characters. Choose two six-digit hex colors with enough contrast to read on the panel
 
-3. Open **Settings → Tabs & appearance** and choose **Blue Hour**. TubePocket checks the folder when you open Settings and every five seconds while the artwork choices are visible. The existing paired script can display local themes. Keep the theme folder in the paired runtime's `private/` directory
+3. Open **Settings → Tabs & appearance** and choose **Eclipse**. TubePocket checks the folder when you open Settings and every five seconds while the artwork choices are visible. The existing paired script can display local themes. Keep the theme folder in the paired runtime's `private/` directory
 
 If a theme is missing, check the ID, filenames, image dimensions and INI fields. TubePocket skips invalid themes and symbolic links.
 
 ## Updates
 
 **Automatic stable updates** starts enabled for an installation registered with the native launcher. A daily check finds a published stable release. A verified update waits for safe activation. **Check now** requests a check and **Update history** lists recent results. **Install update** appears when an update is available for manual installation. A local development build stays pinned until you choose **Return to stable**. [Maintain TubePocket](guide.md#maintain-tubepocket)
+
+## Download history
+
+Use **Review unverified** or **Finish upgrades** to find older results, including entries cleared from **Completed**. Select **Last hour**, **Last 24 hours** or **All time** before choosing **Clear history**. Clearing records affects duplicate checks and keeps your files on disk.
 
 ## Privacy & diagnostics
 

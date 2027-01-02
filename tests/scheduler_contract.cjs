@@ -63,10 +63,12 @@ async function measure(count,ms,{delay=1000,mixed=false,direct=false,slow=false,
     }
   };
   for(const name of ["pageControls","stoppedReviewControls","reviewDraftControls","scheduleProgress","queuedButton","compareReview",
-    "controlHelp","reviewTagControls","showCleanup","showBulkActions","showExceptions","loadCardThumbnails",
+    "controlHelp","reviewTagControls","mergeQueueAttention","showCleanup","showBulkActions","showExceptions","loadCardThumbnails",
     "manualLinks","draw","resetReviewTags","beginReviewDraft","checkpointReviewDraft","note","pendingReviewLinks",
     "showDestination","editedTags","updatePreviews","applyPlaylist"]) view[name]=noop;
   view.checkpointReviewDraft=async()=>{};
+  view.downloadRequest=null;
+  view.requestRows=()=>view.rows.filter(row=>row.checked);
   vm.runInNewContext(section("function duplicateEvidence(","function competingPaths(")+
     section("function comparisonReady(","function decisionFor(")+section("function reviewAccessIssue(","let reviewFilter=")+
     section("let routeReviewPending;","const filenameToken=")+

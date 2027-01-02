@@ -443,7 +443,7 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             for dock in ('float','right'):
                 for width in REVIEW_WIDTHS:
                     layout_panel(js,width,460,dock)
-                    geometry=js("""const list=$('preferences'), fixed=$('settingsStatus');
+                    geometry=js("""const list=$('preferences'), fixed=$('statusBar');
                         const top=fixed.getBoundingClientRect().top;
                         list.scrollTop=list.scrollHeight;
                         const folds=[...$('settingsGroups').children];
@@ -593,29 +593,24 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             click('statusButton')
             assert js("return $('unverifiedNotice').hidden && $('entries').lastElementChild.querySelector('.unverifiedWarning')")
             recovered.extend(dict(id=f'saved-{index}',height=720) for index in range(12))
-            until(lambda:js("return $('pendingSummary').textContent==='Saved queue (12)'"))
-            clickNode('#pendingPage option[value="5"]')
+            until(lambda:js("return $('resumeSaved').textContent.includes('(12)')"))
             for dock in ('float','right'):
                 for width in REVIEW_WIDTHS:
                     layout_panel(js,width,560,dock)
-                    target=js("const summary=$('pendingSummary');summary.focus();return summary")
-                    request('/element/'+next(iter(target.values()))+'/value',dict(text='\ue00d'))
+                    js("$('resumeSaved').focus({preventScroll:true})")
                     count=len(recovered)+1
                     recovered.append(dict(id=f'saved-{count}',height=1080))
-                    until(lambda:js(f"return $('pendingSummary').textContent==='Saved queue ({count})'"))
-                    folded=js("""const fold=$('pendingLine'), summary=$('pendingSummary');
-                        return {open:fold.open,focused:root.activeElement?.id,
-                            overflow:fold.scrollWidth-fold.clientWidth,visible:fold.innerText.includes('Forget saved choices')}""")
-                    assert folded==dict(open=False,focused='pendingSummary',overflow=0,visible=False),folded
-                    assert js(f'''const record=$('entries').querySelector('[data-ticket="000000000000001a"]');
+                    until(lambda:js(f"return $('resumeSaved').textContent.includes('({count})')"))
+                    assert js("return root.activeElement===$('resumeSaved') && $('queueUpper').contains($('listButton'))")
+                    assert js(f"""const record=$('entries').querySelector('[data-ticket="000000000000001a"]');
                         return !record.innerText.includes({json.dumps(flagged)}) &&
                             record.querySelector('.unverifiedWarning').textContent.includes({json.dumps(flagged)}) &&
                             $('unverifiedNotice').hidden &&
-                            record.scrollWidth<=record.clientWidth+1 && $('jobs').scrollWidth<=$('jobs').clientWidth+1;''')
-                    click('pendingSummary')
-                    assert js("""return $('pendingLine').open && $('pendingPage').value==='5' &&
-                        $('pendingItems').firstElementChild.textContent.startsWith('6. ') &&
-                        $('pendingItems').scrollWidth<=$('pendingItems').clientWidth+1""")
+                            record.scrollWidth<=record.clientWidth+1 && $('jobs').scrollWidth<=$('jobs').clientWidth+1;""")
+            click('resumeSaved')
+            until(lambda:js("return $('results').querySelectorAll('[data-queue-attention]').length")==len(recovered))
+            assert js("return !root.querySelector('dialog[open]') && !$('reviewPanel').hidden")
+            click('work')
             recovered.clear()
             second=jobs[1]
             js("""$('entries').children[1].querySelector('.hold').focus()""")
@@ -669,7 +664,7 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             request('/window/rect',rect)
     print('PASS · hidden selections, fixed Download controls and Settings folds including Connection & permissions across four widths in floating and pinned short panels')
     print('PASS · queue focus across polls, dismiss and Undo across filters, and persistent unverified warnings')
-    print('PASS · four synthetic panel views, completed upgrades, saved queue folding and restart dialog across four widths')
+    print('PASS · four synthetic panel views, completed upgrades, merged attention cards and Queue controls across four widths')
 
 
 def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
@@ -726,8 +721,7 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
             open_draft_page()
             until(lambda:js("return !$('savedReviewDraft').hidden && !$('resumeReviewDraft').disabled"))
             click('work')
-            until(lambda:js("return !$('pendingLine').hidden && $('pendingSummary').textContent.includes('(2)')"))
-            assert js("return !$('reviewPending').checkVisibility() && !$('resumeSaved').disabled && !$('resumeSaved').hidden")
+            until(lambda:js("return !$('resumeSaved').disabled && $('resumeSaved').textContent.includes('(2)')"))
             # A saved Videos draft belongs to Videos, even when its items are also pending.
             click('videos')
             click('resumeReviewDraft')
@@ -768,7 +762,10 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
             click('undoDismissal')
             until(lambda:queue.draft and not queue.draft['dismissed'])
             assert js("return $('results').children.length===1 && $('results').textContent.includes('Fixture second')")
-            assert not queue.waiting and queue.pending==saved and reads==[*pages,next(iter(pages))]
+            # The first admission has complete instructions. Undo only
+            # restores the draft card, never a second download of that ticket.
+            assert [job['ticket'] for job in queue.waiting]==queued[:1]
+            assert queue.pending==saved and reads==[*pages,next(iter(pages))]
 
             # An older saved-choice draft must not recreate an admitted card.
             restart()
@@ -781,7 +778,8 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
             until(lambda:js("return !$('savedReviewDraft').hidden && !$('resumeReviewDraft').disabled"))
             click('resumeReviewDraft')
             until(lambda:queue.draft is None)
-            assert js("return !$('results').children.length") and len(queue.waiting)==1
+            assert js("return !$('results').children.length")
+            assert [job['id'] for job in queue.waiting]==saved_ids
     finally:
         web.queue=previous
     print('PASS · durable queued dismissal and Undo through Firefox and helper restart')

@@ -59,13 +59,13 @@ Keep development commits in the source checkout. Avoid blanket staging, forced c
 1. Choose **Pause queue**. Let active reviews, submissions, verification and saving finish. Run `python3 pocket.py status` from the installation folder. Look for **Queue paused** and **0 active**. Resolve any save warning before closing the panels
 2. Run `python3 pocket.py stop`. Older helpers count waiting and held jobs as unfinished even when paused. If yours refuses for that reason, leave the queue paused, quit Firefox completely and allow at least 60 idle seconds. Confirm **Idle** or **Stopped** with `python3 pocket.py status`. If still running, leave the installation intact. For a manual file update, run `python3 pocket.py stop` again once idle to disable on-demand startup
 3. For a development kit, repeat `deploy.py --check` and proceed only when it passes. After [updating](guide.md#maintain-tubepocket), run `python3 pocket.py start` if the helper stayed stopped
-4. Choose **Queue → Resolve issues (N)**. [Check recovered choices](guide.md#queue-and-recovery), verify destinations and permanent removals, then choose **Start selected**. An unfinished Videos draft stays separate
+4. The helper [restores accepted downloads](guide.md#queue-and-recovery) when it starts. Choose **Resume queue** when ready. Use **Videos** for any missing choices. An unfinished review stays a draft
 
 ## Review and missing choices
 
 - If a value shows as **Unsaved**, choose **Fix setting** beneath **Settings → Connection & permissions** to open its group and focus the field. Read the validation hint and enter a value within the stated limits. Other valid changes can still save
 - If selected videos seem to be missing, read the count beside **Download** and choose **Show selected**. **Select visible** applies only to the current filter. While collection runs, **Download N ready** includes only the checked videos ready when you click
-- If a group download stops partway, choose **Queue → Resolve issues (N)**. The helper checks accepted submissions even if the reply never reached Firefox. Check **Completed** before manually repeating a download
+- If Firefox closed during a submission, check **Queue** and **Completed** first. A complete batch can be accepted even if the reply never reached Firefox. Use **Videos** for unfinished selections
 - If **Make optional** reports invalid syntax, select a complete field fragment and its punctuation, then apply the action again. Optional groups use `{? ... }`, cannot nest, and are included only when all their fields have values. A bad edit does not replace the saved valid pattern
 - If a local panel theme is missing, check that its three files are under the paired runtime's `private/themes/<id>/` folder and that its ID differs from the bundled themes. Open **Settings → Tabs & appearance** again or refresh the tab. [Check the file format and naming rules](settings.md#local-themes)
 - If video artwork does not appear, check **Settings → Tabs & appearance → Show video thumbnails**. It defaults off, and no artwork requests are made while off. When enabled, missing artwork does not prevent download review
@@ -75,8 +75,8 @@ Keep development commits in the source checkout. Avoid blanket staging, forced c
 - **Source list incomplete** means that higher qualities may still be unchecked. **Recheck quality** refreshes that card without starting the whole playlist over. A listed resolution alone cannot confirm a working download
 - An increasing seconds counter means the review is still waiting on that item. TubePocket automatically retries a transient page failure once. If the card still reports a timeout, use **Retry**. Choose **Open source** when the page needs interaction. **Settings → Video quality & review → Advanced → Same-site lookup delay (seconds)** spaces actual page reads across tabs. If the site returns HTTP 429, wait for the rate limit to clear before starting another review
 - **Collect tabs** stays above the scrolling list. In a tab review, use **Refresh** or **Back to page**. Private windows show a disabled control. If it is missing in an ordinary Firefox container, update the paired script and reload the tab
-- For a saved choice with an unavailable link, open its source page when offered and choose **Retry** in **Resolve issues (N)**. Use **Forget saved choice** to remove just that choice
-- If a playlist reports 398 but returns 392 unique links, the remaining six have no confirmed public addresses. The counter alone cannot establish why they are missing. Raise **Settings → Video quality & review → Advanced → Maximum videos per review** to at least the reported total. Keep the original review open for automatic retry
+- For an unavailable source, open **Videos → Needs attention**. Check the source and choose **Retry** where offered. Other eligible downloads continue in Queue
+- If a playlist reports 300 but returns 294 unique links, the remaining six have no confirmed public addresses. The counter alone cannot establish why they are missing. Raise **Settings → Video quality & review → Advanced → Maximum videos per review** to at least the reported total. Keep the original review open for automatic retry
 - If **Collect tabs** reports live tabs only, check that one normal Firefox profile is running and has written its session checkpoint. Leave Videos open for an automatic update or choose **Refresh**. You can also paste a public video link
 - If the launcher has disappeared, choose **Open TubePocket** in Tampermonkey. Check the hostname exclusion if the panel stays hidden on later visits
 - **Close ineligible (0)** means no eligible row has a live tab link. A Firefox session address can identify a video, but the same address can be open in several containers. Unloaded tabs and some loaded HLS-only pages supply no close token. Unavailable links and pages awaiting manual review do not count. Review those tabs in Firefox
@@ -84,7 +84,7 @@ Keep development commits in the source checkout. Avoid blanket staging, forced c
 
 ## Automatic download recovery
 
-Open the message at the bottom of the panel. **Status** shows which site is waiting and whether you need to act. Avoid submitting the same video again. Leave the helper running to keep partial data and the countdown.
+Open the message at the bottom of **Queue**. **Status** shows which site is waiting and whether you need to act. Avoid submitting the same video again. Leave the helper running to keep partial data and the countdown.
 
 | Response during download | What happens next |
 | --- | --- |
@@ -93,13 +93,13 @@ Open the message at the bottom of the panel. **Status** shows which site is wait
 | **412** | The existing [site name retry](#stream-checks-and-transfers) applies. It also covers a qualifying first video segment returning 410 |
 | **429 or 503** | TubePocket retries the interrupted download first. The four waits range from 30 to 60 seconds, 1 to 2 minutes, 2 to 4 minutes and 4 to 8 minutes. A fifth consecutive failure requires manual review |
 
-For a manual hold, check the site's availability and your permission to download. If both are in order, choose **Resume site** in **Status**. A longer server-requested wait still applies. Use **Resume queue** separately if you paused the whole queue. Check **Resolve issues** for individual failures. Restarting the helper ends the current cooldowns and requires confirmation of saved choices again.
+For a manual hold, check the site's availability and your permission to download. If both are in order, choose **Resume site** in **Status**. A longer server-requested wait still applies. Use **Resume queue** separately if you paused the whole queue. Check **Videos** for individual decisions. Automatic recovery continues in Queue.
 
 ## Stream checks and transfers
 
 - For a slow download, expand the Queue row and open **Diagnostics**. Check the shared bandwidth limit and active readers. Compare a single transfer with concurrent ones. Request setup includes connecting and waiting for response headers. Network reads measure time waiting for data. Pacing shows the delay imposed by the application. Disk writes and reader coordination have separate counters. Compare how the counters change over the same interval
 - A stream can receive data between segment completions. Watch the byte count and rate alongside the segment count. A large setup time alone cannot identify which network or server component is responsible. [Read the progress figures](guide.md#reading-transfer-progress)
-- If **Resolve issues** is missing, there are no outstanding failures or saved choices to confirm. Use **Resume queue** or **Resume** on an individually paused job
+- A deliberate pause survives a restart. Choose **Resume queue** or **Resume** on an individually paused job
 
 - **Refreshing availability** shows the position of a selection that needs another check. If a request times out, check **Queue** before retrying. Keep the group review open while editing tags so the helper can retain its confirmed stream choices locally
 - Open **Queue** to see whether a failure occurred during a direct request, playlist check, segment transfer, assembly or verification
@@ -109,9 +109,9 @@ For a manual hold, check the site's availability and your permission to download
 - If processing stops, check free space and permissions in both **Settings → Folders & filenames → Temporary processing folder** and the download folder. A local timeout can mean slow storage. Check the stage times before restarting
 - After an abrupt shutdown, a hidden `.tube-copy-…` file can remain on a destination without anonymous temporary files. TubePocket cleans up only copies it can still identify safely. Leave uncertain files alone while checking the completed download and originals
 - **Resume** can reuse data when the source and retained content still match. **Restart** starts over and automatically rechecks an expired stream against its saved public page. If all segments arrived but the save failed, **Restart** also checks for fresh links. The segment count alone cannot confirm a successful save
-- A fixed quality or audio choice still has to match. Click **Open source** in the failed row to choose another option. The control is disabled if TubePocket has no verified page for that video. After a helper restart, use **Queue → Resolve issues (N)** and approve the refreshed selection
+- A fixed quality or audio choice still has to match. Click **Open source** in the failed row to choose another option. The control is disabled if TubePocket has no verified page for that video. Check **Videos** if the chosen track is no longer available
 - **Settings → Privacy & diagnostics → Retry with the site name after HTTP 412 or 410** retries once after a playlist returns HTTP 412 or the first video segment on the same host returns HTTP 410 before sending any media. Only that host gets the page origin and site-root referrer on the retry and later requests for that stream. During an automatic refresh, the helper starts anonymously again and keeps this retry option only for the validated video site. Turn this setting off to prevent automatic sharing. The separate **Share** option sends the site name from the first request to selected HLS hosts
-- For **Media link · HTTP 412** in **Collect tabs** or **Paste links**, check **Settings → Privacy & diagnostics → Retry with the site name after HTTP 412 or 410**. With retry enabled, a supported video page supplies its own HTTPS site name. For example, a PH video collected from XH retries with the PH site name. A second rejection leaves that item unavailable. Open the original page to check it in Firefox
+- For **Media link · HTTP 412** in **Collect tabs** or **Paste links**, check **Settings → Privacy & diagnostics → Retry with the site name after HTTP 412 or 410**. With retry enabled, a supported video page supplies its own HTTPS site name. A second rejection leaves that item unavailable. Open the original page to check it in Firefox
 - If **Queue** reports that an HLS reader could not start, lower **Settings → Queue & speed → Advanced → Stream segments per video**, then retry
 - If storage cannot reserve space before a transfer, free space or turn off **Settings → Queue & speed → Advanced → Reserve disk space before each download** on filesystems that do not support reservation
 - If assembly fails after all segments arrive, check the error category in **Queue**. Allow disk space for the segments and output. TubePocket tries to correct some timestamp errors locally. If local recovery and eligible alternatives fail, review the original page and choose another stream
@@ -143,7 +143,7 @@ For a manual hold, check the site's availability and your permission to download
 
 ## Saved file verification and history
 
-- If a warned save disappears from **Completed**, open **Download history → Review unverified**. Use **Download history → Finish upgrades** for older copies that still need a decision. Clearing recent results keeps the history records
+- If a warned save disappears from **Completed**, open **Settings → Download history → Review unverified**. Use **Settings → Download history → Finish upgrades** for older copies that still need a decision. Clearing recent results keeps the history records
 - If **Open file** reports that the file moved or changed, locate the intended file in your file manager. TubePocket requires the original recorded file identity to apply verification or remove older copies
 - Open and watch each saved file before marking it verified. In **Review unverified**, clear outstanding copies you want to keep and check the permanent removal count. Use **Finish upgrades** to compare originals, where available, and approve any additional removals
 - If TubePocket reports changed evidence, check the current file and older copies before selecting them again. Use **Refresh** if you need to update the review. An older authorization cannot approve a replacement file

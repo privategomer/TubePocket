@@ -9,7 +9,7 @@ REVIEW_LIMIT_PATH = "Settings → Video quality & review → Advanced → Maximu
 
 
 SECTIONS = ('connection', 'settingsDownloads', 'settingsFolders', 'settingsDuplicates', 'settingsTags',
-            'settingsAppearance', 'settingsPerformance', 'settingsUpdates', 'settingsPrivacy')
+            'settingsAppearance', 'settingsPerformance', 'settingsUpdates', 'historyControls', 'settingsPrivacy')
 
 
 def check_settings(js, click, click_node, request, queue, until, capture, *, preview=False):
@@ -25,13 +25,13 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
 
     def check_control_group():
         geometry=js("""
-            const fixed=$('settingsStatus'), list=$('preferences'), connection=$('connection');
+            const fixed=$('statusBar'), list=$('preferences'), connection=$('connection');
             const bar=fixed.getBoundingClientRect(), pane=list.getBoundingClientRect();
             const style=getComputedStyle(fixed);
             return {paneBottom:pane.bottom, barTop:bar.top, leftDelta:bar.left-pane.left,
                 divider:style.borderTopWidth==='1px',
                 separate:!fixed.contains(list) && list.contains(connection) &&
-                    fixed.contains($('online')) && fixed.contains($('saved'))};
+                    fixed.contains($('statusMessage')) && list.contains($('historyControls'))};
         """)
         assert geometry['paneBottom']<=geometry['barTop']+1 and abs(geometry['leftDelta'])<1,geometry
         assert geometry['divider'] and geometry['separate'],geometry
@@ -45,7 +45,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
     click('settings')
     try:
         assert set(SECTIONS)<=set(js("return [...$('settingsGroups').children].map(group=>group.id)"))
-        assert js("return !$('settingsStatus').hidden && !$('permission').hidden")
+        assert js("return !$('statusBar').hidden && !$('permission').hidden")
         assert js("return !$('settingsPerformance').open && !$('settingsAppearance').open")
         assert js("return $('connection').open") is not original['rights']
         assert js("return $('connection').contains($('rights')) && $('connection').contains($('location'))")
@@ -171,7 +171,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         assert active('minimum')
         # The preferences list can move without shifting the fixed controls.
         assert js("""
-            const fixed=$('settingsStatus'), list=$('preferences');
+            const fixed=$('statusBar'), list=$('preferences');
             const top=fixed.getBoundingClientRect().top;
             list.scrollTop=list.scrollHeight;
             return list.scrollTop>0 && fixed.getBoundingClientRect().top===top && fixed.scrollTop===0;
@@ -179,8 +179,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         paused=queue.paused
         try:
             queue.action(dict(op='pause',paused=not paused))
-            until(lambda:js("return $('helperState').textContent.includes('Queue paused')")!=paused)
-            assert active('minimum') and js("return $('minimum').value==='8641'")
+            assert active('minimum') and js("return $('minimum').value==='8641' && !$('statusMessage').textContent.includes('Queue paused')")
         finally:
             queue.action(dict(op='pause',paused=paused))
         click_node('#settingsAppearance > summary')
@@ -288,6 +287,9 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
                 assert js("return $('log').open && $('sizing').disabled")
                 click('statusButton')
                 continue
+            if tab=='done' and js("return $('sizing').disabled"):
+                assert js("return !$('historyControls').checkVisibility() && $('preferences').contains($('historyControls'))")
+                continue
             if tab=='videos' and js("return $('options').open"):
                 click_node('#options > summary')
             if js("return $('sizing').textContent==='Hide details'"):
@@ -298,9 +300,9 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
                 states=js("""return [...root.querySelectorAll('details:not([name="reviewEditor"])')]
                     .filter(d=>!d.closest('[hidden],.reviewFiltered,[data-temporary-fold],dialog,[popover]'))
                     .map(d=>[d.id||d.className,d.open])""")
-                assert states and all(value==expanded for _,value in states),(tab,states)
+                assert (tab=='done' or states) and all(value==expanded for _,value in states),(tab,states)
                 if tab=='done':
-                    assert 'historyControls' in dict(states) and 'queueMaintenance' not in dict(states)
+                    assert 'historyControls' not in dict(states) and 'queueMaintenance' not in dict(states)
                 if tab=='videos':
                     assert 'detection' in dict(states),states
                     # Show details leaves the editors closed. Hide details preserves the one opened via Actions.

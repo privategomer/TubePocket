@@ -540,8 +540,14 @@ class Checks(unittest.TestCase):
         data['choices'][0]['editedTags']=['token=secret']
         app.save_json(q.session_path,data)
         rejected=app.Queue(self.lib,prefs=prefs)
-        self.assertTrue(rejected.session_error)
-        self.assertEqual(json.loads(q.session_path.read_bytes()),data)
+        self.assertFalse(rejected.session_error)
+        self.assertEqual(set(rejected.pending),{'one','two','three'})
+        self.assertEqual(rejected.pending_tags,{'two':[]})
+        rows=list(rejected.attention_rows())
+        self.assertEqual([r['id'] for r in rows],['one','two','three'])
+        self.assertNotIn('token=secret',json.dumps(rows))
+        rejected.checkpoint()
+        self.assertNotIn('token=secret',q.session_path.read_text())
 
     def test_tag_editing_original_page_requires_reviewed_tags(self):
         prefs=self.base/'settings.json'
@@ -1580,10 +1586,14 @@ pocket.main('activated')
 
     def test_pending_validation(self):
         path=self.base/'pending.json'
-        for value in ([], {'../a':720},{'a':True},{'a':0},{'a':9000},{'a':'720'}):
-            path.write_text(json.dumps(value))
-            with self.assertRaisesRegex(app.Problem,'pending'):
-                app.Queue(self.lib,prefs=self.base/'limits.json')
+        path.write_text('[]')
+        with self.assertRaisesRegex(app.Problem,'pending'):
+            app.Queue(self.lib,prefs=self.base/'limits.json')
+        for value in (True,0,9000,'720'):
+            path.write_text(json.dumps({'../bad':720,'a':value,'b':1080}))
+            q=app.Queue(self.lib,prefs=self.base/'limits.json')
+            self.assertEqual(q.pending,{'a':None,'b':1080})
+            self.assertFalse(q.waiting)
 
     def test_forget_pending_choice(self):
         prefs=self.base/'limits.json'

@@ -140,8 +140,8 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
             assert js("return root.querySelector('.bulkDialog').textContent.includes('Performance A [1080p].mp4')")
             click_node('.bulkDialog fieldset:nth-of-type(19) .bulkVideo input')
             assert js("return root.querySelector('.bulkDialog').textContent.includes('18 copies selected for removal')")
-            # Hold the next checkpoint after one real ticket. The owner must be
-            # able to use the page and stop before the second request can be sent.
+            # Hold the atomic admission receipt after the helper has accepted
+            # the 18 approved upgrades. The page and Stop remain reachable.
             target=js("""const button=document.createElement('button');
                 button.textContent='Page control';
                 button.style.cssText='position:fixed;right:10px;top:10px';
@@ -152,8 +152,9 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
                 window.GM_xmlhttpRequest=opts=>{
                     const data=JSON.parse(opts.data);
                     if(data.op==='upgrade') window.upgradeRequests++;
-                    if(data.op==='saveReviewDraft' && data.draft?.submissions.length &&
-                       window.upgradeRequests===1 && !window.finishCheckpoint){
+                    if(data.op==='saveRecovery' && data.persistent &&
+                       data.offset+data.rows.length===data.total && !window.finishCheckpoint){
+                        window.upgradeRequests++;
                         return send({...opts,onload:reply=>{
                             window.finishCheckpoint=()=>opts.onload(reply);
                         }});
@@ -163,40 +164,26 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
                 return button""")
             click('queueBulkUpgrades')
             until(lambda:js("return !!window.finishCheckpoint"))
-            assert [job['title'] for job in queue.waiting]==titles[:1]
-            recovered=queue.action(dict(op='queueRecovery'))['rows']
-            assert [r['title'] for r in recovered]==titles[:18]
-            assert [r['state'] for r in recovered]==['waiting']+['approved']*17
-            assert all(r['remove'] and len(r['copies'])==1 for r in recovered)
-            assert [Path(r['destination']['path']).name for r in recovered]==[
-                'Solo' if i==11 else 'Concerts' for i in range(18)]
+            assert [job['title'] for job in queue.waiting]==titles[:18]
             assert js("""return !root.querySelector('dialog[open]') && !$('upgradeProgress').hidden &&
-                !$('stopUpgrades').disabled && $('results').children.length===20""")
+                !$('stopUpgrades').disabled && $('results').children.length===21""")
             request('/element/'+next(iter(target.values()))+'/click',{})
             assert js("return window.pageClicked")
             click('stopUpgrades')
-            until(lambda:js("return $('upgradeProgress').textContent.includes('Stopping')"))
+            until(lambda:js("return $('upgradeStep').textContent.includes('Stopping')"))
             js("window.finishCheckpoint()")
-            until(lambda:js("""return $('upgradeProgress').hidden && $('note').textContent.includes('Queued 1 of 18') &&
+            until(lambda:js("""return $('upgradeProgress').hidden && $('note').textContent.includes('Queued 18 of 18') &&
                 $('note').textContent.includes('Stopped')"""))
-            assert js("return window.upgradeRequests===1 && $('results').children.length===20")
-            assert [job['title'] for job in queue.waiting]==titles[:1]
+            assert js("return window.upgradeRequests===1 && $('results').children.length===3")
 
-            click_node('#results article:has([aria-label="Download quality for Performance S"]) .folderOverride')
-            click_node('#results article:has([aria-label="Download quality for Performance T"]) .folderOverride')
-            click('bulkUpgrade')
-            until(lambda:js("return !!root.querySelector('.bulkDialog[open]')"))
-            assert js("return root.querySelectorAll('.bulkVideo input:checked').length===17")
-            click('queueBulkUpgrades')
-            until(lambda:js("""return !root.querySelector('dialog[open]') && $('upgradeProgress').hidden &&
-                $('note').textContent.includes('Queued 17 of 17')"""),40)
-            assert js("return window.upgradeRequests===18")
             assert [job['title'] for job in queue.waiting]==titles[:18]
             for i, job in enumerate(queue.waiting):
                 assert job['height']==1080 and job['removeCopies']
                 assert [Path(c.path).stem for c in job['upgradeCopies']]==[titles[i]]
                 assert job['location']['path']==str(output/('Solo' if i==11 else 'Concerts'))
             assert js("return $('results').children.length") == 3
+            click_node('#results article:has([aria-label="Download quality for Performance S"]) .folderOverride')
+            click_node('#results article:has([aria-label="Download quality for Performance T"]) .folderOverride')
             click('filterUpgrades')
             click('save')
             until(lambda:js("return !!root.querySelector('.bulkDialog[open]')"))
@@ -232,23 +219,27 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
                 js("window.openPocket()")
                 until(lambda:js("return root && $('rights').checked"))
                 click('work')
-                until(lambda:js("return !$('pendingLine').hidden && !$('reviewPending').disabled"))
+                until(lambda:js("return !$('resumeSaved').hidden && !$('resumeSaved').disabled"))
+                click('resumeSaved')
+                until(lambda:js("return $('results').querySelectorAll('[data-queue-attention]').length===2"))
 
             open_saved()
-            click('reviewPending')
+            for _ in range(2):
+                click_node('#results article:has(.checkQueueSource:not([hidden])) .checkQueueSource')
+                until(lambda:js("return !root.querySelector('#results .checkQueueSource:not([hidden]):disabled')"))
             until(lambda:js("return $('results').querySelectorAll('.candidateEntry').length===2 && !$('bulkUpgrade').disabled"))
             click('bulkUpgrade')
             until(lambda:js("return !!root.querySelector('.matchDialog[open]')"))
             click('confirmMatches')
             until(lambda:js("return !!root.querySelector('.bulkDialog[open]')"))
             click_node('.bulkDialog .bulkVideo input')
-            until(lambda:saved.draft and saved.draft['mode']=='saved' and
+            until(lambda:saved.draft and saved.draft['mode']=='page' and
                   [pick['selected'] for pick in saved.draft['upgrades']]==[False,True])
             assert not saved.waiting
             request('/url',{'url':url+'/finished'})
             open_saved()
-            assert js("return $('reviewPending').textContent==='Resume review'")
-            click('reviewPending')
+            until(lambda:js("return !$('resumeReviewDraft').disabled"))
+            click('resumeReviewDraft')
             until(lambda:js("return $('progressAction').textContent.startsWith('Confirm matches') && !$('progressAction').disabled"))
             click('bulkUpgrade')
             until(lambda:js("return !!root.querySelector('.matchDialog[open]')"))

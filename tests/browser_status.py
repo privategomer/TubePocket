@@ -1,4 +1,4 @@
-"""Exercise the global status row with synthetic helper snapshots."""
+"""Exercise the contextual status row with synthetic helper snapshots."""
 import json
 from unittest.mock import patch
 
@@ -68,17 +68,16 @@ def check_panel_status(js, click, click_node, web, request, url, tmp, until, row
             const panel=root.querySelector('section'), list=$(listId), row=$('statusBar');
             const controls={
                 videos:['reviewToolbar','reviewFooter','save'],
-                work:['queueTools','pause','queueSummary','pendingLine'],
-                done:['completedTools','completedFilter','queueFooter','historyControls'],
-                settings:['settingsStatus','online']
+                work:['queueUpper','queueTools','pause','listButton'],
+                done:['completedTools','completedFilter','listButton'],
+                settings:['preferences','statusMessage']
             };
             const nodes=[panel, row, $('statusButton'), list, ...controls[tab].map($)];
             return {rects:nodes.map(node=>node.getBoundingClientRect().toJSON()),
                 scroll:[panel.scrollTop,list.scrollTop], viewport:list.clientHeight,
                 overflow:[panel,list,row].map(node=>node.scrollWidth-node.clientWidth),
                 visibleList:list.getBoundingClientRect().bottom<=(
-                    tab==='videos'?$('reviewFooter'):tab==='done'?$('queueFooter'):
-                    tab==='settings'?$('settingsStatus'):row).getBoundingClientRect().top+1,
+                    tab==='videos'?$('reviewFooter'):row).getBoundingClientRect().top+1,
                 commands:$('sizing').hidden?$('expandSettings').textContent:$('sizing').textContent};
         """)
 
@@ -118,9 +117,7 @@ def check_panel_status(js, click, click_node, web, request, url, tmp, until, row
                         for tab,list_id in tabs:
                             click(tab)
                             if tab=='settings':
-                                js(f"$('settingsDownloads').open={str(i%2==0).lower()}")
-                            elif tab=='done':
-                                js(f"$('historyControls').open={str(i%2==0).lower()}")
+                                js(f"$('settingsDownloads').open=$('historyControls').open={str(i%2==0).lower()}")
                             elif tab=='videos':
                                 js(f"$('detection').open={str(i%2==0).lower()}")
                             js(f"$('{list_id}').scrollTop=27")
@@ -134,12 +131,11 @@ def check_panel_status(js, click, click_node, web, request, url, tmp, until, row
                             for message in (f'Short warning {cases}',f'Full warning {cases} '+('long details '*100)):
                                 fixture['warning']=message
                                 refresh()
-                                try:
+                                if tab=='work':
                                     until(lambda:js("return $('statusMessage').textContent").startswith(message))
-                                except AssertionError:
-                                    raise AssertionError((context, message[:80], js("""return [
-                                        $('statusMessage').textContent.slice(0,160), $('warning').textContent.slice(0,160),
-                                        $('online').textContent]"""))) from None
+                                else:
+                                    until(lambda:js("return $('warning').hidden"))
+                                    assert not js("return $('statusMessage').textContent").startswith(message)
                                 assert geometry(tab,list_id)==before, (context,geometry(tab,list_id),before)
                             cases+=1
                     print(f'PASS · Status row at {height}px {dock}')
@@ -153,12 +149,12 @@ def check_panel_status(js, click, click_node, web, request, url, tmp, until, row
             fixture['active']=True
             refresh()
             until(lambda:js("return $('statusBar').dataset.statusTone==='active'"))
-            assert js("return $('statusMessage').textContent.includes('1 active')")
+            assert js("return $('statusMessage').textContent.includes('1 downloading')")
             fixture['attention']=1
             refresh()
-            until(lambda:js("return $('statusMessage').textContent==='1 download needs review · See Queue'"))
+            until(lambda:js("return $('statusMessage').textContent==='1 download needs attention'"))
             click('done')
-            assert js("return $('statusMessage').textContent==='1 download needs review · See Queue'")
+            assert js("return $('statusMessage').textContent==='30 completed'")
             click('work')
             fixture['active']=False
             fixture['attention']=0
@@ -166,7 +162,7 @@ def check_panel_status(js, click, click_node, web, request, url, tmp, until, row
                                  waiting=72,manual=False,revision='old')
             refresh()
             until(lambda:js("return $('statusMessage').textContent==='ph · Rate limited · 1m 42s'"))
-            assert js("""return $('queueState').textContent.includes('72 waiting') &&
+            assert js("""return $('statusSummary').textContent.includes('72 waiting') &&
                 $('entries').firstElementChild.textContent.includes('Waiting · Site cooldown') &&
                 $('resumeSaved').hidden && !$('cancelQueue').checkVisibility()""")
             announce=js("return $('statusAnnounce').textContent")
@@ -197,7 +193,7 @@ def check_panel_status(js, click, click_node, web, request, url, tmp, until, row
             until(lambda:js("return $('note').textContent")==fixture['confirmation'])
             assert js("return $('statusMessage').textContent.startsWith('Site hold changed')")
             click('settings')
-            assert js("return $('statusMessage').textContent.startsWith('Site hold changed')")
+            assert js("return $('statusMessage').textContent==='Connected · Saved'")
             click('work')
             activate('statusButton')
             click_node('#statusErrors button')
@@ -243,6 +239,7 @@ def check_panel_status(js, click, click_node, web, request, url, tmp, until, row
                 if js("return root.querySelector('[data-art][aria-pressed=true]').dataset.art") != theme:
                     click('artShortcut')
                     click_node(f'[data-art="{theme}"]')
+                click('work')
                 refresh()
                 until(lambda:js("return $('statusBar').dataset.statusTone==='error'"))
                 js("$('statusButton').focus({preventScroll:true})")

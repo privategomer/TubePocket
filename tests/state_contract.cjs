@@ -23,7 +23,7 @@ async function transitions(){
     key:"synthetic"
   };
   vm.runInNewContext(section("function send(data)", "const tidy =")+
-    section("async function command(data)",'click($("clearPending")')+
+    section("async function command(data)","function recoveryScope(")+
     section("async function status()", "function startPolling()"),view);
   vm.runInNewContext(section("async function flush()", "function saveStatus("),view);
   const first=view.status();

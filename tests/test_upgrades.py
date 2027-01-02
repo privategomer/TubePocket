@@ -102,6 +102,100 @@ class VerifiedUpgrade(unittest.TestCase):
         self.assertEqual((data['sourceId'],data['verifiedQuality']),(self.info['sourceId'],1080))
         self.assertNotIn('sourcePage',data)
 
+    def persistent_upgrade(self):
+        self.output.mkdir()
+        approval = self.request()
+        target = self.q.action(dict(op='status'))['destination']
+        row = dict(self.row,id=self.info['id'],height=1080,
+                   destination=pocket.recovery_destination(target),
+                   upgrade=dict(tokens=approval['upgrade']['tokens'],remove=True))
+        request = dict(op='saveRecovery',persistent=True,approved=True,batchId='p'*32,
+                       version=1,rows=[row],routeVersion=self.q.route_version,folderVersion=self.q.folder_version,
+                       destination=target['path'],folderId=target['folderId'])
+        ticket, = self.q.action(request)['added']
+        return request,ticket
+
+    def test_persistent_upgrade_rechecks_restored_copy_and_removes_once(self):
+        request,ticket = self.persistent_upgrade()
+        self.q = pocket.Queue(self.output,prefs=self.base/'limits.json',fetch=self.fetch)
+        source = dict(files=[self.row['best']],streams=[],page=self.info['sourcePage'],identified=True)
+        with patch.object(self.q,'discover',return_value=source),patch.object(pocket,'review_direct'), \
+                patch.object(self.q,'remove_older',wraps=self.q.remove_older) as remove:
+            job = self.execute()
+        self.assertEqual(job['ticket'],ticket)
+        self.assertEqual(job['filename'],'Example [1080p].mp4')
+        self.assertEqual(job['cleanup'],[dict(path=str(self.path),result='Removed after verified upgrade')])
+        remove.assert_called_once()
+        self.assertFalse(self.path.exists())
+        self.path.write_bytes(b'unrelated new file after successful removal')
+        self.q = pocket.Queue(self.output,prefs=self.base/'limits.json',fetch=self.fetch)
+        self.assertEqual(self.q.action(request)['added'],[ticket])
+        self.assertFalse(self.q.waiting or self.q.pending)
+        self.assertEqual(len(self.q.records[job['id']]),1)
+        self.assertEqual(self.path.read_bytes(),b'unrelated new file after successful removal')
+
+    def interrupted_upgrade(self,during=False):
+        self.persistent_upgrade()
+        path = self.q.session_path
+        saved = []
+        def crash(*args,**kwargs):
+            saved.append(path.read_bytes())
+        def remove(*args,**kwargs):
+            crash()
+            return original(*args,**kwargs)
+        original = self.q.remove_older
+        hook = patch.object(self.q,'remove_older',remove) if during else patch.object(self.q,'finish_upgrade',crash)
+        with hook:
+            job = self.execute()
+        self.assertEqual(len(self.q.records[job['id']]),1)
+        self.assertEqual(len(saved),1)
+        path.write_bytes(saved[0])
+        return job
+
+    def replay_interrupted_upgrade(self):
+        q = self.q = pocket.Queue(self.output,prefs=self.base/'limits.json',fetch=self.fetch)
+        threads = []
+        with patch.object(threading.Thread,'start',lambda thread:threads.append(thread)):
+            q.tick()
+        self.assertEqual(len(threads),1)
+        threads[0].run()
+        self.assertFalse(q.cleanup_pending or q.cleanup_replay)
+        self.assertFalse(q.waiting or q.active)
+        self.assertEqual(len(q.history),1)
+        self.assertEqual(len(q.records[self.info['id']]),1)
+        return q.history[0]['cleanup'][0]['result']
+
+    def test_verified_history_replays_unfinished_upgrade_cleanup(self):
+        self.interrupted_upgrade()
+        self.assertTrue(self.path.exists())
+        self.assertEqual(self.replay_interrupted_upgrade(),'Removed after verified upgrade')
+        self.assertFalse(self.path.exists())
+        self.path.write_bytes(b'replacement')
+        q = pocket.Queue(self.output,prefs=self.base/'limits.json',fetch=self.fetch)
+        self.assertFalse(q.cleanup_pending or q.waiting)
+        self.assertEqual(self.path.read_bytes(),b'replacement')
+
+    def test_changed_original_survives_interrupted_verified_cleanup(self):
+        self.interrupted_upgrade()
+        self.path.write_bytes(b'replacement')
+        self.assertTrue(self.replay_interrupted_upgrade().startswith('Kept'))
+        self.assertEqual(self.path.read_bytes(),b'replacement')
+
+    def test_revoked_permission_survives_interrupted_verified_cleanup(self):
+        self.interrupted_upgrade()
+        self.q.action(dict(op='settings',rights=False))
+        self.q.action(dict(op='settings',rights=True))
+        self.assertTrue(self.replay_interrupted_upgrade().startswith('Kept'))
+        self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+
+    def test_interrupted_removal_never_deletes_a_replacement(self):
+        self.interrupted_upgrade(during=True)
+        self.assertFalse(self.path.exists())
+        self.path.write_bytes(b'new unrelated file')
+        with patch.object(pocket.Queue,'remove_older',side_effect=AssertionError('Second removal')):
+            self.assertIn('Interrupted removal',self.replay_interrupted_upgrade())
+        self.assertEqual(self.path.read_bytes(),b'new unrelated file')
+
     def test_throttled_upgrade_survives_lost_reply_with_one_publish_and_removal(self):
         q = self.q
         request = dict(self.request(),submissionId='u'*32)

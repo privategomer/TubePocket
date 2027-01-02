@@ -102,6 +102,319 @@ class QueueResume(unittest.TestCase):
                 for index,(info,hit) in enumerate(zip(infos,hits))]
         return rows,hits
 
+    def persistent_request(self,rows,batch='7'*32):
+        target = self.destination()
+        for row in rows:
+            row.setdefault('info',dict(self.info(int(row['title'].split()[-1]))))
+            row.setdefault('best',dict(url=SIGNED_MEDIA,height=row['height'],ext='mp4'))
+        return dict(self.approval(rows,batch),persistent=True,routeVersion=self.q.route_version,
+                    folderId=target['folderId'],destination=target['path'],**self.q.config)
+
+    def test_338_accepted_at_final_partition_and_drained_without_a_panel(self):
+        self.q.action(dict(op='settings',maxReview=400,pattern='original-{title}',embeddingMode='off'))
+        target = self.destination()
+        items = [dict(self.approved_row(self.info(i),target),height=720) for i in range(338)]
+        request = self.persistent_request(items)
+        for offset in range(0,338,64):
+            part = dict(request,rows=items[offset:offset+64],total=338,offset=offset)
+            reply = self.q.action(part)
+            if offset+64<338:
+                self.assertEqual(reply,dict(staged=offset+64))
+                self.assertFalse(self.q.waiting)
+        self.assertEqual(len(reply['added']),338)
+        tickets = list(reply['added'])
+        self.assertEqual(reply['accepted'],[dict(index=i,ticket=t) for i,t in enumerate(tickets)])
+        self.assertNotIn(SIGNED_MEDIA,self.q.session_path.read_text())
+        self.q.action(dict(op='settings',minimum=1080,pattern='changed-{title}',nameLimit=64,metadata=True))
+        self.restart()
+        self.q.tick(100)
+        self.assertEqual([j['ticket'] for j in self.q.waiting],tickets)
+        self.assertEqual(list(self.q.attention_items()),[])
+        self.fetch.assert_not_called()
+        order = []
+        def download(job,stage,pacer):
+            self.assertEqual(job['url'],'https://cdn.example.org/fresh.mp4')
+            self.assertEqual(job['reviewMinimum'],720)
+            stage.write_bytes(job['id'].encode())
+            job['received'] = stage.stat().st_size
+            order.append(job['id'])
+
+        def discovery(client,page,**kw):
+            return dict(identified=True,page=page,files=[dict(url='https://cdn.example.org/fresh.mp4',
+                         ext='mp4',height=720)],streams=[],fallback=True)
+
+        # Decode and HTTP boundaries use fixtures. The real scheduler, refresh,
+        # publication, history and session writes run for all 338 tickets.
+        self.q.pause_queue(False)
+        for end in (169,338):
+            self.q.fetch = download
+            self.q.browser = lambda:True
+            threads = []
+            def capture(thread):
+                threads.append(thread)
+            with patch.object(pocket.threading.Thread,'start',capture),patch.object(self.q,'discover',discovery), \
+                    patch.object(pocket,'review_direct'),patch.object(pocket,'verify',return_value=dict(height=720,width=1280)), \
+                    patch.object(pocket.random,'uniform',return_value=0),patch.object(self.q,'check_destination',
+                        return_value=dict(target,source='Test folder')):
+                self.q.tick(101)
+                while threads and len(order)<end:
+                    threads.pop(0).run()
+            self.assertEqual(len(self.q.records),end)
+            if end==169:
+                # Crash with work already claimed by workers. The next helper
+                # starts its tick with no panel, click or explicit resume call.
+                self.restart()
+                self.assertFalse(self.q.paused)
+                self.assertEqual([job['ticket'] for job in self.q.waiting],tickets[end:])
+        self.assertEqual(order,[row['id'] for row in items])
+        self.assertEqual([len(self.q.records[key]) for key in order],[1]*338)
+        self.assertEqual({f.name for f in self.library.iterdir()},{'original-'+r['title']+'.mp4' for r in items})
+        self.restart()
+        self.assertFalse(self.q.waiting or self.q.pending)
+        self.assertEqual(sum(map(len,self.q.records.values())),338)
+
+    def test_malformed_instruction_isolated_and_private_selection_stays_unresolved(self):
+        target = self.destination()
+        rows = [self.approved_row(self.info(i),target) for i in range(4)]
+        self.q.action(self.persistent_request(rows[:3]))
+        self.q.action(self.submission(self.info(3),rows[3],9))
+        data = json.loads(self.q.session_path.read_text())
+        data['instructions'][rows[0]['id']]['settings']['metadata'] = 'bad'
+        data['recovery']['rows'][1]['destination']['folderId'] = 'bad'
+        self.q.session_path.write_text(json.dumps(data))
+        self.restart()
+        self.assertFalse(self.q.session_error)
+        self.assertEqual([j['id'] for j in self.q.waiting],[rows[2]['id']])
+        self.assertEqual([r['id'] for r in self.q.attention_rows()],[rows[i]['id'] for i in (0,1,3)])
+        self.q.tick(100)
+        self.assertEqual([j['id'] for j in self.q.waiting],[rows[2]['id']])
+
+    def test_upgrade_restarts_with_frozen_copy_and_current_revocation(self):
+        rows,_ = self.upgrade_rows([self.info(1)])
+        rows[0]['upgrade']['remove'] = True
+        self.q.action(self.persistent_request(rows))
+        before = self.q.waiting[0]
+        self.restart()
+        after, = self.q.waiting
+        self.assertEqual(pocket.recovery_copies(before),pocket.recovery_copies(after))
+        self.assertTrue(after['removeCopies'])
+        self.q.check_upgrade(after)
+        self.q.recheck_upgrade_paths(after)
+        copy, = after['upgradeCopies']
+        Path(copy.path).write_bytes(b'changed')
+        with self.assertRaises(pocket.Problem):
+            self.q.recheck_upgrade_paths(after)
+        with patch.object(self.q,'published_media',return_value={}):
+            self.q.finish_upgrade(after,True)
+        self.assertTrue(after['cleanup'][0]['result'].startswith('Kept'))
+        self.assertEqual(Path(copy.path).read_bytes(),b'changed')
+        self.q.action(dict(op='settings',rights=False))
+        self.restart()
+        self.q.action(dict(op='settings',rights=True))
+        self.restart()
+        self.q.tick(100)
+        self.assertFalse(self.q.waiting)
+        self.assertEqual([r['id'] for r in self.q.attention_rows()],[rows[0]['id']])
+
+    def test_legacy_approval_requires_live_matching_destination_and_safe_source(self):
+        target = self.destination()
+        rows = [self.approved_row(self.info(i),target) for i in range(3)]
+        rows[1]['destination'] = dict(target,folderId='1:1')
+        rows[2]['sourceWithheld'] = True
+        self.q.action(self.approval(rows))
+        self.restart()
+        self.q.tick(100)
+        self.assertEqual([j['id'] for j in self.q.waiting],[rows[0]['id']])
+        self.assertEqual([r['id'] for r in self.q.attention_rows()],[rows[1]['id'],rows[2]['id']])
+
+    def test_restored_site_wait_keeps_server_deadline_and_refused_addresses_private(self):
+        target = self.destination()
+        rows = [self.approved_row(self.info(i),target) for i in range(2)]
+        self.q.action(self.persistent_request(rows))
+        first = self.q.waiting[0]
+        self.q.random_fraction = lambda:0
+        error = pocket.Denied('Media refused',status=403,retryAfter='120')
+        self.assertTrue(self.q.schedule_failure(first,error))
+        self.q.checkpoint()
+        self.restart()
+        first,second = self.q.waiting
+        hold = self.q.site_holds['ph']
+        self.assertFalse(self.q.may_start(first))
+        self.assertFalse(self.q.may_start(second))
+        self.assertEqual(hold.until,220)
+        self.assertEqual(hold.preferred,first['ticket'])
+        self.assertIn(SIGNED_MEDIA,first['refusedUrls'])
+        self.assertNotIn(SIGNED_MEDIA,self.q.session_path.read_text())
+        hold.manual = True
+        self.q.checkpoint()
+        self.restart()
+        self.assertTrue(self.q.site_holds['ph'].manual)
+
+    def test_individual_pause_survives_restart_without_holding_other_tickets(self):
+        target = self.destination()
+        rows = [self.approved_row(self.info(i),target) for i in range(2)]
+        self.q.action(self.persistent_request(rows))
+        held = self.q.waiting.popleft()
+        held.update(state='Downloading',ready=Event(),manual_hold=True)
+        self.q.active[held['id']] = held
+        self.q.checkpoint()
+        self.restart()
+        with patch.object(pocket.threading.Thread,'start'):
+            self.q.action(dict(op='pause',paused=False))
+            self.assertEqual(list(self.q.active),[rows[1]['id']])
+            held, = self.q.waiting
+            self.assertTrue(self.q.summary(held)['held'])
+            self.q.action(dict(op='hold',id=held['id'],ticket=held['ticket'],paused=False))
+            self.assertIn(held['id'],self.q.active)
+
+    def test_persistent_admission_rejects_wrong_route_and_changed_copy_as_one_batch(self):
+        rows,_ = self.upgrade_rows([self.info(1)])
+        other = self.approved_row(self.info(0),self.destination())
+        request = self.persistent_request([other,*rows])
+        original = self.archive/(rows[0]['title']+'.mp4')
+        original.write_bytes(b'changed')
+        with self.assertRaises(pocket.Problem):
+            self.q.action(request)
+        self.assertFalse(self.q.waiting or self.q.review_receipts)
+        with self.assertRaises(pocket.Problem):
+            self.q.action(dict(request,rows=[dict(other,destination=dict(path='/wrong',folderId='2:2'))]))
+        self.assertFalse(self.q.waiting or self.q.review_receipts)
+        self.assertEqual(original.read_bytes(),b'changed')
+
+    def test_saved_hls_audio_and_page_header_policy_survive_without_signed_manifest(self):
+        info = self.info(1)
+        origin = 'https://'+pocket.urlsplit(info['sourcePage']).netloc
+        variant = pocket.hls.Variant(1080,'Original soundtrack',(SIGNED_MEDIA,),language='es')
+        choice = pocket.hls.Choice(info['id'],variant,((SIGNED_MEDIA,'digest'),),(),segments=1,
+                                   refresh_policy=(origin,True))
+        self.q.choices['temporary-choice'] = (200,choice)
+        row = self.approved_row(info,self.destination(),fixedAudio=True,
+            best=dict(kind='hls',choice='temporary-choice',height=1080,ext='mp4'))
+        self.q.action(self.persistent_request([row]))
+        raw = self.q.session_path.read_text()
+        self.assertNotIn(SIGNED_MEDIA,raw)
+        self.assertNotIn('temporary-choice',raw)
+        self.restart()
+        job, = self.q.waiting
+        self.assertEqual(job['refreshPolicy'],(origin,True))
+        self.assertEqual(job['fixedAudio'],('Original soundtrack','es'))
+        self.assertTrue(job['refreshOnRetry'])
+
+    def test_forged_saved_file_stamp_leaves_single_selection_unresolved(self):
+        rows,_ = self.upgrade_rows([self.info(1)])
+        rows[0]['upgrade']['remove'] = True
+        self.q.action(self.persistent_request(rows))
+        doc = json.loads(self.q.session_path.read_text())
+        doc['instructions'][rows[0]['id']]['originals'][0]['stamp'][2] += 1
+        self.q.session_path.write_text(json.dumps(doc))
+        self.restart()
+        self.assertFalse(self.q.waiting)
+        row, = self.q.attention_rows()
+        self.assertEqual(row['id'],rows[0]['id'])
+        self.assertEqual((self.archive/(rows[0]['title']+'.mp4')).read_bytes(),b'synthetic original')
+
+    def test_copy_permission_revoked_then_reenabled_stays_revoked_on_restart(self):
+        rows,_ = self.upgrade_rows([self.info(1)])
+        rows[0]['upgrade']['remove'] = True
+        self.q.action(self.persistent_request(rows))
+        for add in (False,True):
+            self.q.action(dict(op='comparisonFolder',path=str(self.archive),approved=True,add=add,
+                               folderVersion=self.q.folder_version))
+        self.restart()
+        job, = self.q.waiting
+        with self.assertRaises(pocket.Problem):
+            self.q.check_upgrade(job)
+
+    def test_crash_during_single_refusal_recheck_does_not_issue_a_second_request(self):
+        row = self.approved_row(self.info(1),self.destination())
+        self.q.action(self.persistent_request([row]))
+        job, = self.q.waiting
+        self.assertTrue(self.q.schedule_failure(job,pocket.Denied('Media refused',status=403)))
+        snapshots = []
+        def interrupted(*args,**kwargs):
+            snapshots.append(self.q.session_path.read_bytes())
+            raise pocket.NoReplacement('Unavailable')
+        def run_trial():
+            job = self.q.waiting.popleft()
+            job['ready'] = Event()
+            job['ready'].set()
+            self.q.active[job['id']] = job
+            self.q.run(job)
+        with patch.object(self.q,'discover',side_effect=interrupted):
+            run_trial()
+        self.assertEqual(len(snapshots),1)
+        self.q.session_path.write_bytes(snapshots[0])
+        self.restart()
+        with patch.object(self.q,'discover',side_effect=AssertionError('Repeated refused request')) as discover:
+            run_trial()
+        discover.assert_not_called()
+        self.assertIn(row['id'],self.q.failed)
+        self.fetch.assert_not_called()
+
+    def test_manual_site_hold_survives_restart_with_only_a_failed_job(self):
+        target = self.destination()
+        row = self.approved_row(self.info(1),target)
+        self.q.action(self.persistent_request([row]))
+        job = self.q.waiting.popleft()
+        error = pocket.Denied('Source refused',sourcePageFailed=True,status=403)
+        self.assertFalse(self.q.schedule_failure(job,error))
+        self.q.finish(job,'Site refused the source page')
+        self.q.checkpoint()
+        self.restart()
+        self.assertFalse(self.q.waiting)
+        self.assertIn('ph',self.q.site_holds)
+        self.assertTrue(self.q.site_holds['ph'].manual)
+        later = self.approved_row(self.info(2),target)
+        self.q.action(self.persistent_request([later],batch='8'*32))
+        self.assertFalse(self.q.may_start(self.q.waiting[0]))
+        self.q.action(dict(op='resumeSite',site='ph',revision=self.q.site_holds['ph'].revision))
+        self.assertTrue(self.q.may_start(self.q.waiting[0]))
+
+    def test_firefox_return_releases_accepted_download_without_panel_after_idle_timeout(self):
+        for i,policy in enumerate(('pause','finish')):
+            with self.subTest(policy=policy):
+                self.q.action(dict(op='settings',closePolicy=policy))
+                row = self.approved_row(self.info(i),self.destination())
+                self.q.action(self.persistent_request([row],batch=str(i+5)*32))
+                self.q.action(dict(op='pause',paused=False))
+                self.restart()
+                with patch.object(pocket.threading.Thread,'start'):
+                    deadline = 100+pocket.IDLE_SECONDS+1
+                    self.q.tick(100)
+                    self.q.tick(deadline)
+                    self.assertFalse(self.q.stopping)
+                    self.assertFalse(self.q.active)
+                    self.q.browser = lambda:True
+                    self.q.tick(deadline+1)
+                self.assertIn(row['id'],self.q.active)
+                self.q.active.clear()
+                self.q.checkpoint()
+                self.restart()
+                self.q.action(dict(op='pause',paused=True))
+
+    def test_globally_paused_persistent_work_can_still_sleep(self):
+        self.q.action(dict(op='settings',closePolicy='pause'))
+        row = self.approved_row(self.info(1),self.destination())
+        self.q.action(self.persistent_request([row]))
+        self.restart()
+        self.q.tick(100)
+        self.q.tick(100+pocket.IDLE_SECONDS+1)
+        self.assertTrue(self.q.stopping)
+        self.restart()
+        self.assertTrue(self.q.paused)
+        self.assertEqual([job['id'] for job in self.q.waiting],[row['id']])
+
+    def test_waiting_tag_edits_survive_restart_through_supported_queue_action(self):
+        row = self.approved_row(self.info(1),self.destination())
+        ticket, = self.q.action(self.persistent_request([row]))['added']
+        self.q.action(dict(op='editWaitingTags',tickets=[ticket],edit=dict(mode='replace',tags=['effective'])))
+        self.restart()
+        job, = self.q.waiting
+        self.assertEqual(job['ticket'],ticket)
+        self.assertEqual(job['info']['tags'],['effective'])
+        self.assertEqual(job['editedTags'],['effective'])
+        self.assertFalse(self.q.pending)
+
     def test_one_hundred_upgrades_survive_interruption_after_thirty_seven_admissions(self):
         infos = [self.info(index) for index in range(100)]
         rows,hits = self.upgrade_rows(infos)
