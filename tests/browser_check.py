@@ -375,6 +375,10 @@ class Fixture(pocket.LocalHandler):
                         window.releaseSettings=()=>opts.onload(reply);
                         return;
                     }
+                    if(op==='reviewDraft' && location.hash==='#container' && !window.releaseDraft){
+                        window.releaseDraft=()=>opts.onload(reply);
+                        return;
+                    }
                     if(admission && window.loseReceipt) return opts.onerror();
                     if((admission || op==='upgrade') && window.deferSubmit){
                         window.finishSubmit=()=>opts.onload(reply);
@@ -6183,7 +6187,12 @@ def check_panel_persistence(js,click,clickNode,drag,frame,web,request,url,restar
     click('toggle')
     until(lambda:js("return root && !$('save').disabled"))
     if case=='container':
-        assert js("return sessionStorage.registered==='video' && !$('collect').hidden && !$('collect').disabled")
+        # A direct selection can become available before the draft lookup
+        # permits starting an independent collection.
+        until(lambda:js("return !!window.releaseDraft && sessionStorage.registered==='video'"))
+        assert js("return !$('collect').hidden && $('collect').disabled")
+        js("window.releaseDraft()")
+        until(lambda:js("return !$('collect').hidden && !$('collect').disabled"))
         click('collect')
         until(lambda:js("return !$('refreshTabs').hidden && !$('backToPage').hidden"))
         click('backToPage')
