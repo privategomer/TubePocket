@@ -102,6 +102,50 @@ class VerifiedUpgrade(unittest.TestCase):
         self.assertEqual((data['sourceId'],data['verifiedQuality']),(self.info['sourceId'],1080))
         self.assertNotIn('sourcePage',data)
 
+    def test_throttled_upgrade_survives_lost_reply_with_one_publish_and_removal(self):
+        q = self.q
+        request = dict(self.request(),submissionId='u'*32)
+        ticket, = q.action(request)['added']
+        now = q.monotonic()
+        q.monotonic = lambda:now
+        q.random_fraction = lambda:0
+        q.browser = lambda:True
+        calls = []
+        def download(job,path,pacer):
+            calls.append(job['ticket'])
+            if len(calls)==1:
+                raise pocket.Denied('Slow down',status=429)
+            self.fetch(job,path,pacer)
+
+        with patch.object(q,'fetch',download), patch.object(q,'publish',wraps=q.publish) as publish, \
+             patch.object(q,'remove_older',wraps=q.remove_older) as remove:
+            job = self.execute()
+            self.assertEqual(q.action(request)['added'],[ticket])
+            self.assertEqual(list(q.waiting),[job])
+            self.assertEqual(self.path.read_bytes(),self.low.read_bytes())
+            self.assertFalse(q.history or q.failed or q.records)
+            self.assertEqual(len(job['upgradeCopies']),1)
+            self.assertTrue(job['removeCopies'])
+            self.assertEqual(job['editedTags'],['Reviewed'])
+            with patch.object(threading.Thread,'start'):
+                q.action(dict(op='pause',paused=False))
+                now += 29
+                q.tick(now)
+                self.assertFalse(q.active)
+                now += 1
+                q.tick(now)
+                self.assertIs(q.active[job['id']],job)
+            q.run(job)
+            self.assertEqual(q.action(request)['added'],[ticket])
+            self.assertEqual(calls,[ticket,ticket])
+            self.assertEqual([entry['ticket'] for entry in q.history],[ticket])
+            self.assertEqual(len(q.records[job['id']]),1)
+            self.assertEqual(len(list(self.output.glob('*.mp4'))),1)
+            self.assertFalse(self.path.exists())
+            self.assertFalse(q.waiting or q.failed or q.active)
+            publish.assert_called_once()
+            remove.assert_called_once()
+
     def test_completed_result_stays_with_its_save_after_restart(self):
         self.q.action(self.request(remove=False))
         job = self.execute()

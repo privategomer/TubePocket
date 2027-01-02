@@ -54,7 +54,7 @@ def check_completed_restart(js,click,click_node,web,request,url,tmp,until):
         assert js("""return root.host===window.mountedPanel &&
             root.activeElement===$('entries').querySelector('.openCompletedFile') &&
             $('jobs').scrollTop===window.completedScroll;""")
-        js("$('queueMaintenance').open=true")
+        click('listButton')
         click('clear')
         until(lambda:js("return $('done').textContent==='Completed (0)'"))
         additional_results(restarted,library)

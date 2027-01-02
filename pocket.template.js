@@ -182,7 +182,7 @@ function send(data) {
   // Some operations return only receipts. A lost receipt can still mean
   // files changed, so invalidate other panels on uncertain outcomes too.
   const invalidate=["verifyCompleted","finishUpgrades","clearCompleted","deleteSaved","clearHistory",
-    "clearPending","forgetPending","cancelQueue","saveReviewDraft","skipRecovery","saveRecovery","resumeTicket","tagCandidate","submit","upgrade"].includes(data.op);
+    "clearPending","forgetPending","cancelQueue","resumeSite","saveReviewDraft","skipRecovery","saveRecovery","resumeTicket","tagCandidate","submit","upgrade"].includes(data.op);
   function changed(){
     if(canSignal) GM_setValue("queueChanged",newPageToken());
   }
@@ -854,7 +854,15 @@ header,.line,.buttons,.item{display:flex;align-items:center;gap:var(--space)}hea
 #jobs #entries .nextUp{color:var(--accent);font-weight:700}
 #jobs #entries .item.recent{background:#202c39;box-shadow:inset 3px 0 var(--accent);padding-inline:10px;border-radius:var(--radius)}
 #jobs #entries .item[aria-current=true]{outline:2px solid var(--fill);outline-offset:-2px;border-radius:var(--radius);padding-inline:10px}
-#queueSummary{display:flex;align-items:center;justify-content:space-between;gap:2px 8px;flex-wrap:wrap;margin-bottom:6px}
+#queueSummary{display:flex;align-items:center;justify-content:space-between;gap:8px;height:18px;margin-bottom:6px}
+#queueSummary small{min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-variant-numeric:tabular-nums}
+#queueState{flex:1}
+#recentText{max-width:40%}
+#queueTools{display:grid;grid-template-columns:auto minmax(0,1fr) auto}
+#queueTools button{white-space:nowrap;font-size:var(--secondary)}
+#queueTools>#resumeSaved{grid-column:3}
+#queueTools>#jumpRecent{grid-column:2;justify-self:start;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+#queueTools .actionCount{font-variant-numeric:tabular-nums}
 #resumeOthers{padding:var(--compact);font-size:var(--secondary);color:var(--accent);white-space:nowrap}
 #recentText{color:var(--accent)}
 #closePolicy{display:block;width:100%;font-size:var(--body);margin:6px 0}
@@ -1062,6 +1070,11 @@ button.actionButton:disabled{background:var(--well);color:var(--muted)}
 #reviewSelection [role=status]{order:1;flex:1 0 100%}
 #reviewToolbar .actionRow small{flex:1;min-width:0}
 #bulkProgress:empty{display:none}
+#reviewToolbar #bulkProgress,#upgradeStep{white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-variant-numeric:tabular-nums}
+#progressText{flex:1 1 8em;min-width:0}
+#progressNotice:not(:has(#progressAction:not([hidden]))) #progressText{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#reviewSelection #count{white-space:nowrap;font-variant-numeric:tabular-nums}
+#batchInfo{font-variant-numeric:tabular-nums}
 #upgradeProgress{margin:8px 0}
 #unverifiedNotice{display:flex;align-items:flex-start;gap:5px 8px;padding:5px 7px;margin-bottom:5px;border:1px solid #947343;background:#382d21;border-radius:var(--radius)}
 #unverifiedDetails{flex:1;min-width:0;margin:0}
@@ -1106,8 +1119,6 @@ header{flex-wrap:wrap;gap:var(--gap)}
 #preferences{flex:1 1 auto;min-height:80px;overflow:auto;scrollbar-gutter:stable;padding-right:4px;scroll-padding-block-start:3rem}
 .fixedControls{flex:none;max-height:45%;overflow:auto;scrollbar-gutter:stable;padding-right:4px;margin-bottom:var(--gap)}
 #settingsStatus>.line{justify-content:flex-start}
-#settingsStatus :is(#warning,#note){margin:0}
-#settingsStatus #note{padding:5px 7px}
 #online,#saved{display:inline;margin:0}
 #fixSetting,#checkDestination{flex:none;font-size:var(--secondary);padding:3px 6px}
 #settingsGroups>details,.candidateEntry{border:var(--outline);border-radius:var(--card-radius);background:var(--well)}
@@ -1136,8 +1147,7 @@ header{flex-wrap:wrap;gap:var(--gap)}
 .transferDetails>summary{font-size:var(--secondary)}
 .transferDetails>:not(summary){margin:5px 0 0 12px}
 .transferMeasurements:empty{display:none}
-#queueMaintenance button{display:block;margin-top:6px;max-width:100%;white-space:normal}
-#queueMaintenance small{display:block;margin-top:2px;color:var(--secondary-text)}
+
 #historyControls>summary small{display:inline;margin-left:6px}
 
 header .item{gap:var(--gap);margin:0;color:#d3deef}
@@ -1152,9 +1162,33 @@ header .item{gap:var(--gap);margin:0;color:#d3deef}
 nav{display:flex;align-items:stretch;gap:2px;background:#0c111b;padding:4px;border-radius:12px;margin:12px 0}
 nav button{flex:1;padding:8px 5px;font-size:var(--secondary);min-width:0}
 nav button[aria-pressed=true]{background:#283948}
-#notice{display:flex;flex-wrap:wrap;align-items:center;column-gap:var(--gap)}
-#note{flex:1;min-width:0;margin:10px 0;padding:8px 10px}
-#savedReviewActions:has(#mergeSavedReview:not([hidden])){flex-basis:100%;margin-bottom:8px}
+#statusBar{height:36px;flex:none;display:flex;align-items:center;gap:var(--gap);
+  border-top:var(--outline);padding-block-start:var(--gap)}
+#statusBar button{min-height:29px;border:1px solid var(--action-edge);padding:3px 7px}
+#statusButton{flex:1;min-width:0;display:flex;align-items:center;gap:6px;text-align:left}
+#statusIcon{flex:none;width:16px;text-align:center;font-size:var(--primary)}
+#statusBar[data-status-tone=error] #statusIcon{color:var(--error)}
+#statusBar[data-status-tone=pending] #statusIcon{color:var(--pending)}
+#statusBar[data-status-tone=active] #statusIcon{color:var(--measure)}
+#statusBar[data-status-tone=success] #statusIcon{color:var(--success)}
+#statusMessage{flex:1;min-width:0;font-size:var(--secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  font-variant-numeric:tabular-nums}
+#statusAnnounce{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#listButton{flex:none;white-space:nowrap;font-size:var(--secondary)}
+.statusPopover{width:min(360px,calc(var(--panel-width) - 26px));max-width:calc(100vw - 8px);
+  overflow:auto;overscroll-behavior:contain;padding:var(--space);scrollbar-gutter:stable}
+.statusPopover h2{font-size:var(--heading);margin:0;color:var(--accent)}
+.statusPopover button{width:auto;min-height:26px;background:var(--control);border:1px solid var(--action-edge);
+  margin-top:var(--gap)}
+.statusPopover small{padding:0}
+.statusPopover .statusGroup{border-top:var(--outline);padding-block:var(--space);margin-top:var(--gap)}
+.statusPopover .statusGroup:first-of-type:empty{display:none}
+.statusPopover .statusGroup>small+small{margin-top:var(--gap)}
+#statusErrors>div+div,#providerHolds>div+div,#queueMaintenance button:not(:first-child){margin-top:var(--space)}
+#providerHolds small{font-variant-numeric:tabular-nums}
+#unverifiedNotice button{margin-top:var(--gap)}
+#savedReviewActions{margin-bottom:var(--space)}
+#savedReviewMessage{flex:1 0 100%;color:var(--pending)}
 #savedReviewActions button{flex:auto}
 #savedReviewActions #mergeSavedReview{color:var(--accent)}
 #savedReviewActions #cancelSavedReview{flex:none;margin-left:auto}
@@ -1200,16 +1234,15 @@ section{display:flex;flex-direction:column}
 section>*{flex:none}
 #reviewPanel,#reviewContent,#queue,#queueContent{display:flex;flex-direction:column;flex:1 1 0;min-height:0}
 #reviewPanel,#queue{overflow:hidden}
-#reviewContent,#queueContent{overflow:auto}
+/* Keep the list's minimum height visible when upper controls need more room. */
+#reviewControls,#queueControls{flex:0 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain}
+#reviewControls:has(.fixedControls:not([hidden])){scroll-padding-block:var(--gap)}
 #completedTools{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--gap);margin-bottom:7px}
 #completedTools>*{font-size:var(--secondary);padding:5px 3px;min-height:30px;overflow-wrap:anywhere}
 #completedFilter{color:var(--selection);font-weight:650}
 #completedTools>select:not(:has(~ button:not([hidden]))){grid-column:1/-1}
 #jobContent{display:flow-root;flex:none;min-width:0}
-#panelMessages{display:contents}
-section:has(#done[aria-pressed=true]) #panelMessages{display:block;max-height:20%;overflow:auto}
 #openFolderHelp:not([hidden]),#openFolderPath:not([hidden]){max-height:15%;overflow:auto}
-#reviewContent>*,#queueContent>*{flex:none}
 #reviewContent #videoList,#queueContent #jobs{flex:1 1 0;min-height:75px}
 #videoContent>.line:first-of-type{margin-top:6px}
 :is(#folder,#temporaryFolder){width:100%;background:var(--input);color:white;border:var(--outline);border-radius:var(--radius);padding:8px;margin:6px 0}
@@ -1245,9 +1278,9 @@ nav button{flex:1 0 auto;padding-inline:4px}
 #warning,#compareNote,.match,.exclusion,#exitPolicy{color:var(--fill)}
 #openFolderPath{margin-bottom:7px}
 #warning,#compareNote{margin:4px 0}
-#batchInfo{display:flex;flex-wrap:wrap;gap:3px 9px;align-items:center;justify-content:space-between}
-#saveHelp{flex-basis:100%}
-#batchSize{flex:none;max-width:100%}
+#batchInfo{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 9px;align-items:center}
+#saveHelp,#batchInfo:has(#batchSize[hidden]) #destination{grid-column:1/-1}
+#batchSize{white-space:nowrap}
 #batchInfo:not(:has(>:not([hidden]))){display:none}
 /* Scroll expanded controls inside the lower bar so the list retains its own viewport. */
 .panelFooter{display:grid;align-content:start;gap:var(--gap);flex:none;
@@ -1258,17 +1291,14 @@ nav button{flex:1 0 auto;padding-inline:4px}
 section.short{padding:8px}
 section.short #tagline{display:none}
 section.short nav{margin-block:5px}
-section.short #note{margin-block:5px;padding:5px 7px}
 section.short #reviewToolbar{padding:4px 6px}
 section.short #reviewToolbar>.actionRow:has(>:not([hidden])){margin-block-start:5px}
 section.short #videoContent>#detection{margin-top:4px}
-section.short #reviewContent>.toolbar button{min-height:26px;padding-block:3px}
+section.short #reviewControls>.toolbar button{min-height:26px;padding-block:3px}
 section.short :is(#reviewContent #videoList,#queueContent #jobs){min-height:64px}
-/* Leave room for the second row of queue actions when events are expanded. */
-section.short #queue:has(#queueTools:not([hidden])) #queueFooter{max-height:min(100px,calc(var(--panel-height)*.22))}
 section.short #settingsGroups>details:not(:first-child){margin-top:5px}
 section.short #settingsGroups>details>summary{padding-block:5px}
-#destination{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#destination{grid-column:2;text-align:end;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 #batchInfo small{min-width:0}
 #comparePath{width:100%;background:var(--input);color:inherit;border:var(--control-outline);padding:8px;border-radius:var(--radius)}
 #comparisonList .item{font-size:var(--secondary);margin:8px 0}
@@ -1374,16 +1404,10 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <nav aria-label="TubePocket panels">
 <button id="videos">Videos</button><button id="work">Queue</button><button id="done">Completed</button><button id="settings">Settings</button>
 </nav>
-<div id="panelMessages"><small id="warning" role="alert" hidden></small>
-<div id="notice"><div id="note" role="status">Open a video or a playlist to start.</div>
 <div id="savedReviewActions" class="actionRow" hidden>
+<small id="savedReviewMessage" role="status"></small>
 <button id="mergeSavedReview" hidden>Merge into review</button><button id="replaceSavedReview" hidden>Replace review</button>
-<button id="cancelSavedReview">Cancel</button></div></div>
-<div id="unverifiedNotice" hidden>
-<details id="unverifiedDetails"><summary id="unverifiedSummary"></summary><div id="unverifiedTickets"></div></details>
-<button id="dismissUnverified">Dismiss notice</button>
-</div>
-</div>
+<button id="cancelSavedReview">Cancel</button></div>
 <div id="upgradeProgress" hidden>
 <small id="upgradeStep" role="status"></small>
 <div class="actionRow"><button id="skipUpgrade" hidden>Skip video</button><button id="stopUpgrades">Stop queueing</button></div>
@@ -1391,7 +1415,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <div id="firstPermission"></div>
 <label class="item" id="permission"><input type="checkbox" id="rights" disabled><span>I have permission for automated access and saving the files I choose.<small>Remember on this helper. Reset under Settings → Connection &amp; permissions.</small></span></label>
 <div id="reviewPanel">
-<div id="reviewContent">
+<div id="reviewContent"><div id="reviewControls">
 <div class="line toolbar"><button id="pasteGroup" title="In Firefox, right-click a tab group and copy its links">Paste links</button><button id="collect" aria-describedby="collectHelp">Collect tabs</button><button id="backToPage" hidden>Back to page</button><button id="refreshTabs" hidden>Refresh</button><button id="redetect" title="Check the page and recent playback for stream addresses without fetching media">Redetect</button><button id="scan" hidden>Review again</button><button id="reviewAllVideos" hidden>Review all videos</button></div>
 <small id="collectHelp" hidden></small>
 <div id="savedReviewDraft" class="fixedControls" hidden>
@@ -1464,6 +1488,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <option value="128">128 bytes</option><option value="64">64 bytes</option></select></label>
 <small>The final resolution or collision number can change the saved name.</small>
 </details>
+</div>
 </div>
 </div>
 <div id="videoList"><div id="videoContent">
@@ -1634,7 +1659,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <div class="settingsBody">
 <label class="item"><input id="retryHls" type="checkbox"><span>Retry with the site name after HTTP 412<span id="retrySegment" hidden> or 410</span>
 <small>Start without sharing. Retry once if a playlist returns 412<span id="segmentRule" hidden> or its first video segment on the same host returns 410 before any media arrives</span>. Only that host gets the HTTPS site name for subsequent requests for the stream, without a page path or cookies.</small></span></label>
-<label class="item"><input type="checkbox" id="diagnostics">Show private event log in Queue</label>
+<label class="item"><input type="checkbox" id="diagnostics">Show private helper events in Status</label>
 <label class="item"><input type="checkbox" id="debug" disabled><span>Save troubleshooting log for this page<small>Records qualities, choices and results in TubePocket-debug.log beside pocket.py. No uploads, URLs or titles. Recording stops on navigation.</small></span></label>
 <small id="debugUpgrade" hidden>Update the helper after the queue drains to enable logging.</small>
 <button id="clearDebug" disabled>Clear troubleshooting log</button>
@@ -1651,7 +1676,7 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 </div>
 </div>
 <div id="queue" hidden>
-<div id="queueContent">
+<div id="queueContent"><div id="queueControls">
 <div id="completedTools" hidden>
 <select id="completedFilter" aria-label="Filter completed downloads"></select>
 <button id="refreshCompleted">Refresh</button>
@@ -1660,7 +1685,6 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <div class="line toolbar" id="queueTools"><button id="pause">Pause queue</button><button id="jumpRecent" title="Jump to the latest batch" hidden>Show new</button><button id="resumeSaved" class="primaryAction" hidden>Resolve issues</button></div>
 <small id="openFolderPath" hidden></small><small id="openFolderHelp" role="status" hidden></small>
 <div id="queueSummary"><small id="queueState"></small><small id="recentText" hidden></small></div>
-<small id="spaceError" role="alert" hidden></small>
 <details id="pendingLine" open hidden>
 <summary id="pendingSummary">Saved queue (0)</summary>
 <div class="line toolbar">
@@ -1676,11 +1700,11 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <div id="waitingSelection" class="tagActions"><button id="waitingAll">Select all</button><button id="waitingNone">Select none</button>
 <small id="waitingSelected" role="status"></small></div><div id="waitingTagForm"></div>
 </details>
+</div>
 <div id="jobs"><div id="jobContent"><div id="entries"></div></div><div id="queueArt" class="panelArt" aria-hidden="true"></div></div>
 </div>
 <div id="rowMenu" popover="manual" role="group" aria-label="Queue actions"></div>
-<div id="queueFooter" class="panelFooter">
-<details id="log" hidden><summary>Recent helper events</summary><pre id="events"></pre></details>
+<div id="queueFooter" class="panelFooter" hidden>
 <details id="historyControls" hidden>
 <summary>Download history<small id="historyCount"></small></summary>
 <div class="line" id="historyReviewTools" hidden>
@@ -1696,13 +1720,42 @@ section.short #settingsGroups>details>summary{padding-block:5px}
 <small id="historyScope" hidden>Choose All to clear download history across every filter.</small>
 <small>Clears duplicate detection for this period. Saved files stay on disk.</small>
 </details>
-<details id="queueMaintenance"><summary>List maintenance</summary>
-
+</div>
+</div>
+<div id="statusBar">
+<button id="statusButton" popovertarget="statusDetails" aria-label="Status" aria-describedby="statusAnnounce" aria-expanded="false" aria-controls="statusDetails">
+<span id="statusIcon" aria-hidden="true">ⓘ</span><span id="statusMessage" aria-hidden="true">Open a video or a playlist to start.</span>
+<span class="disclosureMark" aria-hidden="true"></span></button>
+<button id="listButton" popovertarget="queueMaintenance" aria-expanded="false" aria-controls="queueMaintenance" hidden>List ▾</button>
+</div>
+<div id="statusAnnounce" role="status" aria-atomic="true"></div>
+<div id="statusDetails" class="statusPopover" popover role="group" aria-labelledby="statusHeading" tabindex="0">
+<h2 id="statusHeading">Status</h2>
+<div class="statusGroup" id="statusProblems">
+<small id="warning" hidden></small>
+<small id="spaceError" hidden></small>
+<div id="statusErrors"></div>
+</div>
+<div id="providerHolds" class="statusGroup"></div>
+<div id="unverifiedNotice" class="statusGroup" hidden>
+<details id="unverifiedDetails"><summary id="unverifiedSummary"></summary><div id="unverifiedTickets"></div></details>
+<button id="dismissUnverified">Dismiss notice</button>
+</div>
+<div class="statusGroup" id="statusContext">
+<small id="statusQueue"></small>
+<small id="statusProgress" hidden></small>
+<small id="note"></small>
+</div>
+<details id="log" class="statusGroup" hidden><summary>Recent helper events</summary><pre id="events"></pre></details>
+</div>
+<div id="queueMaintenance" class="statusPopover" popover role="group" aria-labelledby="listHeading" tabindex="0">
+<h2 id="listHeading">List maintenance</h2>
+<div class="statusGroup">
+<small id="listEmpty" hidden>No list actions available.</small>
 <button id="clear" disabled>Clear completed</button>
 <small id="clearHelp" hidden></small>
 <button id="cancelQueue" aria-describedby="cancelHelp" hidden>Cancel entire queue…</button>
 <small id="cancelHelp" hidden></small>
-</details>
 </div>
 </div>
 </section>
@@ -1718,22 +1771,174 @@ const liveSavedChoices=new Map();
 let autoChecked=false,directTouched=false,lastCheck=null,pageInput,reviewKey="",manualStream=false,fixedRendition=false;
 const pageOrigin=location.origin;
 let sharedPage="";
-const notices={videos:{text:$("note").textContent}};
+const notices={};
+const actionErrors=new Map();
 let savedReview;
 let resumeDialog;
 function renderNotice(){
   const active=savedReview && (page==="jobs" || page==="videos");
   const notice=notices[page];
   const message=active?savedReview.message:notice?.text||"";
+  setText($("note"),message || "");
   $("note").dataset.tone=active?"pending":notice?.tone||"";
-  $("note").textContent=message;
-  $("note").hidden=!message;
+  $("note").hidden=!message || active || notice?.tone==="error";
+  setText($("savedReviewMessage"),active?message || "":"");
   $("savedReviewActions").hidden=!active;
-  renderUnverifiedNotices();
+  renderStatus();
 }
 function note(message="",target=page,tone=""){
   notices[target]={text:message,tone};
+  if(tone==="error" && message){
+    const entry=actionErrors.get(message) || {text:message,count:0};
+    entry.count++;
+    actionErrors.set(message,entry);
+  }
   if(target===page) renderNotice();
+  else if(tone==="error") renderStatus();
+}
+function setText(node,text){
+  if(node.textContent!==text) node.textContent=text;
+}
+// The helper owns the countdown and hold revisions. The status label announces
+// changes in policy or activity once while the visual countdown follows polls.
+const holdLabels={rateLimited:"Rate limited",unavailable:"Site unavailable",refused:"Download refused",
+  pageRefused:"Source page refused access",missing:"Checking for a fresh media link"};
+const heldJobLabels={rateLimited:"Site cooldown",unavailable:"Site cooldown",refused:"Site cooldown",
+  pageRefused:"Site needs review",missing:"Checking source"};
+function holdTime(seconds){
+  const minutes=Math.floor(seconds/60),rest=seconds%60;
+  return [minutes && minutes+"m",rest && rest+"s"].filter(Boolean).join(" ");
+}
+function holdLabel(hold){
+  return hold.reason==="refused" && hold.manual?"Three downloads refused":holdLabels[hold.reason] || "Site on hold";
+}
+function renderProviderHolds(holds){
+  const list=$("providerHolds"), cached=new Map([...list.children].map(row=>[row.dataset.site,row]));
+  holds.forEach((hold,index)=>{
+    let row=cached.get(hold.site);
+    if(!row){
+      row=el("div");
+      row.dataset.site=hold.site;
+      const title=el("small","","pending"), details=el("small"), resume=el("button","Resume site");
+      resume.setAttribute("aria-label","Resume site · "+hold.site);
+      click(resume,async()=>{
+        const current=snapshot?.providerHolds?.find(item=>item.site===hold.site);
+        if(!online || !snapshot?.settings.rights || !current?.manual || row.resuming || current.revision!==row.revision) return;
+        const popup=$("statusDetails"), focused=shadow.activeElement===resume;
+        if(focused) popup.focus({preventScroll:true});
+        row.resuming=true;
+        resume.disabled=true;
+        try{await command({op:"resumeSite",site:current.site,revision:current.revision});}
+        finally{
+          row.resuming=false;
+          renderStatus();
+          if(focused && shadow.activeElement===popup && !resume.disabled && resume.checkVisibility())
+            resume.focus({preventScroll:true});
+        }
+      });
+      row.append(title,details,resume);
+    }
+    row.revision=hold.revision;
+    const [title,details,resume]=row.children;
+    const wait=holdTime(hold.remainingSeconds);
+    const recovery=!hold.attempt?"Automatic recovery":hold.reason==="missing"?"Automatic recovery · Attempt "+hold.attempt+" of 4":
+      hold.reason==="refused" || hold.reason==="pageRefused"?"Source check · "+hold.attempt+" of 3":
+      "Retry "+hold.attempt+" of 4";
+    setText(title,hold.site+" · "+holdLabel(hold));
+    setText(details,[
+      hold.manual?"Manual review required":recovery+(wait?" in "+wait:""),
+      hold.manual && wait && "Server wait · "+wait,
+      hold.waiting+" waiting",
+    ].filter(Boolean).join(" · "));
+    resume.hidden=!hold.manual;
+    resume.disabled=!online || !snapshot?.settings.rights || row.resuming || !hold.revision;
+    if(list.children[index]!==row) list.insertBefore(row,list.children[index] || null);
+    cached.delete(hold.site);
+  });
+  for(const row of cached.values()){
+    if(row.contains(shadow.activeElement)) $("statusDetails").focus({preventScroll:true});
+    row.remove();
+  }
+  list.hidden=!holds.length;
+}
+function renderStatusErrors(){
+  const list=$("statusErrors");
+  const cached=new Map([...list.children].map(row=>[row.message,row]));
+  for(const [message,entry] of actionErrors){
+    let row=cached.get(message);
+    if(!row){
+      row=el("div");
+      row.message=message;
+      const text=el("small",message,"error"), dismiss=el("button","Dismiss error");
+      click(dismiss,()=>{
+        actionErrors.delete(message);
+        for(const [target,notice] of Object.entries(notices))
+          if(notice.tone==="error" && notice.text===message) delete notices[target];
+        $("statusDetails").focus({preventScroll:true});
+        renderNotice();
+      });
+      row.append(text,dismiss);
+      list.append(row);
+    }
+    setText(row.firstElementChild,entry.text+(entry.count>1?" · "+entry.count+" occurrences":""));
+    cached.delete(message);
+  }
+  for(const row of cached.values()) row.remove();
+  return [...actionErrors.values()];
+}
+function renderStatus(){
+  const warning=$("warning");
+  const state=online?snapshot:null;
+  const blocked=state?.paused && state.jobs.find(item=>item.spaceError);
+  $("spaceError").hidden=!blocked;
+  if(blocked) setText($("spaceError"),"#"+blocked.number+" · "+blocked.spaceError+". Resolve the issue, then resume the queue.");
+  const errors=renderStatusErrors();
+  $("statusProblems").hidden=warning.hidden && !blocked && !errors.length;
+  const holds=state?.providerHolds || [];
+  renderProviderHolds(holds);
+  const diagnostics=!!state?.settings?.diagnostics;
+  $("log").hidden=!diagnostics;
+  if(!diagnostics) $("log").open=false;
+  setText($("events"),diagnostics?(state.events || []).join("\n") || "No recent events":"");
+  renderUnverifiedNotices();
+
+  const saved=savedReview && (page==="jobs" || page==="videos");
+  const progress=page==="videos" && $("progressText").textContent;
+  const reviewProgress=page==="videos" && [progress,...["upgradeStep","bulkProgress"].map(id=>
+    !$(id).closest("[hidden]") && $(id).textContent)].filter(Boolean).join(" · ");
+  $("statusProgress").hidden=!reviewProgress;
+  setText($("statusProgress"),reviewProgress || "");
+  const decision=!!(progress && !$("progressAction").hidden);
+  const ordinary=notices[page];
+  const activity=state?.jobs?.some(item=>!item.retry && !["Queued","Paused"].includes(item.state));
+  const attention=state?.queueRecovery && state.attentionCount || 0;
+  const required=decision?progress.replace("⚠ ",""):saved && savedReview.message ||
+    state?.settings && !state.settings.rights && "Permission needed · See Settings" ||
+    attention && attention+(attention===1?" download needs":" downloads need")+" review · See Queue" ||
+    state?.pending?.length && "Saved choices need review · See Queue" ||
+    !$("unverifiedNotice").hidden && $("unverifiedSummary").textContent;
+  const globalError=blocked?"Download storage issue":!warning.hidden && warning.dataset.tone==="error" && warning.textContent;
+  const hold=holds.find(item=>item.manual) || holds[0];
+  const wait=hold && holdTime(hold.remainingSeconds);
+  const errorSummary=errors.length>1?errors.length+" errors · "+errors.at(-1).text:
+    errors.length?errors[0].text+(errors[0].count>1?" ("+errors[0].count+" occurrences)":""):"";
+  const idle=page==="videos"?"Open a video or a playlist to start.":page==="jobs"?$("statusQueue").textContent || "Queue idle":
+    page==="completed"?"Completed downloads":"Settings saved automatically";
+  const [tone,label,announcement]=globalError || errorSummary?["error",globalError || errorSummary,globalError || errors.at(-1).text]:
+    required?["pending",required,decision?"Review action required":saved?"Reviewing saved choices":required]:
+    hold?["pending",hold.site+" · "+(wait && !hold.manual?holdLabel(hold)+" · "+wait:holdLabel(hold))+
+      (holds.length>1?" · "+(holds.length-1)+" more":""),hold.site+" · "+holdLabel(hold)+(hold.manual?" · Manual review required":"")]:
+    reviewProgress?["active",reviewProgress,"Review in progress"]:
+    ordinary?.text && (scanning || busy || submitting) && page==="videos"?["active",ordinary.text,"Review in progress"]:
+    activity?["active",$("statusQueue").textContent || "Downloads active","Downloads active"]:
+    !warning.hidden?["pending",warning.textContent,warning.textContent]:
+    ordinary?.text && ordinary.tone!=="error"?[ordinary.tone || "info",ordinary.text,ordinary.text]:
+    ["info",idle,idle];
+  const bar=$("statusBar");
+  bar.dataset.statusTone=tone;
+  setText($("statusIcon"),({error:"⚠",pending:"⚠",active:"↻",success:"✓"})[tone] || "ⓘ");
+  setText($("statusMessage"),label);
+  setText($("statusAnnounce"),announcement);
 }
 function el(tag,text="",tone){
   const node=document.createElement(tag);
@@ -2183,6 +2388,9 @@ function placePanel(){
   box.style.setProperty("right",right,"important");
   box.style.setProperty("top",y,"important");
   box.style.setProperty("bottom",bottom,"important");
+  for(const [trigger,popup] of statusPopovers()){
+    if(popup.matches(":popover-open")) positionStatusPopover(trigger,popup);
+  }
 }
 window.addEventListener("resize",placePanel);
 function enableDrag(handle,adjust,reset,keys){
@@ -2253,10 +2461,12 @@ function displayState(){
   for(const job of jobs) count(job.userCancelled?"cancelled":job.retry?"failed":job.state==="Paused"?"paused":
     job.state==="Queued"?"waiting":"active");
   count("to review",state?.pending?.length);
-  const summary=Array.from(counts,([label,n])=>n+" "+label).join(" · ");
+  const summary=["active","waiting","paused","failed","cancelled","to review"].filter(label=>counts.has(label))
+    .map(label=>counts.get(label)+" "+label).join(" · ");
   const status=state?(state.paused?"Queue paused · ":"")+(summary||"Queue idle"):$("online").textContent;
-  $("panelState").textContent=$("queueState").textContent=status;
+  for(const id of ["panelState","queueState","statusQueue"]) setText($(id),status);
   $("queueState").hidden=page!=="jobs" || !state;
+  $("queueState").title=status;
   const helper=state?.onDemand?"On demand":"Manual startup";
   $("helperState").textContent=state?helper+" · "+status:"Helper status unknown";
   const exit={keep:"Keep downloading until the queue drains.",pause:"Pause transfers and hold waiting items.",
@@ -2271,7 +2481,7 @@ function displayState(){
     state.browserHold && "Waiting for Firefox",state.paused && page!=="jobs" && "Queue paused",
     $("saved").textContent==="Unsaved" && "Unsaved settings"]:[$("online").title||status];
   const message=problems.filter(Boolean).join(" · ");
-  const problem=!state || state.sessionError || state.pendingError || state.historyError || state.temporaryStorage?.error || state.destination.error || settingErrors.size;
+  const problem=!state || scriptMismatch(state) || state.sessionError || state.pendingError || state.historyError || state.temporaryStorage?.error || state.destination.error || settingErrors.size;
   $("warning").dataset.tone=problem?"error":"pending";
   $("online").dataset.tone=!state?"error":state.settings.rights?"success":"pending";
   const queueTone=!state?"unavailable":counts.has("failed")?"error":
@@ -2279,6 +2489,7 @@ function displayState(){
   for(const id of ["panelState","queueState","helperState"]) $(id).dataset.tone=queueTone;
   if($("warning").textContent!==message) $("warning").textContent=message;
   $("warning").hidden=!message;
+  renderStatus();
 }
 function panelState() {
   placePanel();
@@ -2296,17 +2507,12 @@ function panelState() {
   $("reviewPanel").hidden=page!=="videos";
   const settings=page==="settings";
   $("settingsStatus").hidden=$("preferences").hidden=!settings;
-  // Keep Settings validation beside its corrective actions and reuse the live messages.
-  const messages=$(settings?"settingsStatus":"panelMessages");
-  if($("notice").parentElement!==messages){
-    if(settings) messages.append($("warning"),$("notice"));
-    else messages.prepend($("warning"),$("notice"));
-  }
   settingsFilenameEditor(settings);
   $("queue").hidden=page!=="jobs" && page!=="completed";
   $("pause").hidden=page!=="jobs";
   const completed=page==="completed";
-  $("historyControls").hidden=$("completedTools").hidden=!completed;
+  $("queueFooter").hidden=$("historyControls").hidden=$("completedTools").hidden=!completed;
+  $("listButton").hidden=!completed && page!=="jobs";
   $("queueTools").hidden=completed;
   openFolderControls();
   for(const [id,name] of Object.entries({videos:"videos",work:"jobs",done:"completed",settings:"settings"}))
@@ -2320,8 +2526,9 @@ function switchPanel(name,ticket){
   menu.hidePopover();
   $("reviewFilters").hidePopover();
   $("reviewActions").hidePopover();
+  closeStatusPopovers();
   if((page==="completed")!==(name==="completed"))
-    $("queueContent").scrollTop=$("jobs").scrollTop=0;
+    $("queueControls").scrollTop=$("jobs").scrollTop=0;
   page=name;
   renderNotice();
   panelState();
@@ -2673,8 +2880,9 @@ async function flush() {
     else saveStatus("Saved","success");
     displayState();
     if(!dirty.size){
-      if(notices.settings?.text.startsWith("Unsaved · ")) note("","settings");
-      if(notices[page]?.text.startsWith("Unsaved · ")) note("");
+      for(const message of actionErrors.keys()) if(message.startsWith("Unsaved · ")) actionErrors.delete(message);
+      for(const [target,notice] of Object.entries(notices))
+        if(notice.text.startsWith("Unsaved · ")) note("",target);
     }
   }).catch(error=>{
     const name=/^([a-zA-Z]+) received /.exec(error.message)?.[1];
@@ -4575,6 +4783,8 @@ function showBulkActions(){
   if($("bulkProgress").textContent!==text) $("bulkProgress").textContent=text;
   $("bulkProgress").hidden=!running && !issues && !incomplete && !active?.cancelled;
   $("bulkProblems").hidden=!issues;
+  $("bulkProgress").title=text;
+  renderStatus();
 }
 async function checkDuplicates(forUpgrades=false,work=duplicateWork(forUpgrades)){
   if(fileCheckIssue() || !snapshot?.candidateInspection || !work.length) return;
@@ -7924,13 +8134,14 @@ function decisionFor(items){
   }));
   const offers=bulkOffers().filter(o=>relevant.has(o.row));
   const decisions=[];
-  if(destinations) decisions.push({count:destinations,label:"Resolve destinations",reason:"need a destination",
+  if(destinations) decisions.push({count:destinations,label:"Resolve destinations",reason:destinations===1?"video needs a destination":"videos need a destination",
     open:()=>resolveConflicts(items)});
-  if(matches) decisions.push({count:matches,label:"Confirm matches",reason:"possible duplicate matches need confirmation",
+  if(matches) decisions.push({count:matches,label:"Confirm matches",
+    reason:matches===1?"possible duplicate needs confirmation":"possible duplicates need confirmation",
     open:()=>reviewFilenameMatches(items)});
-  if(uncertain.length) decisions.push({count:uncertain.length,label:"Review shared matches",reason:"share an older copy",
+  if(uncertain.length) decisions.push({count:uncertain.length,label:"Review shared matches",reason:uncertain.length===1?"video shares an older copy":"videos share an older copy",
     open:()=>showBlockedCard(uncertain[0])});
-  if(offers.length) decisions.push({count:offers.length,label:"Review upgrades",reason:"upgrades need approval",
+  if(offers.length) decisions.push({count:offers.length,label:"Review upgrades",reason:offers.length===1?"upgrade needs approval":"upgrades need approval",
     open:()=>confirmBulkUpgrades(items)});
   return decisions;
 }
@@ -7950,7 +8161,7 @@ function showProgress(request,decisions,background,ready){
   const [decision,next]=decisions;
   nextDecision=decision;
   const box=$("progressNotice"),step=$("progressAction");
-  box.hidden=!decision && !request && !background;
+  box.hidden=!decision && !request;
   const title=decision?"⚠ Action required":background?"In progress":"";
   $("progressText").dataset.tone=decision?"pending":"";
   const progress=request?"Download requested · "+ready+" of "+request.cards.length+" ready":"";
@@ -7968,6 +8179,8 @@ function showProgress(request,decisions,background,ready){
   $("cancelRequest").hidden=!request;
   $("requestDownload").hidden=true;
   if(request && reviewFilter!=="upgrades") $("save").disabled=true;
+  $("progressText").title=text;
+  renderStatus();
 }
 async function progressReview(){
   if(downloadRequest && !downloadRequest.sending && !upgradeBatch && !validRequest(downloadRequest))
@@ -7976,6 +8189,8 @@ async function progressReview(){
       reviewAccessIssue() || current!==location.href)) upgradeRequest=null;
   if(!permittedReview() || !snapshot.reviewRecovery || snapshot.candidateInspection===undefined){
     $("progressNotice").hidden=$("requestDownload").hidden=$("cancelRequest").hidden=true;
+    setText($("progressText"),"");
+    renderStatus();
     return;
   }
   const request=downloadRequest,items=request?.cards || displayedRows();
@@ -8529,7 +8744,8 @@ click($("dismissUnverified"),()=>{
   for(const fold of $("unverifiedTickets").children) dismissedUnverifiedNotices.add(fold.dataset.ticket);
   $("unverifiedDetails").open=false;
   renderUnverifiedNotices();
-  $(page==="jobs"?"work":page==="completed"?"done":"videos").focus({preventScroll:true});
+  renderStatus();
+  $("statusDetails").focus({preventScroll:true});
 });
 function queueFocus(target){
   const active=shadow.activeElement;
@@ -8574,8 +8790,8 @@ function queueSource(item,completed=false){
 }
 function renderQueue(){
   if(!snapshot) return;
-  const {jobs:work,completed,events}=snapshot;
-  renderUnverifiedNotices();
+  const {jobs:work,completed}=snapshot;
+  renderStatus();
   const done=page==="completed";
   const shown=done?visibleCompleted():work;
   if(done) completedFilters.forEach(([,label,match],i)=>{
@@ -8602,6 +8818,7 @@ function renderQueue(){
     $(id).setAttribute("aria-label",label+suffix);
   }
   const options=queueOptions(snapshot);
+  const listFocus=shadow.activeElement;
   const recovering=page==="jobs" && options.attention>0 && !privateWindow();
   $("resumeSaved").hidden=!recovering;
   if(recovering) actionCount($("resumeSaved"),options.attention);
@@ -8651,12 +8868,6 @@ function renderQueue(){
   if($("queue").hidden){validateSourceMenu();return;}
   $("pause").textContent=snapshot.paused?"Resume queue":"Pause queue";
   $("pause").setAttribute("aria-pressed",snapshot.paused);
-  const blocked=work.find(item=>item.spaceError);
-  $("spaceError").hidden=page!=="jobs" || !snapshot.paused || !blocked;
-  if(!$("spaceError").hidden){
-    const text="#"+blocked.number+" · "+blocked.spaceError+". Resolve the issue, then resume the queue.";
-    if($("spaceError").textContent!==text) $("spaceError").textContent=text;
-  }
   const count=snapshot.seenCount ?? Object.keys(snapshot.seen).length;
   $("historyCount").textContent=count+" unique video"+(count===1?"":"s")+" remembered";
   const history=snapshot.historyReviewCounts;
@@ -8691,7 +8902,7 @@ function renderQueue(){
   const {removable,active}=options;
   const clearLabel=removable.length?clearQueueLabel(removable)+" ("+removable.length+")":"";
   $("clear").hidden=!done && !options.clear;
-  $("queueMaintenance").hidden=!done && $("clear").hidden && $("cancelQueue").hidden;
+  $("listEmpty").hidden=!$("clear").hidden || !$("cancelQueue").hidden;
   const kept=[];
   if(active) kept.push(active+" active or paused "+(active===1?"download":"downloads"));
   if(pending.length) kept.push("saved choices");
@@ -8703,16 +8914,21 @@ function renderQueue(){
   if(done) $("clear").removeAttribute("data-queue");
   else $("clear").setAttribute("data-queue","");
   $("clear").disabled=!online || (done?!shown.length:!snapshot.canClearInactive || !removable.length);
+  const listMenu=$("queueMaintenance");
+  if(listFocus && listMenu.contains(listFocus) && (listFocus.hidden || listFocus.disabled))
+    listMenu.focus({preventScroll:true});
   const target=$("entries"),focus=queueFocus(target);
   const previous=$("jobs").scrollTop;
-  const first=work.find(j=>j.state==="Queued");
+  const first=work.find(j=>j.state==="Queued" && !j.holdReason);
   const attempts=[...inQueue.values()];
   const recent=attempts.filter(j=>j.recent);
   $("queueSummary").hidden=page!=="jobs";
   $("jumpRecent").hidden=$("recentText").hidden=page!=="jobs" || !recent.length;
   if(!$("recentText").hidden){
     const label=recent.length===1?"Latest · #"+recent[0].number:"Latest "+recent.length;
-    $("recentText").textContent=label+" · "+(attempts.indexOf(recent[0])+1)+" of "+attempts.length;
+    const position=label+" · "+(attempts.indexOf(recent[0])+1)+" of "+attempts.length;
+    setText($("recentText"),position);
+    $("recentText").title=position;
   }
   $("resumeOthers").hidden=page!=="jobs" || !snapshot.solo;
   const list=[];
@@ -8724,7 +8940,7 @@ function renderQueue(){
     const nextUp=queued && first===item;
     const key=done?completedKey(item):item.ticket;
     const cached=old.get(key);
-    const stamp=queued?[item.id,item.sourcePage,item.originalPage,nextUp,item.recent,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
+    const stamp=queued?[item.id,item.sourcePage,item.originalPage,nextUp,item.recent,item.holdReason,online,!!snapshot.solo,!!snapshot.browserHold,!!snapshot.canStartNow,item.partialBytes,
       selectingTags,waitingTagTickets.has(item.ticket),selectingTags?JSON.stringify(item.tags):""].join("/"):null;
     const {received,total,projectedBytes,projectedVideoBytes,segmentsDone,bps,idle,transferDiagnostics:measurements,...transferFields}=item;
     const completedStamp=page==="completed"?JSON.stringify([item,online,snapshot.settings.rights,snapshot.manualVerification,snapshot.finishUpgrades]):null;
@@ -8751,7 +8967,8 @@ function renderQueue(){
     const unverified=needsVerification(item) || item.unverifiedPath;
     const recoveryStatus=page==="jobs" && !item.retry && item.state!=="Paused" && item.recoveryStatus;
     const processing=processingLabels[item.stage];
-    const state=processing || recoveryStatus || (unverified?"Unverified":nextUp?"Next up":item.state);
+    const held=queued && heldJobLabels[item.holdReason];
+    const state=processing || recoveryStatus || (held?"Waiting · "+held:unverified?"Unverified":nextUp?"Next up":item.state);
     const hideMetrics=["waiting","checking","retaining"].includes(item.recoveryStage) ||
       !item.recoveryStage && item.state==="Checking alternatives";
     let quality=item.height?item.height+"p":"Unknown height";
@@ -9042,8 +9259,6 @@ function renderQueue(){
   });
   restoreQueueFocus(focus,list);
   $("jobs").scrollTop=previous;
-  $("log").hidden=page!=="jobs" || !snapshot.settings.diagnostics;
-  $("events").textContent=events.join("\n")||"No recent events";
   validateSourceMenu();
 }
 for(const [id,name] of Object.entries({videos:"videos",work:"jobs",done:"completed",settings:"settings"}))
@@ -9374,6 +9589,31 @@ function bindDisclosure(trigger,navigateButtons=false){
 }
 for(const id of ["dismiss","positionMenu"]) bindDisclosure($(id));
 for(const id of ["reviewFilterButton","reviewActionButton"]) bindDisclosure($(id),true);
+function statusPopovers(){
+  return [$("statusButton"),$("listButton")].map(button=>[button,button.popoverTargetElement]);
+}
+function positionStatusPopover(trigger,popup){
+  const row=$("statusBar").getBoundingClientRect(), anchor=trigger.getBoundingClientRect();
+  popup.style.right=Math.max(4,innerWidth-(popup.id==="queueMaintenance"?anchor.right:row.right))+"px";
+  popup.style.bottom=Math.max(4,innerHeight-row.top+4)+"px";
+  popup.style.maxHeight=Math.max(0,Math.min(row.top-8, panel.clientHeight*.65))+"px";
+}
+function closeStatusPopovers(){
+  for(const [,popup] of statusPopovers()) popup.hidePopover();
+}
+for(const [trigger,popup] of statusPopovers()){
+  popup.onbeforetoggle=event=>{
+    const open=event.newState==="open";
+    trigger.setAttribute("aria-expanded",String(open));
+    if(open) positionStatusPopover(trigger,popup);
+  };
+  for(const element of [trigger,popup]) element.addEventListener("keydown",event=>{
+    if(event.key!=="Escape" || !popup.matches(":popover-open")) return;
+    event.preventDefault();
+    popup.hidePopover();
+    trigger.focus({preventScroll:true});
+  });
+}
 function stickyControls(enabled){
   const blocked=hostDismissed();
   $("sticky").checked=enabled;
@@ -9407,6 +9647,7 @@ function minimize(){
   $("positionMenuActions").hidePopover();
   $("reviewFilters").hidePopover();
   $("reviewActions").hidePopover();
+  closeStatusPopovers();
   menu.hidePopover();
   monitorPlayback(false);
   $("dismissActions").hidePopover();

@@ -585,10 +585,12 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             jobs.append(dict(id='flagged',ticket='000000000000001a',number=3,title='Unverified fixture',
                 state=f'Unverified · Audio ended early · Kept at {flagged}',height=720,unverifiedPath=flagged,retry=True))
             until(lambda:js("return $('unverifiedSummary').textContent==='2 unverified files kept'"))
+            click('statusButton')
             click('unverifiedSummary')
             clickNode('#unverifiedTickets details:last-child > summary')
             assert js("return $('unverifiedDetails').open && $('unverifiedTickets').innerText.includes('Audio ended early')")
             click('dismissUnverified')
+            click('statusButton')
             assert js("return $('unverifiedNotice').hidden && $('entries').lastElementChild.querySelector('.unverifiedWarning')")
             recovered.extend(dict(id=f'saved-{index}',height=720) for index in range(12))
             until(lambda:js("return $('pendingSummary').textContent==='Saved queue (12)'"))

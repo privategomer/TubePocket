@@ -31,7 +31,7 @@ The paired script contains a key for the local helper. Keep the script and priva
 2. If a player needs interaction, play the video and choose **Redetect**. If several sources match, use the manual choices shown in Videos. Choose **Best available** or a listed **Quality**. Check a lower or unknown quality individually to override your configured minimum
 3. Expand **Filename & destination** and check the output path. Choose **Download** and follow the resulting job in [Queue](#manage-the-queue)
 
-![Videos panel with Live at Pompeii, the quality control and the download action](images/video.png)
+![Videos panel with Coastal Lights, the quality control and the download action](images/video.png)
 
 [Video detection, playback and quality reference](#review-and-media)
 
@@ -104,11 +104,14 @@ Private windows are excluded. See [tab collection troubleshooting](troubleshooti
 1. Open **Queue**. Check the ordering and use a waiting row’s reorder controls to move it. Use **Pause queue** to stop work temporarily or **Pause** for a single transfer
 2. Expand the transfer details for more information about the selected quality, destination and HLS segments. Open **Diagnostics** for timing, source checks and refresh details when available. A tilde before the total indicates an estimate
 3. Use **Resume** or **Resume queue** for paused work. Use **Restart** on a failed transfer when you want to start again. Use **Open source** to revisit the page when TubePocket has a verified address
-4. After an interruption, choose **Resolve issues (N)**. Check saved choices, their destinations and any removals, then choose **Start selected**
+4. Select the message at the bottom of any tab to open **Status**. Check the affected site, wait time and number of waiting downloads. Leave the queue running during automatic recovery
+5. When a site needs manual review, check that you still have permission and the site is available. Choose **Resume site** in **Status**. For failed downloads or saved choices needing confirmation, choose **Queue → Resolve issues (N)**. Review destinations and any removals before choosing **Start selected**
 
 ![Queue showing bytes, speed and ETA on one line for direct and HLS transfers](images/queue.png)
 
 ![Expanded transfer details showing a previous link failure under Diagnostics](images/diagnostics.png)
+
+![Status showing which site is waiting, when the helper will retry and where to resume a site after review](images/status.png)
 
 [Queue ordering, retries and retained choices](#queue-and-recovery)
 
@@ -118,7 +121,7 @@ Private windows are excluded. See [tab collection troubleshooting](troubleshooti
 2. If TubePocket retained a playable file with a warning, read the reason. Watch the file before choosing any manual acceptance action. Check **Finish upgrades** for originals still needing attention
 3. Expand **Download history** and choose **Review unverified** or **Finish upgrades** for older results or cleared cards. To delete a recent save, choose **Actions → Delete from disk…** and verify which media and sidecar will be removed. Use **Clear history** to forget records while keeping your files
 
-![Completed showing More saved with tags embedded and La Vallée with an unverified warning](images/completed.png)
+![Completed showing Sky Study saved with tags embedded and Lake Study with an unverified warning](images/completed.png)
 
 ![Review unverified dialog with an unchecked save, an Open file button and the permanent removal count](images/verify.png)
 
@@ -298,6 +301,16 @@ The removal survives later review edits, including changes to the value of a rem
 
 ## Queue and recovery
 
+### When a site stops responding
+
+If a site refuses a download or asks for a wait, TubePocket holds new starts for that site. Other transfers can finish, and eligible downloads from other sites can use the free slots. Held items count as waiting. Moving one to the front, choosing **Now** or **Solo**, or submitting it from another tab cannot skip the wait.
+
+Open **Status** at the bottom of any tab to see all affected sites and full messages. Scroll inside the popup for longer messages. Press Escape to return to the button. **Dismiss error** clears a message without cancelling a download. The **List** button next to Status offers actions for the current Queue or Completed list.
+
+After a cooldown, one download tests the site. A successful recovery restores normal concurrency. A server can request a longer wait, even after you choose **Resume site**. A queue pause still applies. [Check the wait times and what each HTTP response means](troubleshooting.md#automatic-download-recovery).
+
+### Failed downloads and saved choices
+
 1. In a normal Firefox window, choose **Queue → Resolve issues (N)**. The count covers failed transfers, interrupted work and saved choices needing confirmation. The button disappears when none remain. Running, scheduled, held, deliberately paused, completed and cancelled jobs stay out of the dialog
 2. **Queue items needing attention** checks receipts, sources, qualities, destinations and file matches. Eligible items start checked. Your Videos review stays in place
 3. Check the selection and permanent removal count. Clear any items you want to leave for later. Where offered, choose a folder, confirm a changed quality or clear the removal option to keep originals. Choose **Start selected** to run the checked items. Other jobs can stay paused
@@ -308,7 +321,7 @@ For example, if you approve 100 upgrades and submission stops after 37 reach Que
 
 A running helper can reuse eligible partial data. When the helper exits, it discards partial data and retry tickets. After restart the helper needs fresh approval and transfers start from the beginning. Before returning to an older build, finish any recoveries you need. An older helper can drop newer upgrade and destination details when it saves the queue.
 
-Each tab keeps its lower controls in view below the artwork. Scroll the lower bar to reach expanded options on a short panel. Completed filters, upgrade actions and the folder button stay at the top.
+The status row stays in place as messages change. Scroll the list independently. On a short panel you can also scroll expanded controls above the status row. Completed filters, upgrade actions and the folder button stay at the top.
 
 After the last byte or stream segment arrives, the next waiting transfer can start during assembly, verification, tagging or saving. TubePocket allows up to two extra jobs for processing, or one with a single download slot. A replacement transfer gets priority when a slot opens. **Transfer details** shows transfer, processing and recovery times.
 
@@ -325,8 +338,8 @@ After a group submission, return to **Videos** to continue the same playlist, pa
 - **Restart** starts a failed stream from the beginning. When the stream review has expired, a link returned HTTP 404 or 410, or all segments arrived but the save failed, TubePocket checks the saved public page for fresh sources first. You can leave the original tab closed
 - **Open source** on a Queue, recovery or Completed row returns to a matching tab, offers a choice when several match, or opens the verified page in a new tab. **Source page unavailable** means there is no safe page for this item. Right-click the link and choose **Copy URL** to copy that page without opening it. If Firefox blocks clipboard access, press **Ctrl+C** on the selected address
 - Drag waiting rows to reorder them. **Download… → Now** can start one job even when the queue is paused
-- **List maintenance → Cancel entire queue** stops active and paused work, clears waiting, cancelled and failed attempts, and forgets saved queue choices across tabs. Check the counts before confirming. Partial downloads are discarded. Completed files, originals and your Videos review stay in place
-- To keep active transfers and saved choices, expand **List maintenance**. The clear button names the waiting jobs or past attempts it will remove and shows what stays. When clearing would cancel the same jobs as **Cancel entire queue**, only one action appears. If every attempt is cancelled, choose **Clear cancelled attempts**. You can also restart an individual cancelled attempt before clearing it
+- **Queue → List → Cancel entire queue** stops active and paused work, clears waiting, cancelled and failed attempts, and forgets saved queue choices across tabs. Check the counts before confirming. Partial downloads are discarded. Completed files, originals and your Videos review stay in place
+- To keep active transfers and saved choices, open **Queue → List**. The clear button names the waiting jobs or past attempts it will remove and shows what stays. When clearing would cancel the same jobs as **Cancel entire queue**, only one action appears. If every attempt is cancelled, choose **Clear cancelled attempts**. You can also restart an individual cancelled attempt before clearing it
 - **Edit waiting tags** applies to the waiting jobs you select. Choose **Select all** or **Select none** to change the current selection. Jobs that join later stay unchecked. **Merge** adds tags and updates matching keys. **Replace** sets the entire list, including an empty list. **Remove** matches exact, case-sensitive tags and complete `key=value` pairs. If a selected ticket has started or left the queue, select the waiting jobs again
 - **Reset waiting tags** restores each selected job’s tags at queue entry, including any review edits. Its approved folder stays fixed. A helper restart retains the effective tags and ends the previous ticket’s reset history
 - **Simultaneous downloads** starts at two videos. **Queue & speed → Advanced → Stream segments per video** starts at two requests per stream. **Speed limit (KiB/s)** limits all transfers together. Zero means unlimited
@@ -343,7 +356,7 @@ Expand the transfer and open **Diagnostics** to see the active track, reader cou
 
 For a stream, **Diagnostics** can identify a missing video or audio segment. A listed resolution means the page advertises it. If the server cannot deliver the segments, try **Restart** for a fresh source or review another available quality.
 
-After submission, the helper can renew expired media links even with the original tab closed. It returns to the validated public page, checks the identity and tries up to two refreshes. An automatic choice can move up or down within the current minimum and duplicate rules. For a fixed resolution, the helper can switch between a direct file and HLS at the same resolution. If it cannot confirm that resolution, it stops. Older explicit HLS audio approvals also remain fixed and must still be available. The destination, edited tags and ticket stay with the job. Check **Queue** for progress and **Completed** for the selected replacement. A change of media can require restarting a partial download.
+After submission, the helper can renew expired media links even with the original tab closed. For missing media (HTTP 404 or 410), it can check the approved public page up to four times within five minutes. It checks the video identity before using a fresh source. An automatic choice can move up or down within the current minimum and duplicate rules. For a fixed resolution, the helper can switch between a direct file and HLS at the same resolution. If it cannot confirm that resolution, it stops. Older explicit HLS audio approvals also remain fixed and must still be available. The destination, edited tags and ticket stay with the job. Check **Queue** for progress and **Completed** for the selected replacement. TubePocket checks the playlist and saved segments before reusing a stream. A direct file needs the same address, a matching file validator and an exact byte range. A change of media can require restarting a partial download.
 
 If assembly or timing verification fails, the helper can use the remaining refresh attempts to check other sources for the same video. It prefers the same resolution and honors fixed choices. Automatic quality can change within your minimum and duplicate rules. The ticket, folder and tag edits stay with the job. Check **Queue** and **Completed** to see whether the helper corrected timestamps, verified a difference in the original tracks or used another source.
 
@@ -369,7 +382,7 @@ Queue shows elapsed time for the current step and progress during copying. Expan
 
 Both save options use the ordinary filename pattern, measured resolution, length limit and collision numbering. They use your metadata and source URL preferences. If embedding cannot preserve the playable media, the helper keeps the decoded original. Existing separately saved files keep their names.
 
-For example, after a verified 720p save, an unverified 1080p save can appear in Completed with a warning while the highest verified quality stays 720p. The original survives, even if you approved removal for a verified upgrade. An unverified save never automatically closes its source tab. Expand the unverified notice for individual tickets. **Dismiss notice** hides the summary and leaves the results available.
+For example, after a verified 720p save, an unverified 1080p save can appear in Completed with a warning while the highest verified quality stays 720p. The original survives, even if you approved removal for a verified upgrade. An unverified save never automatically closes its source tab. Open **Status** and expand the unverified notice for individual tickets. **Dismiss notice** hides the summary and leaves the results available.
 
 ### Accept a saved video after watching it
 
@@ -397,7 +410,7 @@ The filter and available batch actions stay above the list as you scroll. Each f
 | **Upgrade results** | Saves with removal or retention outcomes, including copies you chose to keep |
 | **Needs attention** | Unverified saves, late folder matches, problems saving metadata or history, and unresolved or failed cleanup |
 
-**Review unverified**, **Finish upgrades** and **List maintenance → Clear visible** act only on the filtered results. Clearing the list keeps files and history. Expand **Download history** for **Review unverified** and **Finish upgrades** across remembered saves. These history actions cover items outside the 100 recent results and are independent of the Completed filter. Switch to **All** before clearing history for a period.
+**Review unverified**, **Finish upgrades** and **List → Clear visible** act only on the filtered results. Clearing the list keeps files and history. Expand **Download history** for **Review unverified** and **Finish upgrades** across remembered saves. These history actions cover items outside the 100 recent results and are independent of the Completed filter. Switch to **All** before clearing history for a period.
 
 Expand **Upgrade results** on the matching **Completed** card to see which older copies were removed or kept. The helper saves these paths and results with the private Completed entry. Failed upgrades stay in **Queue**.
 

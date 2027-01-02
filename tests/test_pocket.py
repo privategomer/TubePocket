@@ -1630,7 +1630,7 @@ pocket.main('activated')
         self.assertNotIn('choice26',again.pending_titles)
         self.assertEqual(q.action(request)['pending'],reply['pending'])
 
-    def test_stop_denied(self):
+    def test_unclassified_denial_fails_only_its_ticket(self):
         done=threading.Event()
         def deny(job, path, pacer):
             raise app.Denied('HTTP 403')
@@ -1643,7 +1643,7 @@ pocket.main('activated')
         q.finish=completed
         q.action(batch('a','b',parallel=1))
         self.assertTrue(done.wait(8))
-        self.assertEqual([q.failed[x]['state'] for x in 'ab'],['HTTP 403','Cancelled after denial or throttling'])
+        self.assertEqual([q.failed[x]['state'] for x in 'ab'],['HTTP 403','HTTP 403'])
 
     def test_saved_limits(self):
         prefs=self.base/'limits.json'

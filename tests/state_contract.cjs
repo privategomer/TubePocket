@@ -68,7 +68,7 @@ async function transitions(){
   assert(!view.reviewActive());
   Object.assign(view,{writing:null,saveTimer:null,clearTimeout,dirty:new Set(["minimum"]),settingErrors:new Map(),
     value:()=>720,compatibleSettings:data=>data,$:()=>({checkValidity:()=>true}),saveStatus(){},displayState(){},
-    notices:{},page:"videos",settingPaths:{}});
+    notices:{},actionErrors:new Map(),page:"videos",settingPaths:{}});
   const save=view.flush();
   const foreground=view.status();
   sent[5].reply("newer");
@@ -93,13 +93,13 @@ async function transitions(){
   sent[8].reply("earlier");
   await command;
   assert.equal(view.snapshot.id,"reconciled");
-  for(const op of ["verifyCompleted","finishUpgrades","saveRecovery","skipRecovery","saveReviewDraft","clearHistory"]){
+  for(const op of ["verifyCompleted","finishUpgrades","saveRecovery","skipRecovery","saveReviewDraft","clearHistory","resumeSite"]){
     const request=view.send({op});
     sent.at(-1).reply("private");
     await request;
     assert.deepEqual(shared.pop(),["queueChanged","opaque"],op);
   }
-  for(const op of ["clearPending","forgetPending","cancelQueue"]){
+  for(const op of ["clearPending","forgetPending","cancelQueue","resumeSite"]){
     const request=view.send({op});
     sent.at(-1).abort();
     await assert.rejects(request);

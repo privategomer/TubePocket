@@ -1058,9 +1058,9 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
         until(lambda:js("return $('waitingSelected').textContent==='0 of 1 selected'"))
         assert js("return !$('entries').querySelector('.waitingTagPick:checked') && $('waitingTagForm').innerText.includes('Selection changed')")
         clickNode('#waitingTags summary')
-        assert js("""return !$('queueMaintenance').open && $('queueMaintenance').contains($('cancelQueue')) &&
-            !$('queueTools').contains($('cancelQueue')) && !$('queueMaintenance').innerText.includes('Cancel entire queue')""")
-        clickNode('#queueMaintenance > summary')
+        assert js("""return !$('queueMaintenance').matches(':popover-open') && $('queueMaintenance').contains($('cancelQueue')) &&
+            !$('queueTools').contains($('cancelQueue')) && !$('cancelQueue').checkVisibility()""")
+        click('listButton')
         assert js("""return !$('clear').hidden && !$('cancelQueue').hidden &&
             $('clearHelp').textContent.includes('3 active or paused') && $('cancelHelp').textContent.includes('saved')""")
         js("window.confirm=text=>{window.promptText=text;return false}")
@@ -1077,8 +1077,10 @@ def check_queue_resume(js,click,clickNode,web,request,url,tmp):
         assert len(queue.waiting)==1 and not queue.pending and all(not j['cancel'].is_set() for j in queue.active.values())
         assert js("return !$('reviewJobs') || !$('reviewJobs').checkVisibility()")
         assert len(requests)==2
+        click('listButton')
         click('cancelQueue')
-        until(lambda:js("return $('work').textContent==='Queue (0)' && $('cancelQueue').hidden && $('queueMaintenance').hidden"))
+        click('listButton')
+        until(lambda:js("return $('work').textContent==='Queue (0)' && $('cancelQueue').hidden && !$('queueMaintenance').matches(':popover-open')"))
         assert all(j['cancel'].is_set() for j in queue.active.values()) and not queue.waiting and not queue.pending
         assert source.read_bytes()==b'original' and js("return originalCard===$('results').firstElementChild")
         print('PASS: waiting selection, saved choices, distinct maintenance actions and entire queue confirmation')
@@ -1632,16 +1634,16 @@ def check_panel_footers(js,click,clickNode,web,request,url,tmp,capture):
         assert js("return $('options').open && $('settingsFolders').open")
         click('work')
         assert js("return !$('log').hidden")
+        click('statusButton')
         clickNode('#log > summary')
         assert js("return $('resumeSaved').hidden && $('clear').hidden && !$('cancelQueue').hidden")
-        clickNode('#queueMaintenance > summary')
         click('done')
         clickNode('#historyControls > summary')
 
         layouts=(
             ('videos','videoList','videoArt','reviewFooter','save'),
-            ('work','jobs','queueArt','queueFooter','cancelQueue'),
-            ('done','jobs','queueArt','queueFooter','clear'),
+            ('work','jobs','queueArt','statusBar','statusButton'),
+            ('done','jobs','queueArt','queueFooter','forget'),
             ('settings','preferences','poster','settingsStatus','saved'),
         )
         shared_style=None
@@ -1677,8 +1679,8 @@ def check_panel_footers(js,click,clickNode,web,request,url,tmp,capture):
                                   (contained(control.getBoundingClientRect(),p) &&
                                    control.getBoundingClientRect().bottom<=list.getBoundingClientRect().top+1));
                             });
-                            const folds=tab==='work'?footer.contains($('log')) && $('log').open && $('queueMaintenance').open:
-                                tab==='done'?footer.contains($('historyControls')) && $('historyControls').open && $('queueMaintenance').open:
+                            const folds=tab==='work'?$('statusDetails').contains($('log')) && $('log').open && !$('listButton').hidden:
+                                tab==='done'?footer.contains($('historyControls')) && $('historyControls').open && !$('listButton').hidden:
                                 tab==='settings'?footer.contains($('online')) && $('options').open:
                                 footer.contains($('count')) && footer.contains($('saveHelp')) && footer.contains($('exceptionSummary'));
                             list.scrollTop=list.scrollHeight;
@@ -1705,10 +1707,11 @@ def check_panel_footers(js,click,clickNode,web,request,url,tmp,capture):
                         assert geometry['list'][0]>=64 and geometry['list'][1]>0 and geometry['list'][2]<=1,context
                         assert 0<geometry['footer'][0]<=139 and geometry['footer'][3]<=1,context
                         if tab=='work':
-                            assert geometry['footer'][1]>geometry['footer'][0] and geometry['footer'][2]>0,context
-                        if shared_style is None:
-                            shared_style=geometry['style']
-                        assert geometry['style']==shared_style and shared_style[0]=='1px',context
+                            assert geometry['footer'][0]==35 and geometry['footer'][2]==0,context
+                        else:
+                            if shared_style is None:
+                                shared_style=geometry['style']
+                            assert geometry['style']==shared_style and shared_style[0]=='1px',context
                         for check in ('aligned','separated','posterLast','posterFits','footerStable','reachable','tools','folds'):
                             assert geometry[check],(check,context)
                         if width==431:
@@ -2414,7 +2417,7 @@ def check_batch_panel(js,click,clickNode,web,request,url,tmp):
     click('work')
     until(lambda:js("return !$('jumpRecent').hidden"))
     one_line(['pause','jumpRecent'])
-    assert js("return $('queueMaintenance').contains($('clear')) && !$('queueMaintenance').open")
+    assert js("return $('queueMaintenance').contains($('clear')) && !$('queueMaintenance').matches(':popover-open')")
     web.queue=pocket.Queue(directory/'library',prefs=prefs)
     assert web.queue.config['compareOptions']=={str(archive):dict(subfolders=True)}
     js("window.pollNow()")
@@ -3026,7 +3029,8 @@ def check_queued_hls(js,click,clickNode,queue,net,request,url,capture):
     # retained bytes and check that the failed job can still start over.
     net.files[alternate]=b'#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n'
     net.files['https://cdn.example.org/a.ts']=b'abc'
-    net.files['https://cdn.example.org/b.ts']=lambda:Response(b'stop',503)
+    # Use a manual interruption here. HTTP 503 now automatically retries the same ticket.
+    net.files['https://cdn.example.org/b.ts']=lambda:Response(b'stop',502)
     parallel=queue.config['hlsParallel']
     queue.action(dict(op='settings',hlsParallel=1))
     until(lambda:js("return $('hlsParallel').value==='1' && !root.querySelector('#entries .queueActions')"))
@@ -3057,6 +3061,7 @@ def check_queued_hls(js,click,clickNode,queue,net,request,url,capture):
     until(lambda:js("return !$('pendingLine').hidden"))
     assert js("""return !$('clear').hidden && !$('cancelQueue').hidden &&
         !$('clearHelp').hidden && $('clearHelp').textContent.includes('saved choices')""")
+    click('listButton')
     click('clear')
     until(lambda:not queue.failed)
     assert queue.pending=={'missing':1080}
@@ -3363,6 +3368,7 @@ def check_stream_history(js,click,clickNode,web,net,request,url,tmp):
     until(lambda:len(queue.history)==2)
     until(lambda:js("return $('done').textContent==='Completed (2)' && !root.querySelector('.deleteSaved:enabled')"))
     assert js("return $('entries').textContent.includes('Saved in') && $('entries').textContent.includes('previous session')")
+    click('listButton')
     click('clear')
     until(lambda:not queue.history)
     assert third['id'] in queue.records and (directory/'library'/third['filename']).exists()
@@ -5236,7 +5242,7 @@ unified-mid.m3u8
             try:
                 click('reviewPending')
                 assert started.wait(5)
-                assert js("""const note=$('note'),cancel=$('cancelSavedReview');
+                assert js("""const note=$('savedReviewMessage'),cancel=$('cancelSavedReview');
                     return !root.querySelector('dialog[open]') && !document.querySelector(':modal') &&
                       note.checkVisibility() && note.textContent.includes('0/1 reviewed') &&
                       note.getBoundingClientRect().bottom<=$('queue').getBoundingClientRect().top &&
@@ -6959,6 +6965,10 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                 until(lambda:js("return root && !$('rights').disabled"))
                 check_settings(js,click,clickNode,request,web.queue,until,capture,preview=True)
                 return check_review_limit(js,click,clickNode,request,url,web.queue,until)
+            if sys.argv[1:]==['--status-only']:
+                from browser_status import check_panel_status
+                prepare_paired(web,tmp)
+                return check_panel_status(js,click,clickNode,web,request,url,tmp,until,row)
             if sys.argv[1:]==['--footers-only']:
                 prepare_paired(web,tmp)
                 check_panel_footers(js,click,clickNode,web,request,url,tmp,capture)
@@ -7008,6 +7018,8 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             check_presentation(js,click,clickNode,web,request,url,tmp)
             check_panel_taglines(js,click,clickNode,web,request,url,tmp)
             check_panel_footers(js,click,clickNode,web,request,url,tmp,capture)
+            from browser_status import check_panel_status
+            check_panel_status(js,click,clickNode,web,request,url,tmp,until,row)
             check_group_review(js,click,web,request,url,tmp)
             check_review_retention(js,click,clickNode,web,request,url,tmp)
             check_saved_redirects(js,click,web,request,url,tmp)
@@ -7587,6 +7599,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
             until(lambda:js("return $('done').textContent==='Completed (2)'"))
             click('done')
             assert js("return $('jobs').textContent.includes('avg')")
+            click('listButton')
             click('clear')
             until(lambda:js("return $('done').textContent==='Completed (0)'"))
             assert len(list((tmp/'library').glob('*.mp4')))==2
@@ -7768,6 +7781,7 @@ def run(tmp,paired_only=False,duplicate_candidates_only=False,filename_fallback_
                     assert js("return $('queueState').textContent.includes('1 cancelled') && !$('queueState').textContent.includes('failed')")
                     assert js("return $('clear').textContent==='Clear cancelled attempts (1)' && !root.querySelector('#clearActions')")
                     js("window.confirm=message=>{window.clearText=message;return true}")
+                    click('listButton')
                     click('clear')
                     assert js("return clearText.includes('1 cancelled') && !clearText.includes('Cancel active')")
                     until(lambda:js("return $('work').textContent==='Queue (0)'"))

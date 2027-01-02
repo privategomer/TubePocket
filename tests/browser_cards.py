@@ -460,7 +460,7 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         for width in (431,332,560):
             layout_panel(js,width,460)
             geometry = js("""const panel=root.querySelector('section'),queue=$('queue'),jobs=$('jobs');
-                $('historyControls').open=$('queueMaintenance').open=true;
+                $('historyControls').open=true;
                 const buttons=[$('reviewUnverified'),$('finishUpgrades'),$('openFolder')];
                 const before=buttons.map(b=>b.getBoundingClientRect().top);
                 for(const node of [jobs,queue,panel]) node.scrollTop=node.scrollHeight;
@@ -474,7 +474,7 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
             assert geometry['height']==460 and geometry['scroll']>0 and geometry['visible'] and \
                 geometry['overflow']<=1 and not geometry['top'] and not geometry['outer'],(width,geometry)
             js("$('jobs').scrollTop=0")
-        js("$('historyControls').open=$('queueMaintenance').open=false")
+        js("$('historyControls').open=false")
         layout('float',431)
         click('reviewUnverified')
         until(lambda:js("return root.querySelectorAll('.manualVideo input').length===4"))
@@ -582,8 +582,8 @@ def check_manual_verification(js,click,click_node,request,queue,visit,layout,cap
         press(button('Cancel'))
         cards[1]['upgradePending']=True
         until(lambda:counts()[2]=='Unfinished upgrades (1)')
-        assert js("""$('queueMaintenance').open=true;
-            return $('forget').disabled && !$('historyScope').hidden && $('clear').textContent==='Clear visible (1)'""")
+        click('listButton')
+        assert js("""return $('forget').disabled && !$('historyScope').hidden && $('clear').textContent==='Clear visible (1)'""")
         click('clear')
         until(lambda:counts()[2]=='Unfinished upgrades (0)')
         assert cleared==[[f'{2:016x}']]

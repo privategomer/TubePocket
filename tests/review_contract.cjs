@@ -317,7 +317,8 @@ async function bulkReview(){
   assert.equal(view.bulkCopies(row)[0].linked,true);
   let expire;
   const buttons={rights:{checked:true},pattern:{checkValidity:()=>true}};
-  Object.assign(view,{el:(_tag,text)=>actionTestNode(text),scheduleProgress(){},upgradeBatch:null,routing:()=>false,settingErrors:new Map(),controlHelp(){}});
+  Object.assign(view,{el:(_tag,text)=>actionTestNode(text),scheduleProgress(){},renderStatus(){},
+    upgradeBatch:null,routing:()=>false,settingErrors:new Map(),controlHelp(){}});
   vm.runInNewContext(section("function presentAction(","function visibleBulkRows("),view);
   Object.assign(view,{online:true,current:"page",location:{href:"page"},busy:false,inspectingCopies:0,
     reviewTags:{},displayedRows:()=>[row],matchLabel:()=>{},renderFolderCandidates:()=>{},
@@ -682,10 +683,10 @@ async function run(){
   // No real waiting. Simulate local contention separately from HTTP refusals.
   let elapsed=0,active=true;
   const budgets=[],waits=[];
-  Object.assign(context,{busy:false,notices:{videos:{text:"Ready",tone:"success"}},page:"videos",renderNotice(){},
+  Object.assign(context,{busy:false,notices:{videos:{text:"Ready",tone:"success"}},actionErrors:new Map(),page:"videos",renderNotice(){},
     Math:Object.assign(Object.create(Math),{random:()=>0.5}),performance:{now:()=>elapsed},
     setTimeout:(resume,delay)=>{waits.push(delay);elapsed+=delay;resume();}});
-  vm.runInNewContext(section("function note(","function el("),context);
+  vm.runInNewContext(section("function note(","function setText("),context);
   const occupied=new Error("Two media reviews in progress. Try again shortly");
   context.send=async data=>{
     budgets.push(data.budgetMs);
@@ -1277,7 +1278,7 @@ async function transferControls(){
   const job={ticket:"1".repeat(16),number:13,title:"Example",state:"Downloading",height:720,
     received:1024,total:2048,bps:128,pausable:true,destination:"/Downloads/"+"long".repeat(100),
     recovery:"Link refreshed · 720p selected",sourceChecks:["Previous link expired · HTTP 410"],initialHeight:720};
-  const view={shadow:{},resumeDialog:null,submitting:false,el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
+  const view={shadow:{},resumeDialog:null,submitting:false,renderStatus:()=>view.renderUnverifiedNotices(),el,$:get,click:(node,fn)=>node.click=fn,online:true,page:"jobs",panel:{clientWidth:332},
     sourceControls(addresses,options){
       const group=el("div"),button=el("button");
       button.className="sourceOpen";
@@ -1293,6 +1294,7 @@ async function transferControls(){
     section("function inactive(item)","function confirmQueueRemoval(")+
     section("function waitingJobs()","for(const all of [true,false])")+
     section("function presentAction(","function reviewAction(")+section("function units(","function reveal(ticket)")+
+    section("const heldJobLabels=","function holdTime(")+section("function setText(","// The helper owns the countdown")+
     section("function audioMeasurements(",'for(const [id,name] of Object.entries({videos:'),view);
   const waiting={state:"Queued"},past={retry:true},cancelled={retry:true,userCancelled:true};
   function controls(jobs,saved=0,attentionCount=0,modern=true){

@@ -118,6 +118,9 @@ def check_bulk_review(js, click, click_node, web, request, url, tmp, until):
             until(lambda:js("return $('results').querySelectorAll('.candidateEntry').length===20"))
             until(lambda:js("return $('bulkProgress').textContent.includes('20 of 20') && !$('bulkUpgrade').disabled"))
             assert js("return $('progressAction').textContent==='Confirm matches (20)'")
+            assert js("""return $('statusIcon').textContent==='⚠' &&
+                $('statusMessage').textContent.includes('20 possible duplicates need confirmation') &&
+                !$('statusMessage').textContent.includes('⚠')""")
             click('bulkUpgrade')
             until(lambda:js("return $('bulkProgress').textContent.includes('20 of 20') && $('cancelDuplicateChecks').hidden"))
             assert js("return $('bulkProblems').hidden"),js("return $('bulkProblems').textContent")

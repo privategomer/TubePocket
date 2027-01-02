@@ -161,6 +161,14 @@ class SourceAudio(unittest.TestCase):
         audio = video.replace('shared-video','bad-audio')
         self.net.files[audio] = lambda:Response(b'fixture missing',status=404)
         job = self.queue_job(old)
+        self.assertEqual(list(self.queue.waiting),[job])
+        self.assertEqual(job['state'],'Queued')
+        self.queue.pause_queue(False)
+        with patch.object(self.queue,'monotonic',return_value=job['checkAfter']), \
+             patch.object(pocket.threading.Thread,'start'):
+            self.queue.pump()
+        self.assertIs(self.queue.active[job['id']],job)
+        self.queue.run(job)
         self.assertIn('filename',job,job['state'])
         self.assertEqual(self.net.requests.count(video),1)
         self.assertEqual(job['audioEvidence']['audioFrames'],189)

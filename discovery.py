@@ -152,8 +152,7 @@ def read(client,value,body=None,*,jar=None):
         if jar is not None:
             jar.extract_cookies(response,request)
         if response.status!=200:
-            error=Denied if response.status in (401,403,429) else Problem
-            raise error(f'HTTP {response.status} · Public source unavailable',status=response.status)
+            raise hls.http_failure(response,f'HTTP {response.status} · Public source unavailable')
         encoding=response.getheader('Content-Encoding','identity').strip().lower()
         if encoding not in ('identity','gzip'):
             raise Problem('Unexpected source encoding')
@@ -502,7 +501,7 @@ def player_labels(data, model, expected):
             yield entry,entry['name'].strip()
 
 
-def extract(page,source,read_page):
+def extract(page,source,read_page,*,recovery=False):
     url=hls.public_url(page)
     expected=identity(page)
     parser=Player()
@@ -648,7 +647,8 @@ def extract(page,source,read_page):
                 errors.append(Problem('No supported media in the source list',stage='source_list'))
         except Problem as exc:
             exc.issue['stage']='source_list'
-            if isinstance(exc,Denied) or exc.issue.get('reason')=='cancelled':
+            if (isinstance(exc,Denied) or exc.issue.get('reason')=='cancelled'
+                    or (recovery and exc.issue.get('status')==503)):
                 raise
             errors.append(exc)
         except (ValueError,TypeError,RecursionError):

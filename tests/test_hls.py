@@ -1196,7 +1196,13 @@ class Reviews(unittest.TestCase):
         self.assertTrue(issue['sentOrigin'] and issue['otherHost'] and issue['hasQuery'])
         self.assertFalse(issue['playlistQuery'])
         self.assertNotIn('private',json.dumps(issue))
-        self.assertNotIn('partial',job)
+        # The other parallel reader may have committed a contiguous prefix
+        # before the 404 arrived. Only that completed byte can survive.
+        if job['received']:
+            self.assertEqual((job['received'],job['segmentsDone']),(1,1))
+            self.assertEqual((Path(job['partial'].name)/'track0').read_bytes(),b'a')
+        else:
+            self.assertNotIn('partial',job)
         self.assertNotIn('hlsFailure',self.queue.action(dict(op='retry',version=3,id=job['id'],
                                                            ticket=job['ticket']))['jobs'][0])
 
@@ -1649,12 +1655,72 @@ class Reviews(unittest.TestCase):
     def interrupted(self):
         urls=self.segment_fixture(3)
         self.queue.action(dict(op='settings',hlsParallel=1))
-        self.net.files.update(dict(zip(urls,[b'abc',lambda:Response(b'stop',503),b'end'])))
+        self.net.files.update(dict(zip(urls,[b'abc',lambda:Response(b'stop',502),b'end'])))
         self.queue.action(self.submit(self.select(0)))
         job=self.run_next()
         self.assertTrue(self.queue.summary(job)['resumable'],job['state'])
         self.net.requests.clear()
         return job
+
+    def test_503_resumes_verified_hls_prefix_on_the_original_ticket(self):
+        urls = self.segment_fixture(3)
+        self.queue.action(dict(op='settings',hlsParallel=1))
+        now = 100
+        self.queue.monotonic = lambda:now
+        self.queue.random_fraction = lambda:0
+        self.net.files.update(dict(zip(urls,[b'abc',lambda:Response(b'wait',503),b'end'])))
+        ticket, = self.queue.action(self.submit(self.select(0)))['added']
+        job = self.run_next()
+        self.assertEqual((job['state'],job['received'],job['segmentsDone']),('Queued',3,1))
+        self.assertEqual(list(self.queue.waiting),[job])
+        self.assertFalse(self.queue.failed or self.queue.active)
+        self.assertEqual((Path(job['partial'].name)/'track0').read_bytes(),b'abc')
+        self.net.files[urls[1]] = b'middle'
+        self.net.requests.clear()
+        self.queue.pause_queue(False)
+        now += 29
+        self.queue.pump()
+        self.assertFalse(self.queue.active)
+        now += 1
+        with patch.object(pocket.threading.Thread,'start'):
+            self.queue.pump()
+        def assemble(item,path,*args):
+            path.write_bytes(path.with_name('track0').read_bytes())
+        with patch.object(hls,'assemble',side_effect=assemble),patch.object(hls,'verify'), \
+             patch.object(pocket,'verify',return_value=dict(height=720,width=1280,codec_name='h264')):
+            self.queue.run(job)
+        self.assertEqual(self.net.requests,[self.mid,*urls[1:]])
+        self.assertEqual((self.library/job['filename']).read_bytes(),b'abcmiddleend')
+        self.assertEqual([item['ticket'] for item in self.queue.history],[ticket])
+        self.assertFalse(self.queue.failed or self.queue.site_holds)
+
+    def test_init_checkpoint_and_approved_unknown_height_survive_site_retry(self):
+        self.source.update(url=self.mid,height=None)
+        self.queue.action(dict(op='settings',hlsParallel=1))
+        now = 100
+        self.queue.monotonic = lambda:now
+        self.queue.random_fraction = lambda:0
+        init,segment = 'https://cdn.example.org/watch/start.mp4','https://cdn.example.org/segment.m4s'
+        self.net.files.update({init:b'init',segment:lambda:Response(b'wait',429)})
+        self.queue.action(self.submit(self.select(0),override=True))
+        job = self.run_next()
+        self.assertEqual((job['state'],job['received'],job['segmentsDone']),('Queued',4,0))
+        self.assertEqual((Path(job['partial'].name)/'track0').read_bytes(),b'init')
+        self.net.files[segment] = b'frames'
+        self.net.requests.clear()
+        now += 30
+        self.queue.pause_queue(False)
+        with patch.object(pocket.threading.Thread,'start'):
+            self.queue.pump()
+        with patch.object(hls,'assemble',side_effect=lambda j,p,*args:p.write_bytes(p.with_name('track0').read_bytes())), \
+             patch.object(hls,'verify'),patch.object(hls,'sample_segment',return_value=None), \
+             patch.object(pocket,'verify',return_value=dict(height=360,width=640,codec_name='h264')):
+            self.queue.run(job)
+        self.assertEqual(self.net.requests,[self.mid,segment])
+        self.assertIn('filename',job,job['state'])
+        self.assertEqual((self.library/job['filename']).read_bytes(),b'initframes')
+        self.assertIsNone(job['height'])
+        self.assertEqual(self.queue.history[0]['height'],360)
 
     def test_resume_rejects_changed_playlist_bytes_and_permission(self):
         for change in ('playlist','bytes','permission'):
@@ -2299,7 +2365,7 @@ class Reviews(unittest.TestCase):
                 if failure=='early EOF':
                     self.assertTrue(self.queue.summary(job)['resumable'])
                     self.assertEqual(job['segmentsDone'],1)
-                else:
+                elif failure!='denial':
                     self.assertNotIn('partial',job)
                 self.assertFalse(self.library.exists() or self.queue.history or self.queue.receipts or self.queue.records)
                 expected = {'no audio':'assemble','wrong height':'height','early EOF':'Incomplete','denial':'403',
@@ -2318,5 +2384,6 @@ class Reviews(unittest.TestCase):
                     self.assertIn('expected 1080p, measured 720p',job['state'])
                 if failure=='denial':
                     self.assertEqual(issue['status'],403)
-                    self.assertIn('Stopped the queue',job['state'])
+                    self.assertFalse(self.queue.waiting)
+                    self.assertIn('refused',{hold.reason for hold in self.queue.site_holds.values()})
                 pocket.log_entry(dict(event='transfer_hls',result='failed',**issue),0)

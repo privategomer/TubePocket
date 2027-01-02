@@ -155,7 +155,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         assert js("return $('pattern')")==field
         original_pattern=js("return $('pattern').value")
         type_value('pattern','{fixturefield}')
-        until(lambda:js("return !$('patternError').hidden && $('settingsStatus').contains($('note')) && "
+        until(lambda:js("return !$('patternError').hidden && $('statusDetails').contains($('note')) && "
                         "$('note').textContent.includes('fixturefield')"))
         click_node('#options > summary')
         click_node('#settingsFolders > summary')
@@ -278,11 +278,16 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         for tab in ('done','work','videos'):
             click(tab)
             if tab=='work':
-                # An empty queue has no maintenance actions. Give Show details a real fold.
+                # Private diagnostics and the List menu are excluded from Show details.
                 queue.action(dict(op='settings',diagnostics=False))
-                until(lambda:js("return $('queueMaintenance').hidden && $('log').hidden && $('sizing').disabled"))
+                until(lambda:js("return !$('listButton').hidden && $('log').hidden && $('sizing').disabled"))
                 queue.action(dict(op='settings',diagnostics=True))
-                until(lambda:js("return !$('log').hidden && !$('sizing').disabled"))
+                until(lambda:js("return !$('log').hidden && $('sizing').disabled"))
+                click('statusButton')
+                click_node('#log > summary')
+                assert js("return $('log').open && $('sizing').disabled")
+                click('statusButton')
+                continue
             if tab=='videos' and js("return $('options').open"):
                 click_node('#options > summary')
             if js("return $('sizing').textContent==='Hide details'"):
@@ -295,9 +300,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
                     .map(d=>[d.id||d.className,d.open])""")
                 assert states and all(value==expanded for _,value in states),(tab,states)
                 if tab=='done':
-                    assert {'historyControls','queueMaintenance'}<=dict(states).keys()
-                if tab=='work':
-                    assert 'log' in dict(states) and 'queueMaintenance' not in dict(states),states
+                    assert 'historyControls' in dict(states) and 'queueMaintenance' not in dict(states)
                 if tab=='videos':
                     assert 'detection' in dict(states),states
                     # Show details leaves the editors closed. Hide details preserves the one opened via Actions.
@@ -338,6 +341,7 @@ def check_review_limit(js, click, click_node, request, url, queue, until):
         expected=f'380 videos exceed the limit of 250. Change {REVIEW_LIMIT_PATH}.'
         until(lambda:js("return $('note').textContent.includes('380 videos')"))
         assert js("return $('note').textContent")==expected,js("return $('note').textContent")
+        click('statusButton')
         assert js("""
             const note=$('note'), panel=root.querySelector('section.pinned');
             const words=document.createRange();

@@ -3,7 +3,7 @@
 from collections import deque
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import contextmanager, nullcontext, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 import base64
 import configparser
@@ -276,6 +276,9 @@ CANDIDATE_TOKENS = 4096
 UNVERIFIED_FOLDER = 'TubePocket Unverified'
 DISCOVERY_ATTEMPTS = 2
 DISCOVERY_SECONDS = 90
+MISSING_DELAYS = (5,10,20,40)
+MISSING_SECONDS = 300
+SITE_DELAYS = (30,60,120,240)
 # Leave room for the last 40 s probe and response before the panel timeout.
 MANUAL_OPERATION_SECONDS = 120
 MANUAL_REVIEW_SECONDS = 600
@@ -2759,12 +2762,15 @@ def tag_copy(source,target,ext,info,export):
 def wait_for_transfer(job):
     # Keep the socket and partial file open. Cancellation must still work while held.
     ready = job.get('ready')
-    while ready is not None and not ready.is_set():
+    check = job.get('checkPermission')
+    while True:
+        if check:
+            check()
         if job['cancel'].is_set() or job.get('segmentFailed'):
             raise Problem('Cancelled')
+        if ready is None or ready.is_set():
+            return
         ready.wait(.2)
-    if job['cancel'].is_set() or job.get('segmentFailed'):
-        raise Problem('Cancelled')
 
 
 def public_address(value):
@@ -2861,7 +2867,10 @@ def direct_response(job, *, review=None, probe=False):
     measure = meter.measure if meter is not None else nullcontext
     value = job['url']
     visited = set()
+    refused = review.refused_urls if review else job.get('refusedUrls',())
     while True:
+        if value in refused:
+            raise Problem('Previously refused media address')
         url = media_url(value,direct=True)
         visited.add(value)
         # An ETag is scoped to one resource. A renewed link must return a
@@ -2887,7 +2896,11 @@ def direct_response(job, *, review=None, probe=False):
                 response = client.getresponse()
             status = job['httpStatus'] = response.status
             if status not in (301,302,303,307,308) or not job.get('allowRedirects'):
-                yield response,value,resume
+                try:
+                    yield response,value,resume
+                except Denied as exc:
+                    exc.media = (value,None)
+                    raise
                 return
             if len(visited)>MAX_DIRECT_REDIRECTS:
                 raise Problem(f'HTTP {status} · Too many redirects. Choose a different file')
@@ -2933,11 +2946,11 @@ def review_direct(client,value):
             client.check()
             status = response.status
             if status in (401,403,429):
-                raise Denied(f'HTTP {status}. Direct request denied',reason='denied',status=status)
+                raise hls.http_failure(response,f'HTTP {status}. Direct request denied',reason='denied')
             if not probe and status in (405,501):
                 continue
             if status!=200 and not (probe and status==206):
-                raise Problem(f'HTTP {status}. Direct file request failed',reason='http_error',status=status)
+                raise hls.http_failure(response,f'HTTP {status}. Direct file request failed',reason='http_error')
             if not probe and (not response.getheader('Content-Type') or not response.getheader('Content-Length')):
                 continue
             size = direct_length(response)
@@ -2970,6 +2983,8 @@ def session_video(value):
 def probe_resolution(client,value):
     # FFprobe receives bounded bytes on stdin, never a remote URL or external references.
     client.check()
+    if value in client.refused_urls:
+        raise Problem('Previously refused media address')
     url=media_url(value,direct=True)
     connection=client.connection(url.hostname,timeout=client.timeout(8))
     try:
@@ -2977,7 +2992,11 @@ def probe_resolution(client,value):
             'User-Agent':f'TubePocket/{VERSION}','Range':'bytes=0-1048575','Accept-Encoding':'identity'})
         response=connection.getresponse()
         if response.status in (401,403,429):
-            raise Denied('Resolution request denied',status=response.status,reason='denied')
+            error = hls.http_failure(response,'Resolution request denied',reason='denied')
+            error.media = (value,None)
+            raise error
+        if response.status==503:
+            raise hls.http_failure(response,'Resolution temporarily unavailable',reason='http_error')
         if response.status not in (200,206):
             return None
         data=response.read(1048576)
@@ -2998,21 +3017,28 @@ def probe_resolution(client,value):
 
 def transfer(job, path, pacer):
     offset = job['received']
-    if offset and (not path.is_file() or path.stat().st_size!=offset or not job.get('etag')):
-        job.pop('etag',None)
-        raise Problem('Partial file changed. Retry from the beginning')
+    def check_partial(info):
+        # A matching ETag validates the remote bytes only. Recheck the local
+        # prefix after connecting, before either appending or truncating.
+        if (not info or not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size!=offset
+                or not job.get('etag') or ('directStamp' in job and file_stamp(info)!=job['directStamp'])):
+            job.pop('etag',None)
+            raise Problem('Partial file changed. Retry from the beginning')
+
+    if offset:
+        check_partial(path.lstat() if path.exists() else None)
     meter = job['meter']
     meter.begin_attempt('direct', 'file')
     with meter.reader(), direct_response(job) as (response,value,resume):
         if response.status in (401, 403, 429):
-            raise Denied(f'HTTP {response.status}. Stopped the queue')
+            raise hls.http_failure(response,f'HTTP {response.status} · Direct request denied',reason='denied')
         if response.status==410:
-            raise Problem('HTTP 410 · Direct file link is gone',status=410)
+            raise hls.http_failure(response,'HTTP 410 · Direct file link is gone')
         if response.status == 416 and offset:
             job.pop('etag', None)
             raise Problem('Range rejected. Retry from the beginning')
         if response.status != 200 and not (resume and response.status == 206):
-            raise Problem(f'HTTP {response.status} · Direct file request failed',status=response.status)
+            raise hls.http_failure(response,f'HTTP {response.status} · Direct file request failed')
         length = direct_length(response)
         tag = response.getheader('ETag') or ''
         if response.status == 206:
@@ -3029,12 +3055,16 @@ def transfer(job, path, pacer):
         else:
             if response.getheader('Content-Range'):
                 raise Problem('Unexpected partial response')
-            mode = 'wb' if offset else 'xb'
+            mode = 'r+b' if offset else 'xb'
             job['state'] = 'Restarting · server sent the full file' if offset else 'Downloading'
             total = int(length)
         require_space(path.parent,total-offset)
-        with path.open(mode,buffering=0) as dest:
+        with open(path,mode,buffering=0,opener=lambda p,f:os.open(p,f|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)) as dest:
+            if offset:
+                check_partial(os.fstat(dest.fileno()))
             if response.status == 200:
+                if offset:
+                    dest.truncate(0)
                 job['received'] = 0
                 job['total'] = total
                 job['resumeUrl'] = value
@@ -3076,6 +3106,7 @@ def transfer(job, path, pacer):
                 if job['received']<total:
                     with meter.measure('diskWriteMs'):
                         dest.truncate(job['received'])
+                        job['directStamp'] = file_stamp(os.fstat(dest.fileno()))
 
 
 def save_measurements(item):
@@ -3819,6 +3850,19 @@ def update_settings(data):
         raise Problem('Open TubePocket from Applications to check the update service and repair setup') from None
 
 
+@dataclass
+class SiteHold:
+    reason: str
+    attempt: int = 0
+    until: float = 0
+    server_until: float = 0
+    manual: bool = False
+    preferred: str | None = None
+    trial: str | None = None
+    refused: set = field(default_factory=set)
+    revision: str = field(default_factory=lambda:secrets.token_hex(8))
+
+
 class Queue:
     def __init__(self, library=None, fetch=transfer, prefs=None, clock=time.time, browser=firefox_running,
                  on_demand=False, debug_path=None, monotonic=time.monotonic, random_fraction=random.random):
@@ -3887,6 +3931,7 @@ class Queue:
         self.active = {}
         self.capacity = threading.Condition(self.guard)
         self.recoveries = deque()
+        self.site_holds = {}
         self.waiting = deque()
         self.history = deque(maxlen=100)
         self.publications = {}
@@ -5667,12 +5712,14 @@ class Queue:
             return dict(note='Stopping')
 
     def tick(self, now=None):
-        now = time.monotonic() if now is None else now
+        now = self.monotonic() if now is None else now
         if now<self.next_poll or self.stopping:
             return
         self.next_poll = now+1
         with self.guard:
             self.poll_browser()
+            if self.config['closePolicy']=='keep':
+                self.pump(checked=True)
             if self.session_error and self.session_path:
                 self.checkpoint()
             # Paused sockets can close only after saving their review choices. A read,
@@ -5686,7 +5733,10 @@ class Queue:
             reviewing_copy = any(r.measured and r.expires-self.config['fileReviewMinutes']*60+REVIEW_IDLE_GRACE_SECONDS>now
                                  for r in self.candidate_reviews.values())
             needs_browser = unfinished or keep_session or self.choices or reviewing_copy
-            if self.schedule_index(now) or running or self.reviewing or (needs_browser and self.browser() is not False):
+            scheduled = (not self.paused and self.config['closePolicy']=='keep' and any(
+                'checkAfter' in job or (job.get('site') in self.site_holds and
+                                       not self.site_holds[job['site']].manual) for job in self.waiting))
+            if self.schedule_index(now) or running or scheduled or self.reviewing or (needs_browser and self.browser() is not False):
                 self.idle_since = None
                 return
             if self.idle_since is None:
@@ -5770,6 +5820,7 @@ class Queue:
         prior = self.failed.pop(job['id'], None)
         if prior:
             self.discard_partial(prior)
+        job['site'] = self.download_site(job)
         self.waiting.append(job)
         source=job['info'].get('sourceId')
         if source and not job['info'].get('multiple') and job.get('folderRepeat')!=self.folder_version:
@@ -5802,7 +5853,8 @@ class Queue:
         except Problem as exc:
             exc.issue.update(sourcePageFailed=True,stage='page')
             raise
-        result=discovery.extract(page,source,read)
+        result=(discovery.extract(page,source,read,recovery=True) if getattr(client,'single_lookup',False)
+                else discovery.extract(page,source,read))
         # Apply the same metadata safety checks before displaying or routing a public result.
         clean=page_metadata(result)
         for key in ('title','author','uploader','headline','description','duration','published','uploaded','tags','categories'):
@@ -5814,7 +5866,7 @@ class Queue:
             if previous and not history[previous]['ambiguous']:
                 # Keep the original locator and history key across language/slug aliases.
                 result['page']=history[previous]['sourcePage']
-        if fallback or not (result['streams'] or any(
+        if fallback or getattr(client,'single_lookup',False) or not (result['streams'] or any(
                 not f['height'] or f['height']>=self.config['minimum'] for f in result['files'])):
             result['fallback']=True
             result=discovery.fallback(client,page,source,result)
@@ -5871,19 +5923,25 @@ class Queue:
         finally:
             self.thumbnail_slots.release()
 
+    def server_deadline(self,header,now):
+        if not isinstance(header,str) or len(header)>128:
+            return now
+        value = header.strip()
+        try:
+            seconds = (int(value) if value.isascii() and value.isdigit() else
+                       parsedate_to_datetime(value).timestamp()-self.clock())
+            return now+max(0,seconds)
+        except (ValueError,TypeError,OverflowError,OSError,AttributeError):
+            return now
+
     def check_server_wait(self,site,status=None,header=None):
         with self.guard:
             now = self.monotonic()
             until,code = self.server_waits.get(site,(now,None))
             if isinstance(header,str) and header.strip():
-                value = header.strip()
-                try:
-                    seconds = (int(value) if value.isascii() and value.isdigit() else
-                               parsedate_to_datetime(value).timestamp()-self.clock())
-                    if seconds>0 and now+seconds>until:
-                        until,code = self.server_waits[site] = (now+seconds,status)
-                except (ValueError,TypeError,OverflowError,OSError):
-                    pass
+                end = self.server_deadline(header,now)
+                if end>until:
+                    until,code = self.server_waits[site] = (end,status)
             if until>now:
                 # Never turn a long server delay into an earlier local retry.
                 raise Denied(f'HTTP {code} · Site requested a wait before another lookup',
@@ -7246,6 +7304,17 @@ class Queue:
                     if job['tab']:
                         signals[job['tab']] = job['ticket']
                 note = f'Queued {len(fresh)} · {len(jobs)-len(fresh)} already queued or saved'
+            elif op == 'resumeSite':
+                site,revision = data.get('site'),data.get('revision')
+                hold = self.site_holds.get(site) if isinstance(site,str) else None
+                if not hold or not hold.manual or revision!=hold.revision:
+                    raise Problem('Site hold changed. Check the current queue before resuming.')
+                hold.revision = secrets.token_hex(8)
+                hold.manual = False
+                hold.attempt = 0
+                hold.refused.clear()
+                hold.until = hold.server_until
+                note = 'Site resumed'
             elif op == 'editWaitingTags':
                 note = self.edit_waiting_tags(data)
             elif op == 'comparisonFolder':
@@ -7345,6 +7414,8 @@ class Queue:
                         raise Problem('Firefox must be running and the helper available to start this item')
                     if self.solo:
                         raise Problem('Another priority download is running alone. Resume others first.')
+                    if not self.admit_start(job):
+                        raise Problem('This download is waiting for site recovery. Check the queue status.')
                     if op=='solo':
                         self.solo = job['ticket']
                     self.start_job(job, immediate=True)
@@ -7403,6 +7474,11 @@ class Queue:
                         job.update(epoch=self.permission_epoch)
                     if prior.get('hls'):
                         job.update(expires=prior['expires'],epoch=prior['epoch'],refreshOnRetry=refresh)
+                    if prior.get('refusedUrls'):
+                        if 'epoch' not in prior or self.permission_epoch!=prior['epoch'] or not retry_page(prior):
+                            raise Problem('Review this video on its source page to obtain a fresh media link.')
+                        job['refusedUrls'] = prior['refusedUrls'].copy()
+                        self.remember_source(job,Problem('Previously refused media',status=403))
                     if 'decision' in prior:
                         self.check_decision(job,prior['decision'],prior['repeat'])
                         job.update(decision=prior['decision'],repeat=prior['repeat'])
@@ -7439,6 +7515,8 @@ class Queue:
                                 job['sample'] = prior['sample']
                         else:
                             job.update(total=prior['total'],etag=prior['etag'],resumeUrl=prior.get('resumeUrl',prior['url']))
+                            if 'directStamp' in prior:
+                                job['directStamp'] = prior['directStamp']
                     self.enqueue(job)
                     added.append(job['ticket'])
                     note = ('Retry queued · checking the source page' if refresh else
@@ -7524,6 +7602,9 @@ class Queue:
                         job['discard'] = True
                         if job in self.waiting:
                             self.waiting.remove(job)
+                            hold = self.site_holds.get(job.get('site'))
+                            if hold and hold.preferred==job['ticket']:
+                                hold.preferred = None
                         self.failed.pop(job['id'],None)
                         if job['id'] not in self.active:
                             self.discard_partial(job)
@@ -7605,7 +7686,8 @@ class Queue:
                         hls=os.access('/usr/bin/ffmpeg',os.X_OK), heightOverride=True, hlsOrigin=True,
                         troubleshooting=self.debug_path is not None, hlsRetry=True, hlsRetry410=True,
                         hlsOutcomes=True, tabDiagnostics=True, reviewDiagnostics=True,
-                        jobs=[dict(self.summary(j,snapshot_time,bandwidth_bps=bandwidth_bps),
+                        providerHolds=self.hold_status(snapshot_time),
+                        jobs=[dict(self.summary(j,snapshot_time,bandwidth_bps=bandwidth_bps),**self.job_hold(j),
                                    recent=j['ticket'] in self.recent)
                               for j in pending if not j.get('discard')] +
                              [self.summary(j,bandwidth_bps=bandwidth_bps) for j in reversed(self.failed.values())],
@@ -7722,6 +7804,19 @@ class Queue:
                     filename=job.get('filename'), resumable=bool(job.get('retry') and 'partial' in job))
 
     def finish(self, job, state):
+        hold = self.site_holds.get(job.get('site'))
+        if hold and hold.preferred==job['ticket']:
+            hold.preferred = None
+        if hold and hold.trial==job['ticket']:
+            hold.trial = None
+            if job.get('filename') and not hold.manual:
+                if self.monotonic()>=hold.server_until:
+                    del self.site_holds[job['site']]
+                else:
+                    hold.attempt = 0
+                    hold.refused.clear()
+                    hold.until = hold.server_until
+                    hold.revision = secrets.token_hex(8)
         if job.get('hls') and not job.get('filename'):
             issue = job.setdefault('hlsFailure',{})
             stage = {'Queued':'queue','Connecting':'recheck','Downloading':'media','Assembling':'assembly',
@@ -7782,6 +7877,10 @@ class Queue:
                 self.discard_partial(self.failed.pop(next(iter(self.failed))))
 
     def start_job(self, job, immediate=False):
+        hold = self.site_holds.get(job.get('site'))
+        if hold and job.get('epoch',self.permission_epoch)==self.permission_epoch:
+            hold.trial = job['ticket']
+            hold.preferred = None
         self.waiting.remove(job)
         job.pop('waitingTagBase',None)
         job.pop('spaceError',None)
@@ -7795,6 +7894,8 @@ class Queue:
             threading.Thread(target=self.run,args=(job,),daemon=False).start()
         except RuntimeError:
             self.active.pop(job['id'])
+            if hold and hold.trial==job['ticket']:
+                hold.trial = None
             if self.solo==job['ticket']:
                 self.solo=None
             self.sync_holds()
@@ -7802,6 +7903,200 @@ class Queue:
             raise Problem('Could not start a transfer. Retry from Queue.') from None
         self.event(job,'Started alone by user' if self.solo else
                    'Started now by user' if immediate else 'Preparing temporary folder')
+
+    @staticmethod
+    def download_site(job):
+        page = retry_page(job)
+        source = urlsplit(page).hostname if page else None
+        provider = discovery.provider(source)
+        choice = job.get('hls')
+        media = urlsplit(choice.manifests[0][0] if choice else job.get('url')).hostname
+        host = provider or discovery.provider(media) or media
+        return next((key for key,value in discovery.PROVIDERS.items() if value==host),host)
+
+    def may_start(self,job):
+        if 'epoch' in job and job['epoch']!=self.permission_epoch:
+            return True  # Let the worker report revocation without contacting the site.
+        now = self.monotonic()
+        if now<job.get('checkAfter',0):
+            return False
+        hold = self.site_holds.get(job.get('site'))
+        return not hold or (not hold.manual and not hold.trial and now>=hold.until and
+                            hold.preferred in (None,job['ticket']))
+
+    def admit_start(self,job):
+        if not self.may_start(job):
+            return False
+        # Claim the shared page slot only for the job we are about to start.
+        # A recent tab lookup must not consume a worker or a recovery attempt.
+        if job.get('sourceFailure') and job.get('epoch')==self.permission_epoch:
+            page = retry_page(job)
+            if page:
+                try:
+                    self.admit_page(urlsplit(page).hostname)
+                except Problem as exc:
+                    if exc.issue.get('reason') not in ('page_delay','server_wait'):
+                        raise
+                    until = self.monotonic()+exc.issue['retryAfterMs']/1000
+                    hold = self.site_holds.get(job['site'])
+                    if hold:
+                        hold.until = max(hold.until,until)
+                    elif 'checkAfter' in job:
+                        job['checkAfter'] = min(job['missingDeadline'],until)
+                    return False
+        return True
+
+    def job_hold(self,job):
+        hold = self.site_holds.get(job.get('site'))
+        if hold and (job['state']=='Queued' or hold.trial==job['ticket']):
+            return dict(site=job['site'],holdReason=hold.reason)
+        if ('checkAfter' in job or (job.get('sourceFailure') and
+                                    job['sourceFailure'].issue.get('status') in (404,410))):
+            return dict(site=job['site'],holdReason='missing')
+        return {}
+
+    def hold_status(self,now):
+        counts = {}
+        missing = {}
+        for job in self.waiting:
+            site = job.get('site')
+            counts[site] = counts.get(site,0)+1
+            if 'checkAfter' in job and site not in self.site_holds:
+                missing.setdefault(site,[]).append(job)
+        for job in self.active.values():
+            site = job.get('site')
+            if site not in self.site_holds and self.job_hold(job).get('holdReason')=='missing':
+                missing.setdefault(site,[]).append(job)
+        rows = [dict(site=site,reason=hold.reason,attempt=hold.attempt,
+                     remainingSeconds=math.ceil(max(0,hold.until-now)),waiting=counts.get(site,0),
+                     manual=hold.manual,revision=hold.revision)
+                for site,hold in self.site_holds.items() if counts.get(site) or hold.manual or hold.trial]
+        for site,jobs in missing.items():
+            next_job = min(jobs,key=lambda j:j.get('checkAfter',now))
+            rows.append(dict(site=site,reason='missing',attempt=next_job['missingAttempt'],
+                             remainingSeconds=math.ceil(max(0,next_job.get('checkAfter',now)-now)),
+                             waiting=sum(job['state']=='Queued' for job in jobs),
+                             manual=False,revision=next_job['ticket']))
+        return rows
+
+    @staticmethod
+    def remember_source(job,error):
+        # Retain the evidence across worker lifetimes without retaining the stack
+        # (including the worker's open streams, parser state and temporary paths).
+        failure = Problem(str(error),**{k:v for k,v in error.issue.items() if k!='retryAfter'})
+        if hasattr(error,'media'):
+            failure.media = error.media
+        job['sourceFailure'] = failure
+
+    def retry_deadline(self,error,now):
+        headers = (error.issue.get('retryAfter'),*getattr(error,'retry_after_headers',()))
+        return max(self.server_deadline(value,now) for value in headers)
+
+    def hold_missing(self,job,error,now):
+        if (error.issue.get('sourcePageFailed') and error.issue.get('status') in (404,410)
+                or 'epoch' not in job or not retry_page(job)):
+            return False
+        count = job.get('missingAttempt',0)
+        deadline = job.setdefault('missingDeadline',now+MISSING_SECONDS)
+        if count>=len(MISSING_DELAYS) or now>=deadline:
+            return False
+        if not isinstance(error,NoReplacement) and error.issue.get('status') in (404,410):
+            self.remember_source(job,error)
+        delay = MISSING_DELAYS[count]*(1+self.random_fraction())
+        server_end = self.retry_deadline(error,now)
+        delay = max(delay,server_end-now)
+        job.update(missingAttempt=count+1,checkAfter=min(deadline,now+delay))
+        self.event(job,f'Media missing · Source check {count+1} of {len(MISSING_DELAYS)} in {delay:.2f}s')
+        return True
+
+    def schedule_failure(self,job,error):
+        site = job.get('site')
+        if (not site or job['cancel'].is_set() or self.stopping or job.get('discard')
+                or ('epoch' in job and (job['epoch']!=self.permission_epoch or not self.config['rights']))):
+            return False
+        now = self.monotonic()
+        status = error.issue.get('status')
+        original = job.get('sourceFailure')
+        if (original and original.issue.get('status') in (404,410) and status not in (401,403,429,503)
+                and self.recoverable_transfer(error,status)):
+            return self.hold_missing(job,error,now)
+        refused_check = (original and original.issue.get('status') in (401,403) and job.get('refusalChecked'))
+        if refused_check and status not in (429,503,401,403):
+            # Identity, quality or an unavailable page can all leave a refused
+            # video without a permitted replacement. Count the video once.
+            status = original.issue['status']
+        if isinstance(error,NoReplacement) and original and status not in (401,403,412,429,503):
+            status = original.issue.get('status')
+        if status in (404,410):
+            return self.hold_missing(job,error,now)
+        if status not in (401,403,429,503):
+            return False
+        reason = {401:'refused',403:'refused',429:'rateLimited',503:'unavailable'}[status]
+        hold = self.site_holds.setdefault(site,SiteHold(reason))
+        ticket = job['ticket']
+        was_trial = hold.trial==ticket
+        page_refused = error.issue.get('status') in (401,403) and error.issue.get('sourcePageFailed')
+        lookup = bool('epoch' in job and retry_page(job))
+        # Responses already in flight belong to the same recovery wave. Only
+        # its one elected trial advances the consecutive-failure counter.
+        advance = hold.attempt==0 or was_trial or (
+            reason=='refused' and hold.preferred is None and hold.trial is None and now>=hold.until)
+        server_end = self.retry_deadline(error,now)
+        hold.server_until = max(hold.server_until,server_end)
+        hold.until = max(hold.until,hold.server_until)
+        if reason=='refused':
+            refused = job.setdefault('refusedUrls',set())
+            refused.update(getattr(error,'refused_media',()))
+            if hasattr(error,'media'):
+                refused.add(error.media[0])
+            if not job.get('hls') and job.get('url'):
+                refused.add(job['url'])
+            terminal = page_refused or job.get('refusalChecked') or not lookup
+            if not terminal:
+                self.remember_source(job,error)
+            else:
+                hold.refused.add(provider_key(job['info']) or job['info'].get('sourceId') or job['id'])
+        else:
+            # The one approved page recheck may itself return a throttle. Honor
+            # its wait before the next ticket without replaying the refused page.
+            terminal = bool(refused_check)
+            if (lookup and not original and (error.issue.get('stage') in ('page','source_list') or
+                                             status==503 and not job.get('received'))):
+                self.remember_source(job,error)
+        if not hold.manual:
+            if page_refused or len(hold.refused)>=3:
+                hold.manual = True
+                hold.reason = 'pageRefused' if page_refused else 'refused'
+                hold.attempt = len(hold.refused)
+            elif advance and not (reason=='refused' and job.get('refusalChecked')):
+                previous_throttles = hold.attempt if hold.reason in ('rateLimited','unavailable') else 0
+                hold.reason = reason
+                hold.attempt = (len(hold.refused)+(0 if terminal else 1) if reason=='refused'
+                                else previous_throttles+1)
+                if hold.attempt>len(SITE_DELAYS):
+                    hold.manual = True
+                else:
+                    delay = SITE_DELAYS[max(0,hold.attempt-1)]*(1+self.random_fraction())
+                    hold.until = max(hold.server_until,now+delay)
+            if advance or hold.manual:
+                hold.revision = secrets.token_hex(8)
+        if was_trial:
+            hold.trial = None
+        if was_trial and terminal and reason=='refused' and not hold.manual:
+            # Siblings may have been refused concurrently, before the first
+            # video could be counted. Give their next check the new interval.
+            pending = next((j for j in self.waiting if j.get('site')==site and
+                            j.get('sourceFailure') and j['sourceFailure'].issue.get('status') in (401,403)),None)
+            if pending:
+                hold.attempt = len(hold.refused)+1
+                delay = SITE_DELAYS[hold.attempt-1]*(1+self.random_fraction())
+                hold.until = max(hold.server_until,now+delay)
+                hold.preferred = pending['ticket']
+        if not terminal and not hold.preferred and not hold.trial:
+            hold.preferred = ticket
+        self.event(job,f'{site} · {hold.reason} · Attempt {hold.attempt} · '+
+                   ('Manual review required' if hold.manual else f'Wait {math.ceil(max(0,hold.until-now))}s'))
+        return not terminal
 
     def transfer_space(self):
         # Explicit Now and Solo jobs retain their separate, user-requested lane.
@@ -7873,6 +8168,14 @@ class Queue:
     def pump(self, checked=False):
         if self.stopping or self.solo or not self.waiting or (self.paused and not any(j.get('run_paused') for j in self.waiting)):
             return
+        now = self.monotonic()
+        expired = [job for job in self.waiting if job.get('missingDeadline',math.inf)<=now and
+                   job.get('sourceFailure') and job['sourceFailure'].issue.get('status') in (404,410)]
+        for job in expired:
+            self.waiting.remove(job)
+            self.finish(job,'Source check deadline expired · '+str(job['sourceFailure']))
+        if expired:
+            self.checkpoint()
         limit = self.config['parallel']
         reserved = sum(('ready' not in j or j['ready'].is_set()) and not j.get('immediate') for j in self.recoveries)
         regular = sum(not j.get('immediate') for j in self.active.values())
@@ -7884,7 +8187,8 @@ class Queue:
         if self.browser_hold:
             return
         for _ in range(min(available,len(self.waiting))):
-            job = next((j for j in self.waiting if j.get('run_paused')),None) if self.paused else self.waiting[0]
+            job = next((j for j in self.waiting if (not self.paused or j.get('run_paused'))
+                        and self.admit_start(j)),None)
             if job is None:
                 break
             self.start_job(job)
@@ -8220,7 +8524,10 @@ class Queue:
 
     def refresh_eligible(self,job,height,evidence):
         self.authorized(job)
-        self.check_replacement_minimum(job,height)
+        # A measured original can retain its individual unknown-height approval.
+        # Every proposed replacement carries its own confirmed height.
+        if not (height and job['height'] is None and self.override_applies(job,None)):
+            self.check_replacement_minimum(job,height)
         decision=job.get('decision')
         if decision:
             self.check_decision(job,decision,job['repeat'],actual=height)
@@ -8275,7 +8582,9 @@ class Queue:
         if checked is None:
             checked=set()
         result=self.discover(client,page,fallback=True) if fallback else self.discover(client,page)
-        if result.get('page',page)!=page or result.get('identified') is False:
+        strict = failure and failure.issue.get('status') in (401,403)
+        if (result.get('page',page)!=page or result.get('identified') is False
+                or (strict and (result.get('page')!=page or result.get('identified') is not True))):
             raise Problem('Source video identity changed',reason='identity')
         job['state']='Checking alternatives'
         language=job['info'].get('language','').lower().split('-')[0]
@@ -8285,6 +8594,9 @@ class Queue:
             # The optional parser also returns the built-in candidates.
             nonlocal rejected
             candidate=source['url'],source['height']
+            if source['url'] in job.get('refusedUrls',()):
+                self.source_check(job,'Previously refused address',source['height'])
+                return False
             if ('unavailable',candidate) in failed_tracks:
                 self.source_check(job,'Unavailable on earlier check',source['height'])
                 return False
@@ -8321,7 +8633,7 @@ class Queue:
             except Denied:
                 raise
             except Problem as exc:
-                if exc.issue.get('reason')=='cancelled':
+                if exc.issue.get('reason')=='cancelled' or exc.issue.get('status')==503:
                     raise
                 client.check()
                 self.source_check(job,'File probe failed',file['height'],exc)
@@ -8344,7 +8656,7 @@ class Queue:
                 except Denied:
                     raise
                 except Problem as exc:
-                    if exc.issue.get('reason')=='cancelled':
+                    if exc.issue.get('reason')=='cancelled' or exc.issue.get('status')==503:
                         raise
                     client.check()
                     if exc.issue.get('status') in (404,410,412):
@@ -8389,6 +8701,10 @@ class Queue:
                         self.source_check(job,'Probe already refused',-key[0])
                         continue
                     identities = tuple(map(hls.media_identity,tracks))
+                    if any(address in job.get('refusedUrls',()) for track in tracks
+                           for address in itertools.chain((track.init,),track.segments)):
+                        self.source_check(job,'Previously refused media',-key[0])
+                        continue
                     if (self.track_identity(choice) in failed_tracks or ('pair',identities) in failed_tracks
                             or ('video',identities[0]) in failed_tracks or ('audio',identities[-1]) in failed_tracks):
                         self.source_check(job,'Previously failed stream',-key[0])
@@ -8424,12 +8740,14 @@ class Queue:
             except Denied:
                 raise
             except Problem as exc:
-                if exc.issue.get('reason')=='cancelled':
+                if exc.issue.get('reason')=='cancelled' or exc.issue.get('status')==503:
                     raise
                 client.check()
                 exc.issue.setdefault('stage','media')
                 if choice and exc.issue.get('status') in (404,410,412):
                     failed_tracks.add(('probe',self.track_identity(choice)))
+                if file and exc.issue.get('status') in (404,410):
+                    failed_tracks.add(('direct',file['url']))
                 self.source_check(job,'Alternative rejected',-key[0],exc)
                 rejected=exc
                 continue
@@ -8451,7 +8769,8 @@ class Queue:
                     update['retried410']=True
                 return dict(**update,height=height,url=file['url'] if file else None,hls=choice,
                             ext=file['ext'] if file else 'mp4',minimum=min(height,self.config['minimum']),override=override)
-        if original and result.get('identified') and not fallback and not result.get('fallback'):
+        if (original and result.get('identified') and not fallback and not result.get('fallback')
+                and not getattr(client,'single_lookup',False)):
             return self.replacement(job,client,failure,failed_tracks,checked=checked,rejected=rejected)
         if timeline:
             detail = str(rejected) if rejected else ('No other source for explicit quality or audio'
@@ -8487,6 +8806,7 @@ class Queue:
 
         def attempt():
             gate()
+            job.pop('httpStatus',None)
             if job.get('phase')=='recoveryMs':
                 self.phase(job,'transferMs')
             choice = job.get('hls')
@@ -8494,6 +8814,7 @@ class Queue:
                 connect=partial(DirectConnection,context=tls_context())
                 client=hls.Client(connect,VERSION,gate=gate,seconds=86400,
                                   origin=job['hls'].origin,retry_origin=job['hls'].retry_origin)
+                client.refused_urls = job.get('refusedUrls',set())
                 client.expired=lambda url: discovery.expired(url,self.clock())
                 try:
                     return hls.transfer(client,job,stage,self.pacer,
@@ -8517,17 +8838,21 @@ class Queue:
             return any(discovery.expired(value,self.clock()) for value in urls)
 
         gate()
-        failure=verification
+        scheduled = job.get('sourceFailure')
+        failure=verification or scheduled
         # Restart can outlive the reviewed manifest. Discover in the worker,
         # outside the queue lock, before any request for old media.
         refresh=job.pop('refreshOnRetry',False)
-        if not verification and not refresh and ('epoch' not in job or not stale()):
+        if not failure and not refresh and ('epoch' not in job or not stale()):
             try:
                 return stage,attempt()
             except (Denied,ReservationError):
                 raise
             except Problem as exc:
                 status=exc.issue.get('status',job.get('httpStatus'))
+                if status in (404,410,429,503):
+                    exc.issue.setdefault('status',status)
+                    raise
                 if not self.recoverable_transfer(exc,status):
                     raise
                 failure=exc
@@ -8544,13 +8869,19 @@ class Queue:
         site,retry410=policy if policy and policy[0]=='https://'+urlsplit(page).netloc else (None,False)
         if 'transferComplete' in job:
             self.recover_transfer(job,self.recovery_reason(failure,refresh))
-        deadline=job.setdefault('recoveryDeadline',self.monotonic()+DISCOVERY_SECONDS)
+        if scheduled:
+            deadline = (job['missingDeadline'] if scheduled.issue.get('status') in (404,410)
+                        else self.monotonic()+DISCOVERY_SECONDS)
+        else:
+            deadline = job.setdefault('recoveryDeadline',self.monotonic()+DISCOVERY_SECONDS)
         with self.guard:
             self.event(job,'Restart requested · refreshing the source page' if refresh else
                        str(failure) if failure else 'Signed link expired before transfer')
         last_error = None
-        for number in range(job.get('discoveryAttempts',0),DISCOVERY_ATTEMPTS):
-            job['discoveryAttempts'] = number+1
+        attempts = 1 if scheduled else DISCOVERY_ATTEMPTS
+        for number in range(0 if scheduled else job.get('discoveryAttempts',0),attempts):
+            if not scheduled:
+                job['discoveryAttempts'] = number+1
             gate()
             reason = self.recovery_reason(failure,refresh)
             if failure:
@@ -8562,20 +8893,29 @@ class Queue:
             height = job.get('height')
             sources = (f'Checking other {height}p sources' if height and job['fixedQuality']
                        else 'Checking other sources')
-            status = f'{reason} · {sources} · Attempt {number+1} of {DISCOVERY_ATTEMPTS}'
+            status = (f'{reason} · {sources}' if scheduled else
+                      f'{reason} · {sources} · Attempt {number+1} of {attempts}')
             job.update(state='Checking alternatives',recoveryStage='checking',recoveryStatus=status)
-            delay=random.uniform(0,.5*2**number)
+            delay=0 if scheduled else random.uniform(0,.5*2**number)
             with self.guard:
                 self.event(job,f'{status} · Retry delay {delay:.2f}s')
             job['cancel'].wait(min(delay,max(0,deadline-self.monotonic())))
             gate()
             if self.monotonic()>=deadline:
                 break
-            client=hls.Client(DirectConnection,VERSION,gate=gate,seconds=min(40,deadline-self.monotonic()),
+            def lookup_gate():
+                gate()
+                if self.monotonic()>=deadline:
+                    raise Problem('Source check deadline expired',reason='request_timeout')
+            client=hls.Client(DirectConnection,VERSION,gate=lookup_gate,seconds=min(40,deadline-self.monotonic()),
                               retry_origin=site,retry410=retry410)
+            client.refused_urls = job.get('refusedUrls',set())
+            client.single_lookup = bool(scheduled)
+            if scheduled and scheduled.issue.get('status') in (401,403):
+                job['refusalChecked'] = True
             try:
                 replacement=self.replacement(job,client,failure,failed_tracks)
-                gate()
+                client.check()
                 # A new signed address cannot authenticate an old partial byte range.
                 # Keep a checked prefix only on the identical manifest or strong ETag path.
                 same=(replacement['hls']==job.get('hls') and replacement['url']==job.get('url'))
@@ -8600,6 +8940,7 @@ class Queue:
                 with self.guard:
                     self.authorized(job)
                     job.update(replacement)
+                    job.pop('sourceFailure',None)
                     self.source_check(job,'Alternative selected',job['height'])
                     job.pop('httpStatus',None)
                     job.update(hlsParallel=self.config['hlsParallel'],expires=self.clock()+hls.REVIEW_SECONDS)
@@ -8614,12 +8955,37 @@ class Queue:
                     # A failed request for the previous stream cannot describe
                     # an expired replacement we never tried to transfer.
                     failure=last_error=None
+                    if scheduled:
+                        raise Problem('Replacement expired before transfer',status=410)
                     continue
                 return stage,attempt()
             except (Denied,ReservationError):
                 raise
             except Problem as exc:
                 status=exc.issue.get('status')
+                if (scheduled or status in (401,403,404,410,429,503)) and (
+                        exc.issue.get('sourcePageFailed') or not isinstance(exc,NoReplacement)):
+                    if (scheduled and 'sourceFailure' not in job and status not in (401,403,404,410,429,503)
+                            and self.recoverable_transfer(exc,status)):
+                        return self.download(job,library,stage,failed_tracks,verification=exc)
+                    raise
+                if scheduled and isinstance(exc,NoReplacement):
+                    if (scheduled.issue.get('status')==503 and not stale() and
+                            scheduled.issue.get('stage') not in ('page','source_list')):
+                        # No fresh representation is available. The cooldown
+                        # permits one transfer of the interrupted selection.
+                        job.pop('sourceFailure',None)
+                        return stage,attempt()
+                    if not exc.issue:
+                        detail = job.get('lastSourceError') or scheduled
+                        exc.args = (str(detail)+' · '+str(exc),)
+                        exc.issue.update(detail.issue)
+                        if hasattr(detail,'media'):
+                            exc.media = detail.media
+                    elif exc.issue.get('status') not in (401,403,429,503):
+                        previous = Problem(str(exc),**exc.issue)
+                        job['lastSourceError'] = previous
+                    raise
                 if isinstance(exc,NoReplacement):
                     # A fresh page can rotate the available representations. Keep
                     # the original failure for track filtering on the next pass.
@@ -8739,8 +9105,9 @@ class Queue:
     @staticmethod
     def record_failure(job,error):
         if job.get('hls'):
-            job['hlsFailure']=error.issue
-            if hasattr(error,'media'):
+            job['hlsFailure']={k:v for k,v in error.issue.items() if k!='retryAfter'}
+            if (hasattr(error,'media') and error.issue.get('status')==410
+                    and error.issue.get('stage','').endswith(('_segment','_init'))):
                 job['goneMedia']=error.media
             return
         phase={'Verifying':'verification','Saving':'publication','Checking alternatives':'media',
@@ -8854,13 +9221,15 @@ class Queue:
             os.close(fd)
 
     def checked_download(self,job,library,stage):
-        failed = set()
+        failed = job.setdefault('failedTracks',set())
         failure = candidate = held = None
         try:
             while True:
                 duration = None
                 try:
                     stage,duration = self.download(job,library,stage,failed,verification=failure)
+                    for key in ('hlsFailure','directFailure','httpStatus','goneMedia'):
+                        job.pop(key,None)
                     measured = self.verify_download(job,stage,duration)
                     return stage,duration,measured
                 except (Denied,ReservationError):
@@ -8927,19 +9296,25 @@ class Queue:
                 held.cleanup()
 
     def run(self, job):
-        job['started'] = self.monotonic()
-        job.update(lane='transfer',phase='transferMs',phaseStart=job['started'],
-                   transferMs=0,processingMs=0,recoveryMs=0)
+        now = self.monotonic()
+        waiting_since = job.pop('recoveryWaitStart',None)
+        if waiting_since is None:
+            job.update(started=now,transferMs=0,processingMs=0,recoveryMs=0)
+            job.pop('stageTimes',None)
+        else:
+            job['recoveryMs'] += max(0,round(1000*(now-waiting_since)))
+        job.update(lane='transfer',phase='transferMs',phaseStart=now)
         job['transferComplete'] = lambda:self.processing(job)
+        job['checkPermission'] = lambda:self.authorized(job)
         job['reportStage'] = lambda name:self.stage(job,name)
-        for key in ('stageTimes','copyBytes','copyTotal','verifiedStageStamp'):
+        for key in ('copyBytes','copyTotal','verifiedStageStamp'):
             job.pop(key,None)
-        job.pop('recoveryDeadline',None)
-        job.pop('discoveryAttempts',None)
+        job.pop('checkAfter',None)
         self.clear_recovery_status(job)
         job['resuming'] = bool(job['received'])
         state = 'Transfer failed'
         reservation_failed = False
+        failure = None
         try:
             location = job['location']
             library = Path(location['path'])
@@ -9056,18 +9431,10 @@ class Queue:
         except ReservationError as exc:
             state = str(exc)
             reservation_failed = True
-        except Denied as exc:
-            job.pop('etag', None)
-            self.record_failure(job,exc)
-            state = str(exc)+('. Stopped the queue' if job.get('hls') else '')
-            with self.guard:
-                while self.waiting:
-                    self.finish(self.waiting.popleft(), 'Cancelled after denial or throttling')
-                for other in self.active.values():
-                    other['cancel'].set()
         except Problem as exc:
             state = str(exc)
             self.record_failure(job,exc)
+            failure = exc
         except TimeoutError:
             state = 'Network timeout'
         except (OSError, http.client.HTTPException, ValueError) as exc:
@@ -9084,20 +9451,44 @@ class Queue:
                 state += ' · ' + errno.errorcode.get(exc.errno, str(exc.errno))
         finally:
             with self.guard:
-                if (job.get('checkpoints') and job['segmentsDone'] and hls.interrupted(job.get('hlsFailure',{}))
+                deferred = failure is not None and self.schedule_failure(job,failure)
+                pieces = job.get('checkpoints',{}).values()
+                retained = sum(track[-1][0] for track in pieces if track)
+                if (retained and (job.get('segmentsDone') or deferred and job['received']==retained)
+                        and hls.retain_prefix(job.get('hlsFailure',{}))
                         and not job['cancel'].is_set()
                         and job['epoch']==self.permission_epoch and not job.get('discard')):
-                    self.event(job,f"Retained {job['segmentsDone']} complete segments for Resume")
-                elif not (job.get('etag') and 0 < job['received'] < job['total']):
+                    self.event(job,f"Retained {job['segmentsDone']} complete segments for Resume" if job['segmentsDone']
+                               else 'Retained verified initialization for Resume')
+                elif not (job.get('etag') and job.get('total') and 0 < job['received'] < job['total']
+                          and job.get('epoch',self.permission_epoch)==self.permission_epoch):
                     self.discard_partial(job)
+                    if deferred:
+                        job.update(received=0,total=None,segmentsDone=0)
+                        for key in ('etag','resumeUrl','directStamp'):
+                            job.pop(key,None)
                 self.stage(job,None)
                 job.pop('reportStage',None)
                 self.phase(job,None)
                 job.pop('transferComplete',None)
+                job.pop('checkPermission',None)
                 self.clear_recovery_status(job)
                 self.active.pop(job['id'])
                 self.capacity.notify_all()
-                if reservation_failed and not job['cancel'].is_set() and not job.get('discard'):
+                hold = self.site_holds.get(job.get('site'))
+                if (deferred or reservation_failed) and hold and hold.trial==job['ticket']:
+                    hold.trial = None
+                    # A delayed missing-media check is item-specific. Other
+                    # waiting work from the site can serve as its next trial.
+                    if 'checkAfter' not in job:
+                        hold.preferred = job['ticket']
+                if deferred:
+                    job.update(state='Queued',recoveryWaitStart=self.monotonic())
+                    job.setdefault('recovery','Automatic download recovery')
+                    job.pop('ready',None)
+                    job.pop('run_paused',None)
+                    self.waiting.appendleft(job)
+                elif reservation_failed and not job['cancel'].is_set() and not job.get('discard'):
                     self.pause_queue(True,force=True)
                     job.pop('sample',None)
                     job.pop('hlsParallel',None)
@@ -9109,6 +9500,7 @@ class Queue:
                     self.waiting.appendleft(job)
                     self.event(job,state+' · Queue paused')
                 else:
+                    job.pop('failedTracks',None)
                     self.finish(job, state)
                 if self.solo==job['ticket']:
                     self.solo=None
@@ -9147,7 +9539,8 @@ class LocalHandler(BaseHTTPRequestHandler):
                 return
             self.send_json(200, self.server.queue.action(data))
         except Problem as exc:
-            self.send_json(400,dict(error=str(exc),issue=exc.issue))
+            # Raw upstream headers belong only to in-memory scheduling.
+            self.send_json(400,dict(error=str(exc),issue={k:v for k,v in exc.issue.items() if k!='retryAfter'}))
         except (ValueError, TypeError, RecursionError):
             self.send_json(400,dict(error='Invalid request'))
 

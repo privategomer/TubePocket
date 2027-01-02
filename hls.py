@@ -62,6 +62,17 @@ class Denied(Problem):
     pass
 
 
+def http_failure(response, message, **issue):
+    """Carry a bounded server hint to the scheduler, never into the message."""
+    status = response.status
+    if status in (401,403,404,410,429,503):
+        header = response.getheader('Retry-After')
+        if isinstance(header,str) and 0<len(header)<=128 and header.isascii() and header.isprintable():
+            issue['retryAfter'] = header
+    error = Denied if status in (401,403,429) else Problem
+    return error(message,status=status,**issue)
+
+
 class ReservationError(Problem):
     """Keep the ticket queued for explicit resume after a storage problem."""
 
@@ -421,6 +432,7 @@ class Client:
         self.shared_hosts = set()
         self.retries = 0
         self.transferring = False
+        self.refused_urls = set()
         self.measure = nullcontext
         self.expired = lambda value: False
         self.reviewed_tracks = ()
@@ -449,6 +461,8 @@ class Client:
                                   for url in self.reviewed_media())
 
     def get(self, value, *, playlist=False, consume=None, stage=None, parent=None, segment=None):
+        if value in self.refused_urls:
+            raise Problem('Previously refused media address')
         url = public_url(value,playlist=playlist)
         site = self.site_for(url.hostname)
         if self.transferring and self.expired(value):
@@ -464,6 +478,9 @@ class Client:
                 # The request that proves a repeated prefix can finish after
                 # the fragment containing the original defect.
                 raise
+            if exc.issue.get('status') in (401,403,404,410):
+                # Never echo a signed URL through issue, events or history.
+                exc.media = (value,site)
             if stage:
                 # Attach context to this request's exception. A parallel
                 # reader can finish first or fail on a different resource.
@@ -475,14 +492,9 @@ class Client:
                 status = exc.issue.get('status')
                 if status in (404,410):
                     label = REQUEST_STAGES[stage]+(f' {segment}' if segment is not None else '')
-                    if status==404:
-                        raise Problem(f'HTTP 404 · {label} not found',**exc.issue) from None
-                    gone = Problem(f'HTTP 410 · {label} link is gone',**exc.issue)
-                    if not playlist:
-                        # Keep this only on the failed job. Never send the
-                        # address, signature or origin to the UI or log.
-                        gone.media = (value,site)
-                    raise gone from None
+                    detail = 'not found' if status==404 else 'link is gone'
+                    exc.args = (f'HTTP {status} · {label} {detail}',)
+                    raise
             if (not self.retry_origin or site or not playlist or self.transferring
                     or exc.issue.get('status')!=412):
                 raise
@@ -507,19 +519,19 @@ class Client:
                 response = client.getresponse()
             status = response.status
             if status in (401,403,429):
-                raise Denied(f'HTTP {status}. HLS request denied',reason='denied',status=status)
+                raise http_failure(response,f'HTTP {status}. HLS request denied',reason='denied')
             if status==412:
                 raise Problem('HTTP 412 · Precondition failed. The server rejected this stream request. '
                               'Choose another source.',reason='http_error',status=status)
             if status==410:
-                raise Problem('HTTP 410 · Link is gone. Reload the video page for a fresh link.',
-                              reason='http_error',status=status)
+                raise http_failure(response,'HTTP 410 · Link is gone. Reload the video page for a fresh link.',
+                                   reason='http_error')
             if 300<=status<400:
                 raise Problem(f'HTTP {status}. HLS redirects are unsupported',reason='redirect',status=status)
             if status==206 or response.getheader('Content-Range') is not None:
                 raise Problem(f'HTTP {status}. Expected a complete HLS response',reason='partial',status=status)
             if status!=200:
-                raise Problem(f'HTTP {status}. HLS request failed',reason='http_error',status=status)
+                raise http_failure(response,f'HTTP {status}. HLS request failed',reason='http_error')
             encoding = response.getheader('Content-Encoding','identity').lower()
             if encoding!='identity' and not (playlist and encoding=='gzip'):
                 kind = encoding if encoding in ('br','deflate','zstd','gzip') else 'unknown'
@@ -708,7 +720,7 @@ def interrupted(issue):
 
 def retain_prefix(issue):
     # An in-place renewal may still have the identical reviewed manifest.
-    return interrupted(issue) or issue.get('status') in (404,410)
+    return interrupted(issue) or issue.get('status') in (401,403,404,410,429)
 
 
 def remember_rejected_prefix(job,tracks,error):
@@ -820,10 +832,23 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
                        stage=kind+('_init' if index<0 else '_segment'),
                        parent=job['hls'].variant.urls[track_index],segment=index+1 if index>=0 else None)
 
+    # Simultaneous errors consume one attempt. A denial must outrank a
+    # sibling's timeout, and every reader's requested wait still applies.
+    waits = []
+    refused = set()
+    def priority(exc):
+        status = exc.issue.get('status') if isinstance(exc,Problem) else None
+        return {401:3,403:3,429:2,503:1}.get(status,0)
+
     def stop(exc):
         nonlocal failure
         with changed:
-            if failure is None or isinstance(exc,Denied):
+            if isinstance(exc,Problem):
+                if header:=exc.issue.get('retryAfter'):
+                    waits.append(header)
+                if exc.issue.get('status') in (401,403) and hasattr(exc,'media'):
+                    refused.add(exc.media[0])
+            if failure is None or priority(exc)>priority(failure):
                 failure = exc
             # Wake workers waiting for a header or paused by the owner.
             # Do not cancel the ticket. Storage errors must remain retryable.
@@ -895,6 +920,9 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
             job['received'] = base+retained
             job['segmentsDone'] -= sum(i>=0 for i in completed)
         if failure is not None:
+            if isinstance(failure,Problem):
+                failure.retry_after_headers = tuple(waits)
+                failure.refused_media = refused
             raise failure
 
 

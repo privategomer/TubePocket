@@ -61,6 +61,8 @@ Check the helper connection, startup or queue state and effective download folde
 | **Advanced → Stream segments per video** | 2 by default, 1 to 10. Applies when a transfer starts. Readers share the configured bandwidth limit |
 | **Advanced → Reserve disk space before each download** | Off by default. Plans space for a direct file or one HLS segment at a time. Assembly and embedding may require additional space |
 
+[Automatic download recovery](troubleshooting.md#automatic-download-recovery) runs without additional settings. A site wait frees a download slot. **Simultaneous downloads** still limits total transfer concurrency.
+
 ## Tabs & appearance
 
 | Setting | What it controls |
@@ -108,7 +110,7 @@ If a theme is missing, check the ID, filenames, image dimensions and INI fields.
 | Setting | What it controls |
 | --- | --- |
 | **Retry with the site name after HTTP 412 or 410** | Starts on. Sends the HTTPS site name to the relevant stream host after a qualifying refusal. The retry omits the page path and browser cookies |
-| **Show private event log in Queue** | Off by default. Shows recent helper events under Queue |
+| **Show private helper events in Status** | Off by default. Open the status row on any tab and expand **Recent helper events**. Turning this off clears the helper’s in-memory event list. The troubleshooting log has separate controls |
 | **Save troubleshooting log for this page** | Off by default. Records local events until you stop, navigate or reach the size limit. **Clear troubleshooting log** removes it after recording stops |
 
 [Read about automatic checks and privacy](guide.md#automatic-checks-and-privacy)
