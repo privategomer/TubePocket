@@ -98,7 +98,8 @@ class Reliability(unittest.TestCase):
             self.assertFalse(status['jobs'] or again.receipts or again.choices)
             again.checkpoint()
             again=pocket.Queue(self.root,prefs=prefs,browser=lambda:False)
-        again.action(dict(op='clearPending',pending=status['pending']))
+        current=again.action(dict(op='status'))
+        again.action(dict(op='clearPending',pending=current['pending'],revision=current['pendingRevision']))
         self.assertEqual(again.pending_preferences,{})
 
     def test_verification_failure_rediscovery_is_bounded_and_uses_different_file(self):
@@ -174,7 +175,7 @@ class Reliability(unittest.TestCase):
                      patch.object(pocket,'DirectConnection',net),patch.object(pocket.hls,'verify'), \
                      patch.object(pocket.hls,'assemble',side_effect=lambda job,path,*a:path.write_bytes(b'verified')):
                     job=self.run_job()
-                self.assertEqual(discover.call_count,1 if alt_height==1080 else 2)
+                self.assertEqual(discover.call_count,1 if alt_height==1080 else 4)
                 self.assertIs(job['location'],location)
                 self.assertEqual(job['ticket'],ticket)
                 self.assertEqual(job['height'],1080)
@@ -186,6 +187,10 @@ class Reliability(unittest.TestCase):
                     self.assertTrue(job['hls'])
                 else:
                     self.assertFalse(self.q.records)
+                    hold, = self.q.action(dict(op='status'))['providerHolds']
+                    self.assertTrue(hold['manual'])
+                    self.q.action(dict(op='resumeSite',site=hold['site'],revision=hold['revision']))
+                    self.q.action(dict(op='cancel',id=job_id,ticket=ticket))
 
     def test_fixed_audio_validation(self):
         for flag in ('false',0,None,True):
@@ -324,11 +329,26 @@ class Reliability(unittest.TestCase):
         self.assertEqual(len(list(self.root.glob('*.mp4'))),2)
 
     def run_job(self):
-        job=self.q.waiting.popleft()
-        self.q.active[job['id']]=job
+        job=self.q.waiting[0]
+        now=self.q.monotonic()
         with patch.object(pocket.random,'uniform',return_value=0),patch.object(pocket,'review_direct'), \
+             patch.object(self.q,'monotonic',side_effect=lambda:now), \
              patch.object(pocket,'verify',side_effect=lambda *a,**kw:dict(height=job['height'],width=1920,codec_name='h264')):
-            self.q.run(job)
+            for _ in range(12):
+                hold = self.q.site_holds.get(job['site'])
+                if hold and hold.manual:
+                    break
+                now = max(now,job.get('checkAfter',0),hold.until if hold else 0)
+                self.assertTrue(self.q.may_start(job))
+                if hold:
+                    hold.trial,hold.preferred = job['ticket'],None
+                self.q.waiting.remove(job)
+                self.q.active[job['id']]=job
+                self.q.run(job)
+                if job not in self.q.waiting:
+                    break
+            else:
+                self.fail('The fixture exceeded its recovery budget')
         return job
 
     def test_provider_alias_admits_once(self):
@@ -366,18 +386,18 @@ class Reliability(unittest.TestCase):
                     self.assertEqual(job['info']['tags'],['edited'])
                 self.q.clear_history('all')
 
-    def test_stale_retry_bounds_and_no_renewal_after_denial(self):
+    def test_stale_retry_bounds_and_single_source_check_after_denial(self):
         self.submit(row())
         with patch.object(self.q,'discover',side_effect=Problem('missing',status=404)) as read:
-            self.assertIn('exhausted',self.run_job()['state'])
-            self.assertEqual(read.call_count,2)
+            self.assertIn('missing',self.run_job()['state'])
+            self.assertEqual(read.call_count,1+len(pocket.MISSING_DELAYS))
         self.submit(row(url=NEW))
         def denied(*args):
             raise pocket.Denied('Denied',status=403)
         self.q.fetch=denied
-        with patch.object(self.q,'discover') as read:
-            self.assertIn('Denied',self.run_job()['state'])
-            read.assert_not_called()
+        with patch.object(self.q,'discover',return_value=dict(page=PAGE,identified=True,files=[],streams=[])) as read:
+            self.assertIn('No usable replacement',self.run_job()['state'])
+            read.assert_called_once()
 
     def test_revoked_or_cancelled_during_discovery(self):
         for action in ('cancel','revoke'):

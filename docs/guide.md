@@ -1,6 +1,158 @@
-# TubePocket reference
+# TubePocket illustrated guide
 
-[Install and common tasks](../README.md) · [Duplicate checks](#duplicate-checks) · [Names and tags](#names-and-tags) · [Queue and recovery](#queue-and-recovery) · [Troubleshooting](troubleshooting.md)
+[Download TubePocket](../README.md) · [Settings reference](settings.md) · [Troubleshooting](troubleshooting.md)
+
+The screenshots use a disposable installation and synthetic video fixtures. Use TubePocket only where you have permission for automated access, downloading and retention.
+
+- [Get started](#get-started) · [Download a video](#download-a-video) · [Download and maintain a playlist](#download-and-maintain-a-playlist)
+- [Download across open tabs](#download-across-open-tabs) · [Download pasted links](#download-pasted-links) · [Manage large reviews](#manage-large-reviews)
+- [Avoid duplicates](#avoid-duplicates) · [Organize downloads](#organize-downloads) · [Manage the queue](#manage-the-queue) · [Manage saved files](#manage-saved-files)
+- [Customize TubePocket](#customize-tubepocket) · [Maintain TubePocket](#maintain-tubepocket)
+
+## Get started
+
+1. [Download the package for Ubuntu or Fedora](../README.md). Open it with your system software installer. On Fedora, check the signing key’s full fingerprint against the owner’s independent release information before trusting it. Approve installation only when the package verifies
+2. Open **TubePocket** from Applications and choose **Set up TubePocket**. The assistant checks the local media tools, prepares pairing and enables on-demand startup
+3. Choose **Get Tampermonkey for Firefox** and install the extension. Choose **Copy paired script** in the assistant. In the Tampermonkey dashboard, create one script, replace the template with the clipboard contents and save
+4. Reload your Firefox tabs. On a video page, choose **Tampermonkey → Open TubePocket**. In **Settings → Connection & permissions**, check the download folder and acknowledge permission
+5. In **Videos**, check a video, review its quality and destination and choose **Download**. Follow the transfer in **Queue**, then open its saved result in **Completed**
+
+![TubePocket setup assistant with Set up TubePocket and Choose existing installation](images/setup.png)
+
+![Connect Firefox assistant with Get Tampermonkey for Firefox and Copy paired script](images/pairing.png)
+
+![Connection and permissions group showing the helper connection, confirmation and download folder](images/permission.png)
+
+The paired script contains a key for the local helper. Keep the script and private installation files local. If setup reports unavailable codecs, see [dependency and codec checks](troubleshooting.md#installation-and-codecs).
+
+## Download a video
+
+1. Open a video page and choose **Open TubePocket** from Tampermonkey. In **Videos**, check the identified video. Automatic checks may briefly start the visible player muted to find a stream
+2. If a player needs interaction, play the video and choose **Redetect**. If several sources match, use the manual choices shown in Videos. Choose **Best available** or a listed **Quality**. Check a lower or unknown quality individually to override your configured minimum
+3. Expand **Filename & destination** and check the output path. Choose **Download** and follow the resulting job in [Queue](#manage-the-queue)
+
+![Videos panel with Echoes, 1080p quality and the download action](images/video.png)
+
+[Video detection, playback and quality reference](#review-and-media)
+
+## Download and maintain a playlist
+
+1. Open the playlist’s own page. Open TubePocket and choose **Videos** or **Review playlist** to begin collecting its current members
+2. Review each result, check the files you want and choose **Download**. You can submit the ready selection while other items are still being checked
+3. Later, reopen the playlist and review it again. With **Skip previously downloaded playlist videos** enabled, TubePocket uses unambiguous completed history to bypass individual checks. Check the counts of new and previously downloaded members
+4. Choose **Review all videos** for a one-time full check when you moved or removed saved files outside TubePocket, or want to look for better qualities
+
+![Initial playlist review reporting four results with quality controls and Download 4](images/playlist.png)
+
+![Repeat playlist review reporting one previously downloaded video and three reviewed, with Review all videos available](images/playlist-return.png)
+
+The helper checks membership each time. Failed saves and uncertain matches remain eligible. Repeat review uses completed history without checking whether the corresponding files still exist.
+
+## Download across open tabs
+
+1. Open the video pages in normal Firefox windows, including container tabs if applicable. Choose **Collect tabs** in Videos
+2. Check the results. TubePocket can use Firefox’s session checkpoint for suspended tabs. If a video is missing, wait for the session checkpoint, choose **Refresh**, or open the tab and play the video before recollecting
+3. Choose **View video** to inspect a specific page. Use **Back to page** to return to the original review. Enable **Settings → Tabs & appearance → Close video tabs after a verified save** before submitting if you want linked tabs closed after saving
+4. To close linked tabs for earlier saves and unchecked videos below your minimum, inspect and confirm **Close ineligible**. Keep linked tabs loaded for close requests
+
+![Collected-tab review with Refresh, Back to page and choices from the active Firefox session](images/tabs.png)
+
+Private windows are excluded. See [tab collection troubleshooting](troubleshooting.md#review-and-missing-choices).
+
+## Download pasted links
+
+1. Choose **Paste links** in Videos and paste public single-video links, one per line. You can mix providers
+2. While TubePocket checks the list, open **Needs attention** for unavailable pages, uncertain matches and unresolved destinations. Use **Open source** or **Copy URLs** to revisit links. A refusal on one provider may leave the others available
+3. Check working cards and choose **Download** to submit the current selection. Checked videos start as they become ready. Use **Retry** on a recoverable card, or **Dismiss** to hide it for the current review
+
+![Pasted links for Echoes and Dogs with both videos selected](images/paste.png)
+
+## Manage large reviews
+
+1. Use the filter above the results to find **Needs attention**, **Upgrades**, **Up to date** or **Selected**. **Select visible** acts on eligible visible videos. **Show selected** reveals checked videos across filters
+2. Open **Actions** to find quality and duplicate checks, selection controls, dismissal and editing. You can dismiss unchecked unavailable, below-minimum, up-to-date or already queued videos across filters. Choose **Undo** to restore the last dismissal
+3. Choose **Stop review** to work with current results. **Resume review** continues unfinished checks. After a reload or restart, use **Resume review** to recover a saved draft and reapprove any replacements
+4. Choose **Download** while checks are running. Ready videos join Queue immediately. The remaining checked videos follow as each one becomes ready. Resolve any decisions on the cards. **Cancel** stops the outstanding request and leaves accepted downloads in Queue
+
+![Top of the Videos Actions menu showing duplicate checks, selection and dismissal](images/actions.png)
+
+[Review controls and recovery](#review-and-media)
+
+## Avoid duplicates
+
+1. See prior saves on video cards. For files in existing libraries, open **Settings → Duplicates & upgrades**, enter an existing path and choose **+ Add folder**. Select subfolder and metadata options as needed
+2. Return to **Videos** and open **Folder candidates**. Choose **Check quality** and confirm the identity of a similar or renamed file. Use **Add source tags** when you want to identify an existing file for future matching
+3. Choose an offered **Upgrade**, or use **Actions → Review upgrades** for multiple files. Confirm the destination and any older copies you want removed. Read the permanent removal count before queuing
+
+![Review showing comparison folder candidates for an existing video](images/candidates.png)
+
+[Duplicate checks, approvals and verification](#duplicate-checks)
+
+## Organize downloads
+
+1. Open **Videos → Actions → Edit review tags**. Add `Pink Floyd` with **Merge**, or choose **Replace** or **Remove** as needed. Use **Tags & metadata** for individual edits
+2. In **Settings → Folders & filenames → Route downloads by tag**, enter `Pink Floyd` as the tag and `Concerts/Pink Floyd` as a relative folder beneath your download directory. An absolute route names its full destination. Choose **Add route** to approve creation of missing folders
+3. Try `{author||uploader||site} - {title}{? ({date})} [{quality}]` under **Actions → Filename pattern**. Expand **Filename & destination** to check the resolved path. If several tags match, select a destination on the card or use **Resolve destination conflicts**
+4. Use **Settings → Tags & metadata** to choose a separate JSON file, embedded details or keywords, and whether to export the source page URL
+
+![Edit review tags showing Pink Floyd, Merge and the confirmation Review tags applied](images/tags.png)
+
+[Filename patterns, tag precedence and routing](#names-and-tags)
+
+## Manage the queue
+
+1. Open **Queue**. Check the ordering and use a waiting row’s reorder controls to move it. Use **Pause queue** to stop work temporarily or **Pause** for a single transfer
+2. Expand the transfer details for more information about the selected quality, destination and HLS segments. Open **Diagnostics** for timing, source checks and refresh details when available. A tilde before the total indicates an estimate
+3. Use **Resume** or **Resume queue** for paused work. Use **Restart** on a failed transfer when you want to start again. Use **Open source** to revisit the page when TubePocket has a verified address
+4. Select the status bar at the bottom of **Queue** to see any site waits and the number of affected downloads. You can leave the panel closed during automatic recovery
+5. If a site needs manual review, confirm that you have permission and the site is available. Choose **Resume site** in **Queue → Status**. For individual decisions, choose **Review in Videos** and check **Needs attention**
+
+![Queue showing bytes, speed and ETA on one line for direct and HLS transfers](images/queue.png)
+
+![Expanded transfer details showing a previous link failure under Diagnostics](images/diagnostics.png)
+
+![Videos showing Time awaiting a source check alongside Echoes and Dogs, which remain selected](images/attention.png)
+
+![Status showing which site is waiting, when the helper will retry and where to resume a site after review](images/status.png)
+
+[Queue ordering, retries and retained choices](#queue-and-recovery)
+
+## Manage saved files
+
+1. Open **Completed** and read the filename, measured quality and any verification warning. Choose **Open file** or the corresponding **Open folder** control where available
+2. If TubePocket retained a playable file with a warning, read the reason. Watch the file before choosing any manual acceptance action. Check **Finish upgrades** for originals still needing attention
+3. Open **Settings → Download history** and choose **Review unverified** or **Finish upgrades** for older results or cleared cards. To delete a recent save, choose **Actions → Delete from disk…** and verify which media and sidecar will be removed. Use **Clear history** to forget records while keeping your files
+
+![Completed showing Money saved with tags embedded and Dogs with an unverified warning](images/completed.png)
+
+![Download history in Settings with review controls and the period for clearing records](images/history.png)
+
+![Review unverified dialog with an unchecked save, an Open file button and the permanent removal count](images/verify.png)
+
+[Completed, verification and history](#completed-and-history)
+
+## Customize TubePocket
+
+1. Open **Settings → Tabs & appearance** or click the header icon. Choose **Professional**, **Ooh la la**, **lololol** or an installed local theme. Choose **View poster** to see the full poster
+2. Use the position menu to float the panel or pin it to the left or right. Drag or resize the floating panel
+3. Turn on **Sticky panel across windows** if you want TubePocket open on new HTTPS pages. Turn on **Show video thumbnails** to load thumbnail images for visible and nearby video cards
+4. Open the close menu for page, site or global visibility options. Choose **Open TubePocket** in Tampermonkey to bring the panel back
+
+![Tabs and appearance showing the three bundled themes, with Ooh la la selected](images/theme.png)
+
+[Install a local theme](settings.md#local-themes) · [Panel behavior and privacy](#automatic-checks-and-privacy)
+
+## Maintain TubePocket
+
+1. Open **Settings → Updates** to see the installed and available versions, last check and update history. Use **Check now** to check immediately. Automatic stable updates normally check daily and apply verified releases when the helper is safely idle
+2. For **Ready when idle**, allow transfers, reviews or processing to finish. If **Native package required** appears, [download the current native package](../README.md) and approve it in your software installer
+3. For **Browser update required**, open **TubePocket** from Applications, choose **Copy paired script**, replace the entire existing Tampermonkey entry, save and reload Firefox tabs
+4. For an interrupted setup or update, choose **Repair installation** in the assistant and follow its messages. See [development builds](development.md) for verified local kits, **Return to stable** and snapshot recovery
+5. To remove TubePocket, choose **Remove TubePocket…** in the assistant. Then remove its native package in the software installer and remove or disable the Tampermonkey entry. The assistant retains your pairing, settings, history and downloads so you can set up again later
+
+![Updates settings showing the installed version, available version, automatic updates and Check now](images/updates.png)
+
+[Updates, repair and removal troubleshooting](troubleshooting.md#updates-and-repair)
 
 ## Review and media
 
@@ -15,8 +167,8 @@ TubePocket looks for direct MP4, WebM and M4V files and complete, unencrypted on
 | **Settings → Video quality & review → Minimum video quality (p)** | Defaults to 720p. Select a smaller or unlabeled video individually to approve it. Bulk selection skips these videos. Changing the quality or minimum clears obsolete overrides |
 | **Actions → Dismiss → Below configured minimum** | Uses the current minimum. Across all filters, hide unchecked videos whose best confirmed quality falls below it, even with an incomplete source list. Unknown qualities and checked overrides stay visible. Use **Undo** to restore the last dismissed group in the current review. Dismissals apply only to this review and its draft. A fresh review shows the videos again |
 | **Collect tabs** / **Refresh** | Use the toolbar above the video list in a normal Firefox window, including grouped container tabs. **Refresh** updates a tab review. **Back to page** returns to the current page. A later session update can add missing tabs unchecked |
-| **Paste links** / **Review playlist** | Paste mixed single-video links, including public PH, SB, XV and XH pages. Open TubePocket or select **Videos** on a playlist to begin. Paste and Collect skip playlists |
-| **Settings → Video quality & review → Advanced → Maximum videos per review** | A positive whole number, initially 250. An oversized review stops before individual page lookups. Increase the limit on the same page to retry. A playlist reporting 398 requires at least 398 even if fewer links are visible |
+| **Paste links** / **Review playlist** | Paste public single-video links from one or more sites. Open TubePocket or select **Videos** on a playlist to begin. Paste and Collect skip playlists |
+| **Settings → Video quality & review → Advanced → Maximum videos per review** | A positive whole number, initially 250. An oversized review stops before individual page lookups. Increase the limit on the same page to retry. A playlist reporting 300 requires at least 300 even if fewer links are visible |
 | **All** / **Upgrades** / **Up to date** / **Selected** | The count beside **Download** includes checked videos hidden by the filter. Click **Show selected** to inspect them. **Select visible** changes only eligible videos in the current view. **Upgrades** has a separate selection and a **Review upgrades** button |
 | **Needs attention** | Check failed videos, unresolved destinations and uncertain matches. Use **View video** on a card or **Copy URLs** for outstanding links, including unvisited pages. Copied addresses may contain private information |
 | **Tags & metadata** / **Show details** | Expand **Tags & metadata** on one video and then **Diagnostics** to see its **Source**, including the media host and filename without the query string. **Show details** expands details across the review |
@@ -29,15 +181,15 @@ Video cards keep the title, selection, thumbnail, quality and source action toge
 
 Thumbnails are controlled by **Settings → Tabs & appearance → Show video thumbnails**. The default is off, and TubePocket makes no thumbnail requests while it is off. When enabled, the helper fetches verified images for visible and nearby cards over HTTPS without sending browser cookies. Each review requests up to two images at once and reuses them while you work. An unavailable image does not make a video unavailable. Artwork is not stored persistently.
 
-On a supported video page, open TubePocket, check the selected quality and click **Download**. The helper reads public player data and remote rendition lists. It follows public PH, SB and XV playlists without scrolling. XH support covers individual videos. Other sites, including RT and YJ, rely on recognizable players, video cards and explicit page links. If the page shows a total, **Videos** can show `0/79 reviewed` while TubePocket gathers links. The counter then uses the number of unique links found. The final summary shows any difference from the reported total.
+On a supported video page, open TubePocket, check the selected quality and click **Download**. The helper reads public player data and remote rendition lists. Some playlists provide their complete list without scrolling. On other pages, detection depends on visible video cards, recognizable players and explicit links. If the page shows a total, **Videos** can show `0/79 reviewed` while TubePocket gathers links. The counter then uses the number of unique links found. The final summary shows any difference from the reported total.
 
-Each finished card appears immediately in source order. If the first page is slow, a later result can be the first card you see. **Download N ready** queues the selected videos that have passed their source, duplicate, permission and destination checks. The click fixes the selection for that submission. Later arrivals stay in Videos, where collection and editing can continue while the queue runs. Submissions are split into batches of up to 64.
+Each finished card appears immediately in source order. If the first page is slow, a later result can be the first card you see. **Download N ready** queues the selected videos that have passed their source, duplicate, permission and destination checks. The click fixes the selection for that submission. Later arrivals stay in Videos, where collection and editing can continue while the queue runs. TubePocket sends large selections in parts and waits for the helper to confirm the whole ready group.
 
-Choose **Request download** to wait for checks and decisions on the current selection. **Download requested** shows progress. Use the action above the review to resolve destinations, confirm matches or review upgrades. An upgrade needs your approval even if the video is already checked. Once the requested videos are ready, TubePocket queues them automatically. Later arrivals stay in the review. **Cancel** stops the pending request and leaves accepted jobs in Queue.
+Choose **Download** to send checked videos as they become ready. For example, if **Echoes** is ready and **Time** is still being checked, Echoes joins Queue immediately. Time follows when its checks pass. You can change tabs while checks run. Resolve destination, duplicate or upgrade decisions in **Videos**. Videos found after your click stay outside the request. **Cancel** stops the pending request and leaves accepted jobs in Queue.
 
 Changing a requested selection, source or permission can cancel the request. A restored review can resume checks and reconcile receipts. It never restores permission to submit the remaining videos.
 
-The helper allows two media reviews at once across tabs. **Settings → Video quality & review → Advanced → Same-site lookup delay (seconds)** controls the interval between new page lookups on the same provider, including retries and resumed reviews. It defaults to 1 second and accepts 0.25 to 30 seconds. Different providers can overlap. Direct media links and reusable results skip the page delay. A provider refusal or required wait takes precedence.
+The helper allows two media reviews at once across tabs. A completed-history filter runs before individual playlist checks by default. Choose **Review all videos** to bypass the filter once. **Settings → Video quality & review → Advanced → Same-site lookup delay (seconds)** controls the interval between new page lookups on the same provider, including retries and resumed reviews. It defaults to 1 second and accepts 0.25 to 30 seconds. Each admitted page lookup adds a randomized delay of up to 10%, capped at 0.25 seconds. Different providers can overlap. Direct media links and reusable results skip the page delay. A provider refusal or required wait takes precedence.
 
 Choose **Stop review** on a playlist, pasted links or collected tabs to work with the finished cards. The reviewed count includes cards you later download or dismiss. **Resume review** picks up unfinished entries in source order, including interrupted checks. You can switch panels or download all available results in the meantime. After a reload or restart, choose **Resume review** to recover the saved draft. TubePocket checks permission again before it resumes.
 
@@ -80,7 +232,7 @@ Under **Actions → Dismiss**, **Up-to-date** hides confirmed duplicates. **Alre
 2. If a name is similar, check that the file belongs to the page. **Confirm for review** applies the measured quality to this review only. Choose **Undo confirmation** to withdraw it. A verified embedded match already has an identity
 3. Choose a higher available resolution. For **720p on disk · 1080p available**, choose **Upgrade to 1080p**. Only the initiating path starts checked. Check another measured lower-quality copy to confirm it is the same video and include it in this upgrade. Verify the removal count, source page, filename and destination before choosing **Queue upgrade**
 4. Wait for the confirmation to close and check **Queue**. **Queue upgrade** submits the selected copies directly, even when the ordinary **Download** button is disabled. If the helper declines, the confirmation shows the reason
-5. Check the matching **Completed** entry under **Upgrade results** for each selected path. Results stay with the saved entry across helper restarts. A failed transfer or a cancelled download leaves originals alone. A retry or helper restart drops permission to remove files. Start a new upgrade to grant it again
+5. Check the matching **Completed** entry under **Upgrade results** for each selected path. Results stay with the saved entry across helper restarts. A failed transfer or a cancelled download leaves originals alone. After a restart TubePocket rechecks the approved originals before removal. Changed files stay in place
 
 **Settings → Duplicates & upgrades → Remove older copies after a verified upgrade** starts on. Uncheck it to keep both versions by default or change it for one upgrade. **Download** never removes an original. Removal is permanent. TubePocket creates no backup.
 
@@ -97,8 +249,8 @@ TubePocket checks the published file at the approved higher quality and rechecks
 1. When collection finishes or you stop it, TubePocket checks missing duplicate qualities automatically. Choose **Videos → Actions → Review upgrades** to retry missing checks and review offers. To inspect files separately, use **Actions → Check duplicate qualities**. It includes unchecked videos and collapsed cards. Follow progress and **File check issues**. **Cancel checks** stops new checks. Completed measurements remain available while valid
 2. Choose **Actions → Review filename matches** to review each measured source and path. Exclude any uncertain files and choose **Confirm selected matches**. When a path matches more than one video, decide individually on the correct card
 3. Choose **Upgrades → Review upgrades**. Each eligible video starts selected independently of its ordinary **Download** checkbox. Check the existing and target qualities, source, destination and filename. Clear any videos or copies you want to exclude
-4. Review **Remove older copies after a verified upgrade** and the permanent removal count. **Queue selected upgrades** submits each approved video separately. An upgrade based on history alone grants no removal permission
-5. The dialog closes immediately. Follow the current title, position and queued count in the panel. Choose **Skip video** during an availability check to move on. **Stop queueing** stops further submissions. A request already sent can still finish, and accepted downloads stay queued
+4. Review **Remove older copies after a verified upgrade** and the permanent removal count. **Queue selected upgrades** sends the approved selection to the helper. An upgrade based on history alone grants no removal permission
+5. Follow the queued count in the panel. **Stop queueing** can interrupt a submission still in progress. Once the helper accepts the batch, use **Queue** to pause or cancel downloads
 6. Expand **Upgrade issues** in Videos to see skipped videos and failed checks. A timed-out check leaves that video in review and the batch moves on. A lost connection, missing queue receipt or changed permission stops submission. Check Queue and Completed before retrying
 
 **Settings → Duplicates & upgrades → Advanced → File review lifetime (minutes)** accepts 10 to 1440 whole minutes and defaults to 120. The timer starts separately when each check finishes. Stream choices have a separate ten-minute lifetime. A stale quality stays visible for review. Check the affected file again before relying on it. The helper can reuse a recent measurement after reopening the same unchanged file for the same source. A new permission scope, changed file or expired measurement requires a fresh check.
@@ -141,11 +293,9 @@ Optional groups start with `{?` and end with `}`. They are included only when ev
 | **Remove** | In **Edit review tags**, remove every exact match from all ready videos, including unchecked, filtered and individually edited cards. Removing `solo` and `type=live` leaves `Solo`, `soloist` and `type=studio` in place. Review the affected counts. You can add a removed tag back later |
 | **Reset item tags** / **Reset review tags** | Reset the item to restore its inherited tags. Reset the review to remove review-wide edits and keep individual edits. **Show details** and **Hide details** expand and collapse the item editors without clearing drafts |
 | **Download folder** | Choose an existing writable folder or leave blank to follow Firefox |
-| **Route downloads by tag** | Match an exact tag, including case, to an existing subfolder or absolute path. No match uses the normal folder. Use **Actions → Resolve destination conflicts** to pick a folder for each group with identical options. Exclude any exceptions and choose on their cards. Existing choices stay in place. A tag or routing change can require a new choice |
-| **Save matching metadata JSON** | By default, save video details alongside the media |
+| **Route downloads by tag** | Match an exact tag, including case, to a subfolder or absolute path. Relative paths resolve beneath the effective download directory. Adding a route or approving its use creates missing folders. Previewing leaves the filesystem untouched. No match uses the normal folder. Use **Actions → Resolve destination conflicts** to pick a folder for each group with identical options. Exclude any exceptions and choose on their cards. Existing choices stay in place. A tag or routing change can require a new choice |
+| **Save metadata in a separate JSON file** | By default, save matching video details alongside the media, such as `Echoes.json` for `Echoes.mp4` |
 | **Embedded metadata** | Choose **Detailed metadata** (default for new installs), **Keywords only** or **Off**. The setting in effect when embedding starts applies |
-
-![Review tag editor set to remove Progressive rock from both ready videos](review-tags.png)
 
 For example, merge `Pink Floyd` and `album=The Dark Side of the Moon` across a mixed review. For **Echoes**, merge `album=Meddle` under **Tags & metadata**. The album changes only for that video. With MP4 embedding enabled, TubePocket writes edited tags to both the standard and QuickTime keyword fields.
 
@@ -155,23 +305,31 @@ The removal survives later review edits, including changes to the value of a rem
 
 ## Queue and recovery
 
-1. In a normal Firefox window, choose **Queue → Resolve issues (N)**. The count covers failed transfers, interrupted work and saved choices needing confirmation. The button disappears when none remain. Running, scheduled, held, deliberately paused, completed and cancelled jobs stay out of the dialog
-2. **Queue items needing attention** checks receipts, sources, qualities, destinations and file matches. Eligible items start checked. Your Videos review stays in place
-3. Check the selection and permanent removal count. Clear any items you want to leave for later. Where offered, choose a folder, confirm a changed quality or clear the removal option to keep originals. Choose **Start selected** to run the checked items. Other jobs can stay paused
+### When a site stops responding
 
-Started items leave the dialog immediately. Unchecked and unresolved choices remain. Retrying checks only the outstanding work. A decision to keep an original stays in force. Use **Retry** to check that item again, or **Dismiss** to hide it until you reopen the dialog. **Forget saved choice** drops one saved item. Expand **Saved queue** for **Forget saved choices** to clear all saved choices. Forgetting leaves current jobs and files intact. **Stop** during submission leaves accepted work in Queue.
+If a site refuses a download or asks for a wait, TubePocket holds new starts for that site. Other transfers can finish, and eligible downloads from other sites can use the free slots. Held items count as waiting. Moving one to the front, choosing **Now** or **Solo**, or submitting it from another tab cannot skip the wait.
 
-For example, if you approve 100 upgrades and submission stops after 37 reach Queue, the helper keeps the other 63 choices too. Completed, cancelled and deliberately skipped items drop out. A checked draft entry or a newly detected video on the current page does not join the batch. Older queues may lack destination or removal choices. Check the proposed folder. Originals stay in place unless you confirm removal after a fresh check. Removal after a verified upgrade is permanent.
+The bottom bar reports activity for the current tab. Open **Status** in **Queue** for the full messages and retry times. Scroll inside the popup and press Escape to return to the button. **Dismiss error** clears a message without cancelling a download. Use **List** above Queue or Completed for actions on that list.
 
-A running helper can reuse eligible partial data. When the helper exits, it discards partial data and retry tickets. After restart the helper needs fresh approval and transfers start from the beginning. Before returning to an older build, finish any recoveries you need. An older helper can drop newer upgrade and destination details when it saves the queue.
+After a cooldown, one download tests the site. A successful recovery restores normal concurrency. A server can request a longer wait, even after you choose **Resume site**. A queue pause still applies. [Check the wait times and what each HTTP response means](troubleshooting.md#automatic-download-recovery).
 
-Each tab keeps its lower controls in view below the artwork. Scroll the lower bar to reach expanded options on a short panel. Completed filters, upgrade actions and the folder button stay at the top.
+### After a restart
+
+Once the helper accepts a download in a normal Firefox window, you can close the panel or restart Firefox. If the helper restarts, it restores eligible downloads automatically, in order. **Pause queue** and individual pauses stay in effect. Use **Resume queue** or **Resume** when you want that work to continue.
+
+The helper keeps the approved source, quality and audio choices, destination, filename rules, metadata, tags and duplicate decisions. Changing your defaults affects future downloads. Revoking permission stops the affected work. An approved removal applies only to the original file, after a verified upgrade and another identity check. A changed or inaccessible original stays in place.
+
+Queue refreshes expired links from the saved public page. A running helper can reuse matching partial data. After a helper restart a transfer can start again from the beginning. If Firefox closes during submission, only confirmed batches belong to Queue. Check Queue and Completed before repeating a request with a missing reply.
+
+Older entries may lack a usable public page, a destination or a reliable file identity. Open **Videos** to resolve these alongside your other cards. Your edits, selections and filter stay in place. Choose **Check source** to look for available qualities again, then review the quality, folder and any duplicate decision on the card. Choose **Download** to submit the checked video. **Forget item** discards a saved choice and keeps files on disk. Other downloads continue while you decide.
+
+The bottom bar stays in place while the list scrolls. On a short panel, scroll the upper controls to reach the remaining actions. Before switching to an older build, finish the work you want to keep. Older builds can discard newer instructions when they save the queue.
 
 After the last byte or stream segment arrives, the next waiting transfer can start during assembly, verification, tagging or saving. TubePocket allows up to two extra jobs for processing, or one with a single download slot. A replacement transfer gets priority when a slot opens. **Transfer details** shows transfer, processing and recovery times.
 
 **Resume review** restores the last private draft, including unfinished lookups, exclusions, selected qualities, edits, destinations and upgrade choices. **Discard review** clears that draft and leaves queued work, history and files in place. Private windows do not save drafts. Only one draft is available per helper. If another tab changes it, reopen the current draft before continuing.
 
-The helper keeps review data in its private folder. Drafts can include public page addresses, titles, tags and local paths. Treat them as private. Signed stream addresses, live file tokens and permission to replace files do not carry over. Review any changed source or destination before submitting again. On restart TubePocket checks recent submission receipts, so accepted items stay out of the remaining review. If a receipt is unavailable, check **Queue** and **Completed** before retrying.
+The helper keeps review data in its private folder. Drafts can include public page addresses, titles, tags and local paths. Treat them as private. Drafts never grant permission to remove files. Signed stream addresses and live file tokens stay out of saved instructions. Review any changed source or destination before submitting again. On restart TubePocket checks recent submission receipts, so accepted items stay out of the remaining review. If a receipt is unavailable, check **Queue** and **Completed** before retrying.
 
 While a group review stays open, TubePocket keeps confirmed public video stream choices current with the local helper. This does not contact the video sites. **Download** can queue eligible public group videos without repeating the original availability checks. The helper checks the approved stream when its turn arrives. If the helper restarted or a choice expired while the panel was inactive, TubePocket may need to check availability again before submission.
 
@@ -180,15 +338,15 @@ After a group submission, return to **Videos** to continue the same playlist, pa
 - Expand the line with the queue number, quality and state to see recovery messages and the full destination. Open **Diagnostics** when available for quality and transfer checks. Progress and controls stay visible when collapsed
 - **Pause queue** holds transfers at the next read. Verification and saving can finish. Right-click a job for individual actions. **Resume** can reuse retained data
 - **Restart** starts a failed stream from the beginning. When the stream review has expired, a link returned HTTP 404 or 410, or all segments arrived but the save failed, TubePocket checks the saved public page for fresh sources first. You can leave the original tab closed
-- **Open source** on a Queue, recovery or Completed row returns to a matching tab, offers a choice when several match, or opens the verified page in a new tab. **Source page unavailable** means there is no safe page for this item. Right-click the link and choose **Copy URL** to copy that page without opening it. If Firefox blocks clipboard access, press **Ctrl+C** on the selected address
+- **Open source** on a Videos, Queue or Completed row returns to a matching tab, offers a choice when several match, or opens the verified page in a new tab. **Source page unavailable** means there is no safe page for this item. Right-click the link and choose **Copy URL** to copy that page without opening it. If Firefox blocks clipboard access, press **Ctrl+C** on the selected address
 - Drag waiting rows to reorder them. **Download… → Now** can start one job even when the queue is paused
-- **List maintenance → Cancel entire queue** stops active and paused work, clears waiting, cancelled and failed attempts, and forgets saved queue choices across tabs. Check the counts before confirming. Partial downloads are discarded. Completed files, originals and your Videos review stay in place
-- To keep active transfers and saved choices, expand **List maintenance**. The clear button names the waiting jobs or past attempts it will remove and shows what stays. When clearing would cancel the same jobs as **Cancel entire queue**, only one action appears. If every attempt is cancelled, choose **Clear cancelled attempts**. You can also restart an individual cancelled attempt before clearing it
+- **Queue → List → Cancel entire queue** stops active and paused work, clears waiting, cancelled and failed attempts, and forgets saved queue choices across tabs. Check the counts before confirming. Partial downloads are discarded. Completed files, originals and your Videos review stay in place
+- To keep active transfers and saved choices, open **Queue → List**. The clear button names the waiting jobs or past attempts it will remove and shows what stays. When clearing would cancel the same jobs as **Cancel entire queue**, only one action appears. If every attempt is cancelled, choose **Clear cancelled attempts**. You can also restart an individual cancelled attempt before clearing it
 - **Edit waiting tags** applies to the waiting jobs you select. Choose **Select all** or **Select none** to change the current selection. Jobs that join later stay unchecked. **Merge** adds tags and updates matching keys. **Replace** sets the entire list, including an empty list. **Remove** matches exact, case-sensitive tags and complete `key=value` pairs. If a selected ticket has started or left the queue, select the waiting jobs again
 - **Reset waiting tags** restores each selected job’s tags at queue entry, including any review edits. Its approved folder stays fixed. A helper restart retains the effective tags and ends the previous ticket’s reset history
 - **Simultaneous downloads** starts at two videos. **Queue & speed → Advanced → Stream segments per video** starts at two requests per stream. **Speed limit (KiB/s)** limits all transfers together. Zero means unlimited
 - **Queue & speed → Advanced → Reserve disk space before each download** can catch low space early. Allow extra space for assembly and embedding
-- **Settings → Queue & speed → When Firefox closes** lets the queue keep running by default, pause immediately or finish active downloads then pause. With Firefox closed, the helper can exit after 60 idle seconds
+- **Settings → Queue & speed → When Firefox closes** lets the queue keep running by default, pause immediately or finish active downloads then pause. If work is waiting for Firefox to return, the helper watches for it and resumes automatically. An idle helper can exit after 60 seconds
 
 ### Reading transfer progress
 
@@ -200,7 +358,7 @@ Expand the transfer and open **Diagnostics** to see the active track, reader cou
 
 For a stream, **Diagnostics** can identify a missing video or audio segment. A listed resolution means the page advertises it. If the server cannot deliver the segments, try **Restart** for a fresh source or review another available quality.
 
-After submission, the helper can renew expired media links even with the original tab closed. It returns to the validated public page, checks the identity and tries up to two refreshes. An automatic choice can move up or down within the current minimum and duplicate rules. For a fixed resolution, the helper can switch between a direct file and HLS at the same resolution. If it cannot confirm that resolution, it stops. Older explicit HLS audio approvals also remain fixed and must still be available. The destination, edited tags and ticket stay with the job. Check **Queue** for progress and **Completed** for the selected replacement. A change of media can require restarting a partial download.
+After submission, the helper can renew expired media links even with the original tab closed. For missing media (HTTP 404 or 410), it can check the approved public page up to four times within five minutes. It checks the video identity before using a fresh source. An automatic choice can move up or down within the approved minimum and duplicate rules. For a fixed resolution, the helper can switch between a direct file and HLS at the same resolution. If it cannot confirm that resolution, it stops. Older explicit HLS audio approvals also remain fixed and must still be available. The destination, edited tags and ticket stay with the job. Check **Queue** for progress and **Completed** for the selected replacement. TubePocket checks the playlist and saved segments before reusing a stream. A direct file needs the same address, a matching file validator and an exact byte range. A change of media can require restarting a partial download.
 
 If assembly or timing verification fails, the helper can use the remaining refresh attempts to check other sources for the same video. It prefers the same resolution and honors fixed choices. Automatic quality can change within your minimum and duplicate rules. The ticket, folder and tag edits stay with the job. Check **Queue** and **Completed** to see whether the helper corrected timestamps, verified a difference in the original tracks or used another source.
 
@@ -218,27 +376,27 @@ Queue shows elapsed time for the current step and progress during copying. Expan
 
 | Choice | Where to find the result |
 | --- | --- |
-| **Do not keep** | The transfer remains in Queue with its failure reason. This is the default for new installations and for existing installations with retention turned off |
-| **Save separately** | Queue shows the reason and path in the **TubePocket Unverified** subfolder of the selected destination. This preserves the choice of users who previously enabled retention. Separate saves stay outside Completed and download history |
-| **Save normally with a warning** | Completed shows the filename and the reason for this individual save, including after a restart. The result counts as downloaded for future duplicate checks |
+| **Do not keep** | The transfer remains in Queue with its failure reason. This is the default |
+| **Save separately** | Queue shows the reason and path in the **TubePocket Unverified** subfolder of the selected destination. Separate saves stay outside Completed and download history |
+| **Save normally with a warning** | Completed shows the filename and the reason for this individual save, including after a restart. A confirmed match can appear as a prior save while the highest verified quality stays unchanged |
 
 **Queue** shows why a download is recovering, when it is waiting for capacity, which attempt is checking sources and when another transfer begins. Some defects appear only after the download. A different version may require another full transfer. With separate HLS audio and video, TubePocket can reuse the completed video for replacement audio after checking the manifest, request permissions and downloaded bytes again. Quality, audio choices and minimums still apply.
 
 Both save options use the ordinary filename pattern, measured resolution, length limit and collision numbering. They use your metadata and source URL preferences. If embedding cannot preserve the playable media, the helper keeps the decoded original. Existing separately saved files keep their names.
 
-For example, after a verified 720p save, an unverified 1080p save can appear in Completed with a warning while the highest verified quality stays 720p. The original survives, even if you approved removal for a verified upgrade. An unverified save never automatically closes its source tab. Expand the unverified notice for individual tickets. **Dismiss notice** hides the summary and leaves the results available.
+For example, after a verified 720p save, an unverified 1080p save can appear in Completed with a warning while the highest verified quality stays 720p. The original survives, even if you approved removal for a verified upgrade. An unverified save never automatically closes its source tab. Open **Status** and expand the unverified notice for individual tickets. **Dismiss notice** hides the summary and leaves the results available.
 
 ### Accept a saved video after watching it
 
 In **Completed**, open the file and check the picture, sound and ending. Choose **Actions → Mark as verified** for one save or **Review unverified** for several. Select the videos you watched. Check the permanent removal count and clear any copies you want to exclude before choosing **Verify selected**.
 
-If you approved **Remove older copies**, verification automatically removes unchanged eligible originals, without another confirmation. **Keep originals** continues to keep them. An older helper or script may lack this automation. Update both together. **Verified by you** counts the measured resolution in later comparisons. The original warning stays in **Transfer details**. The helper saves your decision privately without rewriting the video or its JSON file. Clearing Completed preserves verification but removes access to unfinished upgrades on those cards.
+If you approved **Remove older copies**, verification automatically removes unchanged eligible originals, without another confirmation. **Keep originals** continues to keep them. **Verified by you** counts the measured resolution in later comparisons. The original warning stays in **Transfer details**. The helper saves your decision privately without rewriting the video or its JSON file. Use **Settings → Download history** to find saves that are outside the recent list, including after clearing Completed or restarting the helper.
 
-Choose **Finish upgrades** for outstanding copies, including videos you already verified on older builds. **Complete upgrade…** opens the same review for one video.
+Choose **Finish upgrades** for outstanding copies. **Complete upgrade…** opens the same review for one video.
 
 Previously verified videos start selected. Unverified videos start unchecked. Watch each one before selecting it. The footer counts new verifications and permanent removals separately. Uncheck a video to exclude it and all its copies, or uncheck an individual copy to keep it.
 
-Check each identity and the listed differences in duration, tracks and metadata. Exclude uncertain originals, then approve the remaining differences and permanent removals together. A previous build may have recorded the selected paths without your removal decision. Those files require this explicit approval. Review each outcome under **Upgrade results** before clearing the cards. Changed files, ambiguous sources, inaccessible locations and unsafe replacements stay protected.
+Check each identity and the listed differences in duration, tracks and metadata. Exclude uncertain originals, then approve the remaining differences and permanent removals together. TubePocket requires explicit approval for each copy that lacks a prior removal decision. Review each outcome under **Upgrade results** before clearing the cards. Changed files, ambiguous sources, inaccessible locations and unsafe replacements stay protected.
 
 ## Completed and history
 
@@ -254,29 +412,13 @@ The filter and available batch actions stay above the list as you scroll. Each f
 | **Upgrade results** | Saves with removal or retention outcomes, including copies you chose to keep |
 | **Needs attention** | Unverified saves, late folder matches, problems saving metadata or history, and unresolved or failed cleanup |
 
-**Review unverified**, **Finish upgrades** and **List maintenance → Clear visible** act only on the filtered results. Clearing the list keeps files and history. Switch to **All** to clear download history for a period, which can affect entries hidden by other filters.
+**Review unverified**, **Finish upgrades** and **List → Clear visible** act only on the filtered results. Clearing the list keeps files and history. Open **Settings → Download history** for **Review unverified** and **Finish upgrades** across remembered saves. These history actions cover items outside the 100 recent results and are independent of the Completed filter. Choose a period in Settings before clearing history.
 
 Expand **Upgrade results** on the matching **Completed** card to see which older copies were removed or kept. The helper saves these paths and results with the private Completed entry. Failed upgrades stay in **Queue**.
 
 Choose **Actions → Open file** to open the saved video in your default application. TubePocket checks the file against its private save record and refuses missing, moved or replaced files. Use **Actions → Open folder** on a result to open the actual folder used for that save, including tag routes. New saves retain the resolved folder path and filesystem identity in private history across helper restarts. Older entries without this information omit the action. The helper refuses a missing, replaced or inaccessible folder.
 
 **Remove from list** and **Clear completed** change the display. **Clear history** forgets private save details for the chosen period and keeps your files. **Delete from disk…** permanently removes an identified recent file, its matching JSON and that save’s history after confirmation.
-
-## Settings
-
-[See the Settings panel](settings.png). Expand any group to edit it. The status strip keeps connection and save messages visible. The heading of the current open group stays just below it as you scroll. **Connection & permissions** scrolls and expands with the other groups. Expand it to review permission, helper mode, queue status and destination. It starts collapsed when connected with permission granted. For a first visit, you can also grant permission in **Videos**. If a field is invalid, use **Fix setting** to jump to it. Other valid changes can still save.
-
-**Expand all settings** opens the groups and their nested controls. **Collapse all settings** folds them again. Individual groups keep their expanded state through status updates.
-
-| Settings group | Controls |
-| --- | --- |
-| **Video quality & review** | Automatic quality checks, minimum resolution, per-video quality and playable unverified files. Advanced controls review size and same-site lookup delay |
-| **Folders & filenames** | Download folder, filename pattern and length, tag-based destinations |
-| **Duplicates & upgrades** | Comparison folders and removal preference. Advanced controls file review lifetime and folder scan limits |
-| **Tags & metadata** | Matching JSON, embedded tags and source URL inclusion |
-| **Queue & speed** | Simultaneous downloads, bandwidth, Firefox exit behavior and partial cleanup. Advanced controls stream segments per video and disk reservation |
-| **Tabs & appearance** | Sticky panel, closing verified tabs, thumbnails and artwork |
-| **Privacy & diagnostics** | Site-name retry, private events, logging for the current page and log cleanup |
 
 ## Automatic checks and privacy
 

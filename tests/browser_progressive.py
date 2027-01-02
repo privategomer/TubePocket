@@ -83,9 +83,9 @@ def check_progressive(js, click, click_node, web, request, url, tmp, until):
                 until(lambda:js("return root && $('rights').checked && !$('pasteGroup').disabled"))
                 js(f'window.prompt=()=>{json.dumps(chr(10).join(pages[:2]))};window.holdPage={json.dumps(pages[0])}')
                 click('pasteGroup')
-                until(lambda:js("""return !!window.finishPage && !$('requestDownload').hidden &&
-                    $('requestDownload').textContent==='Request download (1)'"""))
-                click('requestDownload')
+                until(lambda:js("""return !!window.finishPage && !$('save').disabled &&
+                    $('count').textContent.includes('1 selected')"""))
+                click('save')
                 until(lambda:js("return $('progressText').textContent.includes('Download requested')"))
                 if cancel:
                     click('cancelRequest')
@@ -103,7 +103,8 @@ def check_progressive(js, click, click_node, web, request, url, tmp, until):
                     assert not queue.waiting
                 else:
                     until(lambda:len(queue.waiting)==1)
-                    until(lambda:js("return !$('entries').hidden && $('entries').textContent.includes('Fixture 1')"))
+                    click('work')
+                    until(lambda:js("return $('entries').checkVisibility() && $('entries').textContent.includes('Fixture 1')"))
                     click('videos')
                     until(lambda:js("return $('cancelRequest').hidden && $('results').querySelectorAll('article').length===1"))
                     assert js("return $('results').textContent.includes('Fixture 0')")

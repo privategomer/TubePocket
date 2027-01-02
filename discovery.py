@@ -15,6 +15,7 @@ import hls
 from hls import Problem, Denied
 
 MEDIA = re.compile(r'\.(mp4|webm|m4v|m3u8)$',re.I)
+SOURCE_LIST_PATH = re.compile(r'/(?:get_media|source-list|sources|mediaDefinitions)(?:\.json)?/?$',re.I)
 # Only the four dedicated page parsers participate in provider identity.
 HOSTS = dict(ph='pornhub.com', sb='spankbang.com', xh='xhamster.com',
              xv='xvideos.com', rt='redtube.com', sb_cdn='sb-cd.com')
@@ -52,6 +53,20 @@ def identity(value):
     if host==HOSTS['xv'] and (match:=XV_VIDEO.fullmatch(url.path)):
         return host,match[1] or match[2]
     return None
+
+
+def playlist_alias(url):
+    return provider(url.hostname)==HOSTS['sb'] and '/playlist/' in url.path.lower()
+
+
+def playlist_video_identity(url):
+    # A list-local alias or a query-qualified page cannot establish a video ID.
+    if playlist_alias(url) or (url.query and provider(url.hostname)!=HOSTS['ph']):
+        return None
+    try:
+        return identity(url.geturl())
+    except Problem:
+        return None
 
 
 def single(value):
@@ -109,8 +124,15 @@ def read(client,value,body=None,*,jar=None):
     url=hls.public_url(value,playlist=True)
     client.check()
     conn=client.connection(url.hostname,timeout=client.timeout(15))
-    # XV serves different player and collection markup for desktop clients.
-    agent=DESKTOP_AGENT if provider(url.hostname)==HOSTS['xv'] else 'TubePocket/'+client.version
+    site=provider(url.hostname)
+    if site==HOSTS['xv']:
+        # XV serves different player and collection markup for desktop clients.
+        agent=DESKTOP_AGENT
+    elif site==HOSTS['ph'] and (url.path=='/view_video.php' or SOURCE_LIST_PATH.search(url.path)):
+        # A version suffix can suppress the player's declared renditions.
+        agent='TubePocket'
+    else:
+        agent='TubePocket/'+client.version
     headers={'User-Agent':agent,'Accept-Encoding':'gzip, identity'}
     if jar is not None:
         request=Request(value)
@@ -130,8 +152,7 @@ def read(client,value,body=None,*,jar=None):
         if jar is not None:
             jar.extract_cookies(response,request)
         if response.status!=200:
-            error=Denied if response.status in (401,403,429) else Problem
-            raise error(f'HTTP {response.status} · Public source unavailable',status=response.status)
+            raise hls.http_failure(response,f'HTTP {response.status} · Public source unavailable')
         encoding=response.getheader('Content-Encoding','identity').strip().lower()
         if encoding not in ('identity','gzip'):
             raise Problem('Unexpected source encoding')
@@ -480,20 +501,20 @@ def player_labels(data, model, expected):
             yield entry,entry['name'].strip()
 
 
-def extract(page,source,read_page):
+def extract(page,source,read_page,*,recovery=False):
     url=hls.public_url(page)
     expected=identity(page)
     parser=Player()
     parser.feed(source)
     # SB playlist entry IDs belong to the list. Bind the first review
     # to its canonical single-video page, then refresh only that locator.
-    if expected and expected[0]==HOSTS['sb'] and '/playlist/' in url.path:
+    if expected and playlist_alias(url):
         choices={urljoin(page,v) for v in parser.canonical}
         if len(choices)!=1:
             raise Problem('Playlist member has no unique video identity')
         page=choices.pop()
         expected=identity(page)
-        if not expected or expected[0]!=HOSTS['sb'] or '/playlist/' in urlsplit(page).path:
+        if not expected or expected[0]!=HOSTS['sb'] or playlist_alias(urlsplit(page)):
             raise Problem('Playlist member identity changed',reason='identity')
     for canonical in parser.canonical:
         actual=identity(urljoin(page,canonical))
@@ -540,7 +561,7 @@ def extract(page,source,read_page):
             if not isinstance(value,str):
                 continue
             target=public_reference(page,value)
-            if target and re.search(r'/(?:get_media|source-list|sources|mediaDefinitions)(?:\.json)?/?$',target.path,re.I):
+            if target and SOURCE_LIST_PATH.search(target.path):
                 if not remote and target.netloc==url.netloc and len(endpoints)<4:
                     endpoints[target.geturl()]=None
                 continue
@@ -626,7 +647,8 @@ def extract(page,source,read_page):
                 errors.append(Problem('No supported media in the source list',stage='source_list'))
         except Problem as exc:
             exc.issue['stage']='source_list'
-            if isinstance(exc,Denied) or exc.issue.get('reason')=='cancelled':
+            if (isinstance(exc,Denied) or exc.issue.get('reason')=='cancelled'
+                    or (recovery and exc.issue.get('status')==503)):
                 raise
             errors.append(exc)
         except (ValueError,TypeError,RecursionError):

@@ -185,13 +185,15 @@ class Discovery(unittest.TestCase):
         response=conn.getresponse.return_value
         response.status=200
         response.getheader.return_value='identity'
-        for page,desktop in ((XV,True),(PAGE,False)):
+        for page,agent in ((XV,discovery.DESKTOP_AGENT),(PAGE,'TubePocket'),(urljoin(PAGE,'/sources'),'TubePocket'),
+                           (SB,'TubePocket/test'),
+                           (XH,'TubePocket/test'),(f'https://{HOSTS["ph"]}.example.org/sources','TubePocket/test')):
             response.read1.side_effect=[b'Page',b'']
             self.assertEqual(discovery.read(client,page),'Page')
             method,target=conn.request.call_args.args
             headers=conn.request.call_args.kwargs['headers']
             self.assertEqual((method,target),('GET',urlsplit(page).path+('?' + urlsplit(page).query if page==PAGE else '')))
-            self.assertEqual(headers['User-Agent'].startswith('Mozilla/5.0 (X11'),desktop)
+            self.assertEqual(headers['User-Agent'],agent)
             self.assertTrue({'Cookie','Referer','Origin','Authorization'}.isdisjoint(headers))
         self.assertEqual(discovery.identity(XV),(HOSTS['xv'],'abc123'))
         self.assertEqual(discovery.identity(f'https://fr.{HOSTS["xv"]}/video123456/numeric'),(HOSTS['xv'],'123456'))
@@ -237,6 +239,112 @@ class Discovery(unittest.TestCase):
         read.assert_called_once_with(f'https://www.{HOSTS["ph"]}/video/get_media?id=1')
         result=discovery.extract(SB,'<script>var stream_data={"720p":["/best.mp4"]}</script>',read)
         self.assertEqual(result['files'][0]['height'],720)
+
+    def test_ph_playlist_members_discover_hd_before_media_availability_is_known(self):
+        from email.message import Message
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import pocket
+        from test_hls import Response, TRACK
+
+        playlist = urljoin(PAGE,'/playlist/123')
+        pages = [PAGE.replace('abc123',f'fixture{i}') for i in range(4)]
+        heights = [240,480,720,1080]
+        media_status = [200,200,404,403]
+        routes = {}
+        versioned = 'TubePocket/'+pocket.VERSION
+        links = ''.join(f'<a href="{page}&amp;pkey=123"></a>' for page in pages)
+        routes[playlist] = {versioned:(200,'<ul id="videoPlaylist">'+links+'</ul>')}
+        for index,page in enumerate(pages):
+            definitions = []
+            for height in heights:
+                media = f'https://cdn.example.org/member{index}/{height}.m3u8'
+                definitions.append(dict(format='hls',quality=height,videoUrl=media))
+                routes[media] = {versioned:(media_status[index],TRACK if media_status[index]==200 else b'')}
+            if index % 2:
+                endpoint = urljoin(page,f'/video/get_media?id={index}')
+                routes[endpoint] = {'TubePocket':(200,json.dumps(definitions)),versioned:(200,'[]')}
+                definitions = [dict(videoUrl=endpoint,remote=True)]
+            else:
+                # An empty supplementary list must preserve the inline HD renditions.
+                endpoint = urljoin(page,f'/video/sources.json?id={index}')
+                routes[endpoint] = {'TubePocket':(200,'[]')}
+                definitions.append(dict(videoUrl=endpoint,remote=True))
+            canonical = f'<link rel="canonical" href="{page}">'
+            player = '<script>var flashvars_1='+json.dumps(dict(mediaDefinitions=definitions))+'</script>'
+            routes[page] = {'TubePocket':(200,canonical+player),versioned:(200,canonical)}
+
+        requests = []
+        def connection(host,**kwargs):
+            conn = Mock()
+            def response():
+                method,target = conn.request.call_args.args
+                headers = conn.request.call_args.kwargs['headers']
+                address = 'https://'+host+target
+                self.assertEqual(method,'GET')
+                self.assertEqual(set(headers),{'User-Agent','Accept-Encoding'})
+                requests.append(address)
+                self.assertIn(headers['User-Agent'],routes[address])
+                status,body = routes[address][headers['User-Agent']]
+                reply = Response(body.encode() if isinstance(body,str) else body,status)
+                reply.info = Message  # CookieJar reads the collection response headers.
+                return reply
+            conn.getresponse.side_effect = response
+            return conn
+
+        approved = dict(version=3,approved=True,id='fixture')
+        with TemporaryDirectory() as tmp, patch.object(pocket,'DirectConnection',connection), patch.object(
+                discovery.subprocess,'run',return_value=Mock(stdout=b'[]')):
+            queue = pocket.Queue(Path(tmp),monotonic=iter(range(0,1000,2)).__next__)
+            queue.action(dict(op='settings',rights=True))
+            members = queue.action(dict(op='playlist',url=playlist,**approved))['urls']
+            self.assertEqual(members,pages)
+            self.assertEqual(queue.action(dict(op='playlistHistory',pages=members,**approved)),
+                             dict(previouslyDownloaded=[]))
+            for index,page in enumerate(members):
+                with self.subTest(member=index):
+                    result = queue.action(dict(op='discover',url=page,**approved))
+                    self.assertEqual([source['height'] for source in result['streams']],heights)
+                    self.assertEqual([source['url'] for source in result['streams']],
+                                     [f'https://cdn.example.org/member{index}/{h}.m3u8' for h in heights])
+                    self.assertEqual(result['page'],page)
+                    self.assertEqual(result.get('sourceListFailed',False),index % 2 == 0)
+                    for source in reversed(result['streams'][-2:]):
+                        before = len(requests)
+                        review = dict(op='reviewHls',url=source['url'],height=source['height'],**approved)
+                        if media_status[index]==200:
+                            choice, = queue.action(review)['options']
+                            self.assertEqual(choice['height'],source['height'])
+                        else:
+                            error = Denied if media_status[index]==403 else Problem
+                            with self.assertRaises(error) as failed:
+                                queue.action(review)
+                            self.assertEqual(failed.exception.issue['stage'],'media')
+                            self.assertEqual(failed.exception.issue['status'],media_status[index])
+                        self.assertEqual(requests[before:],[source['url']])
+                        if media_status[index]==403:
+                            break
+
+    def test_ph_empty_or_refused_source_list_remains_a_source_list_failure(self):
+        import pocket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from test_hls import Response
+        player = b'<script>var flashvars_1={"mediaDefinitions":[{"videoUrl":"/sources"}]}</script>'
+        with TemporaryDirectory() as tmp, patch.object(pocket,'DirectConnection') as connect:
+            queue = pocket.Queue(Path(tmp),monotonic=iter(range(0,1000,2)).__next__)
+            queue.action(dict(op='settings',rights=True))
+            conn = connect.return_value
+            for status in (200,404,403):
+                with self.subTest(status=status):
+                    conn.reset_mock()
+                    conn.getresponse.side_effect = [Response(player),Response(b'[]',status)]
+                    with self.assertRaises(Denied if status==403 else Problem) as failed:
+                        queue.action(dict(op='discover',version=3,approved=True,id='fixture',url=PAGE))
+                    self.assertEqual(failed.exception.issue.get('status'),None if status==200 else status)
+                    self.assertEqual(failed.exception.issue['stage'],'source_list')
+                    self.assertEqual([call.kwargs['headers']['User-Agent'] for call in conn.request.call_args_list],
+                                     ['TubePocket','TubePocket'])
 
     def test_remote_source_failures_keep_stage_and_local_sources(self):
         source='''<script>var flashvars_1={"mediaDefinitions":[
@@ -380,7 +488,7 @@ class Discovery(unittest.TestCase):
             now = 0
             prefs = Path(tmp)/'settings.json'
             def helper():
-                return pocket.Queue(Path(tmp)/'out',prefs=prefs,monotonic=lambda:now)
+                return pocket.Queue(Path(tmp)/'out',prefs=prefs,monotonic=lambda:now,random_fraction=lambda:0)
             q = helper()
             self.assertEqual(q.config['reviewDelayMs'],1000)
             for invalid in (249,30001,0,True,'1000',250.5,None):
@@ -417,6 +525,48 @@ class Discovery(unittest.TestCase):
                     q.reviewing=0
                     q.action(dict(request,url=XH))
 
+    def test_page_jitter_samples_once_across_tabs_and_caps_at_250_ms(self):
+        import pocket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            now = 0
+            fraction = Mock(side_effect=[0,1,.5,1,0])
+            q = pocket.Queue(Path(tmp),monotonic=lambda:now,random_fraction=fraction)
+            q.action(dict(op='settings',rights=True))
+            request = dict(op='discover',version=3,id='first',approved=True,url=SB)
+            alias = dict(request,op='reviewPageSlot',id='other',host='www.'+HOSTS['sb'])
+            with patch.object(q,'discover',return_value={}) as read:
+                q.action(request)
+                for now in (.5,.999):
+                    with self.assertRaises(Problem) as pending:
+                        q.action(alias)
+                    self.assertEqual(pending.exception.issue['reason'],'page_delay')
+                    fraction.assert_called_once_with()
+                now = 1
+                q.action(alias)
+                now = 2.099
+                with self.assertRaises(Problem):
+                    q.action(request)
+                self.assertEqual(fraction.call_count,2)
+                now = 2.1
+                q.action(request)
+                self.assertEqual(read.call_count,2)
+                q.action(dict(op='settings',reviewDelayMs=30000))
+                now = 32.224
+                with self.assertRaises(Problem):
+                    q.action(alias)
+                now = 32.2251
+                q.action(alias)
+                with self.assertRaises(Problem) as capped:
+                    q.action(alias)
+                self.assertEqual(capped.exception.issue['retryAfterMs'],30250)
+                with patch.object(pocket,'review_direct',return_value={}):
+                    q.action(dict(request,op='reviewDirect',url=SB+'.mp4'))
+                self.assertEqual(fraction.call_count,4)
+                q.action(dict(request,url=XV))
+                self.assertEqual(fraction.call_count,5)
+
     def test_playlist_pages_share_video_pacing_and_recheck_permission(self):
         import pocket
         from pathlib import Path
@@ -427,7 +577,8 @@ class Discovery(unittest.TestCase):
             first = '<div class="video-card"><a href="/12345">A</a></div><link href="?page=2" rel="next">'
             second = '<div class="video-card"><a href="/56789">B</a></div>'
             request = dict(op='playlist',url=page,id='playlist',version=3,approved=True)
-            q = pocket.Queue(Path(tmp),monotonic=lambda:now)
+            fraction = Mock(return_value=1)
+            q = pocket.Queue(Path(tmp),monotonic=lambda:now,random_fraction=fraction)
             q.action(dict(op='settings',rights=True,reviewDelayMs=250))
             def advance(seconds):
                 nonlocal now
@@ -435,18 +586,131 @@ class Discovery(unittest.TestCase):
             with patch.object(discovery,'read',side_effect=[first,second]) as read, patch.object(
                     pocket.time,'sleep',side_effect=advance):
                 self.assertEqual(len(q.action(request)['urls']),2)
-                self.assertEqual(now,.25)
+                self.assertGreaterEqual(now,.275)
+                self.assertLessEqual(now,.276)
+                self.assertEqual(fraction.call_count,2)
                 for op in ('playlist','discover'):
                     with self.assertRaises(Problem) as wait:
                         q.action(dict(request,op=op))
                     self.assertEqual(wait.exception.issue['reason'],'page_delay')
                 self.assertEqual(read.call_count,2)
-            now += .25
+            now += .2751
             with patch.object(discovery,'read',return_value=first) as read, patch.object(
                     pocket.time,'sleep',side_effect=lambda seconds:q.action(dict(op='settings',rights=False))):
                 with self.assertRaisesRegex(Problem,'cancelled'):
                     q.action(request)
                 self.assertEqual(read.call_count,1)
+                self.assertEqual(fraction.call_count,3)
+
+    def test_page_jitter_one_second_intervals_have_the_expected_range_and_mean(self):
+        import pocket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            now_ms = 0
+            samples = [index/100 for index in range(101)]
+            fraction = Mock(side_effect=[*samples,0])
+            q = pocket.Queue(Path(tmp),monotonic=lambda:now_ms/1000,random_fraction=fraction)
+            q.action(dict(op='settings',rights=True))
+            request = dict(op='reviewPageSlot',version=3,id='fixture',approved=True,host=HOSTS['sb'])
+            q.action(request)
+            intervals = []
+            for index in range(len(samples)):
+                before = now_ms
+                now_ms += 999+index
+                with self.assertRaises(Problem) as held:
+                    q.action(request)
+                self.assertEqual(held.exception.issue['reason'],'page_delay')
+                self.assertEqual(fraction.call_count,index+1)
+                now_ms = before+1000+index
+                # Work just inside the allowed boundary, avoiding float roundoff.
+                now_ms += 0.00001
+                q.action(request)
+                intervals.append(round(now_ms-before))
+            self.assertEqual(intervals,list(range(1000,1101)))
+            self.assertEqual(sum(intervals)/len(intervals),1050)
+            self.assertEqual(fraction.call_count,len(samples)+1)
+
+    def test_playlist_uses_legacy_completed_history_without_opening_saved_files(self):
+        import hashlib
+        import pocket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefs = root/'settings.json'
+            history = root/'history.json'
+            page = 'https://videos.example.org/playlist/demo'
+            paths = [f'/watch/{i}' for i in range(250)]
+            pages = [urljoin(page,path) for path in paths]
+            markup = ''.join(f'<div class="video-card"><a href="{path}">Demo</a></div>' for path in paths)
+            records = {'web'+hashlib.sha256((url+'\n').encode()).hexdigest()[:61]:[0] for url in pages[:238]}
+            pocket.save_history(history,records)
+            original = history.read_bytes()
+            queue = pocket.Queue(root/'missing-downloads',prefs=prefs)
+            self.assertTrue(queue.config['skipSavedPlaylistVideos'])
+            queue.action(dict(op='settings',rights=True))
+            approval = dict(version=3,approved=True)
+            with patch.object(discovery,'read',return_value=markup) as read:
+                playlist = queue.action(dict(op='playlist',url=page,id='playlist',**approval))
+                request = dict(op='playlistHistory',pages=playlist['urls'],**approval)
+                self.assertEqual(playlist['urls'],pages)
+                self.assertEqual(queue.action(request),dict(previouslyDownloaded=list(range(238))))
+                read.assert_called_once()
+            self.assertEqual(history.read_bytes(),original)
+            self.assertFalse((root/'missing-downloads').exists())
+            queue.action(dict(op='settings',skipSavedPlaylistVideos=False))
+            reloaded = pocket.Queue(root/'missing-downloads',prefs=prefs)
+            self.assertIs(reloaded.config['skipSavedPlaylistVideos'],False)
+            self.assertEqual(reloaded.action(request),dict(previouslyDownloaded=[]))
+            with self.assertRaisesRegex(Problem,'skipSavedPlaylistVideos received 1'):
+                queue.action(dict(op='settings',skipSavedPlaylistVideos=1))
+            with self.assertRaisesRegex(Problem,'permission'):
+                reloaded.action(dict(request,approved=False))
+            with self.assertRaises(Problem):
+                reloaded.action(dict(request,pages=pages+[page]))
+
+    def test_playlist_history_keeps_conflicting_qualified_and_unverified_members_eligible(self):
+        import hashlib
+        import pocket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefs = root/'settings.json'
+            sb_alias = f'https://{HOSTS["sb"]}/demo-123/playlist/test'
+            sb_legacy_only = f'https://{HOSTS["sb"]}/demo-456/playlist/other'
+            xv_other = XV.replace('/fixture','/second-fixture')
+            xh_other = XH.replace('long-word','short-reel')
+            unverified = 'https://videos.example.org/watch/7'
+            good = 'https://videos.example.org/watch/8'
+            accepted = 'https://videos.example.org/watch/9'
+            records,details = {'456':[1]},{}
+            records['web'+hashlib.sha256((sb_alias+'\n').encode()).hexdigest()[:61]] = [1]
+            def save(page,*,key=None,warning=False,manual=False):
+                digest = hashlib.sha256((page+'\n').encode()).hexdigest()[:61]
+                key = key or 'web'+digest
+                records[key] = [1]
+                slot = dict(id=key,sourceId='src'+digest,sourcePage=page,
+                            savedAt=1,occurrence='a'*16,measuredHeight=720,verifiedQuality=720)
+                if warning:
+                    slot['unverifiedReason'] = 'Incomplete fixture'
+                if manual:
+                    slot.update(measuredWidth=1280,manual=dict(version=1,accepted=True,originals=[]))
+                details[key] = [slot]
+            save(SB,key='123')
+            save(XV)
+            save(xv_other)
+            save(XH)
+            save(unverified,warning=True)
+            save(good)
+            save(accepted,warning=True,manual=True)
+            pocket.save_history(root/'history.json',records,details)
+            queue = pocket.Queue(root/'missing-downloads',prefs=prefs)
+            queue.action(dict(op='settings',rights=True))
+            pages = [sb_alias,sb_legacy_only,SB,XV,xv_other,xh_other,xh_other+'?part=2',unverified,good,accepted]
+            request = dict(op='playlistHistory',version=3,approved=True,pages=pages)
+            self.assertEqual(queue.action(request),dict(previouslyDownloaded=[2,5,8,9]))
 
     def test_local_parser_only_after_builtin_exhaustion(self):
         import pocket

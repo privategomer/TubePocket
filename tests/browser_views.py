@@ -77,7 +77,11 @@ def contrast(rgb_a, rgb_b, simulation):
 
 def check_action_accessibility(js, click, click_node, layout, request):
     results = []
-    artwork = ('professional', 'oohlala', 'lololol')
+    artwork = {
+        'professional': ('Video downloads, simplified.', (160,243,219)),
+        'oohlala': ('is that a tube in your pocket, or …?', (255,208,213)),
+        'lololol': ('I came. I saw. I queued.', (255,229,154)),
+    }
     previous = js("return root.querySelector('[data-art][aria-pressed=true]').dataset.art")
 
     def key(value):
@@ -88,11 +92,21 @@ def check_action_accessibility(js, click, click_node, layout, request):
         return tuple(map(int,color.removeprefix('rgb(').removesuffix(')').split(',')))
 
     try:
-        for theme in artwork:
-            click('settings')
+        for theme,(tagline,accent) in artwork.items():
+            click('artShortcut')
             click_node(f'[data-art="{theme}"]')
             for width in (332,431,560):
                 layout(width,460 if width==431 else 330)
+                click('artShortcut')
+                assert js(f"""const group=$('artChoices'), choices=[...group.querySelectorAll('button')];
+                    return choices.length==={len(artwork)} && group.scrollWidth<=group.clientWidth &&
+                        choices.every(button=>button.clientWidth>=24 && button.clientHeight>=24 &&
+                            button.scrollWidth<=button.clientWidth);"""),(theme,width)
+                # At short heights the tagline is intentionally collapsed with the header.
+                text,fg,bg=js("""const label=$('tagline');
+                    return [label.textContent,getComputedStyle(label).color,
+                        getComputedStyle(label.closest('section')).backgroundColor]""")
+                assert text==tagline and rgb(fg)==accent and contrast(rgb(fg),rgb(bg),'standard')>=4.5,(theme,width,text,fg,bg)
                 click('videos')
                 click('reviewActionButton')
                 pointer=js("""const trigger=$('reviewActionButton'), popup=$('reviewActions');
@@ -157,8 +171,7 @@ def check_action_accessibility(js, click, click_node, layout, request):
                 assert review['sizes']==['13px']*2,(theme,width,review)
                 assert review['headings']==[[name,'16px','700'] for name in (
                     'Quality & duplicates','Selection','Dismiss','Editing')],(theme,width,review)
-                expected={'professional':(160,243,219),'oohlala':(255,208,213),'lololol':(255,229,154)}
-                assert rgb(review['accent'])==expected[theme],(theme,width,review)
+                assert rgb(review['accent'])==accent,(theme,width,review)
                 key('\ue010')  # End
                 assert js("""return root.activeElement===[...$('reviewActions').querySelectorAll('button:enabled')].at(-1)""")
                 key('\ue011')  # Home
@@ -188,16 +201,16 @@ def check_action_accessibility(js, click, click_node, layout, request):
                 click_node('#entries .queueMore > summary')
                 for simulation in ('standard','grayscale','deuteranopia'):
                     text=min(contrast(rgb(fg),rgb(bg),simulation)
-                             for fg,bg in review['text']+completed['text']+[pointer[5:7]])
+                             for fg,bg in review['text']+completed['text']+[pointer[5:7],[fg,bg]])
                     edge=min(contrast(rgb(fg),rgb(bg),simulation)
                              for fg,bg in review['edges']+completed['edges']+[pointer[7:9]])
                     assert text>=4.5 and edge>=3,(theme,width,simulation,text,edge)
                     results.append((text,edge))
     finally:
-        click('settings')
+        click('artShortcut')
         click_node(f'[data-art="{previous}"]')
         click('videos')
-    print(f'PASS · Actions heading hierarchy, descriptions and keyboard focus at 3 themes × 3 widths × 3 vision modes, '
+    print(f'PASS · Actions heading hierarchy, descriptions and keyboard focus at {len(artwork)} themes × 3 widths × 3 vision modes, '
           f'minimum {min(t for t,_ in results):.2f}:1 text and {min(b for _,b in results):.2f}:1 boundaries and focus')
 
 
@@ -228,19 +241,24 @@ def check_download_recovery(js, layout, until, job):
                 until(lambda:js(record+f"return row.querySelector('.transferDetails > summary').innerText.includes({json.dumps(label)})"))
                 metrics=js(record+"""return {bar:row.querySelector('.percent')?.innerText ?? null,
                     figures:[...row.querySelectorAll('.figures span')].map(span=>span.innerText),
-                    columns:[...row.querySelectorAll('.figures span')].slice(0,3).map(span=>{
+                    columns:[...row.querySelectorAll('.figures span')].map(span=>{
                         const r=span.getBoundingClientRect();
-                        return [r.x,r.width,r.top-row.querySelector('.figures').getBoundingClientRect().top];
+                        return [r.top-row.querySelector('.figures').getBoundingClientRect().top,span.scrollWidth<=span.clientWidth];
                     }),
+                    barLabel:row.querySelector('.meter')?.getAttribute('aria-valuetext'),
+                    description:row.querySelector('.figures')?.getAttribute('aria-label'),
                     folded:!row.querySelector('.transferDetails').open, fits:row.scrollWidth<=row.clientWidth+1};""")
                 assert metrics['folded'] and metrics['fits'],(stage,width,metrics)
                 if stage=='reuse':
-                    assert metrics['figures'][0] in ('10.0 / ≈30.0 MiB','10.0 MiB / ≈30.0 MiB'),metrics
-                    assert metrics['bar']=='33.3%' and metrics['figures'][1:4]==[
-                        '2.0 MiB/s','ETA 10s','HLS 4/12'],(stage,width,metrics)
-                    columns=metrics['columns']
+                    assert metrics['bar']=='33.3%' and metrics['figures']==[
+                        '10.0 / ~30.0 MiB','2.0 MiB/s','ETA 10s'],(stage,width,metrics)
+                    assert metrics['columns']==[[0,True]]*3 and metrics['barLabel']=='33.3% of segments',metrics
+                    assert '10.0 MiB received of approximately 30.0 MiB' in metrics['description'],metrics
+                    assert js(record+"""const fold=row.querySelector('.transferDetails');
+                        return fold.textContent.includes('HLS segments · 4 of 12') &&
+                            !row.innerText.includes('HLS segments');"""),metrics
                 elif transfer:
-                    assert metrics['columns']==columns,(width,metrics,columns)
+                    assert metrics['columns']==[[0,True]]*3,(width,metrics)
                     assert metrics['bar']=='50.0%' and {'2.0 MiB/s','ETA 5s'}<=set(metrics['figures']),(stage,width,metrics)
                 else:
                     assert metrics['bar'] is None and not metrics['figures'],(stage,width,metrics)
@@ -425,7 +443,7 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             for dock in ('float','right'):
                 for width in REVIEW_WIDTHS:
                     layout_panel(js,width,460,dock)
-                    geometry=js("""const list=$('preferences'), fixed=$('settingsStatus');
+                    geometry=js("""const list=$('preferences'), fixed=$('statusBar');
                         const top=fixed.getBoundingClientRect().top;
                         list.scrollTop=list.scrollHeight;
                         const folds=[...$('settingsGroups').children];
@@ -502,6 +520,9 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
                         clickNode('#entries .queueTechnical > summary')
                         clickNode('#entries .transferDetails > summary')
                     if view=='saved':
+                        assert js("""return [...$('entries').querySelectorAll('.figures')].every(figures=>
+                            [...figures.children].every(child=>child.scrollWidth<=child.clientWidth &&
+                                Math.abs(child.getBoundingClientRect().top-figures.getBoundingClientRect().top)<1));"""),width
                         colors=js("""const {firstElementChild:first,lastElementChild:last}=$('entries');
                             const [resolution,saved]=first.querySelector('small').children;
                             const unverified=last.querySelector('small').lastElementChild;
@@ -564,35 +585,32 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             jobs.append(dict(id='flagged',ticket='000000000000001a',number=3,title='Unverified fixture',
                 state=f'Unverified · Audio ended early · Kept at {flagged}',height=720,unverifiedPath=flagged,retry=True))
             until(lambda:js("return $('unverifiedSummary').textContent==='2 unverified files kept'"))
+            click('statusButton')
             click('unverifiedSummary')
             clickNode('#unverifiedTickets details:last-child > summary')
             assert js("return $('unverifiedDetails').open && $('unverifiedTickets').innerText.includes('Audio ended early')")
             click('dismissUnverified')
+            click('statusButton')
             assert js("return $('unverifiedNotice').hidden && $('entries').lastElementChild.querySelector('.unverifiedWarning')")
             recovered.extend(dict(id=f'saved-{index}',height=720) for index in range(12))
-            until(lambda:js("return $('pendingSummary').textContent==='Saved queue (12)'"))
-            clickNode('#pendingPage option[value="5"]')
+            until(lambda:js("return $('resumeSaved').textContent.includes('(12)')"))
             for dock in ('float','right'):
                 for width in REVIEW_WIDTHS:
                     layout_panel(js,width,560,dock)
-                    target=js("const summary=$('pendingSummary');summary.focus();return summary")
-                    request('/element/'+next(iter(target.values()))+'/value',dict(text='\ue00d'))
+                    js("$('resumeSaved').focus({preventScroll:true})")
                     count=len(recovered)+1
                     recovered.append(dict(id=f'saved-{count}',height=1080))
-                    until(lambda:js(f"return $('pendingSummary').textContent==='Saved queue ({count})'"))
-                    folded=js("""const fold=$('pendingLine'), summary=$('pendingSummary');
-                        return {open:fold.open,focused:root.activeElement?.id,
-                            overflow:fold.scrollWidth-fold.clientWidth,visible:fold.innerText.includes('Forget saved choices')}""")
-                    assert folded==dict(open=False,focused='pendingSummary',overflow=0,visible=False),folded
-                    assert js(f'''const record=$('entries').querySelector('[data-ticket="000000000000001a"]');
+                    until(lambda:js(f"return $('resumeSaved').textContent.includes('({count})')"))
+                    assert js("return root.activeElement===$('resumeSaved') && $('queueUpper').contains($('listButton'))")
+                    assert js(f"""const record=$('entries').querySelector('[data-ticket="000000000000001a"]');
                         return !record.innerText.includes({json.dumps(flagged)}) &&
                             record.querySelector('.unverifiedWarning').textContent.includes({json.dumps(flagged)}) &&
                             $('unverifiedNotice').hidden &&
-                            record.scrollWidth<=record.clientWidth+1 && $('jobs').scrollWidth<=$('jobs').clientWidth+1;''')
-                    click('pendingSummary')
-                    assert js("""return $('pendingLine').open && $('pendingPage').value==='5' &&
-                        $('pendingItems').firstElementChild.textContent.startsWith('6. ') &&
-                        $('pendingItems').scrollWidth<=$('pendingItems').clientWidth+1""")
+                            record.scrollWidth<=record.clientWidth+1 && $('jobs').scrollWidth<=$('jobs').clientWidth+1;""")
+            click('resumeSaved')
+            until(lambda:js("return $('results').querySelectorAll('[data-queue-attention]').length")==len(recovered))
+            assert js("return !root.querySelector('dialog[open]') && !$('reviewPanel').hidden")
+            click('work')
             recovered.clear()
             second=jobs[1]
             js("""$('entries').children[1].querySelector('.hold').focus()""")
@@ -646,7 +664,7 @@ def check_views(js,click,clickNode,web,net,request,url,tmp,capture,until):
             request('/window/rect',rect)
     print('PASS · hidden selections, fixed Download controls and Settings folds including Connection & permissions across four widths in floating and pinned short panels')
     print('PASS · queue focus across polls, dismiss and Undo across filters, and persistent unverified warnings')
-    print('PASS · four synthetic panel views, completed upgrades, saved queue folding and restart dialog across four widths')
+    print('PASS · four synthetic panel views, completed upgrades, merged attention cards and Queue controls across four widths')
 
 
 def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
@@ -703,8 +721,7 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
             open_draft_page()
             until(lambda:js("return !$('savedReviewDraft').hidden && !$('resumeReviewDraft').disabled"))
             click('work')
-            until(lambda:js("return !$('pendingLine').hidden && $('pendingSummary').textContent.includes('(2)')"))
-            assert js("return !$('reviewPending').checkVisibility() && !$('resumeSaved').disabled && !$('resumeSaved').hidden")
+            until(lambda:js("return !$('resumeSaved').disabled && $('resumeSaved').textContent.includes('(2)')"))
             # A saved Videos draft belongs to Videos, even when its items are also pending.
             click('videos')
             click('resumeReviewDraft')
@@ -745,7 +762,10 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
             click('undoDismissal')
             until(lambda:queue.draft and not queue.draft['dismissed'])
             assert js("return $('results').children.length===1 && $('results').textContent.includes('Fixture second')")
-            assert not queue.waiting and queue.pending==saved and reads==[*pages,next(iter(pages))]
+            # The first admission has complete instructions. Undo only
+            # restores the draft card, never a second download of that ticket.
+            assert [job['ticket'] for job in queue.waiting]==queued[:1]
+            assert queue.pending==saved and reads==[*pages,next(iter(pages))]
 
             # An older saved-choice draft must not recreate an admitted card.
             restart()
@@ -758,7 +778,8 @@ def check_draft_restart(js,click,click_node,web,request,url,tmp,until,restart):
             until(lambda:js("return !$('savedReviewDraft').hidden && !$('resumeReviewDraft').disabled"))
             click('resumeReviewDraft')
             until(lambda:queue.draft is None)
-            assert js("return !$('results').children.length") and len(queue.waiting)==1
+            assert js("return !$('results').children.length")
+            assert [job['id'] for job in queue.waiting]==saved_ids
     finally:
         web.queue=previous
     print('PASS · durable queued dismissal and Undo through Firefox and helper restart')

@@ -34,6 +34,7 @@ MAX_SOURCE_START_DIFFERENCE = 0.1
 # MP4 edit lists can round starts to a millisecond.
 CLOCK_ROUNDING = 0.0011
 AAC_SAMPLES = 1024
+MAX_VERIFIED_AAC_DRIFT = 0.002
 MAX_AAC_JITTER_MS = 100
 MAX_AAC_END_ERROR_MS = 10
 MAX_HOSTS = 16
@@ -59,6 +60,17 @@ class Problem(Exception):
 
 class Denied(Problem):
     pass
+
+
+def http_failure(response, message, **issue):
+    """Carry a bounded server hint to the scheduler, never into the message."""
+    status = response.status
+    if status in (401,403,404,410,429,503):
+        header = response.getheader('Retry-After')
+        if isinstance(header,str) and 0<len(header)<=128 and header.isascii() and header.isprintable():
+            issue['retryAfter'] = header
+    error = Denied if status in (401,403,429) else Problem
+    return error(message,status=status,**issue)
 
 
 class ReservationError(Problem):
@@ -420,6 +432,7 @@ class Client:
         self.shared_hosts = set()
         self.retries = 0
         self.transferring = False
+        self.refused_urls = set()
         self.measure = nullcontext
         self.expired = lambda value: False
         self.reviewed_tracks = ()
@@ -448,6 +461,8 @@ class Client:
                                   for url in self.reviewed_media())
 
     def get(self, value, *, playlist=False, consume=None, stage=None, parent=None, segment=None):
+        if value in self.refused_urls:
+            raise Problem('Previously refused media address')
         url = public_url(value,playlist=playlist)
         site = self.site_for(url.hostname)
         if self.transferring and self.expired(value):
@@ -463,6 +478,9 @@ class Client:
                 # The request that proves a repeated prefix can finish after
                 # the fragment containing the original defect.
                 raise
+            if exc.issue.get('status') in (401,403,404,410):
+                # Never echo a signed URL through issue, events or history.
+                exc.media = (value,site)
             if stage:
                 # Attach context to this request's exception. A parallel
                 # reader can finish first or fail on a different resource.
@@ -474,14 +492,9 @@ class Client:
                 status = exc.issue.get('status')
                 if status in (404,410):
                     label = REQUEST_STAGES[stage]+(f' {segment}' if segment is not None else '')
-                    if status==404:
-                        raise Problem(f'HTTP 404 · {label} not found',**exc.issue) from None
-                    gone = Problem(f'HTTP 410 · {label} link is gone',**exc.issue)
-                    if not playlist:
-                        # Keep this only on the failed job. Never send the
-                        # address, signature or origin to the UI or log.
-                        gone.media = (value,site)
-                    raise gone from None
+                    detail = 'not found' if status==404 else 'link is gone'
+                    exc.args = (f'HTTP {status} · {label} {detail}',)
+                    raise
             if (not self.retry_origin or site or not playlist or self.transferring
                     or exc.issue.get('status')!=412):
                 raise
@@ -506,19 +519,19 @@ class Client:
                 response = client.getresponse()
             status = response.status
             if status in (401,403,429):
-                raise Denied(f'HTTP {status}. HLS request denied',reason='denied',status=status)
+                raise http_failure(response,f'HTTP {status}. HLS request denied',reason='denied')
             if status==412:
                 raise Problem('HTTP 412 · Precondition failed. The server rejected this stream request. '
                               'Choose another source.',reason='http_error',status=status)
             if status==410:
-                raise Problem('HTTP 410 · Link is gone. Reload the video page for a fresh link.',
-                              reason='http_error',status=status)
+                raise http_failure(response,'HTTP 410 · Link is gone. Reload the video page for a fresh link.',
+                                   reason='http_error')
             if 300<=status<400:
                 raise Problem(f'HTTP {status}. HLS redirects are unsupported',reason='redirect',status=status)
             if status==206 or response.getheader('Content-Range') is not None:
                 raise Problem(f'HTTP {status}. Expected a complete HLS response',reason='partial',status=status)
             if status!=200:
-                raise Problem(f'HTTP {status}. HLS request failed',reason='http_error',status=status)
+                raise http_failure(response,f'HTTP {status}. HLS request failed',reason='http_error')
             encoding = response.getheader('Content-Encoding','identity').lower()
             if encoding!='identity' and not (playlist and encoding=='gzip'):
                 kind = encoding if encoding in ('br','deflate','zstd','gzip') else 'unknown'
@@ -707,7 +720,7 @@ def interrupted(issue):
 
 def retain_prefix(issue):
     # An in-place renewal may still have the identical reviewed manifest.
-    return interrupted(issue) or issue.get('status') in (404,410)
+    return interrupted(issue) or issue.get('status') in (401,403,404,410,429)
 
 
 def remember_rejected_prefix(job,tracks,error):
@@ -819,10 +832,23 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
                        stage=kind+('_init' if index<0 else '_segment'),
                        parent=job['hls'].variant.urls[track_index],segment=index+1 if index>=0 else None)
 
+    # Simultaneous errors consume one attempt. A denial must outrank a
+    # sibling's timeout, and every reader's requested wait still applies.
+    waits = []
+    refused = set()
+    def priority(exc):
+        status = exc.issue.get('status') if isinstance(exc,Problem) else None
+        return {401:3,403:3,429:2,503:1}.get(status,0)
+
     def stop(exc):
         nonlocal failure
         with changed:
-            if failure is None or isinstance(exc,Denied):
+            if isinstance(exc,Problem):
+                if header:=exc.issue.get('retryAfter'):
+                    waits.append(header)
+                if exc.issue.get('status') in (401,403) and hasattr(exc,'media'):
+                    refused.add(exc.media[0])
+            if failure is None or priority(exc)>priority(failure):
                 failure = exc
             # Wake workers waiting for a header or paused by the owner.
             # Do not cancel the ticket. Storage errors must remain retryable.
@@ -894,6 +920,9 @@ def download_track(client, job, stage, pacer, reserve, track, path, track_index)
             job['received'] = base+retained
             job['segmentsDone'] -= sum(i>=0 for i in completed)
         if failure is not None:
+            if isinstance(failure,Problem):
+                failure.retry_after_headers = tuple(waits)
+                failure.refused_media = refused
             raise failure
 
 
@@ -1488,7 +1517,9 @@ def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,phase='asse
         args.extend(['-ignore_editlist','1'])
     track = 'video' if selector=='V:0' else 'audio'
     fragment_audio = phase=='original' and fmt=='mov' and track=='audio'
+    transport_audio = phase=='original' and fmt=='mpegts' and track=='audio'
     fields = 'packet=pts_time,dts_time,duration_time,pos'
+    tick = None
     if fragment_audio:
         # FFprobe 6 can omit the first AAC span and substitute nominal frame
         # lengths for later ones. Compare consecutive DTS in the container clock.
@@ -1501,6 +1532,9 @@ def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,phase='asse
             tick = numerator/denominator
         except (ValueError,OverflowError):
             raise Problem('Invalid audio time base',reason='packet_timing',track=track) from None
+    elif transport_audio:
+        tick = 1/TS_HZ
+    if tick is not None:
         fields = 'packet=pts,dts,duration,pos'
     args.extend(['-show_entries',fields,'-of','csv=p=0',path])
     pending = None
@@ -1552,7 +1586,7 @@ def packet_rows(path,fmt,selector,check,*,ends=(),all_segments=False,phase='asse
                         values.append(None)
                         continue
                     try:
-                        value = int(raw)*tick if fragment_audio else float(raw)
+                        value = int(raw)*tick if tick is not None else float(raw)
                     except (ValueError,OverflowError):
                         raise failed(name,None,'unmeasurable') from None
                     if not math.isfinite(value):
@@ -1771,7 +1805,7 @@ class SourceTiming:
         self.assembled_stamp = self.file_stamp(stage) if stage.is_file() else None
         self.video_digest = None
         self.timing_note = None
-        self.checked_fragment_clocks = False
+        self.fragment_audio_drift = None
         self.repair = repair
         self.require_audio_proof = require_audio_proof
         self.tracks = tracks
@@ -1787,6 +1821,11 @@ class SourceTiming:
         info = path.stat(follow_symlinks=False)
         return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns
 
+    def check_source_lengths(self):
+        for track,(source,_,ends) in zip(self.tracks,self.sources):
+            if not ends or len(ends)!=len(track.segments) or ends[-1]!=source.stat().st_size:
+                raise Problem('Incomplete original media segments',reason='verification_failed')
+
     def verify_playable(self,path):
         # This capability belongs only to the complete independently assembled file.
         try:
@@ -1794,9 +1833,7 @@ class SourceTiming:
                     or self.file_stamp(path)!=self.assembled_stamp or not path.stat().st_size):
                 raise ValueError
             codecs = playable_codecs(path)
-            for track,(source,fmt,ends) in zip(self.tracks,self.sources):
-                if not ends or len(ends)!=len(track.segments) or ends[-1]!=source.stat().st_size:
-                    raise ValueError
+            self.check_source_lengths()
             for idx,selector in ((0,'V:0'),(-1,'a:0')):
                 source,fmt,_ = self.sources[idx]
                 self.check()
@@ -1816,8 +1853,8 @@ class SourceTiming:
             raise Problem('Incomplete assembled media cannot be kept',reason='verification_failed') from None
 
     def check_fragment_clocks(self,rate):
-        if self.checked_fragment_clocks:
-            return
+        if self.fragment_audio_drift is not None:
+            return self.fragment_audio_drift
         video,fmt,ends = self.sources[0]
         previous = previous_span = None
         with closing(packet_rows(video,fmt,'V:0',self.check,ends=ends,phase='original',
@@ -1834,10 +1871,12 @@ class SourceTiming:
         audio,fmt,ends = self.sources[-1]
         result = packet_timeline(audio,fmt,'a:0',self.check,ends=ends,frame_seconds=AAC_SAMPLES/rate,
                                  phase='original')
-        if max(abs(result.gap),abs(result.drift),result.duration_error)>CLOCK_ROUNDING:
+        if (max(abs(result.gap),result.duration_error)>CLOCK_ROUNDING
+                or round(abs(result.drift),9)>MAX_VERIFIED_AAC_DRIFT):
             raise Problem('Gap or overlap in original AAC timeline',reason='packet_timing',track='audio',
                           **({'segment':result.segment} if result.segment else {}))
-        self.checked_fragment_clocks = True
+        self.fragment_audio_drift = result.drift
+        return self.fragment_audio_drift
 
     def raw_video_tail_matches(self,path):
         # FFprobe 6 may subtract a positive MP4 start offset from only the
@@ -1905,6 +1944,7 @@ class SourceTiming:
         while presentation:
             previous_pts = next_presentation_time()
         decode_streams(path,'mov',('V:0','a:0'),self.check)
+        return origin
 
     def embedding_filters(self):
         if not self.metrics:
@@ -1937,7 +1977,7 @@ class SourceTiming:
                                 all_segments=separate,frame_seconds=AAC_SAMPLES/rate,phase="original")
         return video,audio,audio_hash(audio_path,audio_fmt)
 
-    def verify_audio(self,path,video,audio,delta,short):
+    def verify_audio(self,path,video,audio,delta,short,*,drift_limit=CLOCK_ROUNDING):
         rate = int(audio['sample_rate'])
         if not 8000<=rate<=96000:
             raise ValueError
@@ -1953,7 +1993,8 @@ class SourceTiming:
                        sourceDriftMs=round(source_audio.raw_drift*1000),audioFrames=source_audio.frames,
                        aacRateHz=rate)
         reason = None
-        if max(abs(source_audio.gap),abs(source_audio.drift),source_audio.duration_error)>CLOCK_ROUNDING:
+        if (max(abs(source_audio.gap),source_audio.duration_error)>CLOCK_ROUNDING
+                or round(abs(source_audio.drift),9)>drift_limit):
             reason = 'original AAC packets have a gap, overlap or clock drift in the source timeline'
             if source_audio.segment:
                 metrics['segment'] = source_audio.segment
@@ -1978,6 +2019,40 @@ class SourceTiming:
                           f'{metrics["audioFrames"]} frames, {metrics["sourceGapMs"]:+d} ms packet gap)',
                           reason='incomplete_audio',track='audio',**metrics)
         self.metrics = metrics
+
+    def verify_assembled_audio(self,path,drift,drift_limit,*,origin=None):
+        original_audio = self.original[1]
+        step = AAC_SAMPLES/self.metrics['aacRateHz']
+        if round(abs(drift),9)>drift_limit:
+            raise Problem('Incomplete audio · assembled AAC clock drift exceeded the limit',
+                          reason='incomplete_audio',track='audio',**self.metrics)
+        # The narrow allowances require the original per-packet clock, on
+        # the same time origin independently measured from the picture.
+        source,fmt,ends = self.sources[-1]
+        original = (packet_rows(source,fmt,'a:0',self.check,ends=ends,phase='original')
+                    if origin is not None else None)
+        assembled = packet_rows(path,'mov','a:0',self.check)
+        with closing(assembled), closing(original) if original is not None else nullcontext():
+            pairs = zip_longest(assembled,original) if original is not None else ((row,None) for row in assembled)
+            previous_end = None
+            number = 0
+            for number,(after,before) in enumerate(pairs,1):
+                if after is None or (origin is not None and before is None) or number>original_audio.frames:
+                    raise Problem('Assembly changed audio packet count',reason='verification_failed',track='audio')
+                pts,dts,span,_ = after
+                expected_span = original_audio.last_span if number==original_audio.frames else step
+                error = max(abs(span-expected_span),abs(pts-dts))
+                if before is not None:
+                    error = max(error,abs(before[0]-pts-origin),abs(before[1]-dts-origin),abs(before[2]-span))
+                    if previous_end is not None:
+                        error = max(error,abs(dts-previous_end))
+                if error>CLOCK_ROUNDING:
+                    raise Problem(f'Incomplete audio · assembled AAC packet {number} timing changed',
+                                  reason='incomplete_audio',track='audio',**self.metrics)
+                previous_end = dts+span
+            if number!=original_audio.frames:
+                raise Problem('Assembly changed audio packet count',reason='verification_failed',track='audio')
+        return pts+span
 
 
 def verify_direct_audio(path,ext,check):
@@ -2010,7 +2085,8 @@ def quiet_audio_tail(path, video, audio, duration, *, source_proof=False):
     try:
         start = float(audio['start_time'])
         end = start+float(audio['duration'])
-        tail = end-(float(video['start_time'])+float(video['duration']))
+        picture_end = float(video['start_time'])+float(video['duration'])
+        tail = end-picture_end
         channels = audio['channels']
         rate = int(audio.get('sample_rate',48000))
         if (not 1<=channels<=8 or not 8000<=rate<=96000 or audio['codec_name']!='aac'
@@ -2018,17 +2094,70 @@ def quiet_audio_tail(path, video, audio, duration, *, source_proof=False):
             return False
         if not source_proof and (abs(start-float(video['start_time']))>.025 or abs(end-duration)>.025):
             return False
+        # Measure the same two sample boundaries passed to atrim. Rounding
+        # the interval length separately can require one sample outside it.
+        first = math.floor(picture_end*rate+.5)
+        limit = math.floor(end*rate+.5)
         pcm = subprocess.check_output(['/usr/bin/ffmpeg','-nostdin','-v','error','-xerror',
             '-protocol_whitelist','file','-format_whitelist','mov','-f','mov','-copyts',
-            '-ss',str(max(0,end-tail-1)),'-i',path,'-map','0:a:0',
-            '-af',f'atrim=start={end-tail:.9f}:end={end:.9f}','-f','s16le','pipe:1'],
+            '-ss',str(max(0,picture_end-1)),'-i',path,'-map','0:a:0',
+            '-af',f'atrim=start_pts={first}:end_pts={limit}','-f','s16le','pipe:1'],
             timeout=30,stderr=subprocess.DEVNULL)
-        size = round(tail*rate)*channels*2
-        return len(pcm)>=size and all(abs(sample)<=32 for sample, in struct.iter_unpack('<h',pcm))
+        size = (limit-first)*channels*2
+        return 0<size<=len(pcm) and all(abs(sample)<=32 for sample, in struct.iter_unpack('<h',pcm))
     except subprocess.TimeoutExpired:
         raise processing_timeout() from None
     except (OSError,subprocess.SubprocessError,ValueError,TypeError,KeyError):
         return False
+
+
+def verified_packet_drift(path,args,*,frame_seconds=None,audio_tick=None,check_picture=False,check=lambda:None):
+    with subprocess.Popen([*args,'-show_entries','packet=stream_index,dts,dts_time,duration_time',
+                           '-of','csv=p=0',path],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
+        last = [None,None]
+        cadence = audio_first = None
+        audio_count = 0
+        peak_drift = 0
+        timer,expired = packet_timer(proc)
+        timer.start()
+        try:
+            for number,line in enumerate(proc.stdout):
+                if number%1024==0:
+                    check()
+                if not line.strip():
+                    continue
+                index,dts_ticks,dts,length,*_ = line.split(b',')
+                n,start,span = int(index),float(dts),float(length)
+                if (n not in (0,1) or not math.isfinite(start) or not 0<span<=MAX_PACKET_SECONDS or
+                        (last[n] is not None and abs(start-last[n])>.01)):
+                    issue = dict(reason='packet_timing')
+                    if n in (0,1):
+                        issue['track'] = ('video','audio')[n]
+                    raise Problem('Gap or overlap in HLS timeline',**issue)
+                if check_picture and n==0:
+                    # Reject a missing interior frame absorbed into an MP4 sample.
+                    if cadence is None:
+                        cadence = span
+                    if abs(span-cadence)>.001:
+                        raise Problem('Irregular video timeline before audio tail',reason='packet_timing')
+                if frame_seconds is not None and n==1:
+                    tick = int(dts_ticks)
+                    if audio_first is None:
+                        audio_first = tick
+                    drift = (tick-audio_first)*audio_tick-audio_count*frame_seconds
+                    if abs(drift)>abs(peak_drift):
+                        peak_drift = drift
+                    audio_count += 1
+                last[n] = start+span
+            if proc.wait(timeout=10) or None in last:
+                raise Problem('Incomplete HLS timeline',reason='incomplete_timeline')
+            return peak_drift
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+            if expired.is_set():
+                raise processing_timeout()
 
 
 def verify(path, height, duration, expected_codec=None, expected_width=None, *, aac_frames_48=None, headers=None):
@@ -2041,7 +2170,7 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
     try:
         streams = headers
         if streams is None:
-            data = subprocess.check_output([*args,'-show_entries','stream=codec_type,codec_name,width,height,duration,start_time,sample_rate,nb_frames,channels',
+            data = subprocess.check_output([*args,'-show_entries','stream=codec_type,codec_name,width,height,duration,start_time,sample_rate,nb_frames,channels,time_base',
                                             '-of','json',path],timeout=40,stderr=subprocess.DEVNULL)
             streams = json.loads(data)['streams']
         if len(streams)==1 and streams[0].get('codec_type')=='video':
@@ -2073,26 +2202,59 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
                               reason='start_mismatch',deltaMs=round(start_difference*1000))
             if fmp4 and abs(start_difference)>.025:
                 exception = True
-            if fmp4 and not (exception or source.require_audio_proof or source.original):
-                source.check_fragment_clocks(int(audio['sample_rate']))
-            if exception or source.require_audio_proof or source.original:
-                delta = float(audio['duration'])-duration
-                try:
-                    source.verify_audio(path,video,audio,delta,exception or fmp4)
-                    source.verify_picture(path,video['codec_name'],exception)
-                except subprocess.TimeoutExpired:
-                    raise processing_timeout() from None
-                except (ValueError,KeyError,TypeError,IndexError,subprocess.SubprocessError) as exc:
-                    raise Problem('Source or assembled packet evidence could not be measured',
-                                  reason='verification_failed') from exc
-                if exception:
-                    if (len(source.tracks)==1 and min(abs(float(video['duration'])-duration),
-                                                      abs(float(audio['duration'])-duration))>.25):
-                        raise Problem('Neither track covers the reviewed playlist duration',reason='duration_mismatch')
-                    tail_ms = round(1000*end_difference) if end_difference>0 else None
-                    source.timing_note = (f'Verified source timing · audio starts {1000*start_difference:+.0f} ms '
-                                          f'and ends {1000*end_difference:+.0f} ms relative to video')
-            if round(end_difference,6)>0 and not quiet_audio_tail(path,video,audio,duration,source_proof=True):
+            rate = int(audio['sample_rate'])
+            numerator,denominator = map(int,audio['time_base'].split('/'))
+            if not 8000<=rate<=96000 or min(numerator,denominator)<=0:
+                raise ValueError
+            frame_seconds = AAC_SAMPLES/rate
+            # FFprobe's reported packet and stream times have microsecond precision.
+            packet_limit = round(frame_seconds,6)
+            reported_tail = round(end_difference,6)
+            quiet_tail = reported_tail>0 and quiet_audio_tail(path,video,audio,duration,source_proof=True)
+            tail_candidate = not quiet_tail and not source.repair and 0<reported_tail<=packet_limit
+            proof_required = exception or source.require_audio_proof or source.original
+            original_drift = source.check_fragment_clocks(rate) if fmp4 and not proof_required else 0
+            drift_limit = CLOCK_ROUNDING if source.repair else MAX_VERIFIED_AAC_DRIFT
+            delta = float(audio['duration'])-duration
+            accepted_tail = False
+            try:
+                if proof_required:
+                    source.verify_audio(path,video,audio,delta,exception or fmp4,drift_limit=drift_limit)
+                assembled_drift = verified_packet_drift(path,args,frame_seconds=frame_seconds,
+                                                        audio_tick=numerator/denominator,check=source.check)
+                drift_candidate = round(max(abs(original_drift),abs(assembled_drift)),9)>CLOCK_ROUNDING
+                if proof_required or tail_candidate or drift_candidate:
+                    if not proof_required:
+                        source.verify_audio(path,video,audio,delta,exception or fmp4,drift_limit=drift_limit)
+                    source_video,source_audio,_ = source.original
+                    drift = max((source_audio.drift,assembled_drift),key=abs)
+                    drift_accepted = round(abs(drift),9)>CLOCK_ROUNDING
+                    narrow_proof = tail_candidate or drift_accepted
+                    if narrow_proof:
+                        source.check_source_lengths()
+                    origin = source.verify_picture(path,video['codec_name'],exception or narrow_proof)
+                    end = source.verify_assembled_audio(path,assembled_drift,drift_limit,
+                                                        origin=origin if narrow_proof else None)
+                    packet_tail = round(end-(source_video.end-origin),6)
+                    if (tail_candidate and 0<packet_tail<=packet_limit
+                            and round(source_audio.end-source_video.end,6)<=packet_limit):
+                        source.metrics['acceptedTailUs'] = round(1_000_000*packet_tail)
+                        accepted_tail = True
+                    if drift_accepted:
+                        source.metrics['acceptedDriftUs'] = round(1_000_000*drift)
+            except subprocess.TimeoutExpired:
+                raise processing_timeout() from None
+            except (ValueError,KeyError,TypeError,IndexError,subprocess.SubprocessError) as exc:
+                raise Problem('Source or assembled packet evidence could not be measured',
+                              reason='verification_failed') from exc
+            if exception:
+                if (len(source.tracks)==1 and min(abs(float(video['duration'])-duration),
+                                                  abs(float(audio['duration'])-duration))>.25):
+                    raise Problem('Neither track covers the reviewed playlist duration',reason='duration_mismatch')
+                tail_ms = round(1000*end_difference) if end_difference>0 and not accepted_tail else None
+                source.timing_note = (f'Verified source timing · audio starts {1000*start_difference:+.0f} ms '
+                                      f'and ends {1000*end_difference:+.0f} ms relative to video')
+            if reported_tail>0 and not accepted_tail and not quiet_tail:
                 raise Problem('Audio after the last video frame did not verify as quiet',
                               reason='duration_mismatch',deltaMs=round(1000*end_difference))
         for stream,name,codec in ((video,'Video',expected_codec),(audio,'Audio','aac')):
@@ -2121,53 +2283,9 @@ def verify(path, height, duration, expected_codec=None, expected_width=None, *, 
                     label = 'duration' if prop=='duration' else 'start'
                     raise Problem(f'{name} timeline · {label} off by {ms:+d} ms',reason=reason,
                                   track=name.lower(),deltaMs=ms)
-        with subprocess.Popen([*args,'-show_entries','packet=stream_index,pts_time,dts_time,duration_time',
-                               '-of','csv=p=0',path],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
-            last = [None,None]
-            cadence = None
-            audio_first = None
-            audio_count = 0
-            timer,expired = packet_timer(proc)
-            timer.start()
-            try:
-                for line in proc.stdout:
-                    if not line.strip():
-                        continue
-                    index, pts, dts, length, *_ = line.split(b',')
-                    n, start, span = int(index), float(dts), float(length)
-                    if source and source.metrics and n==1:
-                        original_audio = source.original[1]
-                        step = AAC_SAMPLES/source.metrics['aacRateHz']
-                        if audio_first is None:
-                            audio_first = start
-                        drift = start-audio_first-audio_count*step
-                        audio_count += 1
-                        expected_span = original_audio.last_span if audio_count==original_audio.frames else step
-                        if max(abs(span-expected_span),abs(drift),abs(float(pts)-start))>CLOCK_ROUNDING:
-                            raise Problem('Incomplete audio · assembled AAC cadence changed',
-                                          reason='incomplete_audio',track='audio',**source.metrics)
-                    if not source and tail_ms is not None and n==0:
-                        # Reject a missing interior frame absorbed into an MP4 sample.
-                        if cadence is None:
-                            cadence = span
-                        if abs(span-cadence)>.001:
-                            raise Problem('Irregular video timeline before audio tail',reason='packet_timing')
-                    if (n not in (0,1) or not math.isfinite(start) or not 0<span<=MAX_PACKET_SECONDS or
-                            (last[n] is not None and abs(start-last[n])>.01)):
-                        issue = dict(reason='packet_timing')
-                        if n in (0,1):
-                            issue['track'] = ('video','audio')[n]
-                        raise Problem('Gap or overlap in HLS timeline',**issue)
-                    last[n] = start+span
-                if proc.wait(timeout=10) or None in last:
-                    raise Problem('Incomplete HLS timeline',reason='incomplete_timeline')
-                return tail_ms
-            finally:
-                timer.cancel()
-                if proc.poll() is None:
-                    proc.kill()
-                if expired.is_set():
-                    raise processing_timeout()
+        if not source:
+            verified_packet_drift(path,args,check_picture=tail_ms is not None)
+        return tail_ms
     except subprocess.TimeoutExpired:
         raise processing_timeout() from None
     except (OSError,subprocess.SubprocessError,ValueError,KeyError,IndexError,TypeError):

@@ -1,0 +1,9 @@
+[Unit]
+Description=Check TubePocket stable updates
+ConditionPathIsExecutable=/usr/bin/tubepocket
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/tubepocket --check-updates
+TimeoutStartSec=15min
+UMask=0077

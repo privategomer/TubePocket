@@ -131,6 +131,25 @@ class Recovery(unittest.TestCase):
             self.queue.action(save)
         self.assertEqual(path.read_text(),'{"version":999}')
 
+    def test_playlist_draft_round_trip_validates_skips_and_full_recheck(self):
+        draft = dict(version=1,id='p'*32,mode='page',inProgress=True,rows=[],
+                     items=[dict(sourcePage=f'https://example.org/watch/{i}',done=i<239) for i in range(250)])
+        get = dict(op='reviewDraft')
+        revision = self.queue.action(get)['revision']
+        for change in (dict(previouslyDownloaded=-1),dict(previouslyDownloaded=240),
+                       dict(previouslyDownloaded=True),dict(previouslyDownloaded=238.0),
+                       dict(previouslyDownloaded='238'),dict(reviewAll='true'),
+                       dict(previouslyDownloaded=238,reviewAll=True),
+                       dict(mode='group',previouslyDownloaded=238),dict(mode='tabs',reviewAll=True)):
+            with self.subTest(change=change),self.assertRaisesRegex(pocket.Problem,'Invalid or newer review draft'):
+                self.queue.action(dict(op='saveReviewDraft',revision=revision,draft=dict(draft,**change)))
+
+        for value in (dict(draft,previouslyDownloaded=238),dict(draft,reviewAll=True)):
+            revision = self.queue.action(dict(op='saveReviewDraft',revision=revision,draft=value))['revision']
+            self.restart()
+            self.assertEqual(self.queue.action(get),dict(draft=value,revision=revision))
+            self.assertEqual(self.queue.pending,{})
+
     def test_receipt_keeps_partial_indexes_and_prevents_replay_after_restart(self):
         key = 'x'*32
         item = row(url=NEW)

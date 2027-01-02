@@ -21,6 +21,10 @@ class ControlError(Exception):
     pass
 
 
+class UpdateDeferred(ControlError):
+    """The helper explicitly refused shutdown because work became active."""
+
+
 @contextmanager
 def lock(path, *, gate=False, wait=False):
     flags = os.O_WRONLY | os.O_CREAT if gate else os.O_DIRECTORY
@@ -73,6 +77,8 @@ def request(root, command='status'):
         channel.sendall(command.encode())
         reply = json.loads(channel.recv(4096))
         if 'error' in reply:
+            if command in ('update', 'update-discard') and reply.get('updateReadiness') == 'busy':
+                raise UpdateDeferred(reply['error'])
             raise ControlError(reply['error'])
         return dict(reply, pid=pid)
 
@@ -80,21 +86,34 @@ def request(root, command='status'):
 def serve(server, root):
     server.timeout = 0.25
     server.daemon_threads = False
+    # Until the updater commits startup, accept only local control requests.
+    # Rollback can then stop a failed migration without abandoning user work.
+    resume = root/'.tubepocket/resume.json'
+    record = json.loads(resume.read_text()) if resume.exists() else {}
+    activating = record.get('phase')=='applied' and record.get('privateUndo')
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
         listener.bind(control_address(root))
         listener.listen()
         while not server.queue.stopping:
-            ready, _, _ = select.select([listener, server], [], [], server.timeout)
+            activating = activating and resume.exists()
+            ready, _, _ = select.select([listener] if activating else [listener, server], [], [], server.timeout)
             if listener in ready:
                 channel, _ = listener.accept()
                 with channel:
                     channel.settimeout(1)
                     try:
                         peer(channel)
-                        result = server.queue.control(channel.recv(32))
+                        command = channel.recv(32)
+                        if activating and command==b'update' and resume.with_name('transaction.json').exists():
+                            server.queue.stopping = True
+                            result = dict(note='Stopping uncommitted activation')
+                        else:
+                            result = server.queue.control(command)
                         channel.sendall(json.dumps(result).encode())
                     except (OSError, ControlError):
                         pass
+            if activating:
+                continue
             if server in ready and not server.queue.stopping:
                 server.handle_request()
             server.queue.tick()
@@ -160,6 +179,22 @@ def port_free(address):
         raise ControlError(f'Cannot reserve port {address[1]}. Check for another installation or process') from None
 
 
+def supported_overrides(unit, paths):
+    if paths == '':
+        return True
+    # Fedora supplies this shutdown policy for all services. Accept only
+    # that vendor directive, never a user override or a changed command.
+    if unit.suffix != '.service' or paths != '/usr/lib/systemd/user/service.d/10-timeout-abort.conf':
+        return False
+    path = Path(paths)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        return False
+    settings = [line.strip() for line in path.read_text().splitlines()
+                if line.strip() and not line.lstrip().startswith('#')]
+    return settings == ['[Service]', 'TimeoutStopFailureMode=abort']
+
+
 class Engine:
     def __init__(self, root, address):
         self.root = root
@@ -185,7 +220,7 @@ class Engine:
                 if info.get('ActiveState') not in ('activating', 'deactivating'):
                     break
                 time.sleep(0.1)
-            if (info.get('FragmentPath') != str(path) or info.get('DropInPaths') != '' or
+            if (info.get('FragmentPath') != str(path) or not supported_overrides(path, info.get('DropInPaths')) or
                     info.get('NeedDaemonReload') != 'no' or info.get('LoadState') != 'loaded' or
                     info.get('ActiveState') not in ('active', 'inactive', 'failed')):
                 raise ControlError(f'Cannot verify loaded {path.name}. Check the registered installation')
@@ -209,13 +244,14 @@ class Engine:
         return Startup(state.managed, state.enabled, state.listening, bool(reply)), reply
 
     @contextmanager
-    def stopped(self, previous, *, updating=False):
+    def stopped(self, previous, *, updating=False, discard_partials=False):
         # The lifetime lock is held through server_close and the last request.
         # Block fresh activations while the original process drains.
         directory = state_directory(self.root)
         with lock(directory/'gate', gate=True):
             if previous.running:
-                request(self.root, 'update' if updating else 'stop')
+                command = 'update-discard' if discard_partials else 'update'
+                request(self.root, command if updating else 'stop')
             with lock(directory, wait=True):
                 if previous.managed:
                     for _ in range(30):

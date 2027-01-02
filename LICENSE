@@ -1,33 +1,131 @@
-TubePocket Noncommercial Source License 1.0
+Freely Given License 1.0
 
-Copyright (c) 2026 privategomer and the respective contributors.
+Why I share this work
 
-This license covers the TubePocket software, tests and documentation. The
-artwork is excluded and subject to the separate notice below.
+I learned from people who shared what they knew. I want everyone to have that
+same chance. Use this at home or at work. Take it apart, make it better,
+and keep your changes to yourself if they're just for you or your team.
 
-You may use, copy and modify the covered material for noncommercial purposes.
-You may share the original or modified source for noncommercial purposes only
-if you include this complete license, preserve attribution and copyright
-notices, identify changes you made and distribute the source under these same
-terms without additional restrictions. These terms also apply to your changes
-when you share them as part of the covered work.
+You can use this work to earn a living. Please keep the work itself free
+and leave it out of things you sell. If you share your version or let
+others use your improvements online, give them what they need to learn
+from it, change it, and pass it on. I want the next person to be able to
+pick up where you left off, even if you move on.
 
-Commercial use is prohibited. This includes sales, use in or for a business,
-paid access, commercial hosting, and bundling the software with a commercial
-product or service. These restrictions apply to original and modified versions.
-No rights are granted to distribute the software in closed-source form.
-Other uses require prior written permission from the relevant rights holders.
+That is the intent. The terms below govern your use:
 
-Artwork notice
-The images and icons in art/ remain the property of their respective rights
-holders. You may install and display the supplied artwork within TubePocket
-for permitted noncommercial use. No license to reuse, modify or redistribute
-the artwork is granted. Exclude the artwork from redistributed source unless
-you obtain separate permission. This notice does not limit the rights granted
-separately by GitHub's terms for viewing and forking a public repository there.
+1. What you may do
 
-This license does not restrict rights you have under applicable law independently
-of this license. All other rights are reserved. To the fullest extent permitted
-by law, the software and artwork are provided as is, without warranty of any
-kind. The rights holders are not liable for any claims or damages arising
-from their use.
+The software is the material its rights holders offer under these terms.
+It includes any covered portion and any version that modifies or adapts
+that material. Each rights holder grants you, an individual or an
+organization, a worldwide, royalty-free, nonexclusive license under their
+copyright to use, study, run, copy, modify, and share the software, subject
+to these terms. By exercising these permissions you accept these conditions.
+
+Anyone, including a business, may use and change the software internally
+for any purpose. You may use it to build, test, secure, or operate products
+and services you sell. The limits below apply if you include the software
+itself or offer its functionality to others.
+
+2. What must stay free
+
+You may not sell, rent, license for a fee, or otherwise charge for the
+software, access to it, or its functionality. You may not include a copy
+in a paid product or deliver it as part of a paid service, even as an
+optional component, a free bonus, or a small part of a larger offering.
+You may not offer its functionality as a paid feature, through a hosted
+service or API for payment, or in exchange for advertising revenue tied
+to that access. This applies equally to modified versions.
+
+You may receive voluntary donations that buy no access, features, or
+other advantage. Paying people for their work is allowed. A required
+payment for the software or access remains prohibited whatever you call it.
+
+3. Private work and independent work
+
+Private use and changes carry no duty to share source. You and the people
+working under your direction, including employees, volunteers, and
+contractors, are internal users while acting solely on your behalf and
+keeping your copies within that work. Paying them for that work and
+exchanging copies within that team are internal activities. Anyone else
+is an external user.
+
+Using the software behind the scenes, such as to protect your own
+repositories, does not give customers access to it. Someone who merely
+receives results without receiving covered material or invoking or
+controlling the software's functions does not trigger source sharing.
+
+Independent programs, services, and data do not come under this license
+merely because they work with the software. The paid bundling rule in
+section 2 still applies. Separately licensed third-party materials retain
+their own terms.
+
+4. When you give someone a copy
+
+If you give an external recipient a copy of the software, in any form,
+include this license, preserve copyright and required attribution notices,
+and identify any changes you made. License the entire covered version,
+including your changes, under these same terms. Give each such recipient
+the corresponding source as described in section 6, at no charge. A copy
+that already contains the complete corresponding source satisfies this
+last requirement.
+
+5. When others use your changes online
+
+If you run a modified version and let external users interact with its
+functionality over a network, directly or through another interface, offer
+each such user the corresponding source of that version at no charge under
+these same terms. Put a clear source link in the interface or, for an API,
+in the documentation users receive or a response header. Keep the link
+working while serving that version. No separate public posting or
+submission to the original authors is required. Sending code to a user's
+device is also subject to section 4.
+
+6. What to share and how
+
+Corresponding source means the editable form of the exact version supplied
+or run, including changes, build and installation scripts, dependency
+information, and instructions needed to build, install, and run it. You
+may refer to generally available tools and independent dependencies.
+Keep credentials, personal data, and private deployment settings separate.
+Supply examples or placeholders where needed to run a separate instance.
+
+Include source with copies you give out. For downloads, you may instead
+place a clear link to the source alongside the download and keep it working
+while you offer that version. For hosted use, provide the link in section 5.
+A link to the exact repository revision is sufficient if it provides the
+complete source. You may use the same login as the download or service.
+Anyone entitled to the source must be able to get it without additional
+payment, approval, or restrictions. You need not grant access to unrelated
+repository history or your running systems.
+
+Each external recipient gets these rights directly from each rights
+holder for their contribution. You may not impose terms or technical
+barriers that prevent external recipients from exercising these rights.
+This does not prevent confidentiality within the team in section 3.
+
+7. Other rights
+
+Each rights holder grants you a royalty-free patent license for claims
+they can license that are necessarily infringed by permitted use of their
+contribution. That grant ends if you bring or direct a patent claim
+alleging that the software infringes a patent. No trademark rights are
+granted. Nothing here limits rights you have independently under law,
+including fair use.
+
+8. Compliance
+
+If you violate these terms, your rights under this license end. On your
+first written notice of a violation, your rights are automatically
+reinstated if you fully comply and take reasonable steps to remedy past
+violations within 32 days of receiving notice. A violation by someone
+else does not end the rights of a recipient who complies.
+
+9. Warranty and liability
+
+To the extent the law permits, the software comes as is, with no warranty
+of any kind, including fitness for a particular purpose, merchantability,
+or noninfringement. To that extent the rights holders and contributors
+are not liable for any loss or damage arising from this license or the
+software, on any legal theory.

@@ -72,6 +72,24 @@ class Processing(unittest.TestCase):
         q.fetch.assert_not_called()
         self.assertFalse(self.library.exists())
 
+    def test_cleanup_cannot_take_the_lock_of_a_stage_being_created(self):
+        create = tempfile.mkdtemp
+
+        def racing_scan(*args, **kwargs):
+            path = create(*args, **kwargs)
+            # Pause a second worker's cleanup while it owns any lock it took
+            # between the creator's mkdir and flock. A duplicate holds the lock.
+            def hold_lock(candidate, fd):
+                self.addCleanup(os.close, os.dup(fd))
+            with patch.object(pocket, 'remove_stage', side_effect=hold_lock):
+                pocket.clean_abandoned(self.custom)
+            return path
+
+        with patch.object(tempfile, 'mkdtemp', side_effect=racing_scan):
+            stage = pocket.staging_folder(self.custom)
+        self.addCleanup(stage.cleanup)
+        self.assertTrue((Path(stage.name)/pocket.STAGE_MARKER).is_file())
+
     def test_only_abandoned_private_marked_directories_are_removed(self):
         live = pocket.staging_folder(self.custom)
         self.addCleanup(live.cleanup)

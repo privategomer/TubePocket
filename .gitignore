@@ -13,12 +13,9 @@ key
 *.zip
 .tube-stage-*/
 
-# Ship just the three icon and poster pairs
-/art/*
-!/art/professional/
-!/art/oohlala/
-!/art/lololol/
+# Ship declarative artwork and its two raster sizes
 /art/*/*
+!/art/*/theme.ini
 !/art/*/poster-560.png
 !/art/*/icons/
 /art/*/icons/*

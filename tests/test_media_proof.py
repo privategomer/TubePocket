@@ -20,12 +20,13 @@ class FragmentProof(unittest.TestCase):
         self.root = Path(directory.name)
         self.stage = self.root/'assembled.mp4'
 
-    def fixture(self, video_seconds, audio_seconds, *, sound='anullsrc=r=48000:cl=stereo', color='red',bframes=0,size='64x48'):
+    def fixture(self, video_seconds, audio_seconds, *, sound='anullsrc=r=48000:cl=stereo',
+                color='red',bframes=0,size='64x48',audio_filter=()):
         original = self.root/'track0'
         subprocess.run(['/usr/bin/ffmpeg','-nostdin','-y','-v','error','-f','lavfi','-i',
                         f'color=c={color}:s={size}:r=25:d={video_seconds}','-f','lavfi','-t',
                         str(audio_seconds),'-i',sound,'-c:v','libx264','-threads:v','1','-bf',str(bframes),
-                        '-g','25','-c:a','aac','-movflags','delay_moov+frag_keyframe+default_base_moof',
+                        '-g','25','-c:a','aac',*audio_filter,'-movflags','delay_moov+frag_keyframe+default_base_moof',
                         '-f','mp4',original],check=True)
         raw = original.read_bytes()
         ends = []
@@ -42,6 +43,19 @@ class FragmentProof(unittest.TestCase):
         subprocess.run(['/usr/bin/ffmpeg','-nostdin','-y','-v','error','-copyts','-i',original,'-map','0:V',
                         '-map','0:a','-c','copy','-avoid_negative_ts','make_zero',self.stage],check=True)
         return hls.SourceTiming(self.stage,[track],{'videoFormat':'mov'},{0:checkpoints},lambda:None,False)
+
+    def audible_sub_packet_tail(self):
+        # 2.048 s at 48 kHz fills exactly 96 AAC frames before priming.
+        # A partial final packet makes the measured overhang depend on FFprobe.
+        proof = self.fixture(2.04,2.048,sound='sine=frequency=440:sample_rate=48000')
+        measured = pocket.verify(self.stage,1)
+        video,audio = measured['_headers']
+        overhang = (float(audio['start_time'])+float(audio['duration'])
+                    -float(video['start_time'])-float(video['duration']))
+        self.assertGreater(overhang,0)
+        self.assertLessEqual(overhang,1024/int(audio['sample_rate']))
+        self.assertFalse(hls.quiet_audio_tail(self.stage,video,audio,proof.tracks[0].duration,source_proof=True))
+        return proof,measured
 
     def test_missing_first_audio_span_requires_a_measured_next_decode_time(self):
         # FFprobe 6 omits the first fragmented AAC duration and reports nominal
@@ -110,6 +124,102 @@ class FragmentProof(unittest.TestCase):
         proof = self.fixture(2,2.15,sound='sine=frequency=440:sample_rate=48000')
         with self.assertRaisesRegex(hls.Problem,'quiet'):
             hls.verify(self.stage,48,proof)
+
+    def test_sub_packet_audible_tail_verifies_before_and_after_tagging(self):
+        proof,measured = self.audible_sub_packet_tail()
+        self.assertIsNone(hls.verify(self.stage,48,proof))
+        before = proof.metrics['acceptedTailUs']
+        self.assertGreater(before,0)
+        self.assertLessEqual(before,21333)
+        tagged,_ = pocket.embed_tags(self.stage,dict(ext='mp4',minimum=1),
+                                     {'title':'Example'},measured,timing=proof)
+        self.assertIsNone(hls.verify(tagged,48,proof))
+        self.assertEqual(proof.metrics['acceptedTailUs'],before)
+
+    def test_one_packet_limit_uses_actual_sample_rate(self):
+        for rate,accepted in ((32000,True),(96000,False)):
+            with self.subTest(rate=rate):
+                proof = self.fixture(2,2.016,sound=f'sine=frequency=440:sample_rate={rate}')
+                if accepted:
+                    hls.verify(self.stage,48,proof)
+                    self.assertGreater(proof.metrics['acceptedTailUs'],10667)
+                else:
+                    with self.assertRaisesRegex(hls.Problem,'quiet'):
+                        hls.verify(self.stage,48,proof)
+
+    def test_cumulative_drift_boundary_with_continuous_aac_packets(self):
+        for ticks,accepted in ((25,True),(32,True),(33,False)):
+            with self.subTest(ticks=ticks):
+                # Spread the shift across three packets. Even the failing
+                # cumulative shift has individual steps of less than 1 ms.
+                shift = rf'min(N\,3)*{ticks}'
+                proof = self.fixture(2,1.98,audio_filter=(
+                    '-bsf:a',f'setts=pts=PTS+{shift}:dts=DTS+{shift}'))
+                source,fmt,ends = proof.sources[0]
+                timeline = hls.packet_timeline(source,fmt,'a:0',lambda:None,ends=ends,
+                                               frame_seconds=1024/48000,phase='original')
+                self.assertAlmostEqual(timeline.drift,3*ticks/48000,places=7)
+                self.assertLess(abs(timeline.gap),.001)
+                if accepted:
+                    hls.verify(self.stage,48,proof)
+                    self.assertAlmostEqual(proof.metrics['acceptedDriftUs'],3*ticks/48000*1_000_000,delta=1)
+                    tagged,_ = pocket.embed_tags(self.stage,dict(ext='mp4',minimum=1),
+                                                 {'title':'Example'},pocket.verify(self.stage,1),timing=proof)
+                    hls.verify(tagged,48,proof)
+                    self.assertAlmostEqual(proof.metrics['acceptedDriftUs'],3*ticks/48000*1_000_000,delta=1)
+                    tagged.unlink()
+                else:
+                    with self.assertRaisesRegex(hls.Problem,'clock drift|Gap or overlap'):
+                        hls.verify(self.stage,48,proof)
+
+    def test_audible_tail_requires_complete_original_and_assembled_proof(self):
+        proof,_ = self.audible_sub_packet_tail()
+        with (
+            patch.object(hls,'audio_hash',side_effect=[b'original',b'different']),
+            self.assertRaisesRegex(hls.Problem,'changed the delivered frames')
+        ):
+            hls.verify(self.stage,48,proof)
+        proof.original = None
+        decode = hls.decode_streams
+        def fail_assembled(path,*args):
+            if path==self.stage:
+                raise hls.Problem('Decode failed')
+            return decode(path,*args)
+        with (
+            patch.object(hls,'decode_streams',fail_assembled),
+            self.assertRaisesRegex(hls.Problem,'Decode failed')
+        ):
+            hls.verify(self.stage,48,proof)
+        source,fmt,ends = proof.sources[0]
+        proof.sources[0] = source,fmt,(*ends[:-1],ends[-1]+1)
+        with self.assertRaisesRegex(hls.Problem,'Incomplete original media segments'):
+            hls.verify(self.stage,48,proof)
+        proof.sources[0] = source,fmt,ends
+        # A remux can keep header counts and duration even after changing
+        # timestamps or dropping an actual packet.
+        packet_rows = hls.packet_rows
+        for change,expected in (('time','AAC packet 10 timing changed'),('count','changed audio packet count')):
+            with self.subTest(change=change):
+                def altered(path,fmt,selector,check,**options):
+                    for number,(pts,dts,span,segment) in enumerate(packet_rows(path,fmt,selector,check,**options),1):
+                        if path==self.stage and selector=='a:0':
+                            if change=='count' and number==proof.original[1].frames:
+                                continue
+                            if change=='time' and number==10:
+                                pts += .0015
+                                dts += .0015
+                        yield pts,dts,span,segment
+                with patch.object(hls,'packet_rows',altered), self.assertRaisesRegex(hls.Problem,expected):
+                    hls.verify(self.stage,48,proof)
+
+    def test_quiet_tail_uses_the_sample_interval_passed_to_atrim(self):
+        rate = 48000
+        video = dict(start_time=0,duration=(96000+.6)/rate)
+        audio = dict(start_time=0,duration=(96000+2.4)/rate,channels=1,sample_rate=rate,codec_name='aac')
+        for pcm,accepted in ((b'\0\0',True),(b'',False),(b'\x21\0',False)):
+            with self.subTest(pcm=pcm),patch.object(subprocess,'check_output',return_value=pcm) as command:
+                self.assertEqual(hls.quiet_audio_tail(self.stage,video,audio,2,source_proof=True),accepted)
+                self.assertIn('atrim=start_pts=96001:end_pts=96002',command.call_args.args[0])
 
     def test_long_quiet_tail_requires_original_and_embedded_proof(self):
         proof = self.fixture(2,2.54)

@@ -23,10 +23,32 @@ import engine
 
 
 ROOT = Path(__file__).resolve().parent
-RUNTIME = ('VERSION', 'discovery.py', 'firefox_session.py', 'hls.py', 'library_index.py',
-           'pocket.template.js', 'engine.py', 'pocket.py', 'update.py') + tuple(
-    f'art/{theme}/{file}' for theme in ('professional', 'oohlala', 'lololol')
-    for file in ('icons/icon-48.png', 'poster-560.png'))
+CORE = ('VERSION', 'discovery.py', 'firefox_session.py', 'hls.py', 'library_index.py',
+        'pocket.template.js', 'engine.py', 'pocket.py', 'update.py')
+ART_FILES = ('icons/icon-48.png', 'poster-560.png', 'theme.ini')
+THEME_ID = re.compile('[a-z][a-z0-9_-]{0,39}')
+
+
+def resource(name):
+    parts = name.split('/', 2)
+    return (len(parts)==3 and parts[0]=='art' and THEME_ID.fullmatch(parts[1])
+            and parts[2] in ART_FILES)
+
+
+def runtime(root):
+    # The deployment kit contains no unpacked art. Derive membership from
+    # each tree or archive being examined, never from the installer itself.
+    art = root/'art'
+    names = list(CORE)
+    if art.is_dir() and not art.is_symlink():
+        for folder in sorted(art.iterdir()):
+            if THEME_ID.fullmatch(folder.name) and not folder.is_symlink() and folder.is_dir():
+                names.extend(f'art/{folder.name}/{file}' for file in ART_FILES
+                             if os.path.lexists(folder/file))
+    return tuple(names)
+
+
+RUNTIME = runtime(ROOT)
 SCRIPT = 'private/TubePocket.user.js'
 TOOLS = ('engine.py', 'update.py')
 ARCHIVE = 'TubePocket-dev.tar.gz'
@@ -36,6 +58,10 @@ MANIFEST = 'SHA256SUMS'
 
 
 class UpdateError(Exception):
+    pass
+
+
+class BusyError(UpdateError):
     pass
 
 
@@ -58,7 +84,7 @@ def checksum(path):
 
 def manifest(files):
     return ''.join(f'{hashlib.sha256(files[name]).hexdigest()}  {name}\n'
-                   for name in sorted(RUNTIME)).encode()
+                   for name in sorted(files.keys() - {MANIFEST})).encode()
 
 
 def build(files):
@@ -67,7 +93,7 @@ def build(files):
 
 def package(root, output):
     program(root)
-    files = {name: (root/name).read_bytes() for name in RUNTIME}
+    files = {name: (root/name).read_bytes() for name in runtime(root)}
     files[MANIFEST] = manifest(files)
     with output.open('xb') as stream, tarfile.open(fileobj=stream, mode='w:gz') as archive:
         for name, data in files.items():
@@ -102,16 +128,16 @@ def read_package(path, *, expected=None):
         data = source.read(LIMIT + 1)
     require(len(data) <= LIMIT, 'Development package too large')
     files = {}
-    expected = set(RUNTIME) | {MANIFEST}
+    expected = set(CORE) | {MANIFEST}
     with tarfile.open(fileobj=BytesIO(data), mode='r:') as archive:
         for member in archive:
-            require(member.name in expected and member.name not in files and
+            require((member.name in expected or resource(member.name)) and member.name not in files and
                     member.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not member.sparse
                     and 0 < member.size <= LIMIT, 'Unexpected package member')
             files[member.name] = archive.extractfile(member).read()
-    require(files.keys() == expected and files[MANIFEST] == manifest(files), 'Package checksum mismatch')
+    require(expected <= files.keys() and files[MANIFEST] == manifest(files), 'Package checksum mismatch')
     require(re.fullmatch(rb'[0-9]+\.[0-9]+\.[0-9]+', files['VERSION'].strip()), 'Invalid release version')
-    for name in RUNTIME:
+    for name in CORE:
         if name.endswith('.py'):
             compile(files[name], name, 'exec')
     return files
@@ -142,7 +168,8 @@ def regular(path):
 
 
 def program(root):
-    names = list(RUNTIME)
+    require(not (root/'art').is_symlink(), 'Linked artwork folder')
+    names = list(runtime(root))
     present = [name for name in TOOLS if os.path.lexists(root/name)]
     require(len(present) in (0, len(TOOLS)), 'Incomplete updater files. Check the installation')
     if not present:
@@ -201,7 +228,7 @@ def verify_backup(directory, target=None):
             name = info.filename
             relative = Path(name)
             require(name not in result and not relative.is_absolute() and '..' not in relative.parts and
-                    (name in RUNTIME or name.startswith('private/')) and
+                    (name in CORE or resource(name) or name.startswith('private/')) and
                     name == str(relative) + ('/' if info.is_dir() else ''), 'Invalid backup member')
             mode = stat.S_IMODE(info.external_attr >> 16)
             if info.is_dir():
@@ -221,7 +248,7 @@ def verify_backup(directory, target=None):
                 else:
                     value = digest(source)
             result[name] = [mode, value]
-    require(set(RUNTIME) - result.keys() in (set(), set(TOOLS)) and
+    require(set(CORE) - result.keys() in (set(), set(TOOLS)) and
             SCRIPT in result and 'private/key' in result,
             'Incomplete protected backup')
     if target:
@@ -256,14 +283,17 @@ def protect(root, work, original, before):
     sync(original.parent)
 
 
-def prepare(root, staged, files):
-    for name in RUNTIME:
+def prepare(root, staged, files, *, stable=False):
+    names = files.keys() - {MANIFEST}
+    for name in names:
+        require((root/name).resolve()==root/name, 'Linked program paths are unsupported')
         path = staged/name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(files[name])
         mode = (root/name).stat().st_mode if (root/name).exists() else 0o600
         path.chmod(mode & 0o777)
-    (staged/BUILD).write_text(build(files) + '\n')
+    if not stable:
+        (staged/BUILD).write_text(build(files) + '\n')
     (staged/'private').mkdir(mode=0o700)
     shutil.copyfile(root/'private/key', staged/'private/key')
     # Use the incoming renderer and artwork, without exposing history or settings.
@@ -273,10 +303,43 @@ def prepare(root, staged, files):
     key = (root/'private/key').read_bytes()
     require(key in (staged/SCRIPT).read_bytes() and (staged/'private/key').read_bytes() == key,
             'Development script pairing failed')
-    require(all((staged/name).read_bytes() == files[name] for name in RUNTIME),
+    require(all((staged/name).read_bytes() == files[name] for name in names),
             'Staged program verification failed')
-    for name in (*RUNTIME, BUILD, SCRIPT):
+    for name in (*program(staged), SCRIPT):
         sync(staged/name)
+
+
+def check_activation(root, staged):
+    # Exercise the incoming server with copies. A startup migration or a
+    # broken helper must never change the live queue just to prove readiness.
+    for name in ('limits.json', 'session.json', 'history.json', 'pending.json', 'review-draft.json'):
+        source = root/'private'/name
+        if source.exists():
+            regular(source)
+            shutil.copyfile(source, staged/'private'/name)
+    history = staged/'private/history.json'
+    if not history.exists():
+        history.write_text('{}')
+    version = (staged/'VERSION').read_text().strip()
+    with subprocess.Popen(['/usr/bin/python3', '-E', '-s', '-B', 'pocket.py', 'probe'],
+                          cwd=staged, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as process:
+        try:
+            deadline = time.monotonic() + 30
+            while process.poll() is None and time.monotonic() < deadline:
+                reply = engine.request(staged)
+                if reply is not None:
+                    require(reply.get('pid') == process.pid and reply.get('version') == version and
+                            reply.get('updateReadiness') == 'idle' and reply.get('sessionError') is False,
+                            'Activation check failed. Check the saved queue and private settings')
+                    engine.request(staged, 'stop')
+                    require(process.wait(timeout=5) == 0, 'Activation check failed to drain')
+                    return
+                time.sleep(0.05)
+            raise UpdateError('Activation failed. The new helper did not answer. Kept the previous runtime')
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def replace_file(source, destination):
@@ -291,13 +354,41 @@ def replace_file(source, destination):
     sync(destination.parent)
 
 
-def ready(controller):
+def ready(controller, *, discard_partials=False):
     state, reply = controller.inspect()
-    if reply:
-        require(not any(reply.get(field) for field in
-                        ('active', 'held', 'waiting', 'failed', 'reviewing', 'sessionError')),
-                'Finish retries, reviews and unsaved queue changes before updating')
+    if not reply:
+        return state
+    if 'updateReadiness' in reply:
+        readiness = reply['updateReadiness']
+        if readiness in ('idle', 'paused') or (discard_partials and readiness=='partials'):
+            return state
+        raise BusyError(reply.get('updateMessage') or 'Check the queue before updating')
+    if any(reply.get(field) for field in ('active','held','waiting','failed','reviewing','sessionError')):
+        raise BusyError('Finish retries, reviews and unsaved queue changes before updating. '
+                        'This older helper requires a local stop for a paused queue. '
+                        'Stopping loses partial downloads and retry tickets')
     return state
+
+
+def apply_stable(root, archive, sha256, *, expected_identity=None, repair=False):
+    """Only the packaged verifier or installer supplies the trusted digest."""
+    files = read_package(archive, expected=sha256)
+    with engine.lock(root):
+        version = (root/'VERSION').read_text().strip()
+        dev = (root/BUILD).read_text().strip() if (root/BUILD).exists() else ''
+        if expected_identity is not None:
+            require((version, dev)==expected_identity, 'Installation changed. Check for updates again')
+        elif dev:
+            raise UpdateError('Development build active. Choose Return to stable in Settings')
+        floor = root/'.tubepocket'/'stable-floor'
+        minimum = floor.read_text().strip() if dev and floor.exists() else '0.0.0' if dev else version
+        target = files['VERSION'].decode().strip()
+        require(tuple(map(int, target.split('.'))) >= tuple(map(int, minimum.split('.'))),
+                'A newer stable version was already installed')
+        controller = engine.Engine(root, engine.ADDRESS)
+        ready(controller)
+        require(not repair or (not dev and version==target), 'Repair requires a matching stable package')
+        Update(root, controller).install(files, stable=True, repair=repair)
 
 
 def show_script(root):
@@ -306,7 +397,7 @@ def show_script(root):
     print('Save the entry and reload open tabs.')
 
 
-def deploy(root, directory, expected, *, check=False, recover=False):
+def deploy(root, directory, expected, *, check=False, recover=False, discard_partials=False):
     """Replace only the paired installation selected by the working directory."""
     controller = engine.Engine(root, engine.ADDRESS)
     with engine.lock(root):
@@ -354,12 +445,12 @@ def deploy(root, directory, expected, *, check=False, recover=False):
                     break
             else:
                 raise UpdateError('Older helper still active. Leave the installation intact and retry when idle')
-        state = ready(controller)
+        state = ready(controller, discard_partials=discard_partials)
         print(f'Existing installation {root} · {"systemd" if state.managed else "manual"} · Dev {build(files)}')
         if check:
             print('Preflight passed. No engine or installation changes.')
             return
-        Update(root, controller).install(files)
+        Update(root, controller).install(files, discard_partials=discard_partials)
 
 
 class Update:
@@ -375,9 +466,33 @@ class Update:
     def finish(self):
         record = json.loads(self.resume.read_text())
         state = engine.Startup(**record['startup'])
-        if record['phase'] == 'restored' and b'import engine' not in (self.root/'pocket.py').read_bytes():
+        if record['phase'] == 'applied' and record.get('stable'):
+            # A listening socket alone cannot prove the installed service
+            # starts. Wake it once and let its ordinary idle timer drain it.
+            # A suspended installation stays suspended after the staged probe.
+            desired = engine.Startup(state.managed, state.enabled, state.listening,
+                                     state.running or state.listening)
+            try:
+                reply = self.engine.restore(desired)
+                if desired.running:
+                    expected = (self.root/'VERSION').read_text().strip()
+                    require(reply and reply.get('version') == expected and reply.get('sessionError') is False,
+                            'Installed helper could not confirm activation')
+            except (engine.ControlError, OSError, subprocess.SubprocessError, ValueError, UpdateError):
+                if not (self.work/'undo').is_dir():
+                    raise
+                # Recovery uses this same gate after an interrupted restart.
+                # Journal reversal before touching any installed files.
+                record['phase'] = 'switch'
+                write_record(self.transaction, record)
+                self.recover()
+                raise UpdateError('Activation failed. Restored the previous runtime') from None
+            # An interruption during cleanup must never try a partial undo.
+            record['phase'] = 'verified'
+            write_record(self.resume, record)
+        elif record['phase'] == 'restored' and b'import engine' not in (self.root/'pocket.py').read_bytes():
             self.engine.restore(state, legacy=True)
-        else:
+        elif record['phase'] != 'verified':
             self.engine.restore(state)
         if self.work.exists():
             shutil.rmtree(self.work)
@@ -386,6 +501,17 @@ class Update:
             self.original.rename(self.work)
             sync(self.state)
             shutil.rmtree(self.work)
+        # Only retire empty directories after the undo copies are no
+        # longer needed. Leave unrelated assets in place.
+        for name in record.get('program', ()):
+            if resource(name) and not (self.root/name).exists():
+                folder = (self.root/name).parent
+                while folder != self.root/'art' and folder.resolve()==folder:
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        break
+                    folder = folder.parent
         self.resume.unlink()
         sync(self.state)
 
@@ -393,13 +519,26 @@ class Update:
         before = record['before']
         undo = self.work/'undo'
         recovered = self.state/record['recovered']
+        if record.get('privateUndo') and (undo/'private').exists():
+            # A failed installed helper may already have migrated private data.
+            # Retain its writes, then restore this transaction's exact snapshot.
+            private = self.root/'private'
+            if os.path.lexists(private):
+                require(not os.path.lexists(recovered), 'Recovery folder already exists')
+                private.rename(recovered)
+                sync(self.state)
+                sync(self.root)
+            replace_file(undo/'private', private)
+            sync(undo)
         if record['rollback'] and recovered.exists():
             private = self.root/'private'
             if private.exists():
                 private.rename(self.work/'rejected')
             recovered.rename(private)
             sync(self.root)
-        for name in (*RUNTIME, BUILD, SCRIPT):
+        for name in (*record.get('program', runtime(self.root)), BUILD, SCRIPT):
+            require(name in CORE or resource(name) or name in (BUILD, SCRIPT), 'Invalid recovery path')
+            require((self.root/name).resolve()==self.root/name, 'Linked recovery path')
             if name not in before:
                 (self.root/name).unlink(missing_ok=True)
             elif (undo/name).exists():
@@ -420,6 +559,21 @@ class Update:
 
     def switch(self, record, files):
         rollback = record['rollback']
+        if record.get('repair'):
+            # A missing mandatory file prevents inventory. Only fill holes in
+            # this exact registered version, under the normal shutdown gate.
+            # A crash leaves a repeatable repair and never overwrites a file.
+            missing = [name for name in (*CORE, SCRIPT) if not os.path.lexists(self.root/name)]
+            if missing:
+                repair = self.work/'repair'
+                repair.mkdir()
+                prepare(self.root, repair, files, stable=True)
+                for name in missing:
+                    target = self.root/name
+                    require(target.resolve()==target, 'Linked repair path')
+                    os.link(repair/name, target)
+                    (repair/name).unlink()
+                    sync(target.parent)
         before = inventory(self.root)
         staged = self.work/'next'
         staged.mkdir()
@@ -428,42 +582,76 @@ class Update:
             expected = verify_backup(self.original, staged)
         else:
             check_space(self.work, sum(len(data) for data in files.values()))
-            prepare(self.root, staged, files)
+            prepare(self.root, staged, files, stable=record["stable"])
+            if record['stable']:
+                check_activation(self.root, staged)
             protect(self.root, self.work, self.original, before)
-            expected = dict(before)
+            expected = {name:value for name,value in before.items() if name.startswith('private/')}
             for name, value in inventory(staged).items():
-                if name in RUNTIME or name in (BUILD, SCRIPT):
+                if not name.startswith('private/') or name == SCRIPT:
                     expected[name] = value
+            if BUILD not in before and not record['stable']:
+                # Remember the trusted lower bound even if the local revision
+                # has an unrelated (possibly lower) version number.
+                floor = self.state/'stable-floor'
+                with tempfile.NamedTemporaryFile(dir=self.state, delete=False) as f:
+                    f.write((self.root/'VERSION').read_bytes())
+                sync(Path(f.name))
+                replace_file(Path(f.name), floor)
 
-        # Keep only a temporary undo copy of the files about to be replaced.
+        # A stable service starts before the transaction commits. Its first
+        # writes must be reversible independently of the first-install backup.
         undo = self.work/'undo'
-        names = program(self.root) + ([] if rollback else [SCRIPT])
+        names = program(self.root)
+        if record['stable']:
+            record['privateUndo'] = True
+            names.extend(name for name in before if name.startswith('private/'))
+        elif not rollback:
+            names.append(SCRIPT)
+        check_space(self.work, sum((self.root/name).stat().st_size for name in names))
         for name in names:
             dest = undo/name
+            if name.endswith('/'):
+                dest.mkdir(parents=True, exist_ok=True)
+                dest.chmod(before[name][0])
+                continue
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(self.root/name, dest)
             sync(dest)
             require(checksum(dest) == before[name][1], 'Undo verification failed')
+        if record.get('privateUndo'):
+            require(inventory(undo) == before, 'Activation backup verification failed')
         for directory, _, _ in os.walk(undo, topdown=False):
             sync(directory)
         sync(self.work)
         require(inventory(self.root) == before, 'Installation changed during update')
-        record.update(phase='switch', before=before)
+        union = list(dict.fromkeys((*runtime(self.root), *runtime(staged))))
+        for name in union:
+            require((self.root/name).resolve()==self.root/name, 'Linked program paths are unsupported')
+        record.update(phase='switch', before=before, program=union)
         write_record(self.transaction, record)
-        for name in RUNTIME:
+        for name in union:
+            destination = self.root/name
             if name in expected:
-                replace_file(staged/name, self.root/name)
-            else:
-                # Restoring an installation from before the updater existed.
-                (self.root/name).unlink()
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                replace_file(staged/name, destination)
+            elif name in before:
+                # Retire only known program files. Never remove an entire
+                # resource tree, which could contain unrelated user files.
+                destination.unlink()
+                sync(destination.parent)
         if rollback:
             (self.root/BUILD).unlink(missing_ok=True)
             (self.root/'private').rename(self.state/record['recovered'])
             sync(self.state)
             replace_file(staged/'private', self.root/'private')
         else:
-            for name in (BUILD, SCRIPT):
-                replace_file(staged/name, self.root/name)
+            if record['stable']:
+                (self.root/BUILD).unlink(missing_ok=True)
+                sync(self.root)
+            else:
+                replace_file(staged/BUILD, self.root/BUILD)
+            replace_file(staged/SCRIPT, self.root/SCRIPT)
         require(inventory(self.root) == expected, 'Installed files differ from staged files')
         if rollback:
             require(expected == verify_backup(self.original), 'Restored files differ from backup')
@@ -473,27 +661,34 @@ class Update:
     def run(self, package_path=None):
         self.install(read_package(package_path) if package_path is not None else None)
 
-    def install(self, files):
+    def install(self, files, *, stable=False, discard_partials=False, repair=False):
         require(not self.transaction.exists() and not self.resume.exists(),
                 'Interrupted update. Run python3 update.py recover')
         if files is None:
             require(self.original.is_dir() and not self.original.is_symlink(), 'No protected original')
             verify_backup(self.original)
         require(not os.path.lexists(self.work), 'Unexpected update staging directory')
-        state = ready(self.engine)
-        record = dict(phase='preparing', rollback=files is None, startup=asdict(state),
+        state = ready(self.engine, discard_partials=discard_partials)
+        record = dict(phase='preparing', stable=stable, repair=repair, rollback=files is None, startup=asdict(state),
                       recovered='recovered-' + secrets.token_hex(8))
         require(not os.path.lexists(self.state/record['recovered']), 'Recovery folder already exists')
         write_record(self.transaction, record)
         try:
-            with self.engine.stopped(state, updating=True):
+            options = {'discard_partials': True} if discard_partials else {}
+            with self.engine.stopped(state, updating=True, **options):
                 self.work.mkdir()
                 self.switch(record, files)
+        except engine.UpdateDeferred as exc:
+            # A review started after preflight. Keep the verified release for retry.
+            self.recover()
+            raise BusyError(str(exc)) from exc
         except Exception:
             self.recover()
             raise
         replace_file(self.transaction, self.resume)
         self.finish()
+        if stable:
+            return
         if files is None:
             print('Original restored. Newer private data saved in', self.state/record['recovered'])
         else:

@@ -9,7 +9,7 @@ REVIEW_LIMIT_PATH = "Settings → Video quality & review → Advanced → Maximu
 
 
 SECTIONS = ('connection', 'settingsDownloads', 'settingsFolders', 'settingsDuplicates', 'settingsTags',
-            'settingsAppearance', 'settingsPerformance', 'settingsPrivacy')
+            'settingsAppearance', 'settingsPerformance', 'settingsUpdates', 'historyControls', 'settingsPrivacy')
 
 
 def check_settings(js, click, click_node, request, queue, until, capture, *, preview=False):
@@ -25,13 +25,13 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
 
     def check_control_group():
         geometry=js("""
-            const fixed=$('settingsStatus'), list=$('preferences'), connection=$('connection');
+            const fixed=$('statusBar'), list=$('preferences'), connection=$('connection');
             const bar=fixed.getBoundingClientRect(), pane=list.getBoundingClientRect();
             const style=getComputedStyle(fixed);
             return {paneBottom:pane.bottom, barTop:bar.top, leftDelta:bar.left-pane.left,
                 divider:style.borderTopWidth==='1px',
                 separate:!fixed.contains(list) && list.contains(connection) &&
-                    fixed.contains($('online')) && fixed.contains($('saved'))};
+                    fixed.contains($('statusMessage')) && list.contains($('historyControls'))};
         """)
         assert geometry['paneBottom']<=geometry['barTop']+1 and abs(geometry['leftDelta'])<1,geometry
         assert geometry['divider'] and geometry['separate'],geometry
@@ -45,7 +45,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
     click('settings')
     try:
         assert set(SECTIONS)<=set(js("return [...$('settingsGroups').children].map(group=>group.id)"))
-        assert js("return !$('settingsStatus').hidden && !$('permission').hidden")
+        assert js("return !$('statusBar').hidden && !$('permission').hidden")
         assert js("return !$('settingsPerformance').open && !$('settingsAppearance').open")
         assert js("return $('connection').open") is not original['rights']
         assert js("return $('connection').contains($('rights')) && $('connection').contains($('location'))")
@@ -122,13 +122,27 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         def temporary_status():
             return js("return $('temporaryStatus').innerText")
         assert js("return $('temporaryFolder').value==='' && $('temporaryFolder').labels[0].textContent.includes('Temporary processing folder')")
+        assert js("""const download=$('folder'),temporary=$('temporaryFolder');
+            const style=n=>getComputedStyle(n);
+            return ['backgroundColor','borderRadius','borderTopWidth','paddingInlineStart'].every(
+                key=>style(download)[key]===style(temporary)[key]) && temporary.placeholder==='Use helper default'""")
         assert automatic in temporary_status() and any(word in temporary_status().lower() for word in ('available','free')),temporary_status()
+        type_value('temporaryFolder','relative/path')
+        until(lambda:js("""return $('temporaryFolder').getAttribute('aria-invalid')==='true' &&
+            $('temporaryFolder').getAttribute('aria-describedby').includes('temporaryFolderError') &&
+            $('temporaryFolderError').textContent.includes('absolute path')"""))
+        assert queue.config['temporaryFolder']==''
         with tempfile.TemporaryDirectory(prefix='processing space ') as override:
             type_value('temporaryFolder',override)
-            until(lambda:queue.config['temporaryFolder']==override and override in temporary_status())
+            until(lambda:queue.config['temporaryFolder']==override and override in temporary_status() and
+                  js("return $('temporaryFolderError').hidden && $('temporaryFolder').getAttribute('aria-invalid')==='false'"))
             type_value('temporaryFolder','')
             until(lambda:queue.config['temporaryFolder']=='' and override not in temporary_status() and automatic in temporary_status())
         print('PASS · Temporary processing location, free space, override and automatic selection')
+        assert js("""const label=$('metadata').labels[0], help=$('metadataHelp');
+            return label.textContent.includes('Save metadata in a separate JSON file') &&
+                $('metadata').getAttribute('aria-describedby')===help.id &&
+                ['Example.mp4','Example.json','independently of embedded metadata'].every(text=>help.textContent.includes(text))""")
         assert js("return !$('options').open")
         click_node('#options > summary')
         field=js("return $('pattern')")
@@ -141,7 +155,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         assert js("return $('pattern')")==field
         original_pattern=js("return $('pattern').value")
         type_value('pattern','{fixturefield}')
-        until(lambda:js("return !$('patternError').hidden && $('settingsStatus').contains($('note')) && "
+        until(lambda:js("return !$('patternError').hidden && $('statusDetails').contains($('note')) && "
                         "$('note').textContent.includes('fixturefield')"))
         click_node('#options > summary')
         click_node('#settingsFolders > summary')
@@ -157,7 +171,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         assert active('minimum')
         # The preferences list can move without shifting the fixed controls.
         assert js("""
-            const fixed=$('settingsStatus'), list=$('preferences');
+            const fixed=$('statusBar'), list=$('preferences');
             const top=fixed.getBoundingClientRect().top;
             list.scrollTop=list.scrollHeight;
             return list.scrollTop>0 && fixed.getBoundingClientRect().top===top && fixed.scrollTop===0;
@@ -165,8 +179,7 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         paused=queue.paused
         try:
             queue.action(dict(op='pause',paused=not paused))
-            until(lambda:js("return $('helperState').textContent.includes('Queue paused')")!=paused)
-            assert active('minimum') and js("return $('minimum').value==='8641'")
+            assert active('minimum') and js("return $('minimum').value==='8641' && !$('statusMessage').textContent.includes('Queue paused')")
         finally:
             queue.action(dict(op='pause',paused=paused))
         click_node('#settingsAppearance > summary')
@@ -240,6 +253,16 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         assert js("""return $('expandSettings').textContent==='Expand all settings' &&
             [...$('settingsGroups').children].every(fold=>!fold.open) && !$('nestedFold').open && $('hiddenFold').open""")
         js("$('dynamicFold').remove()")
+        old=js("const v=$('version'), orig=v.textContent; v.textContent='v0.0.1'; return orig")
+        click_node('#settingsUpdates > summary')
+        until(lambda:js("return !$('browserUpdate').hidden && $('warning').textContent.includes('Browser update required')"))
+        assert js("return $('browserUpdate').textContent.includes('Tampermonkey') && $('updateVersions').textContent.includes('Installed')")
+        js("$('version').textContent="+json.dumps(old))
+        click_node('#settingsUpdates > summary')
+        click_node('#settingsUpdates > summary')
+        until(lambda:js("return $('browserUpdate').hidden && !$('warning').textContent.includes('Browser update required')"))
+        click_node('#settingsUpdates > summary')
+        print('PASS · mismatched browser script prompts replacement and matching script clears it')
         click_node('#settingsPrivacy > summary')
         for field,on,off in [('diagnostics','Private events on','Private events off'),
                              ('retryHls','Site-name retry on','Site-name retry off')]:
@@ -254,11 +277,19 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
         for tab in ('done','work','videos'):
             click(tab)
             if tab=='work':
-                # An empty queue has no maintenance actions. Give Show details a real fold.
+                # Private diagnostics and the List menu are excluded from Show details.
                 queue.action(dict(op='settings',diagnostics=False))
-                until(lambda:js("return $('queueMaintenance').hidden && $('log').hidden && $('sizing').disabled"))
+                until(lambda:js("return !$('listButton').hidden && $('log').hidden && $('sizing').disabled"))
                 queue.action(dict(op='settings',diagnostics=True))
-                until(lambda:js("return !$('log').hidden && !$('sizing').disabled"))
+                until(lambda:js("return !$('log').hidden && $('sizing').disabled"))
+                click('statusButton')
+                click_node('#log > summary')
+                assert js("return $('log').open && $('sizing').disabled")
+                click('statusButton')
+                continue
+            if tab=='done' and js("return $('sizing').disabled"):
+                assert js("return !$('historyControls').checkVisibility() && $('preferences').contains($('historyControls'))")
+                continue
             if tab=='videos' and js("return $('options').open"):
                 click_node('#options > summary')
             if js("return $('sizing').textContent==='Hide details'"):
@@ -269,11 +300,9 @@ def check_settings(js, click, click_node, request, queue, until, capture, *, pre
                 states=js("""return [...root.querySelectorAll('details:not([name="reviewEditor"])')]
                     .filter(d=>!d.closest('[hidden],.reviewFiltered,[data-temporary-fold],dialog,[popover]'))
                     .map(d=>[d.id||d.className,d.open])""")
-                assert states and all(value==expanded for _,value in states),(tab,states)
+                assert (tab=='done' or states) and all(value==expanded for _,value in states),(tab,states)
                 if tab=='done':
-                    assert {'historyControls','queueMaintenance'}<=dict(states).keys()
-                if tab=='work':
-                    assert 'log' in dict(states) and 'queueMaintenance' not in dict(states),states
+                    assert 'historyControls' not in dict(states) and 'queueMaintenance' not in dict(states)
                 if tab=='videos':
                     assert 'detection' in dict(states),states
                     # Show details leaves the editors closed. Hide details preserves the one opened via Actions.
@@ -314,6 +343,7 @@ def check_review_limit(js, click, click_node, request, url, queue, until):
         expected=f'380 videos exceed the limit of 250. Change {REVIEW_LIMIT_PATH}.'
         until(lambda:js("return $('note').textContent.includes('380 videos')"))
         assert js("return $('note').textContent")==expected,js("return $('note').textContent")
+        click('statusButton')
         assert js("""
             const note=$('note'), panel=root.querySelector('section.pinned');
             const words=document.createRange();
